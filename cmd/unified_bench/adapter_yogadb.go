@@ -16,15 +16,17 @@ func init() {
 }
 
 var (
-	_ kvstore.DB                      = (*YogaDBWrapper)(nil)
-	_ kvstore.Batcher                 = (*YogaDBWrapper)(nil)
-	_ kvstore.RangeScanner            = (*YogaDBWrapper)(nil)
-	_ kvstore.Syncer                  = (*YogaDBWrapper)(nil)
-	_ kvstore.Compactor               = (*YogaDBWrapper)(nil)
-	_ kvstore.RangeDeleteModeReporter = (*YogaDBWrapper)(nil)
-	_ kvstore.Batch                   = (*YogaDBBatch)(nil)
-	_ kvstore.BatchRangeDeleter       = (*YogaDBBatch)(nil)
-	_ kvstore.Iterator                = (*YogaDBIterator)(nil)
+	_ kvstore.DB                                    = (*YogaDBWrapper)(nil)
+	_ kvstore.Batcher                               = (*YogaDBWrapper)(nil)
+	_ kvstore.RangeScanner                          = (*YogaDBWrapper)(nil)
+	_ kvstore.Syncer                                = (*YogaDBWrapper)(nil)
+	_ kvstore.Compactor                             = (*YogaDBWrapper)(nil)
+	_ kvstore.RangeDeleteModeReporter               = (*YogaDBWrapper)(nil)
+	_ kvstore.Batch                                 = (*YogaDBBatch)(nil)
+	_ kvstore.BatchRangeDeleter                     = (*YogaDBBatch)(nil)
+	_ interface{ SetView(key, value []byte) error } = (*YogaDBBatch)(nil)
+	_ interface{ Reset() }                          = (*YogaDBBatch)(nil)
+	_ kvstore.Iterator                              = (*YogaDBIterator)(nil)
 )
 
 // YogaDBWrapper adapts github.com/glycerine/yogadb (*yogadb.FlexDB) to kvstore.
@@ -243,6 +245,19 @@ func (b *YogaDBBatch) Set(key, value []byte) error {
 	return nil
 }
 
+// SetView is Set without copying large VLOG values (>64B): the batch refers
+// to value until Commit or Reset returns (see yogadb.Batch.SetBytesView).
+func (b *YogaDBBatch) SetView(key, value []byte) error {
+	if len(b.ranges) > 0 {
+		return errors.New("yogadb: mixing point writes with DeleteRange in one batch is unsupported")
+	}
+	if err := b.batch.SetBytesView(key, value, 0); err != nil {
+		return err
+	}
+	b.pointOps++
+	return nil
+}
+
 func (b *YogaDBBatch) Delete(key []byte) error {
 	if len(b.ranges) > 0 {
 		return errors.New("yogadb: mixing point deletes with DeleteRange in one batch is unsupported")
@@ -302,6 +317,17 @@ func (b *YogaDBBatch) commit(wantSync bool) error {
 	}
 	_, err := b.batch.Commit(wantSync)
 	return err
+}
+
+// Reset clears queued point writes/deletes and DeleteRange operations so the
+// batch wrapper can be reused across commits without Close/NewBatch churn.
+func (b *YogaDBBatch) Reset() {
+	clear(b.ranges)
+	b.ranges = b.ranges[:0]
+	b.pointOps = 0
+	if b.batch != nil {
+		b.batch.Reset()
+	}
 }
 
 func (b *YogaDBBatch) Close() error {
