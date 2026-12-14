@@ -28,14 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
-	backenddb "treedb.dev/engine/db"
-	mongogateway "treedb.dev/protocol/mongo_gateway"
-	"treedb.dev/protocol/mongo_gateway/benchsupport"
 	fastclient "github.com/tree-db/treedb-bench/internal/mongofastclient"
-	"treedb.dev/protocol/mongo_gateway/wire"
-	nativewire "treedb.dev/protocol/nativewire"
 	"github.com/tree-db/treedb-bench/internal/treedbstats"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
@@ -43,6 +36,12 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
+	"treedb.dev/protocol/mongo_gateway/wire"
+	nativewire "treedb.dev/protocol/nativewire"
 )
 
 const (
@@ -65,7 +64,6 @@ type config struct {
 	RouteMode                                     string
 	RouteGroupCount                               int
 	RoutePartitionCount                           int
-	ProductionRouteRemoteExecution                bool
 	TreeDBDir                                     string
 	KeepTreeDBDir                                 bool
 	DropBeforeRun                                 bool
@@ -139,48 +137,46 @@ type config struct {
 }
 
 type benchmarkResult struct {
-	MongoGatewayCapabilitySchema   string                   `json:"mongo_gateway_capability_schema,omitempty"`
-	MongoGatewayCapabilityVersion  int                      `json:"mongo_gateway_capability_version,omitempty"`
-	MongoGatewayCapabilityIdentity string                   `json:"mongo_gateway_capability_identity,omitempty"`
-	Target                         string                   `json:"target"`
-	MongoURI                       string                   `json:"mongo_uri,omitempty"`
-	MongoCompact                   bool                     `json:"mongo_compact,omitempty"`
-	MongoWriteConcern              string                   `json:"mongo_write_concern,omitempty"`
-	MongoLoadWriteConcern          string                   `json:"mongo_load_write_concern,omitempty"`
-	RouteMode                      string                   `json:"route_mode"`
-	RouteGroupCount                int                      `json:"route_group_count,omitempty"`
-	RoutePartitionCount            int                      `json:"route_partition_count,omitempty"`
-	RouteEvidence                  *routeEvidence           `json:"route_evidence,omitempty"`
-	ProductionRouteEvidenceStatus  string                   `json:"production_route_evidence_status,omitempty"`
-	ProductionRouteEvidence        *productionRouteEvidence `json:"production_route_evidence,omitempty"`
-	TreeDBDir                      string                   `json:"treedb_dir,omitempty"`
-	Database                       string                   `json:"database"`
-	Collection                     string                   `json:"collection"`
-	Documents                      int                      `json:"documents"`
-	BatchSize                      int                      `json:"batch_size"`
-	InsertProducers                int                      `json:"insert_producers"`
-	MongoMaxPoolSize               int                      `json:"mongo_max_pool_size,omitempty"`
-	MongoMinPoolSize               int                      `json:"mongo_min_pool_size,omitempty"`
-	MongoMaxConnecting             int                      `json:"mongo_max_connecting,omitempty"`
-	SecondaryIndexes               int                      `json:"secondary_indexes"`
-	DocExtraIndexFields            int                      `json:"doc_extra_index_fields,omitempty"`
-	ClientMode                     string                   `json:"client_mode"`
-	ConcurrentReadKinds            []string                 `json:"concurrent_read_kinds,omitempty"`
-	SkippedConcurrentReadKinds     []string                 `json:"skipped_concurrent_read_kinds,omitempty"`
-	ConcurrentReaders              int                      `json:"concurrent_readers,omitempty"`
-	ConcurrentReaderSweep          []int                    `json:"concurrent_reader_sweep,omitempty"`
-	ConcurrentReads                int                      `json:"concurrent_reads,omitempty"`
-	ConcurrentRangeReaders         int                      `json:"concurrent_range_readers,omitempty"`
-	ConcurrentRangeReaderSweep     []int                    `json:"concurrent_range_reader_sweep,omitempty"`
-	ConcurrentRangeReads           int                      `json:"concurrent_range_reads,omitempty"`
-	RawWireTCPPipelineDepth        int                      `json:"raw_wire_tcp_pipeline_depth,omitempty"`
-	ConcurrentWriters              int                      `json:"concurrent_writers,omitempty"`
-	ConcurrentWriterSweep          []int                    `json:"concurrent_writer_sweep,omitempty"`
-	ConcurrentWrites               int                      `json:"concurrent_writes,omitempty"`
-	PingSweep                      []int                    `json:"ping_sweep,omitempty"`
-	PingOps                        int                      `json:"ping_ops,omitempty"`
-	DocumentShape                  string                   `json:"document_shape,omitempty"`
-	PointReadProjection            string                   `json:"point_read_projection,omitempty"`
+	MongoGatewayCapabilitySchema   string         `json:"mongo_gateway_capability_schema,omitempty"`
+	MongoGatewayCapabilityVersion  int            `json:"mongo_gateway_capability_version,omitempty"`
+	MongoGatewayCapabilityIdentity string         `json:"mongo_gateway_capability_identity,omitempty"`
+	Target                         string         `json:"target"`
+	MongoURI                       string         `json:"mongo_uri,omitempty"`
+	MongoCompact                   bool           `json:"mongo_compact,omitempty"`
+	MongoWriteConcern              string         `json:"mongo_write_concern,omitempty"`
+	MongoLoadWriteConcern          string         `json:"mongo_load_write_concern,omitempty"`
+	RouteMode                      string         `json:"route_mode"`
+	RouteGroupCount                int            `json:"route_group_count,omitempty"`
+	RoutePartitionCount            int            `json:"route_partition_count,omitempty"`
+	RouteEvidence                  *routeEvidence `json:"route_evidence,omitempty"`
+	TreeDBDir                      string         `json:"treedb_dir,omitempty"`
+	Database                       string         `json:"database"`
+	Collection                     string         `json:"collection"`
+	Documents                      int            `json:"documents"`
+	BatchSize                      int            `json:"batch_size"`
+	InsertProducers                int            `json:"insert_producers"`
+	MongoMaxPoolSize               int            `json:"mongo_max_pool_size,omitempty"`
+	MongoMinPoolSize               int            `json:"mongo_min_pool_size,omitempty"`
+	MongoMaxConnecting             int            `json:"mongo_max_connecting,omitempty"`
+	SecondaryIndexes               int            `json:"secondary_indexes"`
+	DocExtraIndexFields            int            `json:"doc_extra_index_fields,omitempty"`
+	ClientMode                     string         `json:"client_mode"`
+	ConcurrentReadKinds            []string       `json:"concurrent_read_kinds,omitempty"`
+	SkippedConcurrentReadKinds     []string       `json:"skipped_concurrent_read_kinds,omitempty"`
+	ConcurrentReaders              int            `json:"concurrent_readers,omitempty"`
+	ConcurrentReaderSweep          []int          `json:"concurrent_reader_sweep,omitempty"`
+	ConcurrentReads                int            `json:"concurrent_reads,omitempty"`
+	ConcurrentRangeReaders         int            `json:"concurrent_range_readers,omitempty"`
+	ConcurrentRangeReaderSweep     []int          `json:"concurrent_range_reader_sweep,omitempty"`
+	ConcurrentRangeReads           int            `json:"concurrent_range_reads,omitempty"`
+	RawWireTCPPipelineDepth        int            `json:"raw_wire_tcp_pipeline_depth,omitempty"`
+	ConcurrentWriters              int            `json:"concurrent_writers,omitempty"`
+	ConcurrentWriterSweep          []int          `json:"concurrent_writer_sweep,omitempty"`
+	ConcurrentWrites               int            `json:"concurrent_writes,omitempty"`
+	PingSweep                      []int          `json:"ping_sweep,omitempty"`
+	PingOps                        int            `json:"ping_ops,omitempty"`
+	DocumentShape                  string         `json:"document_shape,omitempty"`
+	PointReadProjection            string         `json:"point_read_projection,omitempty"`
 
 	// Always emit this knob in JSON so benchmark artifacts distinguish default
 	// false runs from older runs that predate indexed-field update coverage.
@@ -309,31 +305,6 @@ type routeEvidence struct {
 	UnsupportedFanoutErr    string         `json:"unsupported_fanout_error,omitempty"`
 }
 
-type productionRouteEvidence struct {
-	EvidenceScope                string            `json:"evidence_scope"`
-	RealRoutedCommits            bool              `json:"real_routed_commits"`
-	RouteAttemptsTotal           int64             `json:"route_attempts_total"`
-	RouteLocalOwnerHits          int64             `json:"route_local_owner_hits"`
-	RouteRemoteRedirects         int64             `json:"route_remote_redirects"`
-	RouteRemoteForwards          int64             `json:"route_remote_forwards"`
-	RouteUnknownOwnerRejects     int64             `json:"route_unknown_owner_rejects"`
-	RouteGroupHits               map[string]int    `json:"route_group_hits"`
-	RouteLeaderHits              map[string]int    `json:"route_leader_hits"`
-	RouteTokenPartitionHits      map[string]int    `json:"route_token_partition_hits"`
-	CommitGroupHits              map[string]int    `json:"commit_group_hits"`
-	AppliedGroupHits             map[string]int    `json:"applied_group_hits"`
-	FanoutSplitAttempts          int64             `json:"fanout_split_attempts"`
-	FanoutSplitFailures          int64             `json:"fanout_split_failures"`
-	DirectLocalBypassRejects     int64             `json:"direct_local_bypass_rejects"`
-	WriteLatencyMicros           latencySummary    `json:"write_latency_micros"`
-	WritesPerSecond              float64           `json:"writes_per_sec"`
-	BytesPerOp                   float64           `json:"b_per_op"`
-	AllocsPerOp                  float64           `json:"allocs_per_op"`
-	CPUContext                   string            `json:"cpu_context"`
-	StorageSnapshotOverheadBytes int64             `json:"storage_snapshot_overhead_bytes"`
-	ArtifactPointers             map[string]string `json:"artifact_pointers,omitempty"`
-}
-
 type latencySummary struct {
 	P50 float64 `json:"p50"`
 	P95 float64 `json:"p95"`
@@ -359,7 +330,6 @@ type benchTarget struct {
 	skipDrainAfterPhases bool
 	forcePhaseCheckpoint bool
 	settledAfterLoad     bool
-	productionRoute      *benchsupport.ProductionRouteProofHarness
 	poolStats            *mongoPoolStats
 	cleanup              func(context.Context) error
 }
@@ -496,18 +466,10 @@ const (
 	treeDBReadStateSettled   = "settled"
 	treeDBReadStateUnsettled = "unsettled"
 
-	routeModeOff        = "off"
-	routeModeRing       = "ring"
-	routeModeProduction = "production"
+	routeModeOff  = "off"
+	routeModeRing = "ring"
 
-	routeEvidenceScopeLocalPreflight                 = "local_preflight"
-	routeEvidenceScopeProductionRoutedCommit         = "production_routed_commit"
-	routeEvidenceScopeProductionRemoteOwnerRedirect  = "production_remote_owner_redirect"
-	routeEvidenceScopeProductionRemoteOwnerRouted    = "production_remote_owner_routed_commit"
-	productionRouteEvidenceStatusAvailable           = "available"
-	productionRouteEvidenceStatusRemoteOwnerRedirect = "available_remote_owner_redirect_only"
-	productionRouteEvidenceStatusRemoteOwnerRouted   = "available_remote_owner_routed_commit"
-	productionRouteEvidenceStatusLocalPreflightOnly  = "unavailable_local_preflight_only"
+	routeEvidenceScopeLocalPreflight = "local_preflight"
 
 	clientModeDriver             = "driver"
 	clientModeDriverFindRaw      = "driver-find-raw"
@@ -632,10 +594,9 @@ func parseConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.MongoURI, "mongo-uri", "mongodb://127.0.0.1:27017", "MongoDB URI for -target mongo")
 	fs.BoolVar(&cfg.MongoCompact, "mongo-compact", false, "compact the MongoDB collection before final stats collection")
 	fs.StringVar(&cfg.MongoWriteConcern, "mongo-write-concern", "", "MongoDB write concern for -target mongo: default, w1, w1_j (or journal), or majority_j")
-	fs.StringVar(&cfg.RouteMode, "route-mode", cfg.RouteMode, "route evidence mode: off, ring, or production")
-	fs.IntVar(&cfg.RouteGroupCount, "route-groups", cfg.RouteGroupCount, "logical route group count for the internal route topology; public token/ring production writes remain fail closed until owner-bound catalog and index proof exists")
+	fs.StringVar(&cfg.RouteMode, "route-mode", cfg.RouteMode, "route evidence mode: off or ring")
+	fs.IntVar(&cfg.RouteGroupCount, "route-groups", cfg.RouteGroupCount, "logical route group count for local ring route evidence")
 	fs.IntVar(&cfg.RoutePartitionCount, "route-partitions", cfg.RoutePartitionCount, "token partition count for route evidence; must be >= route-groups")
-	fs.BoolVar(&cfg.ProductionRouteRemoteExecution, "production-route-remote-execution", cfg.ProductionRouteRemoteExecution, "configure the internal in-process remote-owner topology; this does not enable public routed writes while the owner-bound policy gate is active")
 	fs.StringVar(&cfg.TreeDBDir, "treedb-dir", "", "TreeDB directory for -target treedb; empty uses a temp dir")
 	fs.BoolVar(&cfg.KeepTreeDBDir, "keep-treedb-dir", false, "keep an auto-created TreeDB temp dir after the run")
 	fs.BoolVar(&cfg.DropBeforeRun, "drop-before-run", true, "drop the MongoDB database before running -target mongo")
@@ -773,18 +734,6 @@ func parseConfig(args []string) (config, error) {
 		return config{}, err
 	}
 	cfg.RouteMode = routeMode
-	if cfg.Target == "treedb" && cfg.RouteMode == routeModeProduction {
-		if seenFlags["treedb-command-wal"] && !cfg.TreeDBCommandWAL {
-			return config{}, errors.New("route-mode production requires command-WAL; pass -treedb-command-wal=true or omit the flag")
-		}
-		cfg.TreeDBCommandWAL = true
-		if !seenFlags["treedb-profile"] {
-			treeDBProfile = string(treedb.ProfileCommandWALRelaxed)
-		}
-		if !seenFlags["treedb-document-format"] {
-			treeDBDocumentFormat = string(collections.DocumentFormatBSON)
-		}
-	}
 	if cfg.Target == "treedb" && cfg.WaveDPhases && !seenFlags["treedb-document-format"] {
 		treeDBDocumentFormat = string(collections.DocumentFormatBSON)
 	}
@@ -799,9 +748,6 @@ func parseConfig(args []string) (config, error) {
 	cfg.TreeDBMemtableMode = strings.TrimSpace(cfg.TreeDBMemtableMode)
 	if cfg.Target != "treedb" && (seenFlags["treedb-open-mode"] || cfg.TreeDBMemtableMode != "") {
 		return config{}, errors.New("treedb-open-mode and treedb-memtable-mode are only supported with -target treedb")
-	}
-	if cfg.Target == "treedb" && cfg.TreeDBOpenMode == treeDBOpenModeStandalone && cfg.RouteMode == routeModeProduction {
-		return config{}, errors.New("treedb-open-mode standalone is not supported with -route-mode production")
 	}
 	documentShape, err := parseDocumentShape(cfg.DocumentShape)
 	if err != nil {
@@ -842,14 +788,6 @@ func parseConfig(args []string) (config, error) {
 		}
 		if cfg.RoutePartitionCount < cfg.RouteGroupCount {
 			return config{}, fmt.Errorf("route-partitions must be >= route-groups for route-mode %s", cfg.RouteMode)
-		}
-	}
-	if cfg.ProductionRouteRemoteExecution {
-		if cfg.RouteMode != routeModeProduction {
-			return config{}, errors.New("production-route-remote-execution requires -route-mode production")
-		}
-		if cfg.RouteGroupCount <= 1 {
-			return config{}, errors.New("production-route-remote-execution requires -route-groups > 1")
 		}
 	}
 	if cfg.Documents <= 0 {
@@ -1041,12 +979,6 @@ func parseConfig(args []string) (config, error) {
 		return config{}, err
 	}
 	cfg.TreeDBDocumentFormat = documentFormat
-	if cfg.RouteMode == routeModeProduction && cfg.TreeDBDocumentFormat != collections.DocumentFormatBSON {
-		return config{}, errors.New("route-mode production currently supports only -treedb-document-format bson")
-	}
-	if err := validateProductionRouteProofShape(cfg); err != nil {
-		return config{}, err
-	}
 	dataRootStorage, err := parseTreeDBRootStoragePolicy(treeDBDataRootStorage)
 	if err != nil {
 		return config{}, fmt.Errorf("treedb-data-root-storage: %w", err)
@@ -1077,40 +1009,6 @@ func parseConfig(args []string) (config, error) {
 		return config{}, errors.New("deletes cannot exceed documents")
 	}
 	return cfg, nil
-}
-
-func validateProductionRouteProofShape(cfg config) error {
-	if cfg.RouteMode != routeModeProduction {
-		return nil
-	}
-	var unsupported []string
-	require := func(unsupportedShape bool, flagShape string) {
-		if unsupportedShape {
-			unsupported = append(unsupported, flagShape)
-		}
-	}
-	require(cfg.BatchSize != 1, "-batch-size 1")
-	require(cfg.InsertProducers != 1, "-insert-producers 1")
-	require(cfg.SecondaryIndexes != 0, "-secondary-indexes 0")
-	require(cfg.RangeIndex, "-range-index=false")
-	require(cfg.UpdateIndexedField, "-update-indexed-field=false")
-	require(cfg.Reads != 0, "-reads 0")
-	require(cfg.RangeReads != 0, "-range-reads 0")
-	require(cfg.Updates != 0, "-updates 0")
-	require(cfg.Deletes != 0, "-deletes 0")
-	require(cfg.ConcurrentReads != 0, "-concurrent-reads 0")
-	require(cfg.ConcurrentReaders != 0, "-concurrent-readers 0")
-	require(len(cfg.ConcurrentReaderSweep) != 0, "omit -concurrent-reader-sweep")
-	require(cfg.ConcurrentRangeReads != 0, "-concurrent-range-reads 0")
-	require(cfg.ConcurrentRangeReaders != 0, "-concurrent-range-readers 0")
-	require(len(cfg.ConcurrentRangeReaderSweep) != 0, "omit -concurrent-range-reader-sweep")
-	require(cfg.ConcurrentWrites != 0, "-concurrent-writes 0")
-	require(cfg.ConcurrentWriters != 0, "-concurrent-writers 0")
-	require(len(cfg.ConcurrentWriterSweep) != 0, "omit -concurrent-writer-sweep")
-	if len(unsupported) == 0 {
-		return nil
-	}
-	return fmt.Errorf("route-mode production fail-closed scaffold accepts only a serial insert-only workload; set %s", strings.Join(unsupported, ", "))
 }
 
 const (
@@ -1236,8 +1134,6 @@ func parseRouteMode(raw string) (string, error) {
 		return routeModeOff, nil
 	case routeModeRing:
 		return routeModeRing, nil
-	case routeModeProduction:
-		return routeModeProduction, nil
 	default:
 		return "", fmt.Errorf("unknown route-mode %q", raw)
 	}
@@ -1629,22 +1525,6 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 	server.MaxFindScanDocuments = cfg.Documents
 	server.DefaultCollectionOptions = treeDBBenchmarkCollectionOptions(cfg)
 	server.DefaultIndexStoragePolicy = cfg.TreeDBIndexRootStorage
-	var productionRoute *benchsupport.ProductionRouteProofHarness
-	if cfg.RouteMode == routeModeProduction {
-		harness, err := benchsupport.ConfigureProductionRouteProofHarness(benchsupport.ProductionRouteProofOptions{
-			GroupCount:           cfg.RouteGroupCount,
-			PartitionCount:       cfg.RoutePartitionCount,
-			RemoteOwnerExecution: cfg.ProductionRouteRemoteExecution,
-		}, db, manager, server)
-		if err != nil {
-			_ = closeBackend()
-			if removeDir {
-				_ = os.RemoveAll(dir)
-			}
-			return nil, err
-		}
-		productionRoute = harness
-	}
 	var nativeServer *nativewire.Server
 	if isNativeWireClientMode(cfg.ClientMode) {
 		nativeServer = nativewire.NewServer(nativewire.ServerOptions{
@@ -1658,9 +1538,6 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		cancelServe()
-		if productionRoute != nil {
-			_ = productionRoute.Close()
-		}
 		_ = closeBackend()
 		if removeDir {
 			_ = os.RemoveAll(dir)
@@ -1682,9 +1559,6 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 			_ = ln.Close()
 			if nativeServer != nil {
 				_ = nativeServer.Close()
-			}
-			if productionRoute != nil {
-				_ = productionRoute.Close()
 			}
 			_ = closeBackend()
 			if removeDir {
@@ -1711,9 +1585,6 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		if nativeServer != nil {
 			_ = nativeServer.Close()
 		}
-		if productionRoute != nil {
-			_ = productionRoute.Close()
-		}
 		cancelServe()
 		_ = ln.Close()
 		_ = closeBackend()
@@ -1732,9 +1603,6 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		}
 		if nativeServer != nil {
 			_ = nativeServer.Close()
-		}
-		if productionRoute != nil {
-			_ = productionRoute.Close()
 		}
 		cancelServe()
 		_ = ln.Close()
@@ -1756,9 +1624,6 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		}
 		if nativeServer != nil {
 			errs = appendCleanupErr(errs, ignoreExpectedCloseError(nativeServer.Close()))
-		}
-		if productionRoute != nil {
-			errs = appendCleanupErr(errs, productionRoute.Close())
 		}
 		if nativeServeErr != nil {
 			select {
@@ -1796,7 +1661,6 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		removeTreeDBDir:      removeDir,
 		skipDrainAfterPhases: cfg.TreeDBReadState == treeDBReadStateUnsettled,
 		forcePhaseCheckpoint: cfg.TreeDBPhaseCheckpoint,
-		productionRoute:      productionRoute,
 		poolStats:            poolStats,
 		cleanup:              cleanup,
 	}, nil
@@ -2230,12 +2094,9 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 		PrebuildDocuments:          cfg.PrebuildDocuments,
 	}
 	recordMongoGatewayCapabilityMetadata(result)
-	if cfg.RouteMode == routeModeRing || cfg.RouteMode == routeModeProduction {
+	if cfg.RouteMode == routeModeRing {
 		result.RouteGroupCount = cfg.RouteGroupCount
 		result.RoutePartitionCount = cfg.RoutePartitionCount
-	}
-	if cfg.RouteMode == routeModeRing {
-		result.ProductionRouteEvidenceStatus = productionRouteEvidenceStatusLocalPreflightOnly
 	}
 	if cfg.ClientMode == clientModeRawWireTCPPipeline {
 		result.RawWireTCPPipelineDepth = cfg.RawWireTCPPipelineDepth
@@ -2363,37 +2224,21 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 		target.poolStats.Reset()
 	}
 	var routeResult *routeEvidence
-	var productionRouteResult *productionRouteEvidence
 	loadProfileName := "load_insert_many"
-	switch cfg.RouteMode {
-	case routeModeRing:
+	if cfg.RouteMode == routeModeRing {
 		loadProfileName = "load_insert_one_routed_ring"
-	case routeModeProduction:
-		loadProfileName = "load_insert_one_production_routed_commit"
-		if productionRouteRemoteOwnerRoutedCommitProof(cfg) {
-			loadProfileName = "load_insert_one_production_remote_owner_routed_commit"
-		} else if productionRouteRemoteOwnerRedirectProof(cfg) {
-			loadProfileName = "load_insert_one_production_remote_owner_redirect"
-		}
 	}
-	if cfg.RouteMode == routeModeProduction || cfg.PrebuildDocuments {
+	if cfg.PrebuildDocuments {
 		// Reclaim temporary prebuild allocations outside the timed/profiled
 		// load boundary so both targets start from a clean heap.
 		runtime.GC()
 	}
 	drainLoadDuringPhase := cfg.TreeDBReadState == treeDBReadStateSettled && (target.owner == nil || cfg.TreeDBPhaseCheckpoint)
 	loadPhase, err := runTreeDBProfiledPhaseWithDrain(target, profiler, loadProfileName, drainLoadDuringPhase, func() (phaseResult, error) {
-		switch cfg.RouteMode {
-		case routeModeRing:
+		if cfg.RouteMode == routeModeRing {
 			phase, evidence, err := runRoutedRingLoadPhase(ctx, cfg, coll, prebuilt)
 			if err == nil {
 				routeResult = evidence
-			}
-			return phase, err
-		case routeModeProduction:
-			phase, evidence, err := runProductionRoutedLoadPhase(ctx, cfg, target, db, coll, prebuilt)
-			if err == nil {
-				productionRouteResult = evidence
 			}
 			return phase, err
 		}
@@ -2412,17 +2257,6 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	result.Phases = append(result.Phases, loadPhase)
 	if routeResult != nil {
 		result.RouteEvidence = routeResult
-	}
-	if productionRouteResult != nil {
-		productionRouteResult.WriteLatencyMicros = loadPhase.LatencyMicros
-		productionRouteResult.WritesPerSecond = loadPhase.OpsPerSecond
-		result.ProductionRouteEvidenceStatus = productionRouteEvidenceStatusAvailable
-		if productionRouteResult.EvidenceScope == routeEvidenceScopeProductionRemoteOwnerRedirect {
-			result.ProductionRouteEvidenceStatus = productionRouteEvidenceStatusRemoteOwnerRedirect
-		} else if productionRouteResult.EvidenceScope == routeEvidenceScopeProductionRemoteOwnerRouted {
-			result.ProductionRouteEvidenceStatus = productionRouteEvidenceStatusRemoteOwnerRouted
-		}
-		result.ProductionRouteEvidence = productionRouteResult
 	}
 	if target.poolStats != nil {
 		result.MongoPoolStatsAfterLoad = target.poolStats.Snapshot()
@@ -2685,7 +2519,6 @@ func runDirectTreeDBBenchmark(ctx context.Context, cfg config, target *benchTarg
 	if cfg.RouteMode == routeModeRing {
 		result.RouteGroupCount = cfg.RouteGroupCount
 		result.RoutePartitionCount = cfg.RoutePartitionCount
-		result.ProductionRouteEvidenceStatus = productionRouteEvidenceStatusLocalPreflightOnly
 	}
 	if cfg.TreeDBDir != "" || cfg.KeepTreeDBDir {
 		result.TreeDBDir = target.treedbDir
@@ -4574,348 +4407,6 @@ func runRoutedRingLoadPhase(ctx context.Context, cfg config, coll *mongo.Collect
 		return phase, router.evidence(cfg.Documents), fanoutErr
 	}
 	return phase, router.evidence(cfg.Documents), nil
-}
-
-func runProductionRoutedLoadPhase(ctx context.Context, cfg config, target *benchTarget, db *mongo.Database, coll *mongo.Collection, prebuilt []bson.D) (phaseResult, *productionRouteEvidence, error) {
-	if productionRouteRemoteOwnerRoutedCommitProof(cfg) {
-		return runProductionRemoteOwnerRoutedCommitLoadPhase(ctx, cfg, target, db, coll)
-	}
-	if productionRouteRemoteOwnerRedirectProof(cfg) {
-		return runProductionRemoteOwnerRedirectLoadPhase(ctx, cfg, target, db, coll)
-	}
-	if target == nil || target.productionRoute == nil {
-		return phaseResult{}, nil, errors.New("route-mode production requires production route harness")
-	}
-	if err := ensureProductionRouteCollection(ctx, cfg, target, db); err != nil {
-		return phaseResult{}, nil, err
-	}
-
-	var beforeDisk diskSnapshot
-	haveBeforeDisk := false
-	if target.treedbDir != "" {
-		if snapshot, err := collectDiskSnapshot(target.treedbDir); err == nil {
-			beforeDisk = snapshot
-			haveBeforeDisk = true
-		}
-	}
-
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	// Keep this proof serial: concurrent driver calls can race the current
-	// per-command catalog guard before retry/redirect semantics exist.
-	workers := 1
-	phase, err := measurePhase("load_insert_one_production_routed_commit", cfg.Documents, func(sample func(time.Duration)) error {
-		return runConcurrentOperations(ctx, workers, cfg.Documents, func(op int) error {
-			doc := benchmarkDocumentForShape(cfg.DocumentShape, op)
-			if prebuilt != nil {
-				doc = prebuilt[op]
-			}
-			begin := time.Now()
-			_, err := coll.InsertOne(ctx, doc)
-			sample(time.Since(begin))
-			return err
-		})
-	})
-	runtime.ReadMemStats(&after)
-	if cfg.InsertProducers != workers {
-		phase.EffectiveProducers = workers
-	}
-	if err != nil {
-		return phase, nil, err
-	}
-	if err := target.productionRoute.ProbeUnknownOwnerReject(ctx, cfg.Database, cfg.Collection); err != nil {
-		return phase, nil, err
-	}
-	if err := target.productionRoute.ProbeDirectLocalBypassReject(ctx); err != nil {
-		return phase, nil, err
-	}
-
-	var storageOverhead int64
-	if haveBeforeDisk {
-		if afterDisk, err := collectDiskSnapshot(target.treedbDir); err == nil {
-			storageOverhead = afterDisk.TotalBytes - beforeDisk.TotalBytes
-		}
-	}
-	evidence := productionRouteEvidenceFromSnapshot(target.productionRoute.Snapshot(), phase, cfg.Documents, before, after, storageOverhead)
-	if evidence == nil || !evidence.RealRoutedCommits {
-		return phase, evidence, errors.New("production route evidence did not prove routed local-owner commit/apply")
-	}
-	return phase, evidence, nil
-}
-
-func runProductionRemoteOwnerRoutedCommitLoadPhase(ctx context.Context, cfg config, target *benchTarget, db *mongo.Database, coll *mongo.Collection) (phaseResult, *productionRouteEvidence, error) {
-	if target == nil || target.productionRoute == nil {
-		return phaseResult{}, nil, errors.New("route-mode production requires production route harness")
-	}
-	if err := ensureProductionRouteCollection(ctx, cfg, target, db); err != nil {
-		return phaseResult{}, nil, err
-	}
-	remoteDocs, remoteKeys, err := productionRemoteOwnerDocuments(cfg)
-	if err != nil {
-		return phaseResult{}, nil, err
-	}
-	target.productionRoute.ResetCounters()
-
-	var beforeDisk diskSnapshot
-	haveBeforeDisk := false
-	if target.treedbDir != "" {
-		if snapshot, err := collectDiskSnapshot(target.treedbDir); err == nil {
-			beforeDisk = snapshot
-			haveBeforeDisk = true
-		}
-	}
-
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	phase, err := measurePhase("load_insert_one_production_remote_owner_routed_commit", cfg.Documents, func(sample func(time.Duration)) error {
-		return runConcurrentOperations(ctx, 1, len(remoteDocs), func(op int) error {
-			begin := time.Now()
-			_, err := coll.InsertOne(ctx, remoteDocs[op])
-			sample(time.Since(begin))
-			if err != nil {
-				return fmt.Errorf("internal production remote-owner routed scaffold insert %d: %w", op, err)
-			}
-			return nil
-		})
-	})
-	runtime.ReadMemStats(&after)
-	if cfg.InsertProducers != 1 {
-		phase.EffectiveProducers = 1
-	}
-	if err != nil {
-		return phase, nil, err
-	}
-	if err := assertProductionRemoteOwnerRoutedDocumentsPresent(target, cfg, remoteKeys); err != nil {
-		return phase, nil, err
-	}
-	if err := target.productionRoute.ProbeUnknownOwnerReject(ctx, cfg.Database, cfg.Collection); err != nil {
-		return phase, nil, err
-	}
-	if err := target.productionRoute.ProbeDirectLocalBypassReject(ctx); err != nil {
-		return phase, nil, err
-	}
-	var storageOverhead int64
-	if haveBeforeDisk {
-		if afterDisk, err := collectDiskSnapshot(target.treedbDir); err == nil {
-			storageOverhead = afterDisk.TotalBytes - beforeDisk.TotalBytes
-		}
-	}
-	evidence := productionRouteEvidenceFromSnapshot(target.productionRoute.Snapshot(), phase, cfg.Documents, before, after, storageOverhead)
-	evidence.EvidenceScope = routeEvidenceScopeProductionRemoteOwnerRouted
-	if !evidence.RealRoutedCommits {
-		return phase, evidence, errors.New("internal production remote-owner routed scaffold did not observe routed commit/apply")
-	}
-	if evidence.RouteAttemptsTotal != int64(cfg.Documents) ||
-		evidence.RouteRemoteForwards != int64(cfg.Documents) ||
-		evidence.RouteRemoteRedirects != 0 ||
-		evidence.RouteLocalOwnerHits != 0 {
-		return phase, evidence, fmt.Errorf("production remote-owner routed counters attempts/forwards/redirects/local=%d/%d/%d/%d want %d/%d/0/0",
-			evidence.RouteAttemptsTotal, evidence.RouteRemoteForwards, evidence.RouteRemoteRedirects, evidence.RouteLocalOwnerHits, cfg.Documents, cfg.Documents)
-	}
-	if evidence.CommitGroupHits[benchsupport.LocalProductionRouteProofGroupID()] != 0 ||
-		evidence.AppliedGroupHits[benchsupport.LocalProductionRouteProofGroupID()] != 0 {
-		return phase, evidence, fmt.Errorf("internal production remote-owner routed scaffold mutated local owner group commit=%v apply=%v", evidence.CommitGroupHits, evidence.AppliedGroupHits)
-	}
-	if sumStringIntValues(evidence.CommitGroupHits) != cfg.Documents || sumStringIntValues(evidence.AppliedGroupHits) != cfg.Documents {
-		return phase, evidence, fmt.Errorf("internal production remote-owner routed scaffold commit/apply totals commit=%v apply=%v want %d", evidence.CommitGroupHits, evidence.AppliedGroupHits, cfg.Documents)
-	}
-	return phase, evidence, nil
-}
-
-func runProductionRemoteOwnerRedirectLoadPhase(ctx context.Context, cfg config, target *benchTarget, db *mongo.Database, coll *mongo.Collection) (phaseResult, *productionRouteEvidence, error) {
-	if target == nil || target.productionRoute == nil {
-		return phaseResult{}, nil, errors.New("route-mode production requires production route harness")
-	}
-	if err := ensureProductionRouteCollection(ctx, cfg, target, db); err != nil {
-		return phaseResult{}, nil, err
-	}
-	remoteDocs, remoteKeys, err := productionRemoteOwnerDocuments(cfg)
-	if err != nil {
-		return phaseResult{}, nil, err
-	}
-	target.productionRoute.ResetCounters()
-
-	var beforeDisk diskSnapshot
-	haveBeforeDisk := false
-	if target.treedbDir != "" {
-		if snapshot, err := collectDiskSnapshot(target.treedbDir); err == nil {
-			beforeDisk = snapshot
-			haveBeforeDisk = true
-		}
-	}
-
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	phase, err := measurePhase("load_insert_one_production_remote_owner_redirect", cfg.Documents, func(sample func(time.Duration)) error {
-		return runConcurrentOperations(ctx, 1, len(remoteDocs), func(op int) error {
-			begin := time.Now()
-			_, err := coll.InsertOne(ctx, remoteDocs[op])
-			sample(time.Since(begin))
-			if err == nil {
-				return fmt.Errorf("internal production remote-owner redirect scaffold insert %d unexpectedly succeeded", op)
-			}
-			if !productionRouteRemoteOwnerRedirectError(err) {
-				return fmt.Errorf("internal production remote-owner redirect scaffold insert %d err=%w want remote_owner_redirect", op, err)
-			}
-			return nil
-		})
-	})
-	runtime.ReadMemStats(&after)
-	if cfg.InsertProducers != 1 {
-		phase.EffectiveProducers = 1
-	}
-	if err != nil {
-		return phase, nil, err
-	}
-	if err := assertProductionRemoteOwnerRedirectNoLocalDocuments(target, cfg, remoteKeys); err != nil {
-		return phase, nil, err
-	}
-	var storageOverhead int64
-	if haveBeforeDisk {
-		if afterDisk, err := collectDiskSnapshot(target.treedbDir); err == nil {
-			storageOverhead = afterDisk.TotalBytes - beforeDisk.TotalBytes
-		}
-	}
-	evidence := productionRouteEvidenceFromSnapshot(target.productionRoute.Snapshot(), phase, cfg.Documents, before, after, storageOverhead)
-	evidence.EvidenceScope = routeEvidenceScopeProductionRemoteOwnerRedirect
-	if evidence.RealRoutedCommits {
-		return phase, evidence, errors.New("internal production remote-owner redirect scaffold unexpectedly recorded routed commits")
-	}
-	if evidence.RouteAttemptsTotal != int64(cfg.Documents) || evidence.RouteRemoteRedirects != int64(cfg.Documents) || evidence.RouteLocalOwnerHits != 0 {
-		return phase, evidence, fmt.Errorf("production remote-owner redirect counters attempts/redirects/local=%d/%d/%d want %d/%d/0",
-			evidence.RouteAttemptsTotal, evidence.RouteRemoteRedirects, evidence.RouteLocalOwnerHits, cfg.Documents, cfg.Documents)
-	}
-	if len(evidence.CommitGroupHits) != 0 || len(evidence.AppliedGroupHits) != 0 {
-		return phase, evidence, fmt.Errorf("production remote-owner redirect mutated local commit/apply groups commit=%v apply=%v", evidence.CommitGroupHits, evidence.AppliedGroupHits)
-	}
-	return phase, evidence, nil
-}
-
-func productionRouteRemoteOwnerRedirectProof(cfg config) bool {
-	return cfg.RouteMode == routeModeProduction && cfg.RouteGroupCount > 1 && !cfg.ProductionRouteRemoteExecution
-}
-
-func productionRouteRemoteOwnerRoutedCommitProof(cfg config) bool {
-	return cfg.RouteMode == routeModeProduction && cfg.RouteGroupCount > 1 && cfg.ProductionRouteRemoteExecution
-}
-
-func productionRemoteOwnerDocuments(cfg config) ([]bson.D, [][]byte, error) {
-	docs := make([]bson.D, 0, cfg.Documents)
-	keys := make([][]byte, 0, cfg.Documents)
-	localGroup := benchsupport.LocalProductionRouteProofGroupID()
-	maxCandidates := cfg.Documents*64 + 1024
-	for i := 0; i < maxCandidates && len(docs) < cfg.Documents; i++ {
-		key, _, err := directBenchmarkDocumentKey(cfg.DocumentShape, i)
-		if err != nil {
-			return nil, nil, fmt.Errorf("remote-owner route key %d: %w", i, err)
-		}
-		groupID := benchsupport.ProductionRouteProofGroupIDForDocumentID(cfg.RouteGroupCount, cfg.RoutePartitionCount, key)
-		if groupID == "" || groupID == localGroup {
-			continue
-		}
-		docs = append(docs, benchmarkDocumentForShape(cfg.DocumentShape, i))
-		keys = append(keys, key)
-	}
-	if len(docs) != cfg.Documents {
-		return nil, nil, fmt.Errorf("internal production route scaffold found %d remote-owner documents, want %d", len(docs), cfg.Documents)
-	}
-	return docs, keys, nil
-}
-
-func productionRouteRemoteOwnerRedirectError(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "remote_owner_redirect")
-}
-
-func assertProductionRemoteOwnerRedirectNoLocalDocuments(target *benchTarget, cfg config, keys [][]byte) error {
-	if target == nil || target.collections == nil {
-		return errors.New("internal production remote-owner redirect scaffold requires collection manager for state assertion")
-	}
-	collection, err := target.collections.OpenCollection(cfg.Database + "." + cfg.Collection)
-	if err != nil {
-		return fmt.Errorf("internal production remote-owner redirect scaffold open collection for state assertion: %w", err)
-	}
-	for i, key := range keys {
-		got, err := collection.Get(key)
-		if err != nil {
-			return fmt.Errorf("internal production remote-owner redirect scaffold state lookup %d: %w", i, err)
-		}
-		if got != nil {
-			return fmt.Errorf("internal production remote-owner redirect scaffold state lookup %d found redirected document key %x", i, key)
-		}
-	}
-	return nil
-}
-
-func assertProductionRemoteOwnerRoutedDocumentsPresent(target *benchTarget, cfg config, keys [][]byte) error {
-	if target == nil || target.collections == nil {
-		return errors.New("internal production remote-owner routed scaffold requires collection manager for state assertion")
-	}
-	collection, err := target.collections.OpenCollection(cfg.Database + "." + cfg.Collection)
-	if err != nil {
-		return fmt.Errorf("internal production remote-owner routed scaffold open collection for state assertion: %w", err)
-	}
-	for i, key := range keys {
-		got, err := collection.Get(key)
-		if err != nil {
-			return fmt.Errorf("internal production remote-owner routed scaffold state lookup %d: %w", i, err)
-		}
-		if got == nil {
-			return fmt.Errorf("internal production remote-owner routed scaffold state lookup %d missing routed document key %x", i, key)
-		}
-	}
-	return nil
-}
-
-func ensureProductionRouteCollection(ctx context.Context, cfg config, target *benchTarget, db *mongo.Database) error {
-	if target != nil && target.collections != nil {
-		collection, err := target.collections.OpenCollection(cfg.Database + "." + cfg.Collection)
-		if err == nil {
-			meta := collection.Meta()
-			if meta.Options.DocumentFormat != cfg.TreeDBDocumentFormat {
-				return fmt.Errorf("route-mode production existing collection document format %q does not match required %q", meta.Options.DocumentFormat, cfg.TreeDBDocumentFormat)
-			}
-			return nil
-		}
-		if !errors.Is(err, collections.ErrCollectionNotFound) {
-			return fmt.Errorf("ensureProductionRouteCollection: %w", err)
-		}
-	}
-	if db == nil {
-		return errors.New("route-mode production requires Mongo database handle")
-	}
-	return db.RunCommand(ctx, bson.D{{Key: "create", Value: cfg.Collection}}).Err()
-}
-
-func productionRouteEvidenceFromSnapshot(snapshot benchsupport.ProductionRouteProofSnapshot, phase phaseResult, operations int, before, after runtime.MemStats, storageOverhead int64) *productionRouteEvidence {
-	var bytesPerOp float64
-	var allocsPerOp float64
-	if operations > 0 {
-		bytesPerOp = float64(after.TotalAlloc-before.TotalAlloc) / float64(operations)
-		allocsPerOp = float64(after.Mallocs-before.Mallocs) / float64(operations)
-	}
-	return &productionRouteEvidence{
-		EvidenceScope:                routeEvidenceScopeProductionRoutedCommit,
-		RealRoutedCommits:            snapshot.RealRoutedCommits,
-		RouteAttemptsTotal:           snapshot.RouteAttemptsTotal,
-		RouteLocalOwnerHits:          snapshot.RouteLocalOwnerHits,
-		RouteRemoteRedirects:         snapshot.RouteRemoteRedirects,
-		RouteRemoteForwards:          snapshot.RouteRemoteForwards,
-		RouteUnknownOwnerRejects:     snapshot.RouteUnknownOwnerRejects,
-		RouteGroupHits:               cloneStringIntMap(snapshot.RouteGroupHits),
-		RouteLeaderHits:              cloneStringIntMap(snapshot.RouteLeaderHits),
-		RouteTokenPartitionHits:      cloneStringIntMap(snapshot.RouteTokenPartitionHits),
-		CommitGroupHits:              cloneStringIntMap(snapshot.CommitGroupHits),
-		AppliedGroupHits:             cloneStringIntMap(snapshot.AppliedGroupHits),
-		FanoutSplitAttempts:          snapshot.FanoutSplitAttempts,
-		FanoutSplitFailures:          snapshot.FanoutSplitFailures,
-		DirectLocalBypassRejects:     snapshot.DirectLocalBypassRejects,
-		WriteLatencyMicros:           phase.LatencyMicros,
-		WritesPerSecond:              phase.OpsPerSecond,
-		BytesPerOp:                   bytesPerOp,
-		AllocsPerOp:                  allocsPerOp,
-		CPUContext:                   fmt.Sprintf("goos=%s goarch=%s gomaxprocs=%d num_cpu=%d allocation_boundary=load_phase_runtime_memstats", runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0), runtime.NumCPU()),
-		StorageSnapshotOverheadBytes: storageOverhead,
-	}
 }
 
 type benchmarkRingRouter struct {
@@ -8644,7 +8135,7 @@ func writeResult(out io.Writer, format string, result *benchmarkResult) error {
 				result.MongoGatewayCapabilitySchema, result.MongoGatewayCapabilityVersion, result.MongoGatewayCapabilityIdentity)
 		}
 		fmt.Fprintf(out, "route_mode=%s", result.RouteMode)
-		if result.RouteMode == routeModeRing || result.RouteMode == routeModeProduction {
+		if result.RouteMode == routeModeRing {
 			fmt.Fprintf(out, " route_groups=%d route_partitions=%d", result.RouteGroupCount, result.RoutePartitionCount)
 		}
 		fmt.Fprintln(out)
@@ -8657,22 +8148,6 @@ func writeResult(out io.Writer, format string, result *benchmarkResult) error {
 			if result.RouteEvidence.UnsupportedFanoutErr != "" {
 				fmt.Fprintf(out, "route_fanout_rejection=%q\n", result.RouteEvidence.UnsupportedFanoutErr)
 			}
-		}
-		if result.ProductionRouteEvidenceStatus != "" {
-			fmt.Fprintf(out, "production_route_evidence_status=%s\n", result.ProductionRouteEvidenceStatus)
-		}
-		if result.ProductionRouteEvidence != nil {
-			evidence := result.ProductionRouteEvidence
-			fmt.Fprintf(out, "production_route_evidence evidence_scope=%s real_routed_commits=%t route_attempts=%d local_owner_hits=%d remote_redirects=%d remote_forwards=%d unknown_owner_rejects=%d direct_local_bypass_rejects=%d group_hits=%v leader_hits=%v token_partition_hits=%v commit_group_hits=%v applied_group_hits=%v fanout_split_attempts=%d fanout_split_failures=%d write_latency_us_p50=%.3f write_latency_us_p95=%.3f write_latency_us_p99=%.3f writes_sec=%.6f b_per_op=%.2f allocs_per_op=%.2f cpu_context=%q storage_snapshot_overhead_bytes=%d\n",
-				evidence.EvidenceScope, evidence.RealRoutedCommits,
-				evidence.RouteAttemptsTotal, evidence.RouteLocalOwnerHits, evidence.RouteRemoteRedirects, evidence.RouteRemoteForwards,
-				evidence.RouteUnknownOwnerRejects, evidence.DirectLocalBypassRejects,
-				evidence.RouteGroupHits, evidence.RouteLeaderHits, evidence.RouteTokenPartitionHits,
-				evidence.CommitGroupHits, evidence.AppliedGroupHits,
-				evidence.FanoutSplitAttempts, evidence.FanoutSplitFailures,
-				evidence.WriteLatencyMicros.P50, evidence.WriteLatencyMicros.P95, evidence.WriteLatencyMicros.P99,
-				evidence.WritesPerSecond, evidence.BytesPerOp, evidence.AllocsPerOp,
-				evidence.CPUContext, evidence.StorageSnapshotOverheadBytes)
 		}
 		if result.TreeDBDir != "" {
 			fmt.Fprintf(out, "treedb_dir=%s\n", result.TreeDBDir)
