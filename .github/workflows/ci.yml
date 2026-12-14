@@ -21,4 +21,5 @@ jobs:
         run: |
           go vet ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
           go test ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench -run TestProfileArtifactDir
+          go test -tags sqlite_bench ./collections_comparators -run 'TestSQLite|TestParseSQLite'
           go build ./cmd/unified_bench ./cmd/benchprof ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
