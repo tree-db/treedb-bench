@@ -1100,6 +1100,7 @@ write_metadata
 run_raw_engine
 run_collections
 run_collection_fast_10m
+sync && sleep 5
 run_mongo_full_sweep
 run_mongo_load_modes
 run_mongo_load_scaling

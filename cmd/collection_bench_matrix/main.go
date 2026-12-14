@@ -610,13 +610,25 @@ func runBenchmarkCell(cfg config, cell matrixCell) error {
 	return nil
 }
 
+func benchmarkPackageForCell(cell matrixCell) string {
+	if cell.ExecutionPath == "sqlite" {
+		return "./collections_comparators"
+	}
+	for _, tag := range cell.Tags {
+		if tag == "sqlite_bench" {
+			return "./collections_comparators"
+		}
+	}
+	return "treedb.dev/collections"
+}
+
 func goTestArgs(cell matrixCell, cfg config) []string {
 	args := []string{"test"}
 	if len(cell.Tags) > 0 {
 		args = append(args, "-tags", strings.Join(cell.Tags, ","))
 	}
 	args = append(args,
-		"./TreeDB/collections",
+		benchmarkPackageForCell(cell),
 		"-run", "^$",
 		"-bench", cell.BenchmarkPattern,
 		"-benchmem",
@@ -734,7 +746,7 @@ func goTestProfileArgs(cell matrixCell, cfg config) []string {
 		args = append(args, "-tags", strings.Join(cell.Tags, ","))
 	}
 	args = append(args,
-		"./TreeDB/collections",
+		benchmarkPackageForCell(cell),
 		"-run", "^$",
 		"-bench", cell.BenchmarkPattern,
 		"-benchmem",
@@ -755,7 +767,7 @@ func sqliteBenchmarksAvailable(cfg config) bool {
 	args := []string{
 		"test",
 		"-tags", "sqlite_bench",
-		"./TreeDB/collections",
+		"./collections_comparators",
 		"-run", "^$",
 		"-list", "^BenchmarkSQLite",
 	}

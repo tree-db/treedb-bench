@@ -20,7 +20,7 @@ require (
 	go.uber.org/goleak v1.3.0
 	golang.org/x/sys v0.48.0
 	gonum.org/v1/plot v0.16.0
-	treedb.dev v0.1.2
+	treedb.dev v0.1.3-0.20261214125929-96c3930a0109
 )
 
 require (
