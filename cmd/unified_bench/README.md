@@ -364,6 +364,7 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
 - `-yogadb-nosync` YogaDB: disable MEMWAL/VLOG fsync on ordinary writes (`OmitMemWalFsync`; `-profile durable` defaults this to `false`, while `fast`, `wal_on_fast`, and `bench_unsafe` default it to `true`)
 - `-yogadb-cache-mb` YogaDB: interval cache size in MiB (default `1024`; `<=0` uses YogaDB's default `32 MiB`)
 - `-yogadb-defer-allow-reads` YogaDB: defer `db.AllowReads()` until the first read/single-key operation instead of calling it immediately on open
+- `-yogadb-disable-bg-flush` YogaDB: disable the background memtable flush worker (`DisableBackgroundFlush`, default `false`). Opt-in only for controlled experiments: enabling it defers memtable-to-FlexSpace flushes to explicit `Sync()`/`Close()` (and inter-test checkpoints), which is not apples-to-apples with engines that flush during writes.
 
 ### YogaDB Adapter, Process Isolation, and Post-Run Compaction
 

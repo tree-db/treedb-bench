@@ -35,13 +35,19 @@ type YogaDBWrapper struct {
 	noSync bool
 }
 
-func NewYogaDB(dir string) (kvstore.DB, error) {
+func yogaDBConfig() *yogadb.Config {
 	cfg := &yogadb.Config{
-		OmitMemWalFsync: *yogaDBNoSync,
+		OmitMemWalFsync:        *yogaDBNoSync,
+		DisableBackgroundFlush: *yogaDBDisableBgFlush,
 	}
 	if *yogaDBCacheMB > 0 {
 		cfg.CacheMB = uint64(*yogaDBCacheMB)
 	}
+	return cfg
+}
+
+func NewYogaDB(dir string) (kvstore.DB, error) {
+	cfg := yogaDBConfig()
 	db, err := yogadb.OpenFlexDB(dir, cfg)
 	if err != nil {
 		return nil, err
