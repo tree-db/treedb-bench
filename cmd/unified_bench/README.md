@@ -387,10 +387,16 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
     `-profile-dir`, `-blockprofile`, `-mutexprofile`, and `-trace` (suites and
     global process-level profile/trace artifacts require single-process mode or
     separate per-DB invocations).
-- **`-compact-after-run`:** Invokes `kvstore.Compactor` (`CompactStorage`) on
-  every capable DB after the benchmark tests complete (including TreeDB, Pebble,
-  LevelDB, and YogaDB) and prints a **Compaction & Disk Summary** table with
-  `DB`, `Supported`, `Pre-Compact`, `Post-Compact`, `Saved`, and `Compact (ms)`.
+- **`-compact-after-run`:** Invokes `kvstore.DetailedCompactor`
+  (`CompactStorageWithReport`) when implemented (including TreeDB) or falls back
+  to `kvstore.Compactor` (`CompactStorage`) on every capable DB after the
+  benchmark tests complete (including TreeDB, Pebble, LevelDB, and YogaDB) and
+  prints a **Compaction & Disk Summary** table with `DB`, `Supported`,
+  `Pre-Compact`, `Post-Compact`, `Saved`, and `Compact (ms)`. Whenever a
+  `DetailedCompactor` reports `unsupported_phases`, `policy_fully_compacted=false`,
+  or non-empty `remaining_debt_summary`, `unified-bench` emits explicit
+  `WARNING:` lines in text/markdown output and preserves those structured fields
+  in JSON (`compaction_report`).
 - **Memory & Allocation Summary Tables:** Every run reports:
   - **Memory Usage Summary:** post-GC end-of-run `HeapAlloc`, `HeapInuse`,
     `LiveRSS`, `PeakRSS`, and `Mode` (`isolated` when running a single DB or
@@ -515,13 +521,13 @@ explicitly deferred.
 - `-trace` write runtime execution trace to file
 - `-max-wall` abort the run if wall time exceeds this duration (guardrail; `0` = disabled)
 - `-max-rss-mb` abort the run if RSS exceeds this many MiB (guardrail; `0` = disabled; Linux-only)
-- `-checkpoint-between-tests` force a best-effort durability checkpoint between tests (DBs that support `Checkpoint()`), and also once after the final test so end-of-run disk usage reflects a settled state
+- `-checkpoint-between-tests` force a best-effort durability checkpoint between tests (DBs that support `Checkpoint()`), and also once after the final test (`After Run`) so end-of-run disk usage reflects a settled state; recorded `Checkpoint Time` excludes `pprof.StopCPUProfile()` overhead, and post-run shutdown skips a redundant `Checkpoint()` when `After Run` already checkpointed cleanly with zero intervening writes
 - `-checkpoint-settle-before-tests` comma-separated checkpoint labels that should first wait for TreeDB queue/background debt to drain before checkpointing (for example `random_read`, `post-run`, or `all`; explicit labels must match the selected test order or the run fails); useful for immediate-vs-settled checkpoint comparisons without changing production behavior
 - `-checkpoint-settle-timeout` maximum wait for `-checkpoint-settle-before-tests` (default `10m`)
-- `-vacuum-between-tests` vacuum supported DBs between tests (implies `-checkpoint-between-tests`; TreeDB uses `VacuumIndexOnline`)
+- `-vacuum-between-tests` run `Index Vacuum (index.db)` on supported DBs between tests (implies `-checkpoint-between-tests`; TreeDB uses `VacuumIndexOnline` and emits `Index Vacuum (index.db) Time/Bytes (Between Tests)` tables)
 - `-treedb-vlog-rewrite-after-run` run the full TreeDB `CompactStorage` path after the run and report before/after disk usage + the data directory path; the flag name is kept for compatibility
 - `-treedb-vacuum-after-vlog-rewrite-run` run offline TreeDB index vacuum after `-treedb-vlog-rewrite-after-run` before final reporting (disable explicitly with `-treedb-vacuum-after-vlog-rewrite-run=false`)
-- `-compact-after-run` invoke `kvstore.Compactor` (`CompactStorage`) on all capable DBs after the benchmark run and emit the `Compaction & Disk Summary` table
+- `-compact-after-run` invoke `kvstore.DetailedCompactor` (`CompactStorageWithReport`) or `kvstore.Compactor` (`CompactStorage`) on all capable DBs after the benchmark run, emit the `Compaction & Disk Summary` table, and print explicit `WARNING:` lines + structured JSON debt fields whenever unsupported phases or remaining debt are reported
 - `-isolate-db-processes` run each selected DB in an isolated child process and merge results into one combined summary (uncontaminated `PeakRSS`/`LiveRSS`/`HeapAlloc`/`HeapInuse` and per-test `B/op`, `allocs/op`; cannot be combined with `-suite`, `-profile-dir`, `-blockprofile`, `-mutexprofile`, or `-trace`)
 - `-checkpoint-every-ops` force a best-effort durability checkpoint every N ops during write-heavy tests (DBs that support `Checkpoint()`)
 - `-checkpoint-every-bytes` force a best-effort durability checkpoint every N approx bytes during write-heavy tests (DBs that support `Checkpoint()`)

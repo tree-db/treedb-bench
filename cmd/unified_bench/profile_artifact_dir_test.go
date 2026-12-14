@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-bench/internal/benchprof"
 )
@@ -493,6 +494,97 @@ func TestWriteBenchprofArtifacts_ReadRegimesAndPrefixScanKeysOnly(t *testing.T) 
 	}
 	if !strings.Contains(string(rawMD), "## Read Hit/Miss Verification") {
 		t.Fatalf("benchprof_results.md missing Read Hit/Miss Verification section")
+	}
+	if err := benchprof.RunFromProfilesDir(dir); err != nil {
+		t.Fatalf("benchprof.RunFromProfilesDir: %v", err)
+	}
+}
+
+func TestWriteBenchprofArtifacts_CompactionDebtAndIndexVacuumLabels(t *testing.T) {
+	dir := t.TempDir()
+	policyFalse := false
+	fullyFalse := false
+	run := BenchRun{
+		Config: BenchConfig{
+			Keys:            100,
+			ValueSize:       32,
+			BatchSize:       10,
+			CompactAfterRun: true,
+		},
+		Instances: []*DBInstance{
+			{Name: "treedb", Wrapper: &stubBenchDB{name: "TreeDB"}, Dir: "/tmp/t"},
+		},
+		TestOrder:    []string{"sequential_write"},
+		DisplayNames: map[string]string{"sequential_write": "Sequential Write"},
+		Results: map[string]map[string]float64{
+			"sequential_write": {"TreeDB": 100000},
+		},
+		VacuumDurations: map[string]map[string]time.Duration{
+			"sequential_write": {"TreeDB": 3 * time.Millisecond},
+		},
+		VacuumIndexBytes: map[string]map[string][2]uint64{
+			"sequential_write": {"TreeDB": {8192, 4096}},
+		},
+		CompactionReport: map[string]dbCompactionReport{
+			"TreeDB": {
+				Supported:            true,
+				BeforeBytes:          8192,
+				AfterBytes:           4096,
+				CompactMs:            5.5,
+				FullyCompacted:       &fullyFalse,
+				PolicyFullyCompacted: &policyFalse,
+				UnsupportedPhases:    []string{"index-vacuum (unsupported on windows)"},
+				SkippedPhases:        []string{"leaf-generation-pack-0 (deferred)"},
+				RemainingDebtSummary: "index_vacuum=freelist_reclaimable",
+			},
+		},
+	}
+
+	if err := writeBenchprofArtifacts(dir, "", []BenchRun{run}); err != nil {
+		t.Fatalf("writeBenchprofArtifacts: %v", err)
+	}
+	rawJSON, err := os.ReadFile(filepath.Join(dir, "benchprof_results.json"))
+	if err != nil {
+		t.Fatalf("read benchprof_results.json: %v", err)
+	}
+	var exported benchprofExport
+	if err := json.Unmarshal(rawJSON, &exported); err != nil {
+		t.Fatalf("unmarshal benchprof_results.json: %v", err)
+	}
+	if len(exported.Runs) != 1 {
+		t.Fatalf("expected 1 run, got %d", len(exported.Runs))
+	}
+	rep, ok := exported.Runs[0].CompactionReport["TreeDB"]
+	if !ok {
+		t.Fatalf("benchprof_results.json missing TreeDB compaction_report: %+v", exported.Runs[0].CompactionReport)
+	}
+	if rep.PolicyFullyCompacted == nil || *rep.PolicyFullyCompacted {
+		t.Fatalf("policy_fully_compacted = %v, want false", rep.PolicyFullyCompacted)
+	}
+	if rep.FullyCompacted == nil || *rep.FullyCompacted {
+		t.Fatalf("fully_compacted = %v, want false", rep.FullyCompacted)
+	}
+	if len(rep.UnsupportedPhases) != 1 || rep.UnsupportedPhases[0] != "index-vacuum (unsupported on windows)" {
+		t.Fatalf("unsupported_phases = %v, want [index-vacuum (unsupported on windows)]", rep.UnsupportedPhases)
+	}
+	if len(rep.SkippedPhases) != 1 || rep.SkippedPhases[0] != "leaf-generation-pack-0 (deferred)" {
+		t.Fatalf("skipped_phases = %v, want [leaf-generation-pack-0 (deferred)]", rep.SkippedPhases)
+	}
+	if rep.RemainingDebtSummary != "index_vacuum=freelist_reclaimable" {
+		t.Fatalf("remaining_debt_summary = %q, want index_vacuum=freelist_reclaimable", rep.RemainingDebtSummary)
+	}
+	rawMD, err := os.ReadFile(filepath.Join(dir, "benchprof_results.md"))
+	if err != nil {
+		t.Fatalf("read benchprof_results.md: %v", err)
+	}
+	for _, want := range []string{
+		"## Index Vacuum (index.db) Time (Between Tests)",
+		"## Index Vacuum (index.db) Bytes (Between Tests)",
+		"WARNING: TreeDB post-run compaction incomplete",
+	} {
+		if !strings.Contains(string(rawMD), want) {
+			t.Fatalf("benchprof_results.md missing %q:\n%s", want, rawMD)
+		}
 	}
 	if err := benchprof.RunFromProfilesDir(dir); err != nil {
 		t.Fatalf("benchprof.RunFromProfilesDir: %v", err)
