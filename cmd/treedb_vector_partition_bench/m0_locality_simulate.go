@@ -14,7 +14,7 @@ import (
 	"sort"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 const m0PageBytesV1 uint64 = 4096

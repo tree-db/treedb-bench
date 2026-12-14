@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/protocol/nativewire"
+	"treedb.dev/collections/vectorpartition"
 )
 
 // m8QualificationCampaignV1 is deliberately an evidence-only reader.  M8

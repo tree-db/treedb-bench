@@ -16,7 +16,7 @@ import (
 	"reflect"
 	"slices"
 
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 const (

@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestColumnStoreSuiteRetainedPayloadPreservesJSONNumbersM13C(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 // A complete 16-query cell through the native TCP/Raft-read coordinator. Setup,

@@ -22,9 +22,9 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	mongogateway "treedb.dev/mongo_gateway"
-	nativewire "treedb.dev/nativewire"
+	backenddb "treedb.dev/engine/db"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
+	nativewire "treedb.dev/protocol/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"

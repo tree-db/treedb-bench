@@ -243,7 +243,7 @@ func TestBuildInvestigations_AllocProfiles(t *testing.T) {
 				Test:  "random_write",
 				DBTag: "treedb_vlog_off",
 				TopEntries: []pprofEntry{
-					{Flat: "120000", FlatPct: 44.0, Function: "treedb.dev/caching.(*DB).noteWriteKey"},
+					{Flat: "120000", FlatPct: 44.0, Function: "treedb.dev/engine/caching.(*DB).noteWriteKey"},
 				},
 			},
 		},
@@ -542,9 +542,9 @@ func TestBuildInvestigations_IteratorOverheadInference(t *testing.T) {
 				Test:  "prefix_scan",
 				DBTag: "treedb_vlog_off",
 				TopEntries: []pprofEntry{
-					{Function: "treedb.dev/caching.(*DB).Iterator", FlatPct: 5.58},
-					{Function: "treedb.dev/tree.(*Tree).Iterator", FlatPct: 3.10},
-					{Function: "treedb.dev/tree.(*Iterator).seek", FlatPct: 2.90},
+					{Function: "treedb.dev/engine/caching.(*DB).Iterator", FlatPct: 5.58},
+					{Function: "treedb.dev/internal/tree.(*Tree).Iterator", FlatPct: 3.10},
+					{Function: "treedb.dev/internal/tree.(*Iterator).seek", FlatPct: 2.90},
 					{Function: "treedb.dev/internal/memtable.(*hashIterator).Seek", FlatPct: 2.40},
 					{Function: "runtime.madvise", FlatPct: 76.36},
 				},
@@ -554,7 +554,7 @@ func TestBuildInvestigations_IteratorOverheadInference(t *testing.T) {
 				Test:  "full_scan",
 				DBTag: "treedb_vlog_off",
 				TopEntries: []pprofEntry{
-					{Function: "treedb.dev/caching.(*valueLogIterator).loadValue", FlatPct: 1.20},
+					{Function: "treedb.dev/engine/caching.(*valueLogIterator).loadValue", FlatPct: 1.20},
 				},
 			},
 		},

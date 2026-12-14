@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func testM8ScalingReportV1() m8ProductionReportV1 {

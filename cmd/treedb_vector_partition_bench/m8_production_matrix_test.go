@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func refreshTestM3VariantIdentityV1(t testing.TB, descriptor *m3VariantDescriptorV1) {

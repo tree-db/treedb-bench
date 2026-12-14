@@ -12,9 +12,9 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	treedbcaching "treedb.dev/caching"
-	treedbdb "treedb.dev/db"
-	"treedb.dev/page"
+	treedbcaching "treedb.dev/engine/caching"
+	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"github.com/tree-db/treedb-bench/kvstore"
 	treedbadapter "github.com/tree-db/treedb-bench/kvstore/adapters/treedb"
 )
@@ -1088,7 +1088,7 @@ func attachUnifiedBenchTreeDBProfile(opts *treedb.Options, profile treedb.Profil
 		opts.IndexInternalCompactChildRefs = proof.IndexInternalCompactChildRefs
 		opts.IndexShortestSeparators = proof.IndexShortestSeparators
 	}
-	if proof.ResolvedProfile == treedb.ProfileNoWALFast {
+	if proof.ResolvedProfile != treedb.ProfileBenchUnsafe {
 		// Match the verified production mmap policy that Open reapplies.
 		opts.ValueLog.CurrentWritableMmap = proof.ValueLog.CurrentWritableMmap
 	}

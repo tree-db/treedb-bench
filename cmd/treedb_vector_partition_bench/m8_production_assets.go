@@ -13,9 +13,9 @@ import (
 	"strings"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	"treedb.dev/nativewire"
-	"treedb.dev/vectorpartition"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/protocol/nativewire"
+	"treedb.dev/collections/vectorpartition"
 )
 
 // m8ProductionMultiGroupAssetsV1 is persistent M3 asset materialization for

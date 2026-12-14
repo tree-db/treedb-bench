@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 type m0BalancedPartitionerV1 struct{}

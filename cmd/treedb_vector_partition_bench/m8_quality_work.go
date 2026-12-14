@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"unsafe"
 
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 // This deliberately conservative bound is for benchmark-owned diagnostics,

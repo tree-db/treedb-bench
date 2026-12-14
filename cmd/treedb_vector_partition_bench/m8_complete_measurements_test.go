@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 func TestM8ProductionComparisonOmitsLegacyMeasurementSummary(t *testing.T) {

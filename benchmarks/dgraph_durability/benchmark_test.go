@@ -17,8 +17,8 @@ import (
 
 	"github.com/dgraph-io/badger/v4"
 	treedb "treedb.dev"
-	"treedb.dev/caching"
-	"treedb.dev/mvcc"
+	"treedb.dev/engine/caching"
+	"treedb.dev/engine/mvcc"
 )
 
 const benchmarkWarmupCommits = 16

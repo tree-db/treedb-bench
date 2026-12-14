@@ -17,7 +17,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"github.com/tree-db/treedb-bench/internal/treedbstats"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )

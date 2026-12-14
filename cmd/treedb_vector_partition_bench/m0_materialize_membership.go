@@ -12,8 +12,8 @@ import (
 	"reflect"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	"treedb.dev/vectorpartition"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/collections/vectorpartition"
 )
 
 type m0MaterializeReportV1 struct {

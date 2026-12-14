@@ -19,9 +19,9 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	mongogateway "treedb.dev/mongo_gateway"
-	"treedb.dev/mongo_gateway/wire"
+	backenddb "treedb.dev/engine/db"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
+	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"

@@ -11,7 +11,7 @@ import (
 
 	"github.com/buger/jsonparser"
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

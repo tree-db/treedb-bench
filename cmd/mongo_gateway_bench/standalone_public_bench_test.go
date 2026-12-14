@@ -11,7 +11,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	mongogateway "treedb.dev/mongo_gateway"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"

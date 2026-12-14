@@ -18,7 +18,7 @@ import (
 
 	"treedb.dev/collections"
 	"treedb.dev/collections/chunking"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 type modeProducer func(dir, mode string, scale, repetition int) error

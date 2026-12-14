@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 )
 
 func TestTreeDBIndexOuterLeavesInVlogFlag_DefaultIsTrue(t *testing.T) {
@@ -826,6 +826,10 @@ func TestBuildTreeDBOptions_ResolvedDurabilityProfileMatrix(t *testing.T) {
 			}
 			if opts.UnsafeBenchmarkProfile != tc.wantBenchmark {
 				t.Fatalf("UnsafeBenchmarkProfile=%t want %t", opts.UnsafeBenchmarkProfile, tc.wantBenchmark)
+			}
+			wantMmap := tc.wantProfile != treedb.ProfileBenchUnsafe
+			if opts.ValueLog.CurrentWritableMmap != wantMmap {
+				t.Fatalf("CurrentWritableMmap=%t want %t for profile %q", opts.ValueLog.CurrentWritableMmap, wantMmap, tc.wantProfile)
 			}
 			if got := rep.formatText(""); !strings.Contains(got, "profile_resolved="+string(tc.wantProfile)) {
 				t.Fatalf("resolved report missing profile: %q", got)

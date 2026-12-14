@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 func TestM8RowCountersTrackTruePerRequestMaximaV1(t *testing.T) {

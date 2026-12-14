@@ -16,7 +16,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func testExternalFixtureImportArgsV1(t *testing.T) ([]string, string) {

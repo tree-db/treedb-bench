@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 const (

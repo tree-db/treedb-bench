@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 const m8ServingResourceContractV1 = "prospective_colocated_serving_resources_not_qualification_v1"

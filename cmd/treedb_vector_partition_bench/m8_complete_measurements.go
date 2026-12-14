@@ -11,7 +11,7 @@ import (
 	"slices"
 	"time"
 
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 const m8CompleteAttemptsV1 = "complete_attempts_v1"

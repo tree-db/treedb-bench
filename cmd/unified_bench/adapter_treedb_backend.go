@@ -4,9 +4,9 @@ import (
 	"errors"
 	"sync"
 
-	"treedb.dev/batch"
-	treedbdb "treedb.dev/db"
-	"treedb.dev/page"
+	"treedb.dev/engine/batch"
+	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"github.com/tree-db/treedb-bench/kvstore"
 )
 

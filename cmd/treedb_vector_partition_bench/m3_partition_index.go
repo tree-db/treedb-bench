@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	"treedb.dev/vectorpartition"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/collections/vectorpartition"
 )
 
 const (

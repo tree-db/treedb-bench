@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestPartitionSourceInsertHighDimensionReopen(t *testing.T) {

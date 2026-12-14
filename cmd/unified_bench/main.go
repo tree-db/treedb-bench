@@ -31,7 +31,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 	"github.com/tree-db/treedb-bench/internal/treedbstats"
 	"github.com/tree-db/treedb-bench/internal/benchprof"
 	"github.com/tree-db/treedb-bench/kvstore"

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func testM3VariantDescriptorV1(dir string) m3VariantDescriptorV1 {

@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"treedb.dev/nativewire"
-	public "treedb.dev/vectorpartition"
+	"treedb.dev/protocol/nativewire"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 const hcBridgeVersionV1 = 1

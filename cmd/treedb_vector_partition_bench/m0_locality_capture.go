@@ -12,7 +12,7 @@ import (
 	"sort"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 // m0-locality-capture is read-only, offline evidence. The reported page scope

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	treebatch "treedb.dev/batch"
+	treebatch "treedb.dev/engine/batch"
 )
 
 type stubBatch struct {

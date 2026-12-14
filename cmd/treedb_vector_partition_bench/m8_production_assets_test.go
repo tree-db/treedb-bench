@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 func TestM8BenchmarkExecutableSHA256BindsBytesV1(t *testing.T) {

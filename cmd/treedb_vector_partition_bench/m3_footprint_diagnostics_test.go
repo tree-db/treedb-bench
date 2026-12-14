@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestM3FootprintDiagnosticsSurviveForcedGateFailureAndCleanup(t *testing.T) {

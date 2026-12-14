@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/mongo_gateway/compatdiff"
+	"treedb.dev/protocol/mongo_gateway/compatdiff"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"

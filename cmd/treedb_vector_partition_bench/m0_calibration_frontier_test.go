@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func TestM0FrontierAccountSeparatesAssignmentAndBuildIdentityV1(t *testing.T) {

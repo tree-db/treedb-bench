@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/nativewire"
-	public "treedb.dev/vectorpartition"
+	"treedb.dev/protocol/nativewire"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 func TestVectorPartitionSystemNodeRejectsM8LoopbackAssemblyV1(t *testing.T) {

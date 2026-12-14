@@ -6,7 +6,7 @@ import (
 	"runtime"
 	"strings"
 
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 )
 
 type hostInfo struct {

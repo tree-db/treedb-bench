@@ -15,7 +15,7 @@ import (
 	"strings"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 const (

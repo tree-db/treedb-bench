@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 // m0-frontier-diagnose is a bounded, read-only calibration diagnostic for an

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 func TestM8ServingResourcesRetainedTopologyV1(t *testing.T) {

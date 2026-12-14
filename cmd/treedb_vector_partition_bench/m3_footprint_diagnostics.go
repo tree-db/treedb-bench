@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 const m3DiagnosticsDirEnv = "GOMAP_M3_DIAGNOSTICS_DIR"

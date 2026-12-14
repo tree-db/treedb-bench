@@ -13,7 +13,7 @@ import (
 	"slices"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 const m8RouterPolicyExperimentMethodV1 = "static_same_candidates_router_policies_w_E_C_v2"

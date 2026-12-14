@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 type m0FrontierCellV1 struct {

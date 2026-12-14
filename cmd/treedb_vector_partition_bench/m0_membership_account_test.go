@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func TestM0MembershipModesZeroCutElidesUsefulAndRejectsExactFiller(t *testing.T) {

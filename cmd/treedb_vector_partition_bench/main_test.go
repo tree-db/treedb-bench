@@ -22,9 +22,9 @@ import (
 	"unsafe"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	"treedb.dev/nativewire"
-	"treedb.dev/vectorpartition"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/protocol/nativewire"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func fixturePath(t *testing.T) string {

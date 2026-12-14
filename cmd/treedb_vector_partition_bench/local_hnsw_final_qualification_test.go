@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/vectorpartition"
+	"treedb.dev/collections/vectorpartition"
 )
 
 func TestM8ProductionRoutingHitsSupportTopK256V1(t *testing.T) {
