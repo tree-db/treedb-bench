@@ -94,7 +94,7 @@ var (
 	checkpointBetweenTests          = flag.Bool("checkpoint-between-tests", false, "Force a best-effort durability checkpoint between each benchmark test (DBs that support Checkpoint())")
 	checkpointSettleBeforeTestsArg  = flag.String("checkpoint-settle-before-tests", "", "Comma-separated checkpoint-before-test labels that should wait for TreeDB queue/background debt to drain before checkpointing (use all for every checkpoint; supports post-run)")
 	checkpointSettleTimeout         = flag.Duration("checkpoint-settle-timeout", defaultCheckpointSettleTimeout, "Maximum time to wait for TreeDB queue/background debt to drain before a selected checkpoint")
-	vacuumBetweenTests              = flag.Bool("vacuum-between-tests", false, "Vacuum supported DBs between each benchmark test (implies -checkpoint-between-tests; TreeDB: VacuumIndexOnline)")
+	vacuumBetweenTests              = flag.Bool("vacuum-between-tests", false, "Index Vacuum (index.db) for supported DBs between each benchmark test (implies -checkpoint-between-tests; TreeDB: VacuumIndexOnline)")
 	checkpointEveryOps              = flag.Int("checkpoint-every-ops", 0, "Force a best-effort durability checkpoint every N ops during write-heavy tests (0=disabled; DBs that support Checkpoint())")
 	checkpointEveryBytes            = flag.Int64("checkpoint-every-bytes", 0, "Force a best-effort durability checkpoint every N approx bytes during write-heavy tests (0=disabled; DBs that support Checkpoint())")
 	batchWriteSteadyCheckpointBytes = flag.Int64("batch-write-steady-checkpoint-bytes", 64<<20, "batch_write_steady: default periodic checkpoint interval in bytes when checkpoint-every-* flags are unset (0 disables)")
@@ -5582,6 +5582,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	// For live progress table
 	liveTbl := newLiveTable(os.Stderr, instances, finalTestOrder, displayNames)
 
+	dirtySinceCheckpoint := make([]bool, len(instances))
+	for i := range dirtySinceCheckpoint {
+		dirtySinceCheckpoint[i] = true
+	}
+
 	for _, testName := range finalTestOrder {
 		fn := testFuncs[testName]
 		seed := testSeed(cfg.SeedUsed, testName)
@@ -5605,7 +5610,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// to reduce interference from background flushes of the previous test.
 			// We record the time it takes.
 			chkMap := make(map[string]time.Duration)
-			for _, inst := range instances {
+			for instIdx, inst := range instances {
 				cp, ok := inst.Wrapper.(checkpointer)
 				if !ok {
 					continue
@@ -5641,6 +5646,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 				start := time.Now()
 				checkpointErr := cp.Checkpoint()
+				elapsed := time.Since(start)
 
 				if checkpointCPUFile != nil {
 					profileHooks.stopCPUProfile()
@@ -5650,7 +5656,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if checkpointErr != nil {
 					return BenchRun{}, fmt.Errorf("checkpoint %s before %s: %w", inst.Name, testName, checkpointErr)
 				}
-				chkMap[inst.Wrapper.Name()] = time.Since(start)
+				dirtySinceCheckpoint[instIdx] = false
+				chkMap[inst.Wrapper.Name()] = elapsed
 				recordCheckpointTreeDBStats(checkpointTreeDBStats, testName, inst.Wrapper)
 			}
 			checkpointDurations[testName] = chkMap
@@ -5718,10 +5725,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 
-		for _, inst := range instances {
+		for instIdx, inst := range instances {
 			if err := guard.Checkpoint(); err != nil {
 				return BenchRun{}, err
 			}
+			dirtySinceCheckpoint[instIdx] = true
 			if testName == "batch_delete_range" {
 				if err := prepareBatchDeleteRange(inst.Wrapper); err != nil {
 					return BenchRun{}, fmt.Errorf("prepare %s on %s: %w", testName, inst.Name, err)
@@ -6013,7 +6021,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	// front-end ingest benchmarks like TreeDB batch_write).
 	if cfg.CheckpointBetweenTests {
 		chkMap := make(map[string]time.Duration)
-		for _, inst := range instances {
+		for instIdx, inst := range instances {
 			cp, ok := inst.Wrapper.(checkpointer)
 			if !ok {
 				continue
@@ -6049,6 +6057,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			start := time.Now()
 			checkpointErr := cp.Checkpoint()
+			elapsed := time.Since(start)
 
 			if checkpointCPUFile != nil {
 				profileHooks.stopCPUProfile()
@@ -6058,7 +6067,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if checkpointErr != nil {
 				return BenchRun{}, fmt.Errorf("checkpoint %s after run: %w", inst.Name, checkpointErr)
 			}
-			chkMap[inst.Wrapper.Name()] = time.Since(start)
+			dirtySinceCheckpoint[instIdx] = false
+			chkMap[inst.Wrapper.Name()] = elapsed
 			recordCheckpointTreeDBStats(checkpointTreeDBStats, checkpointPostRunLabel, inst.Wrapper)
 		}
 		if len(chkMap) > 0 {
@@ -6079,16 +6089,38 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		sp, hasStatsProvider := inst.Wrapper.(kvstore.StatsProvider)
 		var statsSnapshot map[string]string
 		if hasStatsProvider {
-			if cp, ok := inst.Wrapper.(checkpointer); ok {
-				if err := cp.Checkpoint(); err != nil {
-					return BenchRun{}, fmt.Errorf("checkpoint %s before final stats: %w", inst.Name, err)
+			if dirtySinceCheckpoint[i] {
+				if cp, ok := inst.Wrapper.(checkpointer); ok {
+					if err := cp.Checkpoint(); err != nil {
+						return BenchRun{}, fmt.Errorf("checkpoint %s before final stats: %w", inst.Name, err)
+					}
+					dirtySinceCheckpoint[i] = false
 				}
 			}
 			statsSnapshot = sp.Stats()
 		}
 		if cfg.CompactAfterRun {
 			beforeUsage, _ := computeDirDiskUsage(inst.Dir)
-			if compactor, ok := inst.Wrapper.(kvstore.Compactor); ok {
+			if detailed, ok := inst.Wrapper.(kvstore.DetailedCompactor); ok {
+				compactStart := time.Now()
+				report, err := detailed.CompactStorageWithReport(context.Background())
+				if err != nil {
+					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
+				}
+				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
+				fully := report.FullyCompacted
+				policyFully := report.PolicyFullyCompacted
+				compactionReport[wrapperName] = dbCompactionReport{
+					Supported:            true,
+					BeforeBytes:          beforeUsage.TotalBytes,
+					CompactMs:            compactMs,
+					FullyCompacted:       &fully,
+					PolicyFullyCompacted: &policyFully,
+					UnsupportedPhases:    append([]string(nil), report.UnsupportedPhases...),
+					SkippedPhases:        append([]string(nil), report.SkippedPhases...),
+					RemainingDebtSummary: report.RemainingDebtSummary,
+				}
+			} else if compactor, ok := inst.Wrapper.(kvstore.Compactor); ok {
 				compactStart := time.Now()
 				if err := compactor.CompactStorage(context.Background()); err != nil {
 					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
@@ -7158,13 +7190,13 @@ func renderMarkdownSingle(run BenchRun) string {
 	}
 	if len(run.VacuumDurations) > 0 {
 		sb.WriteString("\n")
-		sb.WriteString("## Vacuum Time (Between Tests)\n\n")
+		sb.WriteString("## Index Vacuum (index.db) Time (Between Tests)\n\n")
 		sb.WriteString("```text\n")
 		sb.WriteString(renderVacuumDurationsTableString(run.Instances, run.TestOrder, run.DisplayNames, run.VacuumDurations))
 		sb.WriteString("```\n")
 		if len(run.VacuumIndexBytes) > 0 {
 			sb.WriteString("\n")
-			sb.WriteString("## Vacuum Index Bytes (Between Tests)\n\n")
+			sb.WriteString("## Index Vacuum (index.db) Bytes (Between Tests)\n\n")
 			sb.WriteString("```text\n")
 			sb.WriteString(renderVacuumIndexBytesTableString(run.Instances, run.TestOrder, run.DisplayNames, run.VacuumIndexBytes))
 			sb.WriteString("```\n")
@@ -9010,7 +9042,7 @@ func printVacuumDurationsTable(instances []*DBInstance, finalTestOrder []string,
 	if table == "" {
 		return
 	}
-	fmt.Println("Vacuum Time (Between Tests)")
+	fmt.Println("Index Vacuum (index.db) Time (Between Tests)")
 	fmt.Print(table)
 }
 
@@ -9106,7 +9138,7 @@ func printVacuumIndexBytesTable(instances []*DBInstance, finalTestOrder []string
 	if table == "" {
 		return
 	}
-	fmt.Println("Vacuum Index Bytes (Between Tests)")
+	fmt.Println("Index Vacuum (index.db) Bytes (Between Tests)")
 	fmt.Print(table)
 }
 

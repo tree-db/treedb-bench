@@ -140,13 +140,26 @@ type benchprofResultsFile struct {
 	Runs []benchprofResultsRun `json:"runs"`
 }
 
+type benchprofCompactionReport struct {
+	Supported            bool     `json:"supported"`
+	BeforeBytes          uint64   `json:"before_bytes"`
+	AfterBytes           uint64   `json:"after_bytes"`
+	CompactMs            float64  `json:"compact_ms"`
+	FullyCompacted       *bool    `json:"fully_compacted,omitempty"`
+	PolicyFullyCompacted *bool    `json:"policy_fully_compacted,omitempty"`
+	UnsupportedPhases    []string `json:"unsupported_phases,omitempty"`
+	SkippedPhases        []string `json:"skipped_phases,omitempty"`
+	RemainingDebtSummary string   `json:"remaining_debt_summary,omitempty"`
+}
+
 type benchprofResultsRun struct {
-	CheckpointDurationsSeconds map[string]map[string]float64 `json:"checkpoint_durations_seconds,omitempty"`
-	Keys                       int                           `json:"keys"`
-	KeyShape                   string                        `json:"key_shape,omitempty"`
-	Results                    map[string]map[string]float64 `json:"results"`
-	TreeDBStats                map[string]map[string]string  `json:"treedb_stats,omitempty"`
-	CollectionWorkloads        []benchprofCollectionWorkload `json:"collection_workloads,omitempty"`
+	CheckpointDurationsSeconds map[string]map[string]float64        `json:"checkpoint_durations_seconds,omitempty"`
+	Keys                       int                                  `json:"keys"`
+	KeyShape                   string                               `json:"key_shape,omitempty"`
+	Results                    map[string]map[string]float64        `json:"results"`
+	TreeDBStats                map[string]map[string]string         `json:"treedb_stats,omitempty"`
+	CompactionReport           map[string]benchprofCompactionReport `json:"compaction_report,omitempty"`
+	CollectionWorkloads        []benchprofCollectionWorkload        `json:"collection_workloads,omitempty"`
 }
 
 type benchprofCollectionWorkload struct {

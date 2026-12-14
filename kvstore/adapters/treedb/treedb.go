@@ -3,13 +3,15 @@ package treedbadapter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedb "treedb.dev"
 )
 
 // DB adapts TreeDB's public API to kvstore interfaces.
@@ -325,19 +327,96 @@ func (d *DB) Checkpoint() error { return d.DB.Checkpoint() }
 func (d *DB) VacuumIndexOnline(ctx context.Context) error { return d.DB.VacuumIndexOnline(ctx) }
 
 func (d *DB) CompactStorage(ctx context.Context) error {
+	_, err := d.CompactStorageWithReport(ctx)
+	return err
+}
+
+func (d *DB) CompactStorageWithReport(ctx context.Context) (kvstore.CompactStorageReport, error) {
 	if d == nil || d.DB == nil {
-		return kvstore.ErrUnsupported
+		return kvstore.CompactStorageReport{}, kvstore.ErrUnsupported
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, err := d.DB.CompactStorage(ctx, treedb.CompactStorageOptions{
+	stats, err := d.DB.CompactStorage(ctx, treedb.CompactStorageOptions{
 		Mode: treedb.CompactStorageFull,
 	})
-	return err
+	if err != nil {
+		return kvstore.CompactStorageReport{}, err
+	}
+	return compactStorageReportFromStats(stats), nil
 }
 
-var _ kvstore.Compactor = (*DB)(nil)
+func formatCompactPhaseLabel(phase treedb.CompactStoragePhaseStats) string {
+	name := strings.TrimSpace(phase.Name)
+	reason := strings.TrimSpace(phase.Reason)
+	if reason == "" {
+		reason = strings.TrimSpace(phase.SkipReason)
+	}
+	if reason == "" {
+		return name
+	}
+	return fmt.Sprintf("%s (%s)", name, reason)
+}
+
+func summarizeCompactStorageDebt(debt treedb.CompactStorageDebt) string {
+	var parts []string
+	if debt.ValueLogRewriteSegments > 0 || debt.ValueLogRewriteBytes > 0 {
+		parts = append(parts, fmt.Sprintf("vlog_rewrite=%d segs (%d B)", debt.ValueLogRewriteSegments, debt.ValueLogRewriteBytes))
+	}
+	if debt.ValueLogGCSegments > 0 || debt.ValueLogGCBytes > 0 {
+		parts = append(parts, fmt.Sprintf("vlog_gc=%d segs (%d B)", debt.ValueLogGCSegments, debt.ValueLogGCBytes))
+	}
+	if debt.LeafPackGenerations > 0 || debt.LeafPackBytes > 0 {
+		parts = append(parts, fmt.Sprintf("leaf_pack=%d gens (%d B)", debt.LeafPackGenerations, debt.LeafPackBytes))
+	}
+	if debt.LeafGCGenerations > 0 || debt.LeafGCBytes > 0 {
+		parts = append(parts, fmt.Sprintf("leaf_gc=%d gens (%d B)", debt.LeafGCGenerations, debt.LeafGCBytes))
+	}
+	if debt.ZeroByteValueLogFiles > 0 {
+		parts = append(parts, fmt.Sprintf("zero_byte_vlog=%d files", debt.ZeroByteValueLogFiles))
+	}
+	if debt.RemoteImmutableSkippedSegments > 0 || debt.RemoteImmutableSkippedBytes > 0 {
+		parts = append(parts, fmt.Sprintf("remote_immutable_skipped=%d segs (%d B)", debt.RemoteImmutableSkippedSegments, debt.RemoteImmutableSkippedBytes))
+	}
+	if debt.IndexVacuumRequired {
+		reason := strings.TrimSpace(debt.IndexVacuumReason)
+		if reason != "" {
+			parts = append(parts, fmt.Sprintf("index_vacuum=%s", reason))
+		} else {
+			parts = append(parts, "index_vacuum=required")
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func compactStorageReportFromStats(stats treedb.CompactStorageStats) kvstore.CompactStorageReport {
+	rep := kvstore.CompactStorageReport{
+		FullyCompacted:       stats.FullyCompacted,
+		PolicyFullyCompacted: stats.PolicyFullyCompacted,
+		RemainingDebtSummary: summarizeCompactStorageDebt(stats.RemainingDebt),
+	}
+	for _, phase := range stats.Phases {
+		switch phase.Status {
+		case treedb.CompactStoragePhaseStatusUnsupported:
+			rep.UnsupportedPhases = append(rep.UnsupportedPhases, formatCompactPhaseLabel(phase))
+		case treedb.CompactStoragePhaseStatusDeferred:
+			rep.SkippedPhases = append(rep.SkippedPhases, formatCompactPhaseLabel(phase))
+		case treedb.CompactStoragePhaseStatusNotRequired:
+			// Benign: phase was not required by policy.
+		default:
+			if phase.Skipped {
+				rep.SkippedPhases = append(rep.SkippedPhases, formatCompactPhaseLabel(phase))
+			}
+		}
+	}
+	return rep
+}
+
+var (
+	_ kvstore.Compactor         = (*DB)(nil)
+	_ kvstore.DetailedCompactor = (*DB)(nil)
+)
 
 func (d *DB) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	it, err := d.DB.Iterator(start, end)

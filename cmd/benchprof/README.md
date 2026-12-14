@@ -212,9 +212,14 @@ splits, and per-workload counters) into a "Collection Workload Metadata" table.
   benchmark-unsafe and memtable-mode Stats fields; missing fields remain absent.
   Requested flags and pre-open option text cannot substitute for these fields.
   Checkpoint-enabled
-  runs also expose `runs[].checkpoint_durations_seconds`, optional
-  `runs[].checkpoint_settle_seconds`, and checkpoint-local selected stats under
-  `runs[].checkpoint_treedb_stats`. This is the raw
+  runs also expose `runs[].checkpoint_durations_seconds` (measured around
+  `Checkpoint()` itself, excluding `pprof.StopCPUProfile()` flush overhead),
+  optional `runs[].checkpoint_settle_seconds`, checkpoint-local selected stats
+  under `runs[].checkpoint_treedb_stats`, and (when `-compact-after-run` is
+  enabled) `runs[].compaction_report` including structured
+  `CompactStorageReport` debt fields (`fully_compacted`,
+  `policy_fully_compacted`, `unsupported_phases`, `skipped_phases`, and
+  `remaining_debt_summary`). This is the raw
   counter metadata used for TreeDB root-apply/cache review artifacts. For
   value-log mmap reads, unified-bench selected displays prefer backend
   `treedb.vlog.mmap_read.*` counters over cache-prefixed aliases, and the
