@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -481,5 +482,224 @@ func TestProfileYogaDBNoSyncPropagation(t *testing.T) {
 				t.Fatalf("profile %q: yogaDBNoSync=%t, want %t", tc.profile, *yogaDBNoSync, tc.want)
 			}
 		})
+	}
+}
+
+func TestYogaDBBatchSetView(t *testing.T) {
+	type batchSetViewer interface {
+		SetView(key, value []byte) error
+	}
+
+	for _, noSync := range []bool{false, true} {
+		name := "sync"
+		if noSync {
+			name = "nosync"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := yogadbBenchOpen(t, t.TempDir(), noSync, false)
+
+			b, err := w.NewBatch()
+			if err != nil {
+				t.Fatalf("NewBatch: %v", err)
+			}
+			defer func() { _ = b.Close() }()
+
+			sv, ok := b.(batchSetViewer)
+			if !ok {
+				t.Fatalf("%T does not implement SetView([]byte, []byte) error", b)
+			}
+
+			entries := []struct {
+				key []byte
+				val []byte
+			}{
+				{key: []byte("sv-empty"), val: []byte{}},
+				{key: []byte("sv-inline"), val: []byte("inline-view-value")},
+				{key: []byte("sv-vlog-256"), val: bytes.Repeat([]byte("V"), 256)},
+				{key: []byte("sv-vlog-1024"), val: bytes.Repeat([]byte("W"), 1024)},
+			}
+			wantKeys := make([][]byte, len(entries))
+			wantVals := make([][]byte, len(entries))
+			for i, e := range entries {
+				wantKeys[i] = bytes.Clone(e.key)
+				wantVals[i] = bytes.Clone(e.val)
+				if err := sv.SetView(e.key, e.val); err != nil {
+					t.Fatalf("SetView(%q): %v", e.key, err)
+				}
+			}
+			if err := b.Commit(); err != nil {
+				t.Fatalf("batch Commit: %v", err)
+			}
+
+			// Mutate all caller key/value buffers immediately after Commit to
+			// prove zero post-commit aliasing.
+			for _, e := range entries {
+				for i := range e.key {
+					e.key[i] = 0xff
+				}
+				for i := range e.val {
+					e.val[i] = 0xff
+				}
+			}
+
+			for i := range entries {
+				got, err := w.Get(wantKeys[i])
+				if err != nil {
+					t.Fatalf("Get(%q): %v", wantKeys[i], err)
+				}
+				if len(wantVals[i]) == 0 {
+					if got == nil || len(got) != 0 {
+						t.Fatalf("Get(%q) = (%#v, %v), want empty non-nil slice", wantKeys[i], got, err)
+					}
+					continue
+				}
+				if !bytes.Equal(got, wantVals[i]) {
+					t.Fatalf("Get(%q) mutated or mismatched: len=%d want=%d", wantKeys[i], len(got), len(wantVals[i]))
+				}
+			}
+
+			// Fail-closed mixing: SetView -> DeleteRange
+			mixed1, err := w.NewBatch()
+			if err != nil {
+				t.Fatalf("NewBatch mixed1: %v", err)
+			}
+			defer func() { _ = mixed1.Close() }()
+			if err := mixed1.(batchSetViewer).SetView([]byte("mx1"), bytes.Repeat([]byte("M"), 128)); err != nil {
+				t.Fatalf("mixed1 SetView: %v", err)
+			}
+			if err := mixed1.(kvstore.BatchRangeDeleter).DeleteRange([]byte("a"), []byte("b")); err == nil {
+				t.Fatalf("DeleteRange after SetView should fail closed")
+			}
+
+			// Fail-closed mixing: DeleteRange -> SetView
+			mixed2, err := w.NewBatch()
+			if err != nil {
+				t.Fatalf("NewBatch mixed2: %v", err)
+			}
+			defer func() { _ = mixed2.Close() }()
+			if err := mixed2.(kvstore.BatchRangeDeleter).DeleteRange([]byte("a"), []byte("b")); err != nil {
+				t.Fatalf("mixed2 DeleteRange: %v", err)
+			}
+			if err := mixed2.(batchSetViewer).SetView([]byte("mx2"), bytes.Repeat([]byte("M"), 128)); err == nil {
+				t.Fatalf("SetView after DeleteRange should fail closed")
+			}
+		})
+	}
+}
+
+func TestYogaDBBatchReset(t *testing.T) {
+	type batchSetViewer interface {
+		SetView(key, value []byte) error
+	}
+	type resettableBatch interface {
+		Reset()
+	}
+
+	w := yogadbBenchOpen(t, t.TempDir(), false, false)
+
+	b, err := w.NewBatch()
+	if err != nil {
+		t.Fatalf("NewBatch: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	sv, ok := b.(batchSetViewer)
+	if !ok {
+		t.Fatalf("%T does not implement SetView", b)
+	}
+	rb, ok := b.(resettableBatch)
+	if !ok {
+		t.Fatalf("%T does not implement Reset()", b)
+	}
+
+	// 1. Reset discards queued Set and SetView operations.
+	if err := b.Set([]byte("discard-set"), []byte("v1")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := sv.SetView([]byte("discard-view"), bytes.Repeat([]byte("X"), 256)); err != nil {
+		t.Fatalf("SetView: %v", err)
+	}
+	rb.Reset()
+	if err := b.Commit(); err != nil {
+		t.Fatalf("Commit after Reset: %v", err)
+	}
+	for _, k := range []string{"discard-set", "discard-view"} {
+		if v, err := w.Get([]byte(k)); err != nil || v != nil {
+			t.Fatalf("Get(%q) after Reset = (%q, %v), want (nil, nil)", k, v, err)
+		}
+	}
+
+	// 2. Reset discards queued DeleteRange and clears the range/point mixing guard.
+	if err := w.Set([]byte("keep-a"), []byte("va")); err != nil {
+		t.Fatalf("Set keep-a: %v", err)
+	}
+	if err := w.Set([]byte("keep-b"), []byte("vb")); err != nil {
+		t.Fatalf("Set keep-b: %v", err)
+	}
+	if err := b.(kvstore.BatchRangeDeleter).DeleteRange([]byte("keep-a"), []byte("keep-z")); err != nil {
+		t.Fatalf("DeleteRange: %v", err)
+	}
+	rb.Reset()
+	if err := sv.SetView([]byte("after-range-reset"), bytes.Repeat([]byte("R"), 128)); err != nil {
+		t.Fatalf("SetView after resetting DeleteRange batch: %v", err)
+	}
+	if err := b.Commit(); err != nil {
+		t.Fatalf("Commit after resetting DeleteRange batch: %v", err)
+	}
+	for _, k := range []string{"keep-a", "keep-b", "after-range-reset"} {
+		if v, err := w.Get([]byte(k)); err != nil || v == nil {
+			t.Fatalf("Get(%q) = (%v, %v), want present", k, v, err)
+		}
+	}
+
+	// 3. Multi-cycle reuse of one batch across SetView -> Commit -> buffer overwrite -> Reset.
+	want := make(map[string][]byte)
+	for cycle := 0; cycle < 3; cycle++ {
+		rb.Reset()
+		kInline := []byte(fmt.Sprintf("cycle-%d-inline", cycle))
+		vInline := []byte(fmt.Sprintf("val-%d", cycle))
+		kLarge := []byte(fmt.Sprintf("cycle-%d-large", cycle))
+		vLarge := bytes.Repeat([]byte{byte('A' + cycle)}, 300)
+
+		want[string(kInline)] = bytes.Clone(vInline)
+		want[string(kLarge)] = bytes.Clone(vLarge)
+
+		if err := sv.SetView(kInline, vInline); err != nil {
+			t.Fatalf("cycle %d SetView inline: %v", cycle, err)
+		}
+		if err := sv.SetView(kLarge, vLarge); err != nil {
+			t.Fatalf("cycle %d SetView large: %v", cycle, err)
+		}
+		if err := b.Commit(); err != nil {
+			t.Fatalf("cycle %d Commit: %v", cycle, err)
+		}
+		for i := range vInline {
+			vInline[i] = 0xee
+		}
+		for i := range vLarge {
+			vLarge[i] = 0xee
+		}
+	}
+	for k, wv := range want {
+		got, err := w.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, wv) {
+			t.Fatalf("Get(%q) len=%d err=%v, want len=%d", k, len(got), err, len(wv))
+		}
+	}
+
+	// 4. Reset clears any sticky batch error (e.g., empty key) so subsequent ops succeed.
+	rb.Reset()
+	if err := b.Set([]byte{}, []byte("bad")); err == nil {
+		t.Fatalf("Set with empty key unexpectedly succeeded")
+	}
+	rb.Reset()
+	if err := b.Set([]byte("post-err-key"), []byte("ok")); err != nil {
+		t.Fatalf("Set after error Reset: %v", err)
+	}
+	if err := b.Commit(); err != nil {
+		t.Fatalf("Commit after error Reset: %v", err)
+	}
+	if got, err := w.Get([]byte("post-err-key")); err != nil || !bytes.Equal(got, []byte("ok")) {
+		t.Fatalf("Get(post-err-key) = (%q, %v), want ok", got, err)
 	}
 }
