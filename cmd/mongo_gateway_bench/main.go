@@ -33,7 +33,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
 	"treedb.dev/protocol/mongo_gateway/benchsupport"
-	"treedb.dev/protocol/mongo_gateway/fastclient"
+	fastclient "github.com/tree-db/treedb-bench/internal/mongofastclient"
 	"treedb.dev/protocol/mongo_gateway/wire"
 	nativewire "treedb.dev/protocol/nativewire"
 	"github.com/tree-db/treedb-bench/internal/treedbstats"
