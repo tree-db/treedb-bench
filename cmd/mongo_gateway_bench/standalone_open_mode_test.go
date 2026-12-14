@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 func TestParseConfigTreeDBOpenModeValidation(t *testing.T) {
@@ -55,17 +55,6 @@ func TestParseConfigTreeDBOpenModeValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("reject standalone with route-mode production", func(t *testing.T) {
-		_, err := parseConfig([]string{
-			"-target", "treedb",
-			"-treedb-open-mode", "standalone",
-			"-treedb-profile", "command_wal_relaxed",
-			"-route-mode", "production",
-		})
-		if err == nil || !strings.Contains(err.Error(), "route-mode production") {
-			t.Fatalf("expected route-mode production rejection for standalone, got %v", err)
-		}
-	})
 	t.Run("accept standalone with explicit maintenance full", func(t *testing.T) {
 		for _, prof := range []treedb.Profile{treedb.ProfileCommandWALRelaxed, treedb.ProfileCommandWALDurable, treedb.ProfileNoWALFast} {
 			cfg, err := parseConfig([]string{

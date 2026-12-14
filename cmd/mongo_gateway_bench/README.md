@@ -201,24 +201,8 @@ enabled, `route_group_count` and `route_partition_count` are also emitted and
 `write_shape=single_document_insert`, `local_only=true`,
 `production_scale_eligible=false`, `preflight_success`, `fanout_rejected`,
 `group_hits`, `leader_hits`, `partition_hits`, and any fanout rejection text.
-The result also emits
-`production_route_evidence_status=unavailable_local_preflight_only` and omits
-`production_route_evidence`. Treat those fields as local deterministic routing
-distribution evidence only, not as a cluster throughput or scaleout claim.
-
-`-route-mode production` retains the internal route/submit/apply harness, but
-the public Mongo token/ring write path now fails closed before submit. The
-gateway does not yet bind authoritative collection and index metadata to the
-exact owner route proof, and a gateway-local indexless collection is not
-authoritative for a remote owner. Consequently production-mode runs currently
-return that policy error and must not emit or claim routed-commit,
-remote-redirect, or remote-forward performance evidence.
-
-The legacy production evidence fields and static harness remain for the future
-owner-bound implementation and schema compatibility. They do not describe an
-enabled public path in the current build. `-route-mode ring` remains
-local-preflight-only evidence, while collection-placement writes remain the
-enabled routed mutation shape outside this token/ring benchmark mode.
+Treat those fields as local deterministic routing distribution evidence only,
+not as a cluster throughput or scaleout claim.
 
 Use `-insert-producers N` to split the insert load phase across producer
 goroutines. The effective producer count is capped at the number of insert
@@ -1005,7 +989,7 @@ qualification. These ordinary Go rows are not benchprof artifact inputs.
   `*treedb.DB`, supports `-treedb-maintenance full` (online owner-authenticated
   `CompactStorage(Full)` to reclaim dead `leaf_vlog`/`value_vlog` segments
   followed by post-close `VacuumIndexOffline` to compact `index.db`), and
-  rejects `bench_unsafe` and `-route-mode production`.
+  rejects `bench_unsafe`.
 
 The comparison and deep-benchmark wrappers accept `--treedb-open-mode`,
 `--treedb-memtable-mode`, and `--treedb-profile` (or `TREEDB_OPEN_MODE`,

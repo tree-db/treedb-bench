@@ -20,15 +20,15 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
 	nativewire "treedb.dev/protocol/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/event"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 )
 
 func TestSummarizeLatencyNearestRank(t *testing.T) {
@@ -1082,78 +1082,6 @@ func TestParseConfigRouteModeRing(t *testing.T) {
 	if oneGroupCfg.RouteMode != routeModeRing || oneGroupCfg.RouteGroupCount != 1 || oneGroupCfg.RoutePartitionCount != 1 {
 		t.Fatalf("unexpected 1-group route config: %+v", oneGroupCfg)
 	}
-	productionCfg, err := parseConfig([]string{
-		"-route-mode", "production",
-		"-route-groups", "1",
-		"-route-partitions", "4",
-		"-documents", "12",
-		"-batch-size", "1",
-		"-reads", "0",
-		"-range-reads", "0",
-		"-updates", "0",
-		"-secondary-indexes", "0",
-		"-treedb-maintenance", treeDBMaintenanceNone,
-	})
-	if err != nil {
-		t.Fatalf("parse production local-owner route config: %v", err)
-	}
-	if productionCfg.RouteMode != routeModeProduction || productionCfg.RouteGroupCount != 1 || productionCfg.RoutePartitionCount != 4 {
-		t.Fatalf("unexpected production route config: %+v", productionCfg)
-	}
-	if !productionCfg.TreeDBCommandWAL || productionCfg.TreeDBProfile != treedb.ProfileCommandWALRelaxed {
-		t.Fatalf("production route command WAL/profile=%v/%q want true/%q", productionCfg.TreeDBCommandWAL, productionCfg.TreeDBProfile, treedb.ProfileCommandWALRelaxed)
-	}
-	if productionCfg.TreeDBDocumentFormat != collections.DocumentFormatBSON {
-		t.Fatalf("production route document format=%q want %q", productionCfg.TreeDBDocumentFormat, collections.DocumentFormatBSON)
-	}
-	productionRemoteRedirectCfg, err := parseConfig([]string{
-		"-target", "treedb",
-		"-route-mode", "production",
-		"-route-groups", "2",
-		"-route-partitions", "4",
-		"-documents", "4",
-		"-batch-size", "1",
-		"-insert-producers", "1",
-		"-reads", "0",
-		"-range-reads", "0",
-		"-updates", "0",
-		"-deletes", "0",
-		"-secondary-indexes", "0",
-		"-treedb-maintenance", treeDBMaintenanceNone,
-	})
-	if err != nil {
-		t.Fatalf("parse production remote-owner redirect route config: %v", err)
-	}
-	if productionRemoteRedirectCfg.RouteMode != routeModeProduction ||
-		productionRemoteRedirectCfg.RouteGroupCount != 2 ||
-		productionRemoteRedirectCfg.RoutePartitionCount != 4 {
-		t.Fatalf("unexpected production remote redirect route config: %+v", productionRemoteRedirectCfg)
-	}
-	productionRemoteRoutedCfg, err := parseConfig([]string{
-		"-target", "treedb",
-		"-route-mode", "production",
-		"-route-groups", "2",
-		"-route-partitions", "4",
-		"-production-route-remote-execution",
-		"-documents", "4",
-		"-batch-size", "1",
-		"-insert-producers", "1",
-		"-reads", "0",
-		"-range-reads", "0",
-		"-updates", "0",
-		"-deletes", "0",
-		"-secondary-indexes", "0",
-		"-treedb-maintenance", treeDBMaintenanceNone,
-	})
-	if err != nil {
-		t.Fatalf("parse production remote-owner routed route config: %v", err)
-	}
-	if productionRemoteRoutedCfg.RouteMode != routeModeProduction ||
-		productionRemoteRoutedCfg.RouteGroupCount != 2 ||
-		productionRemoteRoutedCfg.RoutePartitionCount != 4 ||
-		!productionRemoteRoutedCfg.ProductionRouteRemoteExecution {
-		t.Fatalf("unexpected production remote routed route config: %+v", productionRemoteRoutedCfg)
-	}
 
 	tests := []struct {
 		name string
@@ -1166,34 +1094,14 @@ func TestParseConfigRouteModeRing(t *testing.T) {
 			want: "unknown route-mode",
 		},
 		{
-			name: "production n-group default workload remains fail-closed",
-			args: []string{"-target", "treedb", "-route-mode", "production", "-route-groups", "2"},
-			want: "fail-closed scaffold accepts only a serial insert-only workload",
+			name: "removed production mode rejected",
+			args: []string{"-target", "treedb", "-route-mode", "production"},
+			want: "unknown route-mode",
 		},
 		{
-			name: "production explicit command-wal false remains fail-closed",
-			args: []string{"-target", "treedb", "-route-mode", "production", "-route-groups", "1", "-treedb-command-wal=false"},
-			want: "route-mode production requires command-WAL",
-		},
-		{
-			name: "production non-BSON format remains fail-closed",
-			args: []string{"-target", "treedb", "-route-mode", "production", "-route-groups", "1", "-treedb-document-format", "template-v1"},
-			want: "route-mode production currently supports only -treedb-document-format bson",
-		},
-		{
-			name: "remote execution requires production mode",
-			args: []string{"-target", "treedb", "-route-mode", "ring", "-route-groups", "2", "-production-route-remote-execution"},
-			want: "production-route-remote-execution requires -route-mode production",
-		},
-		{
-			name: "remote execution requires remote group",
-			args: []string{"-target", "treedb", "-route-mode", "production", "-route-groups", "1", "-production-route-remote-execution"},
-			want: "production-route-remote-execution requires -route-groups > 1",
-		},
-		{
-			name: "production default workload remains fail-closed",
-			args: []string{"-target", "treedb", "-route-mode", "production", "-route-groups", "1"},
-			want: "fail-closed scaffold accepts only a serial insert-only workload",
+			name: "removed production-route-remote-execution flag rejected",
+			args: []string{"-target", "treedb", "-production-route-remote-execution"},
+			want: "flag provided but not defined",
 		},
 		{
 			name: "mongo target",
@@ -1204,11 +1112,6 @@ func TestParseConfigRouteModeRing(t *testing.T) {
 			name: "ring direct client",
 			args: []string{"-target", "treedb", "-client-mode", "direct", "-route-mode", "ring"},
 			want: "route-mode ring is only supported with -client-mode driver",
-		},
-		{
-			name: "production direct client",
-			args: []string{"-target", "treedb", "-client-mode", "direct", "-route-mode", "production"},
-			want: "route-mode production is only supported with -client-mode driver",
 		},
 		{
 			name: "too few groups",
@@ -1228,159 +1131,6 @@ func TestParseConfigRouteModeRing(t *testing.T) {
 				t.Fatalf("parseConfig(%v) err=%v want containing %q", tt.args, err, tt.want)
 			}
 		})
-	}
-}
-
-func TestTreeDBProductionRouteModeLocalOwnerFailsClosedWithoutReplicatedCatalogAuthority(t *testing.T) {
-	cfg, err := parseConfig([]string{
-		"-target", "treedb",
-		"-route-mode", "production",
-		"-route-groups", "1",
-		"-route-partitions", "4",
-		"-documents", "8",
-		"-batch-size", "1",
-		"-insert-producers", "1",
-		"-reads", "0",
-		"-range-reads", "0",
-		"-updates", "0",
-		"-deletes", "0",
-		"-secondary-indexes", "0",
-		"-treedb-maintenance", treeDBMaintenanceNone,
-		"-prebuild-documents",
-		"-timeout", "0",
-		"-format", "json",
-	})
-	if err != nil {
-		t.Fatalf("parse production route smoke config: %v", err)
-	}
-	target, err := openTarget(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("open target: %v", err)
-	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := closeBenchTarget(cleanupCtx, target); err != nil {
-			t.Errorf("cleanup target: %v", err)
-		}
-	}()
-
-	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if _, err := runBenchmark(runCtx, cfg, target, nil); err == nil ||
-		!strings.Contains(err.Error(), "catalog meta unavailable") {
-		t.Fatalf("run production route benchmark err=%v want replicated catalog authority rejection", err)
-	}
-}
-
-func TestTreeDBProductionRouteModeRemoteOwnerFailsClosedWithoutReplicatedCatalogAuthority(t *testing.T) {
-	cfg, err := parseConfig([]string{
-		"-target", "treedb",
-		"-route-mode", "production",
-		"-route-groups", "2",
-		"-route-partitions", "4",
-		"-documents", "4",
-		"-batch-size", "1",
-		"-insert-producers", "1",
-		"-reads", "0",
-		"-range-reads", "0",
-		"-updates", "0",
-		"-deletes", "0",
-		"-secondary-indexes", "0",
-		"-treedb-maintenance", treeDBMaintenanceNone,
-		"-prebuild-documents",
-		"-timeout", "0",
-		"-format", "json",
-	})
-	if err != nil {
-		t.Fatalf("parse production route remote redirect config: %v", err)
-	}
-	target, err := openTarget(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("open target: %v", err)
-	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := closeBenchTarget(cleanupCtx, target); err != nil {
-			t.Errorf("cleanup target: %v", err)
-		}
-	}()
-
-	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if _, err := runBenchmark(runCtx, cfg, target, nil); err == nil ||
-		!strings.Contains(err.Error(), "catalog meta unavailable") {
-		t.Fatalf("run production remote-owner benchmark err=%v want replicated catalog authority rejection", err)
-	}
-}
-
-func TestTreeDBProductionRouteModeRemoteExecutionFailsClosedWithoutReplicatedCatalogAuthority(t *testing.T) {
-	cfg, err := parseConfig([]string{
-		"-target", "treedb",
-		"-route-mode", "production",
-		"-route-groups", "2",
-		"-route-partitions", "4",
-		"-production-route-remote-execution",
-		"-documents", "4",
-		"-batch-size", "1",
-		"-insert-producers", "1",
-		"-reads", "0",
-		"-range-reads", "0",
-		"-updates", "0",
-		"-deletes", "0",
-		"-secondary-indexes", "0",
-		"-treedb-maintenance", treeDBMaintenanceNone,
-		"-prebuild-documents",
-		"-timeout", "0",
-		"-format", "json",
-	})
-	if err != nil {
-		t.Fatalf("parse production route remote routed config: %v", err)
-	}
-	target, err := openTarget(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("open target: %v", err)
-	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := closeBenchTarget(cleanupCtx, target); err != nil {
-			t.Errorf("cleanup target: %v", err)
-		}
-	}()
-
-	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if _, err := runBenchmark(runCtx, cfg, target, nil); err == nil ||
-		!strings.Contains(err.Error(), "catalog meta unavailable") {
-		t.Fatalf("run production remote-execution benchmark err=%v want replicated catalog authority rejection", err)
-	}
-}
-
-func TestEnsureProductionRouteCollectionRejectsReusedNonBSONCollection(t *testing.T) {
-	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	defer func() { _ = db.Close() }()
-	manager := collections.NewCollectionManager(db)
-	if _, err := manager.CreateCollection(&collections.CollectionMeta{
-		Name: "bench.docs",
-		Options: collections.CollectionOptions{
-			DocumentFormat: collections.DocumentFormatTemplateV1,
-		},
-	}); err != nil {
-		t.Fatalf("create non-BSON collection: %v", err)
-	}
-	cfg := config{
-		Database:             "bench",
-		Collection:           "docs",
-		TreeDBDocumentFormat: collections.DocumentFormatBSON,
-	}
-	err = ensureProductionRouteCollection(context.Background(), cfg, &benchTarget{collections: manager}, nil)
-	if err == nil || !strings.Contains(err.Error(), "existing collection document format") {
-		t.Fatalf("ensureProductionRouteCollection err=%v want existing format rejection", err)
 	}
 }
 
@@ -2356,12 +2106,6 @@ func TestTreeDBRoutedRingModeSmoke(t *testing.T) {
 			}
 			if result.RouteEvidence == nil {
 				t.Fatalf("route evidence missing: %+v", result)
-			}
-			if result.ProductionRouteEvidence != nil {
-				t.Fatalf("production route evidence unexpectedly present for local ring mode: %+v", result.ProductionRouteEvidence)
-			}
-			if result.ProductionRouteEvidenceStatus != productionRouteEvidenceStatusLocalPreflightOnly {
-				t.Fatalf("production route evidence status=%q want %q", result.ProductionRouteEvidenceStatus, productionRouteEvidenceStatusLocalPreflightOnly)
 			}
 			evidence := result.RouteEvidence
 			if evidence.PreflightSuccess != cfg.Documents || evidence.Writes != cfg.Documents {
@@ -3555,7 +3299,6 @@ func TestWriteResultIncludesTreeDBBufferedIndexedThresholds(t *testing.T) {
 		RouteMode:                              routeModeRing,
 		RouteGroupCount:                        1,
 		RoutePartitionCount:                    1,
-		ProductionRouteEvidenceStatus:          productionRouteEvidenceStatusLocalPreflightOnly,
 		Database:                               "bench",
 		Collection:                             "docs",
 		Documents:                              1,
@@ -3602,7 +3345,6 @@ func TestWriteResultIncludesTreeDBBufferedIndexedThresholds(t *testing.T) {
 		"buffered_indexed_async_max_queued_units=3",
 		"evidence_scope=local_preflight",
 		"production_scale_eligible=false",
-		"production_route_evidence_status=unavailable_local_preflight_only",
 		"leader_hits=map[node-00-a:1]",
 	} {
 		if !strings.Contains(text, want) {
@@ -3636,20 +3378,17 @@ func TestWriteResultIncludesTreeDBBufferedIndexedThresholds(t *testing.T) {
 		!decoded.TreeDBCommandWAL ||
 		!decoded.TreeDBBufferedIndexedAsyncFlush ||
 		decoded.TreeDBBufferedIndexedAsyncFlushMaxQueuedUnits != 3 ||
-		decoded.ProductionRouteEvidenceStatus != productionRouteEvidenceStatusLocalPreflightOnly ||
-		decoded.ProductionRouteEvidence != nil ||
 		decoded.RouteEvidence == nil ||
 		decoded.RouteEvidence.EvidenceScope != routeEvidenceScopeLocalPreflight ||
 		decoded.RouteEvidence.ProductionScaleEligible ||
 		!reflect.DeepEqual(decoded.RouteEvidence.LeaderHits, map[string]int{"node-00-a": 1}) {
-		t.Fatalf("json thresholds docs=%d bytes=%d rootRuns=%d commandWAL=%t async=%t asyncMax=%d routeStatus=%q routeEvidence=%+v want 1234/5678/90/true/true/3 with local-only route evidence",
+		t.Fatalf("json thresholds docs=%d bytes=%d rootRuns=%d commandWAL=%t async=%t asyncMax=%d routeEvidence=%+v want 1234/5678/90/true/true/3 with local-only route evidence",
 			decoded.TreeDBBufferedIndexedWriteMaxDocuments,
 			decoded.TreeDBBufferedIndexedWriteMaxBytes,
 			decoded.TreeDBBufferedIndexedWriteMaxRootRuns,
 			decoded.TreeDBCommandWAL,
 			decoded.TreeDBBufferedIndexedAsyncFlush,
 			decoded.TreeDBBufferedIndexedAsyncFlushMaxQueuedUnits,
-			decoded.ProductionRouteEvidenceStatus,
 			decoded.RouteEvidence)
 	}
 	var decodedWithRoute map[string]any
@@ -3673,12 +3412,6 @@ func TestWriteResultIncludesTreeDBBufferedIndexedThresholds(t *testing.T) {
 	if got := routeJSON["production_scale_eligible"]; got != false {
 		t.Fatalf("json route_evidence production_scale_eligible=%v want false", got)
 	}
-	if got := decodedWithRoute["production_route_evidence_status"]; got != productionRouteEvidenceStatusLocalPreflightOnly {
-		t.Fatalf("json production_route_evidence_status=%v want %q", got, productionRouteEvidenceStatusLocalPreflightOnly)
-	}
-	if _, ok := decodedWithRoute["production_route_evidence"]; ok {
-		t.Fatalf("json unexpectedly included production_route_evidence for local route evidence: %v", decodedWithRoute["production_route_evidence"])
-	}
 
 	result.TreeDBCommandWAL = false
 	out.Reset()
@@ -3692,254 +3425,6 @@ func TestWriteResultIncludesTreeDBBufferedIndexedThresholds(t *testing.T) {
 	got, ok := decodedMap["treedb_command_wal"]
 	if !ok || got != false {
 		t.Fatalf("json treedb_command_wal=%v present=%t, want false and present", got, ok)
-	}
-}
-
-func TestProductionRouteEvidenceJSONSchemaPlaceholder(t *testing.T) {
-	result := &benchmarkResult{
-		Target:                        "treedb",
-		RouteMode:                     routeModeProduction,
-		RouteGroupCount:               1,
-		RoutePartitionCount:           4,
-		Database:                      "bench",
-		Collection:                    "docs",
-		Documents:                     1,
-		BatchSize:                     1,
-		ProductionRouteEvidenceStatus: "available",
-		ProductionRouteEvidence: &productionRouteEvidence{
-			EvidenceScope:                routeEvidenceScopeProductionRoutedCommit,
-			RealRoutedCommits:            true,
-			RouteAttemptsTotal:           11,
-			RouteLocalOwnerHits:          7,
-			RouteRemoteRedirects:         2,
-			RouteRemoteForwards:          1,
-			RouteUnknownOwnerRejects:     1,
-			RouteGroupHits:               map[string]int{"group-00": 7, "group-01": 4},
-			RouteLeaderHits:              map[string]int{"node-00-a": 7, "node-01-a": 4},
-			RouteTokenPartitionHits:      map[string]int{"token-000000": 7, "token-000001": 4},
-			CommitGroupHits:              map[string]int{"group-00": 6, "group-01": 3},
-			AppliedGroupHits:             map[string]int{"group-00": 6, "group-01": 3},
-			FanoutSplitAttempts:          5,
-			FanoutSplitFailures:          1,
-			DirectLocalBypassRejects:     3,
-			WriteLatencyMicros:           latencySummary{P50: 10, P95: 20, P99: 30},
-			WritesPerSecond:              1234.5,
-			BytesPerOp:                   456,
-			AllocsPerOp:                  7,
-			CPUContext:                   "unit-test",
-			StorageSnapshotOverheadBytes: 89,
-			ArtifactPointers:             map[string]string{"cpu": "profiles/cpu.pprof"},
-		},
-	}
-	var out bytes.Buffer
-	if err := writeResult(&out, "json", result); err != nil {
-		t.Fatalf("writeResult json: %v", err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
-		t.Fatalf("unmarshal json result: %v", err)
-	}
-	productionJSON, ok := decoded["production_route_evidence"].(map[string]any)
-	if !ok {
-		t.Fatalf("production_route_evidence missing or wrong type: %#v", decoded["production_route_evidence"])
-	}
-	if _, ok := decoded["route_evidence"]; ok {
-		t.Fatalf("production schema placeholder should not populate local route_evidence: %v", decoded["route_evidence"])
-	}
-	for _, key := range []string{
-		"evidence_scope",
-		"real_routed_commits",
-		"route_attempts_total",
-		"route_local_owner_hits",
-		"route_remote_redirects",
-		"route_remote_forwards",
-		"route_unknown_owner_rejects",
-		"route_group_hits",
-		"route_leader_hits",
-		"route_token_partition_hits",
-		"commit_group_hits",
-		"applied_group_hits",
-		"fanout_split_attempts",
-		"fanout_split_failures",
-		"direct_local_bypass_rejects",
-		"write_latency_micros",
-		"writes_per_sec",
-		"b_per_op",
-		"allocs_per_op",
-		"cpu_context",
-		"storage_snapshot_overhead_bytes",
-		"artifact_pointers",
-	} {
-		if _, ok := productionJSON[key]; !ok {
-			t.Fatalf("production_route_evidence missing key %q: %v", key, productionJSON)
-		}
-	}
-	if got := productionJSON["evidence_scope"]; got != routeEvidenceScopeProductionRoutedCommit {
-		t.Fatalf("production evidence_scope=%v want %q", got, routeEvidenceScopeProductionRoutedCommit)
-	}
-	if got := productionJSON["real_routed_commits"]; got != true {
-		t.Fatalf("real_routed_commits=%v want true", got)
-	}
-	if got := decoded["production_route_evidence_status"]; got != "available" {
-		t.Fatalf("production_route_evidence_status=%v want available", got)
-	}
-
-	out.Reset()
-	if err := writeResult(&out, "text", result); err != nil {
-		t.Fatalf("writeResult text: %v", err)
-	}
-	text := out.String()
-	for _, want := range []string{
-		"route_mode=production route_groups=1 route_partitions=4",
-		"production_route_evidence_status=available",
-		"production_route_evidence evidence_scope=production_routed_commit",
-		"real_routed_commits=true",
-		"local_owner_hits=7",
-		"direct_local_bypass_rejects=3",
-		"commit_group_hits=map[",
-		"group-00:6",
-		"group-01:3",
-		"writes_sec=1234.500000",
-		"b_per_op=456.00",
-		"allocs_per_op=7.00",
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("text production evidence missing %q: %s", want, text)
-		}
-	}
-}
-
-func TestProductionRouteEvidenceJSONSchemaRemoteOwnerRedirect(t *testing.T) {
-	result := &benchmarkResult{
-		Target:                        "treedb",
-		RouteMode:                     routeModeProduction,
-		RouteGroupCount:               2,
-		RoutePartitionCount:           4,
-		Database:                      "bench",
-		Collection:                    "docs",
-		Documents:                     1,
-		BatchSize:                     1,
-		ProductionRouteEvidenceStatus: productionRouteEvidenceStatusRemoteOwnerRedirect,
-		ProductionRouteEvidence: &productionRouteEvidence{
-			EvidenceScope:           routeEvidenceScopeProductionRemoteOwnerRedirect,
-			RealRoutedCommits:       false,
-			RouteAttemptsTotal:      1,
-			RouteRemoteRedirects:    1,
-			RouteGroupHits:          map[string]int{"group-01": 1},
-			RouteLeaderHits:         map[string]int{"node-01-a": 1},
-			RouteTokenPartitionHits: map[string]int{"token-000001": 1},
-			WriteLatencyMicros:      latencySummary{P50: 10, P95: 20, P99: 30},
-			WritesPerSecond:         123.4,
-			BytesPerOp:              456,
-			AllocsPerOp:             7,
-			CPUContext:              "unit-test",
-		},
-	}
-	var out bytes.Buffer
-	if err := writeResult(&out, "json", result); err != nil {
-		t.Fatalf("writeResult json: %v", err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
-		t.Fatalf("unmarshal json result: %v", err)
-	}
-	if got := decoded["production_route_evidence_status"]; got != productionRouteEvidenceStatusRemoteOwnerRedirect {
-		t.Fatalf("production_route_evidence_status=%v want %q", got, productionRouteEvidenceStatusRemoteOwnerRedirect)
-	}
-	productionJSON, ok := decoded["production_route_evidence"].(map[string]any)
-	if !ok {
-		t.Fatalf("production_route_evidence missing or wrong type: %#v", decoded["production_route_evidence"])
-	}
-	if got := productionJSON["evidence_scope"]; got != routeEvidenceScopeProductionRemoteOwnerRedirect {
-		t.Fatalf("production evidence_scope=%v want %q", got, routeEvidenceScopeProductionRemoteOwnerRedirect)
-	}
-	if got := productionJSON["real_routed_commits"]; got != false {
-		t.Fatalf("real_routed_commits=%v want false for redirect-only evidence", got)
-	}
-
-	out.Reset()
-	if err := writeResult(&out, "text", result); err != nil {
-		t.Fatalf("writeResult text: %v", err)
-	}
-	text := out.String()
-	for _, want := range []string{
-		"production_route_evidence_status=available_remote_owner_redirect_only",
-		"production_route_evidence evidence_scope=production_remote_owner_redirect",
-		"real_routed_commits=false",
-		"remote_redirects=1",
-		"group-01:1",
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("text remote redirect production evidence missing %q: %s", want, text)
-		}
-	}
-}
-
-func TestProductionRouteEvidenceJSONSchemaRemoteOwnerRoutedCommit(t *testing.T) {
-	result := &benchmarkResult{
-		Target:                        "treedb",
-		RouteMode:                     routeModeProduction,
-		RouteGroupCount:               2,
-		RoutePartitionCount:           4,
-		Database:                      "bench",
-		Collection:                    "docs",
-		Documents:                     1,
-		BatchSize:                     1,
-		ProductionRouteEvidenceStatus: productionRouteEvidenceStatusRemoteOwnerRouted,
-		ProductionRouteEvidence: &productionRouteEvidence{
-			EvidenceScope:           routeEvidenceScopeProductionRemoteOwnerRouted,
-			RealRoutedCommits:       true,
-			RouteAttemptsTotal:      1,
-			RouteRemoteForwards:     1,
-			RouteGroupHits:          map[string]int{"group-01": 1},
-			RouteLeaderHits:         map[string]int{"node-01-a": 1},
-			RouteTokenPartitionHits: map[string]int{"token-000001": 1},
-			CommitGroupHits:         map[string]int{"group-01": 1},
-			AppliedGroupHits:        map[string]int{"group-01": 1},
-			WriteLatencyMicros:      latencySummary{P50: 10, P95: 20, P99: 30},
-			WritesPerSecond:         123.4,
-			BytesPerOp:              456,
-			AllocsPerOp:             7,
-			CPUContext:              "unit-test",
-		},
-	}
-	var out bytes.Buffer
-	if err := writeResult(&out, "json", result); err != nil {
-		t.Fatalf("writeResult json: %v", err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
-		t.Fatalf("unmarshal json result: %v", err)
-	}
-	if got := decoded["production_route_evidence_status"]; got != productionRouteEvidenceStatusRemoteOwnerRouted {
-		t.Fatalf("production_route_evidence_status=%v want %q", got, productionRouteEvidenceStatusRemoteOwnerRouted)
-	}
-	productionJSON, ok := decoded["production_route_evidence"].(map[string]any)
-	if !ok {
-		t.Fatalf("production_route_evidence missing or wrong type: %#v", decoded["production_route_evidence"])
-	}
-	if got := productionJSON["evidence_scope"]; got != routeEvidenceScopeProductionRemoteOwnerRouted {
-		t.Fatalf("production evidence_scope=%v want %q", got, routeEvidenceScopeProductionRemoteOwnerRouted)
-	}
-	if got := productionJSON["real_routed_commits"]; got != true {
-		t.Fatalf("real_routed_commits=%v want true for remote routed evidence", got)
-	}
-
-	out.Reset()
-	if err := writeResult(&out, "text", result); err != nil {
-		t.Fatalf("writeResult text: %v", err)
-	}
-	text := out.String()
-	for _, want := range []string{
-		"production_route_evidence_status=available_remote_owner_routed_commit",
-		"production_route_evidence evidence_scope=production_remote_owner_routed_commit",
-		"real_routed_commits=true",
-		"remote_forwards=1",
-		"group-01:1",
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("text remote routed production evidence missing %q: %s", want, text)
-		}
 	}
 }
 
