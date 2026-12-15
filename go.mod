@@ -23,7 +23,7 @@ require (
 	golang.org/x/sys v0.48.0
 	gonum.org/v1/plot v0.16.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.3-0.20261215104700-c5ffc9394fe8
+	treedb.dev v0.1.3-0.20261215200912-b0de88bb58d1
 )
 
 require (
@@ -36,10 +36,8 @@ require (
 	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/antlabs/stl v0.0.2 // indirect
 	github.com/antlabs/timer v0.1.4 // indirect
-	github.com/armon/go-metrics v0.4.1 // indirect
 	github.com/axiomhq/simd-go v0.0.0-20260109224133-a87ae27ede09 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
-	github.com/boltdb/bolt v1.3.1 // indirect
 	github.com/bwmarrin/snowflake v0.3.0 // indirect
 	github.com/campoy/embedmd v1.0.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -53,7 +51,6 @@ require (
 	github.com/dgraph-io/ristretto/v2 v2.2.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/edsrzf/mmap-go v1.2.0 // indirect
-	github.com/fatih/color v1.13.0 // indirect
 	github.com/getsentry/sentry-go v0.27.0 // indirect
 	github.com/glycerine/fwd v1.1.4-beta.jea // indirect
 	github.com/glycerine/greenpack v0.542.0 // indirect
@@ -69,17 +66,10 @@ require (
 	github.com/golang/snappy v0.0.4 // indirect
 	github.com/google/flatbuffers v25.2.10+incompatible // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/hashicorp/go-hclog v1.6.2 // indirect
-	github.com/hashicorp/go-immutable-radix v1.0.0 // indirect
-	github.com/hashicorp/go-metrics v0.5.4 // indirect
-	github.com/hashicorp/go-msgpack/v2 v2.1.2 // indirect
-	github.com/hashicorp/golang-lru v0.5.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
 	github.com/kr/text v0.2.0 // indirect
-	github.com/mattn/go-colorable v0.1.13 // indirect
-	github.com/mattn/go-isatty v0.0.17 // indirect
 	github.com/matttproud/golang_protobuf_extensions v1.0.4 // indirect
 	github.com/minio/minlz v1.3.3 // indirect
 	github.com/parquet-go/bitpack v1.1.1 // indirect
@@ -105,8 +95,6 @@ require (
 	github.com/tree-db/compress v1.20.5-treedb.1 // indirect
 	github.com/tree-db/go-crc32-asm v0.1.0 // indirect
 	github.com/tree-db/minlz v0.2.0 // indirect
-	github.com/tree-db/raft v1.7.3-treedb.1 // indirect
-	github.com/tree-db/raft-boltdb/v2 v2.3.1-treedb.1 // indirect
 	github.com/twpayne/go-geom v1.6.1 // indirect
 	github.com/xdg-go/pbkdf2 v1.0.0 // indirect
 	github.com/xdg-go/scram v1.2.0 // indirect
