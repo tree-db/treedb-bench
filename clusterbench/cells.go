@@ -378,7 +378,7 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 		if activeCount < 1 {
 			activeCount = 1
 		}
-		// Seed active partitions once, then allow idle partitions to enter quiescence.
+		// Seed the 5% active slice once while leaving the 95% idle slice untouched.
 		for p := 1; p <= activeCount; p++ {
 			wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err := drv.Put(wctx, uint64(p), []byte("seed"), []byte("v0"))
@@ -390,7 +390,76 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 				return nil, lastTel, fmt.Errorf("B1 seed partition %d: %w", p, err)
 			}
 		}
-		_ = SleepContext(ctx, settleWait)
+
+		// Keep EVERY partition in [1..activeCount] continuously warm at ~10 ops/s
+		// per active partition (below Raft's 250-400ms quiescence threshold) using
+		// a bounded worker pool (<= 16 goroutines) during BOTH settleWait (while
+		// the 95% idle slice quiesces) AND measureWindow!
+		workers := activeCount
+		if workers > 16 {
+			workers = 16
+		}
+		var (
+			activeAttempted atomic.Int64
+			activeSucceeded atomic.Int64
+			touchedCounts   = make([]atomic.Int64, activeCount)
+		)
+		runActiveWorkers := func(runCtx context.Context, record bool) {
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wid := w
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var myParts []uint64
+					for p := wid + 1; p <= activeCount; p += workers {
+						myParts = append(myParts, uint64(p))
+					}
+					if len(myParts) == 0 {
+						return
+					}
+					seq := 0
+					doSweep := func() {
+						for _, part := range myParts {
+							if runCtx.Err() != nil {
+								return
+							}
+							seq++
+							if record {
+								activeAttempted.Add(1)
+							}
+							wctx, cancel := context.WithTimeout(runCtx, 2*time.Second)
+							perr := drv.Put(wctx, part, []byte(fmt.Sprintf("k%d", seq%8)), []byte("active-payload"))
+							cancel()
+							if perr == nil && record {
+								activeSucceeded.Add(1)
+								touchedCounts[part-1].Add(1)
+							}
+						}
+					}
+					// Perform an immediate sweep on window entry so every active
+					// partition stays warm even under short DurationOverride windows.
+					doSweep()
+					tick := time.NewTicker(100 * time.Millisecond)
+					defer tick.Stop()
+					for {
+						select {
+						case <-runCtx.Done():
+							return
+						case <-tick.C:
+							doSweep()
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+
+		if settleWait > 0 {
+			settleCtx, settleCancel := context.WithTimeout(ctx, settleWait)
+			runActiveWorkers(settleCtx, false)
+			settleCancel()
+		}
 
 		t0, err := drv.Telemetry(ctx)
 		if err != nil {
@@ -401,39 +470,9 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 		}
 		wallStart := time.Now()
 
-		// Drive low-rate 10 ops/s workload on the 5% active slice during measureWindow.
-		tick := time.NewTicker(100 * time.Millisecond)
-		deadline := time.NewTimer(measureWindow)
-		opSeq := 0
-		activeAttempted := 0
-		activeSucceeded := 0
-		doActiveWrite := func() {
-			part := uint64((opSeq % activeCount) + 1)
-			opSeq++
-			activeAttempted++
-			wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			perr := drv.Put(wctx, part, []byte(fmt.Sprintf("k%d", opSeq%8)), []byte("active-payload"))
-			cancel()
-			if perr == nil {
-				activeSucceeded++
-			}
-		}
-		if ctx.Err() == nil && activeCount > 0 {
-			doActiveWrite()
-		}
-	measureLoop:
-		for {
-			select {
-			case <-ctx.Done():
-				break measureLoop
-			case <-deadline.C:
-				break measureLoop
-			case <-tick.C:
-				doActiveWrite()
-			}
-		}
-		tick.Stop()
-		deadline.Stop()
+		measureCtx, measureCancel := context.WithTimeout(ctx, measureWindow)
+		runActiveWorkers(measureCtx, true)
+		measureCancel()
 
 		wallElapsed := time.Since(wallStart)
 		t1, err := drv.Telemetry(ctx)
@@ -459,11 +498,21 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 			cpuPct = 100.0 * cpuDelta.Seconds() / sec
 		}
 
+		touched := 0
+		for i := range touchedCounts {
+			if touchedCounts[i].Load() > 0 {
+				touched++
+			}
+		}
+		attempted := int(activeAttempted.Load())
+		succeeded := int(activeSucceeded.Load())
+
 		out.Points = append(out.Points, B1Point{
 			Partitions:                parts,
 			ActivePartitions:          activeCount,
-			ActiveWritesAttempted:     activeAttempted,
-			ActiveWritesSucceeded:     activeSucceeded,
+			ActivePartitionsTouched:   touched,
+			ActiveWritesAttempted:     attempted,
+			ActiveWritesSucceeded:     succeeded,
 			RSSMiB:                    float64(t1.RSSBytes) / (1024 * 1024),
 			HeapMiB:                   float64(t1.HeapAllocBytes) / (1024 * 1024),
 			Goroutines:                t1.Goroutines,
@@ -475,8 +524,8 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 			StorageLayout:             t1.StorageLayout,
 			DiskMiB:                   float64(t1.DiskBytes) / (1024 * 1024),
 		})
-		if activeCount > 0 && activeSucceeded == 0 {
-			return out, lastTel, fmt.Errorf("B1 partitions=%d active slice (%d partitions) succeeded 0/%d measured writes", parts, activeCount, activeAttempted)
+		if activeCount > 0 && succeeded == 0 {
+			return out, lastTel, fmt.Errorf("B1 partitions=%d active slice (%d partitions) succeeded 0/%d measured writes", parts, activeCount, attempted)
 		}
 	}
 

@@ -60,6 +60,7 @@ func ComputeLatencySummary(samples []time.Duration) LatencySummary {
 type B1Point struct {
 	Partitions                int     `json:"partitions"`
 	ActivePartitions          int     `json:"active_partitions"`
+	ActivePartitionsTouched   int     `json:"active_partitions_touched,omitempty"`
 	ActiveWritesAttempted     int     `json:"active_writes_attempted,omitempty"`
 	ActiveWritesSucceeded     int     `json:"active_writes_succeeded,omitempty"`
 	RSSMiB                    float64 `json:"rss_mib"`

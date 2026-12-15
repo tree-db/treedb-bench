@@ -794,8 +794,11 @@ func TestSafekeeper_PeerBatchFramesSplitWithinLimit(t *testing.T) {
 		if len(raw) > 100 {
 			t.Fatalf("frame[%d] exceeded limit: len=%d > 100", fi, len(raw))
 		}
-		count := int(binary.BigEndian.Uint32(raw[0:4]))
-		off := 4
+		if raw[0] != skWireTypeRaftBatch {
+			t.Fatalf("frame[%d] unexpected wire type %d, want %d", fi, raw[0], skWireTypeRaftBatch)
+		}
+		count := int(binary.BigEndian.Uint32(raw[1:5]))
+		off := 5
 		for i := 0; i < count; i++ {
 			part := binary.BigEndian.Uint64(raw[off : off+8])
 			mlen := int(binary.BigEndian.Uint32(raw[off+8 : off+12]))
@@ -919,5 +922,93 @@ func TestSafekeeper_OwnerPartitionEnforcesBidirectionalTailConnectivity(t *testi
 	}
 	if owner.nodeID == 1 {
 		t.Fatalf("expected ensureLiveOwnerForPartition to move off isolated node 1, got node %d", owner.nodeID)
+	}
+}
+
+func TestSafekeeper_RemoteOwnerWALFetchUsesFaultyNetwork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    t.TempDir(),
+		LinkDelay:  20 * time.Millisecond, // 10ms one-way -> >=20ms RPC RTT
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	// Write ~32 KiB of WAL frames while owner is co-located with leader node 1.
+	payload := bytes.Repeat([]byte("T"), 4096)
+	for i := 0; i < 8; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("rk-%d", i)), payload); err != nil {
+			t.Fatalf("Put rk-%d: %v", i, err)
+		}
+	}
+	leader := drv.pickLogLeader(1)
+	if leader == nil {
+		t.Fatal("expected active Safekeeper leader")
+	}
+	committedLSN, err := drv.safekeeperReadIndex(ctx, 1)
+	if err != nil {
+		t.Fatalf("safekeeperReadIndex: %v", err)
+	}
+
+	// Pick a remote owner node distinct from the Safekeeper leader!
+	remoteOwnerID := 2
+	if leader.id == 2 {
+		remoteOwnerID = 3
+	}
+	if err := drv.promoteOwner(remoteOwnerID); err != nil {
+		t.Fatalf("promoteOwner(%d): %v", remoteOwnerID, err)
+	}
+
+	sentBefore := drv.net.WireBytesSent()
+	recvBefore := drv.net.WireBytesRecv()
+	t0 := time.Now()
+	_, _, frames, err := drv.fetchCommittedTail(ctx, remoteOwnerID, 1, 0, committedLSN, false)
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("remote fetchCommittedTail(%d -> %d): %v", remoteOwnerID, leader.id, err)
+	}
+	sentDelta := drv.net.WireBytesSent() - sentBefore
+	recvDelta := drv.net.WireBytesRecv() - recvBefore
+
+	if len(frames) < 8 {
+		t.Fatalf("expected >= 8 WAL tail frames from remote Safekeeper, got %d", len(frames))
+	}
+	if elapsed < 15*time.Millisecond {
+		t.Fatalf("expected remote owner WAL tail fetch to incur ~20ms FaultyNetwork RTT, took only %s", elapsed)
+	}
+	if sentDelta < int64(8*len(payload)) || recvDelta < int64(8*len(payload)) {
+		t.Fatalf("expected remote owner WAL tail fetch to account >= %d wire bytes, got sent=%d recv=%d",
+			8*len(payload), sentDelta, recvDelta)
+	}
+
+	// Partitioning remoteOwnerID MUST cause FaultyNetwork to reject the remote
+	// WAL tail RPC to leader immediately AND prevent fetching newly committed
+	// entries beyond remoteOwnerID's stale local commitIndex!
+	if err := drv.PartitionNode(remoteOwnerID); err != nil {
+		t.Fatalf("PartitionNode(%d): %v", remoteOwnerID, err)
+	}
+	drv.mu.RLock()
+	remoteNode := drv.logNodes[remoteOwnerID]
+	drv.mu.RUnlock()
+	if _, _, _, err := drv.fetchTailRemote(ctx, remoteNode, leader.id, 1, 0, committedLSN, false); err == nil {
+		t.Fatalf("expected partitioned remote owner %d -> leader %d fetchTailRemote to fail", remoteOwnerID, leader.id)
+	}
+	if err := drv.Put(ctx, 1, []byte("after-remote-part"), []byte("newer")); err != nil {
+		t.Fatalf("Put after-remote-part on surviving majority: %v", err)
+	}
+	newerLSN, err := drv.safekeeperReadIndex(ctx, 1)
+	if err != nil {
+		t.Fatalf("safekeeperReadIndex newer: %v", err)
+	}
+	if _, _, _, err := drv.fetchCommittedTail(ctx, remoteOwnerID, 1, 0, newerLSN, false); err == nil {
+		t.Fatalf("expected partitioned remote owner %d fetchCommittedTail through newer LSN %d to fail", remoteOwnerID, newerLSN)
 	}
 }

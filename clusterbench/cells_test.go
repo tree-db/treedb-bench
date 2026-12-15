@@ -733,3 +733,66 @@ func TestRunNemesisSchedule_HonestFallbackActionsForMajoritiesRingAndKillLeader(
 		t.Fatalf("EDN history falsely reported unsupported actions:\n%s", edn)
 	}
 }
+
+type mockB1PartitionCountDriver struct {
+	*mockCellDriver
+	mu         sync.Mutex
+	putPerPart map[uint64]int
+}
+
+func (m *mockB1PartitionCountDriver) Put(ctx context.Context, partition uint64, key, val []byte) error {
+	if string(val) == "active-payload" {
+		m.mu.Lock()
+		m.putPerPart[partition]++
+		m.mu.Unlock()
+	}
+	return m.mockCellDriver.Put(ctx, partition, key, val)
+}
+
+func TestB1_KeepsEntireActiveSliceWarmAndIdleSliceUntouched(t *testing.T) {
+	const drvName = "mock-b1-active-slice"
+	rec := &mockB1PartitionCountDriver{
+		mockCellDriver: newMockCellDriver(drvName, nil),
+		putPerPart:     make(map[uint64]int),
+	}
+	RegisterDriver(drvName, func() ClusterDriver { return rec })
+	t.Cleanup(func() {
+		registryMu.Lock()
+		delete(registry, drvName)
+		registryMu.Unlock()
+	})
+
+	// 60 partitions -> 5% active slice = 3 active partitions (1..3), 57 idle (4..60).
+	rep, err := RunSuite(context.Background(), SuiteConfig{
+		Drivers:            []string{drvName},
+		Cells:              []string{"B1"},
+		Scale:              ScaleSmoke,
+		PartitionsOverride: 60,
+		DurationOverride:   350 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if !rep.Passed || len(rep.Results) != 1 || rep.Results[0].B1 == nil || len(rep.Results[0].B1.Points) != 1 {
+		t.Fatalf("expected passing B1 result with 1 point, got %+v", rep)
+	}
+	pt := rep.Results[0].B1.Points[0]
+	if pt.ActivePartitions != 3 || pt.ActivePartitionsTouched != 3 {
+		t.Fatalf("expected ActivePartitions=3 ActivePartitionsTouched=3, got %+v", pt)
+	}
+	if pt.ActiveWritesSucceeded < 9 {
+		t.Fatalf("expected multiple measured writes per active partition (>=9 total across 3 parts in 350ms), got %d", pt.ActiveWritesSucceeded)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	for p := uint64(1); p <= 3; p++ {
+		if rec.putPerPart[p] < 3 {
+			t.Fatalf("active partition %d received only %d active writes (want >= 3 to stay warm below quiescence)", p, rec.putPerPart[p])
+		}
+	}
+	for p := uint64(4); p <= 60; p++ {
+		if rec.putPerPart[p] != 0 {
+			t.Fatalf("idle partition %d was unexpectedly written %d times during B1", p, rec.putPerPart[p])
+		}
+	}
+}

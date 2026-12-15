@@ -55,6 +55,7 @@ const (
 	leaderQuiesceTicks   = 40
 	maxWorkersPerNode    = 16
 	tailReadPageBytes    = 16 << 20
+	remoteTailChunkBytes = 2 << 20 // <= 2 MiB per FaultyNetwork WAL tail response chunk
 	// Cap individual Raft proposals safely below FaultyNetwork's 64 MiB frame
 	// limit (and shared.MaxWALRecordPayloadBytes) so a single replicated
 	// MsgApp + WAL entry can never exceed transport or WAL framing limits.
@@ -62,6 +63,11 @@ const (
 	// Split coalesced outbound peer message batches below FaultyNetwork's
 	// 64 MiB transport frame ceiling with 1 MiB framing headroom.
 	maxPeerBatchFrameBytes = clusterbench.MaxTransportFrameBytes - (1 << 20)
+
+	// Multiplexed FaultyNetwork payload tag byte for Safekeeper nodes.
+	skWireTypeRaftBatch byte = 1
+	skWireTypeTailReq   byte = 2
+	skWireTypeTailResp  byte = 3
 )
 
 // Driver implements clusterbench.ClusterDriver, CASDriver, and AppendTxnDriver
@@ -1253,11 +1259,37 @@ func (t *standbyVerifyTracker) Observe(cmd shared.Command, res shared.CommandRes
 
 func (d *Driver) fetchCommittedTail(ctx context.Context, ownerNodeID int, partition, afterLSN, upToLSN uint64, requireContiguous bool) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
 	var lastErr error
+	var ownerNode *skNode
+	if ownerNodeID > 0 {
+		d.mu.RLock()
+		ownerNode = d.logNodes[ownerNodeID]
+		d.mu.RUnlock()
+	}
+
+	readFrom := func(target *skNode) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
+		// Co-located owner on the same node as target Safekeeper: local zero-hop read.
+		if ownerNodeID <= 0 || ownerNodeID == target.id {
+			return target.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
+		}
+		// Remote owner fetching WAL tail from another Safekeeper node: route
+		// request + paginated response frames over FaultyNetwork so cross-AZ
+		// latency, wire byte accounting, and link partitions are accurately modeled.
+		if ownerNode == nil {
+			return nil, 0, nil, errNodeStopped
+		}
+		if !d.canBidirectionalReach(ownerNodeID, target.id) {
+			return nil, 0, nil, fmt.Errorf("safekeeper: owner node %d cannot bidirectionally reach log node %d", ownerNodeID, target.id)
+		}
+		return d.fetchTailRemote(ctx, ownerNode, target.id, partition, afterLSN, upToLSN, requireContiguous)
+	}
+
 	// Try leader first (if bidirectionally reachable from ownerNodeID), then
 	// any live, bidirectionally reachable Safekeeper node with commitIndex >= upToLSN.
+	triedLeaderID := 0
 	if leader := d.pickLogLeader(partition); leader != nil {
 		if ownerNodeID <= 0 || d.canBidirectionalReach(ownerNodeID, leader.id) {
-			meta, firstIdx, frames, err := leader.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
+			triedLeaderID = leader.id
+			meta, firstIdx, frames, err := readFrom(leader)
 			if err == nil {
 				return meta, firstIdx, frames, nil
 			}
@@ -1271,13 +1303,16 @@ func (d *Driver) fetchCommittedTail(ctx context.Context, ownerNodeID int, partit
 	}
 	d.mu.RUnlock()
 	for _, n := range nodes {
+		if n.id == triedLeaderID {
+			continue
+		}
 		if d.net.IsNodeKilled(n.id) || d.net.IsNodePaused(n.id) {
 			continue
 		}
 		if ownerNodeID > 0 && !d.canBidirectionalReach(ownerNodeID, n.id) {
 			continue
 		}
-		meta, firstIdx, frames, err := n.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
+		meta, firstIdx, frames, err := readFrom(n)
 		if err == nil {
 			return meta, firstIdx, frames, nil
 		}
@@ -1287,6 +1322,271 @@ func (d *Driver) fetchCommittedTail(ctx context.Context, ownerNodeID int, partit
 		return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d from owner %d: %w", afterLSN, upToLSN, partition, ownerNodeID, lastErr)
 	}
 	return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d from owner %d (no reachable log node)", afterLSN, upToLSN, partition, ownerNodeID)
+}
+
+type skWireTailReq struct {
+	reqID             uint64
+	partition         uint64
+	afterLSN          uint64
+	upToLSN           uint64
+	maxBytes          uint32
+	requireContiguous bool
+}
+
+type skWireTailResp struct {
+	reqID        uint64
+	errMsg       string
+	snapMeta     *shared.PartitionSnapshotMeta
+	firstIdx     uint64
+	nextAfterLSN uint64
+	hasMore      bool
+	frames       []logFrame
+}
+
+func encodeWireTailReq(req skWireTailReq) []byte {
+	buf := make([]byte, 1+8+8+8+8+4+1)
+	buf[0] = skWireTypeTailReq
+	binary.BigEndian.PutUint64(buf[1:9], req.reqID)
+	binary.BigEndian.PutUint64(buf[9:17], req.partition)
+	binary.BigEndian.PutUint64(buf[17:25], req.afterLSN)
+	binary.BigEndian.PutUint64(buf[25:33], req.upToLSN)
+	binary.BigEndian.PutUint32(buf[33:37], req.maxBytes)
+	if req.requireContiguous {
+		buf[37] = 1
+	}
+	return buf
+}
+
+func decodeWireTailReq(raw []byte) (skWireTailReq, error) {
+	if len(raw) < 38 || raw[0] != skWireTypeTailReq {
+		return skWireTailReq{}, errors.New("safekeeper: malformed wire tail request")
+	}
+	return skWireTailReq{
+		reqID:             binary.BigEndian.Uint64(raw[1:9]),
+		partition:         binary.BigEndian.Uint64(raw[9:17]),
+		afterLSN:          binary.BigEndian.Uint64(raw[17:25]),
+		upToLSN:           binary.BigEndian.Uint64(raw[25:33]),
+		maxBytes:          binary.BigEndian.Uint32(raw[33:37]),
+		requireContiguous: raw[37] != 0,
+	}, nil
+}
+
+func encodeWireTailResp(resp skWireTailResp) []byte {
+	var flags byte
+	if resp.errMsg != "" {
+		flags |= 1 << 0
+	}
+	var snapRaw []byte
+	if resp.errMsg == "" && resp.snapMeta != nil {
+		snapRaw, _ = json.Marshal(resp.snapMeta)
+		flags |= 1 << 1
+	}
+	if resp.hasMore {
+		flags |= 1 << 2
+	}
+
+	total := 1 + 8 + 1 + 8 + 8
+	if resp.errMsg != "" {
+		total += 4 + len(resp.errMsg)
+	} else {
+		if len(snapRaw) > 0 {
+			total += 4 + len(snapRaw)
+		}
+		total += 4
+		for _, fr := range resp.frames {
+			total += 8 + 8 + 4 + len(fr.cmdBytes)
+		}
+	}
+
+	buf := make([]byte, total)
+	buf[0] = skWireTypeTailResp
+	binary.BigEndian.PutUint64(buf[1:9], resp.reqID)
+	buf[9] = flags
+	binary.BigEndian.PutUint64(buf[10:18], resp.firstIdx)
+	binary.BigEndian.PutUint64(buf[18:26], resp.nextAfterLSN)
+	off := 26
+	if resp.errMsg != "" {
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(resp.errMsg)))
+		off += 4
+		copy(buf[off:], resp.errMsg)
+		return buf
+	}
+	if len(snapRaw) > 0 {
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(snapRaw)))
+		off += 4
+		copy(buf[off:off+len(snapRaw)], snapRaw)
+		off += len(snapRaw)
+	}
+	binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(resp.frames)))
+	off += 4
+	for _, fr := range resp.frames {
+		binary.BigEndian.PutUint64(buf[off:off+8], fr.lsn)
+		binary.BigEndian.PutUint64(buf[off+8:off+16], fr.propID)
+		binary.BigEndian.PutUint32(buf[off+16:off+20], uint32(len(fr.cmdBytes)))
+		off += 20
+		copy(buf[off:off+len(fr.cmdBytes)], fr.cmdBytes)
+		off += len(fr.cmdBytes)
+	}
+	return buf
+}
+
+func decodeWireTailResp(raw []byte) (skWireTailResp, error) {
+	if len(raw) < 26 || raw[0] != skWireTypeTailResp {
+		return skWireTailResp{}, errors.New("safekeeper: malformed wire tail response")
+	}
+	resp := skWireTailResp{
+		reqID:        binary.BigEndian.Uint64(raw[1:9]),
+		firstIdx:     binary.BigEndian.Uint64(raw[10:18]),
+		nextAfterLSN: binary.BigEndian.Uint64(raw[18:26]),
+	}
+	flags := raw[9]
+	hasErr := flags&(1<<0) != 0
+	hasSnap := flags&(1<<1) != 0
+	resp.hasMore = flags&(1<<2) != 0
+	off := 26
+
+	if hasErr {
+		if off+4 > len(raw) {
+			return skWireTailResp{}, errors.New("safekeeper: truncated wire tail error length")
+		}
+		elen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+elen > len(raw) {
+			return skWireTailResp{}, errors.New("safekeeper: truncated wire tail error body")
+		}
+		resp.errMsg = string(raw[off : off+elen])
+		return resp, nil
+	}
+	if hasSnap {
+		if off+4 > len(raw) {
+			return skWireTailResp{}, errors.New("safekeeper: truncated wire tail snap meta length")
+		}
+		slen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+slen > len(raw) {
+			return skWireTailResp{}, errors.New("safekeeper: truncated wire tail snap meta body")
+		}
+		var meta shared.PartitionSnapshotMeta
+		if err := json.Unmarshal(raw[off:off+slen], &meta); err != nil {
+			return skWireTailResp{}, fmt.Errorf("safekeeper: decode wire tail snap meta: %w", err)
+		}
+		resp.snapMeta = &meta
+		off += slen
+	}
+	if off+4 > len(raw) {
+		return skWireTailResp{}, errors.New("safekeeper: truncated wire tail frame count")
+	}
+	count := int(binary.BigEndian.Uint32(raw[off : off+4]))
+	off += 4
+	resp.frames = make([]logFrame, 0, count)
+	for i := 0; i < count; i++ {
+		if off+20 > len(raw) {
+			return skWireTailResp{}, errors.New("safekeeper: truncated wire tail frame header")
+		}
+		lsn := binary.BigEndian.Uint64(raw[off : off+8])
+		propID := binary.BigEndian.Uint64(raw[off+8 : off+16])
+		clen := int(binary.BigEndian.Uint32(raw[off+16 : off+20]))
+		off += 20
+		if off+clen > len(raw) {
+			return skWireTailResp{}, errors.New("safekeeper: truncated wire tail frame payload")
+		}
+		var cmdCopy []byte
+		if clen > 0 {
+			cmdCopy = append([]byte(nil), raw[off:off+clen]...)
+		}
+		resp.frames = append(resp.frames, logFrame{
+			lsn:      lsn,
+			propID:   propID,
+			cmdBytes: cmdCopy,
+		})
+		off += clen
+	}
+	return resp, nil
+}
+
+func (d *Driver) fetchTailRemote(ctx context.Context, ownerNode *skNode, sourceNodeID int, partition, afterLSN, upToLSN uint64, requireContiguous bool) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
+	var (
+		snapMeta  *shared.PartitionSnapshotMeta
+		firstIdx  uint64
+		allFrames []logFrame
+		curAfter  = afterLSN
+		curReqCon = requireContiguous
+	)
+	for page := 0; page < 4096; page++ {
+		reqID := d.reqSeq.Add(1)
+		ch := make(chan skWireTailResp, 1)
+
+		ownerNode.tailRPCMu.Lock()
+		if ownerNode.tailRPCClosed {
+			ownerNode.tailRPCMu.Unlock()
+			return nil, 0, nil, errNodeStopped
+		}
+		ownerNode.tailRPCWaiters[reqID] = ch
+		ownerNode.tailRPCMu.Unlock()
+
+		reqPayload := encodeWireTailReq(skWireTailReq{
+			reqID:             reqID,
+			partition:         partition,
+			afterLSN:          curAfter,
+			upToLSN:           upToLSN,
+			maxBytes:          remoteTailChunkBytes,
+			requireContiguous: curReqCon,
+		})
+		accepted, sendErr := d.net.SendChecked(ownerNode.id, sourceNodeID, reqPayload)
+		if sendErr != nil || !accepted {
+			ownerNode.tailRPCMu.Lock()
+			delete(ownerNode.tailRPCWaiters, reqID)
+			ownerNode.tailRPCMu.Unlock()
+			if sendErr != nil {
+				return nil, 0, nil, fmt.Errorf("safekeeper: tail RPC send %d->%d: %w", ownerNode.id, sourceNodeID, sendErr)
+			}
+			return nil, 0, nil, fmt.Errorf("safekeeper: tail RPC %d->%d dropped by FaultyNetwork", ownerNode.id, sourceNodeID)
+		}
+
+		rpcTimer := time.NewTimer(5 * time.Second)
+		var resp skWireTailResp
+		var waitErr error
+		select {
+		case resp = <-ch:
+		case <-ownerNode.ctx.Done():
+			waitErr = errNodeStopped
+		case <-ctx.Done():
+			waitErr = ctx.Err()
+		case <-rpcTimer.C:
+			waitErr = fmt.Errorf("safekeeper: tail RPC %d->%d timed out", ownerNode.id, sourceNodeID)
+		}
+		if !rpcTimer.Stop() {
+			select {
+			case <-rpcTimer.C:
+			default:
+			}
+		}
+
+		ownerNode.tailRPCMu.Lock()
+		delete(ownerNode.tailRPCWaiters, reqID)
+		ownerNode.tailRPCMu.Unlock()
+
+		if waitErr != nil {
+			return nil, 0, nil, waitErr
+		}
+		if resp.errMsg != "" {
+			return nil, 0, nil, errors.New(resp.errMsg)
+		}
+		if page == 0 {
+			snapMeta = resp.snapMeta
+			firstIdx = resp.firstIdx
+		}
+		allFrames = append(allFrames, resp.frames...)
+		if !resp.hasMore {
+			return snapMeta, firstIdx, allFrames, nil
+		}
+		if resp.nextAfterLSN <= curAfter {
+			return nil, 0, nil, fmt.Errorf("safekeeper: tail RPC pagination stalled at LSN %d", curAfter)
+		}
+		curAfter = resp.nextAfterLSN
+		curReqCon = false
+	}
+	return nil, 0, nil, fmt.Errorf("safekeeper: tail RPC exceeded max pagination chunks for partition %d", partition)
 }
 
 func (d *Driver) pickLogLeader(partition uint64) *skNode {
@@ -1359,6 +1659,10 @@ type skNode struct {
 	activeGroups    atomic.Int64
 	quiescentGroups atomic.Int64
 	leaderCache     sync.Map
+
+	tailRPCMu      sync.Mutex
+	tailRPCClosed  bool
+	tailRPCWaiters map[uint64]chan skWireTailResp
 }
 
 type skWorker struct {
@@ -1474,12 +1778,13 @@ func (d *Driver) startLogNode(ctx context.Context, nodeID int, startTick bool) (
 
 	nodeCtx, cancel := context.WithCancel(context.Background())
 	n := &skNode{
-		id:      nodeID,
-		drv:     d,
-		wal:     wal,
-		ctx:     nodeCtx,
-		cancel:  cancel,
-		workers: make([]*skWorker, numWorkers),
+		id:             nodeID,
+		drv:            d,
+		wal:            wal,
+		ctx:            nodeCtx,
+		cancel:         cancel,
+		workers:        make([]*skWorker, numWorkers),
+		tailRPCWaiters: make(map[uint64]chan skWireTailResp),
 	}
 
 	for w := 0; w < numWorkers; w++ {
@@ -1733,6 +2038,17 @@ func (n *skNode) leaderState(partition uint64) (uint64, bool) {
 }
 
 func (n *skNode) stop() {
+	n.tailRPCMu.Lock()
+	n.tailRPCClosed = true
+	for id, ch := range n.tailRPCWaiters {
+		select {
+		case ch <- skWireTailResp{reqID: id, errMsg: errNodeStopped.Error()}:
+		default:
+		}
+		delete(n.tailRPCWaiters, id)
+	}
+	n.tailRPCMu.Unlock()
+
 	n.cancel()
 	n.wg.Wait()
 	_ = n.wal.Close()
@@ -1873,36 +2189,122 @@ func (n *skNode) groupCommitIndex(ctx context.Context, partition uint64) uint64 
 	}
 }
 
-func (n *skNode) onWireBatch(_ int, payload []byte) {
-	if len(payload) < 4 {
+func (n *skNode) onWireBatch(fromNode int, payload []byte) {
+	if len(payload) < 1 {
 		return
 	}
-	count := int(binary.BigEndian.Uint32(payload[0:4]))
-	off := 4
-	for i := 0; i < count; i++ {
-		if off+12 > len(payload) {
+	switch payload[0] {
+	case skWireTypeRaftBatch:
+		if len(payload) < 5 {
 			return
 		}
-		part := binary.BigEndian.Uint64(payload[off : off+8])
-		mlen := int(binary.BigEndian.Uint32(payload[off+8 : off+12]))
-		off += 12
-		if off+mlen > len(payload) {
-			return
-		}
-		msg := &raftpb.Message{}
-		if err := proto.Unmarshal(payload[off:off+mlen], msg); err == nil {
-			if n.drv.validPartition(part) {
-				w := n.workerFor(part)
-				select {
-				case w.inbox <- skCmd{kind: skCmdStep, partition: part, msg: msg}:
-				case <-n.ctx.Done():
-					return
-				default:
+		count := int(binary.BigEndian.Uint32(payload[1:5]))
+		off := 5
+		for i := 0; i < count; i++ {
+			if off+12 > len(payload) {
+				return
+			}
+			part := binary.BigEndian.Uint64(payload[off : off+8])
+			mlen := int(binary.BigEndian.Uint32(payload[off+8 : off+12]))
+			off += 12
+			if off+mlen > len(payload) {
+				return
+			}
+			msg := &raftpb.Message{}
+			if err := proto.Unmarshal(payload[off:off+mlen], msg); err == nil {
+				if n.drv.validPartition(part) {
+					w := n.workerFor(part)
+					select {
+					case w.inbox <- skCmd{kind: skCmdStep, partition: part, msg: msg}:
+					case <-n.ctx.Done():
+						return
+					default:
+					}
 				}
 			}
+			off += mlen
 		}
-		off += mlen
+
+	case skWireTypeTailReq:
+		req, err := decodeWireTailReq(payload)
+		if err != nil {
+			return
+		}
+		n.tailRPCMu.Lock()
+		if n.tailRPCClosed {
+			n.tailRPCMu.Unlock()
+			return
+		}
+		n.wg.Add(1)
+		n.tailRPCMu.Unlock()
+		go n.handleRemoteTailReq(fromNode, req)
+
+	case skWireTypeTailResp:
+		resp, err := decodeWireTailResp(payload)
+		if err != nil {
+			return
+		}
+		n.tailRPCMu.Lock()
+		ch, ok := n.tailRPCWaiters[resp.reqID]
+		if ok {
+			delete(n.tailRPCWaiters, resp.reqID)
+		}
+		n.tailRPCMu.Unlock()
+		if ok {
+			select {
+			case ch <- resp:
+			default:
+			}
+		}
 	}
+}
+
+func (n *skNode) handleRemoteTailReq(fromNode int, req skWireTailReq) {
+	defer n.wg.Done()
+	rctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
+	defer cancel()
+
+	var resp skWireTailResp
+	resp.reqID = req.reqID
+
+	if !n.drv.validPartition(req.partition) {
+		resp.errMsg = clusterbench.ErrInvalidPartition.Error()
+		_, _ = n.drv.net.SendChecked(n.id, fromNode, encodeWireTailResp(resp))
+		return
+	}
+
+	snapMeta, firstIdx, frames, err := n.readTail(rctx, req.partition, req.afterLSN, req.upToLSN, req.requireContiguous)
+	if err != nil {
+		resp.errMsg = err.Error()
+		_, _ = n.drv.net.SendChecked(n.id, fromNode, encodeWireTailResp(resp))
+		return
+	}
+
+	limit := int(req.maxBytes)
+	if limit <= 0 || limit > maxPeerBatchFrameBytes-(1<<20) {
+		limit = remoteTailChunkBytes
+	}
+
+	// Slice frames cleanly into <= limit chunks so large WAL tails paginate
+	// well below FaultyNetwork's 64 MiB MaxTransportFrameBytes cap.
+	chunkBytes := 128
+	splitAt := len(frames)
+	for i, fr := range frames {
+		itemBytes := 20 + len(fr.cmdBytes)
+		if i > 0 && chunkBytes+itemBytes > limit {
+			splitAt = i
+			break
+		}
+		chunkBytes += itemBytes
+	}
+	resp.snapMeta = snapMeta
+	resp.firstIdx = firstIdx
+	resp.frames = frames[:splitAt]
+	if splitAt < len(frames) {
+		resp.hasMore = true
+		resp.nextAfterLSN = frames[splitAt-1].lsn
+	}
+	_, _ = n.drv.net.SendChecked(n.id, fromNode, encodeWireTailResp(resp))
 }
 
 func (w *skWorker) run() {
@@ -2419,13 +2821,13 @@ func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) []encodedPeerF
 	if len(msgs) == 0 {
 		return nil
 	}
-	if maxFrameBytes <= 16 {
+	if maxFrameBytes <= 17 {
 		maxFrameBytes = maxPeerBatchFrameBytes
 	}
 	var frames []encodedPeerFrame
 	start := 0
 	for start < len(msgs) {
-		total := 4
+		total := 5 // 1B skWireTypeRaftBatch + 4B count
 		end := start
 		for end < len(msgs) {
 			itemBytes := 12 + len(msgs[end].raw)
@@ -2436,8 +2838,9 @@ func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) []encodedPeerF
 			end++
 		}
 		buf := make([]byte, total)
-		binary.BigEndian.PutUint32(buf[0:4], uint32(end-start))
-		off := 4
+		buf[0] = skWireTypeRaftBatch
+		binary.BigEndian.PutUint32(buf[1:5], uint32(end-start))
+		off := 5
 		var snapGroups []*skGroup
 		for i := start; i < end; i++ {
 			m := msgs[i]
