@@ -63,6 +63,7 @@ type result struct {
 	Durability    string       `json:"durability"`
 	AckEvidence   string       `json:"ack_evidence"`
 	Config        config       `json:"config"`
+	ActualTarget  string       `json:"actual_target"`
 	Load          loadReport   `json:"load"`
 	Warmup        phaseReport  `json:"warmup"`
 	Measurement   phaseReport  `json:"measurement"`
@@ -81,7 +82,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	flags.StringVar(&cfg.DSN, "dsn", "", "PostgreSQL or TreeDB pgwire connection string (or PG_YCSB_DSN)")
 	flags.StringVar(&cfg.NativeAddr, "native-addr", "", "standalone TreeDB NativeWire TCP address")
 	flags.StringVar(&cfg.Dir, "dir", "", "new directory for the embedded SQL database (optional)")
-	flags.StringVar(&cfg.Target, "target", "ycsb", "table or collection name")
+	flags.StringVar(&cfg.Target, "target", "ycsb", "precreated table or collection name, or prefix for a runner-owned target")
 	flags.BoolVar(&cfg.Precreated, "precreated", false, "use a dedicated empty target owned by the caller")
 	flags.IntVar(&cfg.Records, "records", 1000, "initial record count")
 	flags.IntVar(&cfg.WarmupOps, "warmup-ops", 100, "total warmup operations")

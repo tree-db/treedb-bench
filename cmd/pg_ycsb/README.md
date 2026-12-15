@@ -67,9 +67,14 @@ connection and profile arguments for each cell.
 
 Set `PG_YCSB_DSN` to supply the DSN through the environment. For external arms
 the runner creates and drops its destination unless `-precreated` is given.
-`-target` defaults to `ycsb`. Precreated targets must be empty and isolated,
-and the caller removes them after the run. Use a different target or fresh
-server for each concurrent cell. The SQL columns are `id BIGINT`,
+`-target` defaults to `ycsb`. The runner uses it as a prefix for a unique
+external target and reports the resulting name in `actual_target`. With
+`-precreated`, it uses the exact name. Precreated targets must be empty and
+isolated, and the caller removes them after the run. A precreated PostgreSQL
+heap table needs a usable B-tree primary key on `id`. For a precreated pgwire
+document table, the launcher must create `<target>_id_idx` as a unique int64
+index on `id`. The runner confirms the BSON format and the named index's
+uniqueness and arity through pgwire. The SQL columns are `id BIGINT`,
 `bucket BIGINT`, and `payload BYTEA`. NativeWire uses the equivalent BSON
 `int64` fields and generic BSON binary payload. `bucket` is `id % 128`.
 The pgwire and FDW owner durability flag records the launcher-verified profile.

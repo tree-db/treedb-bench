@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"hash"
 	"math/bits"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -83,6 +85,7 @@ type verification struct {
 	ExpectedChecksum string `json:"expected_checksum,omitempty"`
 	ActualChecksum   string `json:"actual_checksum,omitempty"`
 	Error            string `json:"error,omitempty"`
+	cause            error
 }
 
 func runCell(ctx context.Context, cfg config, open func(context.Context, config) (backend, error)) (r result) {
@@ -94,19 +97,27 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 		EngineSHA:     cfg.EngineSHA,
 		Durability:    "durable",
 		Config:        cfg,
+		ActualTarget:  cfg.Target,
 		Warmup:        phaseReport{Planned: cfg.WarmupOps},
 		Measurement:   phaseReport{Planned: cfg.Ops},
+	}
+	if cfg.Arm != embeddedSQL && !cfg.Precreated {
+		// Leave room for the index name suffix within PostgreSQL's 63-byte
+		// identifier limit. The generated name belongs to one cell.
+		suffix := "_" + strings.ToLower(rand.Text())
+		prefix := cfg.Target[:min(len(cfg.Target), 63-len("_id_idx")-len(suffix))]
+		cfg.Target = prefix + suffix
+		r.ActualTarget = cfg.Target
 	}
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 	setupCtx, setupCancel := context.WithTimeout(ctx, cfg.OpTimeout)
 	target, err := open(setupCtx, cfg)
-	setupCancel()
+	err = finishOperation(setupCtx, setupCancel, err)
 	r.AckEvidence = target.ackEvidence
 	var clients []client
 	defer func() {
 		cleanupCtx, done := context.WithTimeout(context.WithoutCancel(ctx), cfg.OpTimeout)
-		defer done()
 		var cleanupErr error
 		for _, c := range clients {
 			cleanupErr = errors.Join(cleanupErr, c.close())
@@ -114,6 +125,7 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 		if target.cleanup != nil {
 			cleanupErr = errors.Join(cleanupErr, target.cleanup(cleanupCtx))
 		}
+		cleanupErr = finishOperation(cleanupCtx, done, cleanupErr)
 		if cleanupErr != nil {
 			r.Status = "failed"
 			r.CleanupError = cleanupErr.Error()
@@ -128,7 +140,7 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 	}
 	emptyCtx, emptyDone := context.WithTimeout(ctx, cfg.OpTimeout)
 	initialRows, err := target.admin.count(emptyCtx)
-	emptyDone()
+	err = finishOperation(emptyCtx, emptyDone, err)
 	if err != nil || initialRows != 0 {
 		r.Reason = fmt.Sprintf("expected an empty target, got %d rows (error: %v)", initialRows, err)
 		return r
@@ -147,12 +159,14 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 	for i := range workers {
 		connectCtx, done := context.WithTimeout(ctx, cfg.OpTimeout)
 		c, err := target.connect(connectCtx)
-		done()
+		if c != nil {
+			clients = append(clients, c)
+		}
+		err = finishOperation(connectCtx, done, err)
 		if err != nil {
 			r.Reason = fmt.Sprintf("connect worker %d: %v", i, err)
 			return r
 		}
-		clients = append(clients, c)
 		workers[i].versions = make(map[int64]uint64)
 	}
 
@@ -170,13 +184,28 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 	}
 	r.Verification = verify(ctx, cfg, target.admin, workers)
 	if err == nil {
-		if r.Verification.Passed {
+		switch {
+		case errors.Is(r.Verification.cause, errUnsupported):
+			r.Status = "unsupported"
+			r.Reason = fmt.Sprintf("verification: %s", r.Verification.Error)
+		case ctx.Err() != nil:
+			r.Verification.Passed = false
+			r.Reason = fmt.Sprintf("cell: %v", ctx.Err())
+		case r.Verification.Passed:
 			r.Status = "passed"
-		} else {
+		default:
 			r.Reason = fmt.Sprintf("verification: %s", r.Verification.Error)
 		}
 	}
 	return r
+}
+
+func finishOperation(ctx context.Context, cancel context.CancelFunc, err error) error {
+	if err == nil {
+		err = ctx.Err()
+	}
+	cancel()
+	return err
 }
 
 func loadRecords(ctx context.Context, cfg config, c client) (r loadReport, err error) {
@@ -192,8 +221,7 @@ func loadRecords(ctx context.Context, cfg config, c client) (r loadReport, err e
 		r.AttemptedRows += len(rows)
 		r.AttemptedBatches++
 		opCtx, cancel := context.WithTimeout(ctx, cfg.OpTimeout)
-		err := c.insert(opCtx, rows)
-		cancel()
+		err := finishOperation(opCtx, cancel, c.insert(opCtx, rows))
 		if err != nil {
 			r.Errors++
 			return r, fmt.Errorf("batch starting at %d: %w", first, err)
@@ -242,14 +270,14 @@ func runPhase(ctx context.Context, cfg config, measured bool, state []workerStat
 				begin := time.Now()
 				err := execute(opCtx, cfg, c, req, &state[i], phaseRevision(measured, ordinal), stats)
 				d := time.Since(begin)
-				timeout := isTimeout(err) || errors.Is(opCtx.Err(), context.DeadlineExceeded)
+				ctxErr := opCtx.Err()
 				opCancel()
-				if err == nil && timeout {
-					err = context.DeadlineExceeded
+				if err == nil {
+					err = ctxErr
 				}
 				if err != nil {
 					stats.errors++
-					if timeout {
+					if isTimeout(err) || errors.Is(ctxErr, context.DeadlineExceeded) {
 						stats.timeouts++
 					}
 					var pqErr *pq.Error
@@ -413,9 +441,10 @@ func verify(ctx context.Context, cfg config, c client, workers []workerState) (r
 	}
 	opCtx, cancel := context.WithTimeout(ctx, cfg.OpTimeout)
 	actual, err := c.count(opCtx)
-	cancel()
+	err = finishOperation(opCtx, cancel, err)
 	r.ActualRows = actual
 	if err != nil {
+		r.cause = err
 		r.Error = err.Error()
 		return r
 	}
@@ -443,8 +472,9 @@ func verify(ctx context.Context, cfg config, c client, workers []workerState) (r
 		end := min(cfg.Records, start+verificationBatch)
 		opCtx, cancel := context.WithTimeout(ctx, cfg.OpTimeout)
 		rows, err := c.scan(opCtx, int64(start), int64(end-1))
-		cancel()
+		err = finishOperation(opCtx, cancel, err)
 		if err != nil {
+			r.cause = err
 			r.Error = fmt.Sprintf("verify initial range starting at %d: %v", start, err)
 			return r
 		}
@@ -465,8 +495,9 @@ func verify(ctx context.Context, cfg config, c client, workers []workerState) (r
 			id := g.insertID(ordinal)
 			opCtx, cancel := context.WithTimeout(ctx, cfg.OpTimeout)
 			row, err := readOne(opCtx, c, id)
-			cancel()
+			err = finishOperation(opCtx, cancel, err)
 			if err != nil {
+				r.cause = err
 				r.Error = err.Error()
 				return r
 			}

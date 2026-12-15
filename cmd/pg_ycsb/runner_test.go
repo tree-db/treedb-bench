@@ -45,7 +45,10 @@ func controlBackend(fault string) func(context.Context, config) (backend, error)
 	}
 }
 
-func (s *controlStore) insert(_ context.Context, rows []record) error {
+func (s *controlStore) insert(ctx context.Context, rows []record) error {
+	if s.fault == "late load" {
+		<-ctx.Done()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, row := range rows {
@@ -83,7 +86,13 @@ func (s *controlStore) read(ctx context.Context, id int64) (record, error) {
 	return row, nil
 }
 
-func (s *controlStore) scan(_ context.Context, first, last int64) ([]record, error) {
+func (s *controlStore) scan(ctx context.Context, first, last int64) ([]record, error) {
+	if s.fault == "late verification scan" {
+		<-ctx.Done()
+	}
+	if s.fault == "unsupported verification" {
+		return nil, errUnsupported
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []record
@@ -98,6 +107,35 @@ func (s *controlStore) scan(_ context.Context, first, last int64) ([]record, err
 		out = append(out, row)
 	}
 	return out, nil
+}
+
+func TestCellReportsUnsupportedVerification(t *testing.T) {
+	cfg := testConfig()
+	cfg.Workload = "C"
+	r := runCell(t.Context(), cfg, controlBackend("unsupported verification"))
+	if r.Status != "unsupported" || r.Verification.Passed || r.Measurement.Completed != cfg.Ops {
+		t.Fatalf("unexpected result for unsupported verification: %s %+v", r.Status, r.Verification)
+	}
+}
+
+func TestCellRejectsLateAcknowledgements(t *testing.T) {
+	for _, fault := range []string{"late load", "late verification scan"} {
+		t.Run(fault, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Workload = "C" // All scans are verification reads.
+			cfg.OpTimeout = 50 * time.Millisecond
+			r := runCell(t.Context(), cfg, controlBackend(fault))
+			if r.Status != "failed" || !strings.Contains(r.Reason, "deadline exceeded") {
+				t.Fatalf("accepted late acknowledgement: status=%s reason=%s", r.Status, r.Reason)
+			}
+			if fault == "late load" && (r.Load.AcknowledgedRows != 0 || r.Load.Errors != 1) {
+				t.Fatalf("late load accounted as success: %+v", r.Load)
+			}
+			if fault == "late verification scan" && (r.Verification.Passed || r.Verification.CheckedRows != 0) {
+				t.Fatalf("late scan accounted as verified: %+v", r.Verification)
+			}
+		})
+	}
 }
 
 func (s *controlStore) count(context.Context) (int64, error) {

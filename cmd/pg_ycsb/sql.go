@@ -30,36 +30,40 @@ func openBackend(ctx context.Context, cfg config) (backend, error) {
 }
 
 func openSQLBackend(ctx context.Context, cfg config) (b backend, err error) {
-	dsn, driver := cfg.DSN, "postgres"
-	var dir string
+	var db *sql.DB
 	if cfg.Arm == embeddedSQL {
-		driver = "treedb"
-		dir, err = makeDatabaseDir(cfg.Dir)
+		dir, err := makeDatabaseDir(cfg.Dir)
 		if err != nil {
 			return b, err
 		}
 		b.cleanup = func(context.Context) error { return os.RemoveAll(dir) }
-		dsn = (&url.URL{Scheme: "file", Path: dir}).String()
+		dsn := (&url.URL{Scheme: "file", Path: dir}).String()
+		db, err = sql.Open("treedb", dsn)
+		if err != nil {
+			return b, err
+		}
 		b.ackEvidence = "embedded SQL driver command-wal-durable"
-	}
-	db, err := sql.Open(driver, dsn)
-	if err != nil {
-		return b, err
+	} else {
+		connector, err := pq.NewConnector(cfg.DSN)
+		if err != nil {
+			return b, err
+		}
+		db = sql.OpenDB(pqDeadlineConnector{Connector: connector, timeout: cfg.OpTimeout})
 	}
 	db.SetMaxOpenConns(cfg.Clients + 1)
 	db.SetMaxIdleConns(cfg.Clients + 1)
 	table := pq.QuoteIdentifier(cfg.Target)
 	var admin *sqlClient
-	var created bool
+	var createAttempted bool
 	cleanDir := b.cleanup
 	b.cleanup = func(ctx context.Context) error {
 		var err error
 		if admin != nil {
-			if created && cfg.Arm != embeddedSQL {
+			if createAttempted && cfg.Arm != embeddedSQL {
 				// The original connection may have been canceled. Return it
 				// before requesting a connection to remove the owned table.
 				err = admin.close()
-				_, dropErr := db.ExecContext(ctx, "DROP TABLE "+table)
+				_, dropErr := db.ExecContext(ctx, "DROP TABLE IF EXISTS "+table)
 				err = errors.Join(err, dropErr)
 			} else {
 				err = admin.close()
@@ -123,10 +127,10 @@ func openSQLBackend(ctx context.Context, cfg config) (b backend, err error) {
 	case pgwireDoc:
 		ddl = "CREATE TABLE " + table + " (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')"
 	}
+	createAttempted = true
 	if _, err := admin.conn.ExecContext(ctx, ddl); err != nil {
 		return b, classifySQL(err)
 	}
-	created = true
 	if cfg.Arm == pgwireDoc {
 		index := pq.QuoteIdentifier(cfg.Target + "_id_idx")
 		_, err = admin.conn.ExecContext(ctx, "CREATE UNIQUE INDEX "+index+" ON "+table+" (id ASC) WITH (value_type='int64')")
@@ -177,28 +181,90 @@ func validateSQLTarget(ctx context.Context, cfg config, c *sqlClient) error {
 		}
 	case postgres:
 		var kind, persistence, method string
-		const query = `SELECT c.relkind, c.relpersistence, COALESCE(a.amname, '')
+		var indexedID bool
+		const query = `SELECT c.relkind, c.relpersistence, COALESCE(a.amname, ''), EXISTS (
+			SELECT 1 FROM pg_index i
+			JOIN pg_class idx ON idx.oid = i.indexrelid
+			JOIN pg_am iam ON iam.oid = idx.relam
+			JOIN pg_attribute id ON id.attrelid = c.oid AND id.attnum = i.indkey[0]
+			WHERE i.indrelid = c.oid AND id.attname = 'id' AND id.atttypid = 'bigint'::regtype
+				AND iam.amname = 'btree' AND i.indnkeyatts = 1 AND i.indisprimary
+				AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+				AND i.indpred IS NULL)
 			FROM pg_class c LEFT JOIN pg_am a ON a.oid = c.relam
 			WHERE c.oid = to_regclass($1)`
-		err := c.conn.QueryRowContext(ctx, query, c.table).Scan(&kind, &persistence, &method)
+		err := c.conn.QueryRowContext(ctx, query, c.table).Scan(&kind, &persistence, &method, &indexedID)
 		if err != nil {
 			return fmt.Errorf("identify PostgreSQL table: %w", err)
 		}
 		if kind != "r" || persistence != "p" || method != "heap" {
 			return fmt.Errorf("require a logged PostgreSQL heap table, got relkind=%q relpersistence=%q access_method=%q", kind, persistence, method)
 		}
+		if !indexedID {
+			return errors.New("require a usable B-tree primary key on the PostgreSQL heap table's bigint id column")
+		}
 	case pgwireRow, pgwireDoc:
-		var ddl string
-		if err := c.conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+c.table).Scan(&ddl); err != nil {
+		return validatePGWireTable(ctx, cfg, c.conn)
+	}
+	return nil
+}
+
+func validatePGWireTable(ctx context.Context, cfg config, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, "SHOW TABLES")
+	if err != nil {
+		return fmt.Errorf("identify TreeDB pgwire table: %w", err)
+	}
+	defer rows.Close()
+	wantEngine := "row"
+	if cfg.Arm == pgwireDoc {
+		wantEngine = "document"
+	}
+	for rows.Next() {
+		var name, engine, layout, format string
+		var sidecars bool
+		var indexes int
+		if err := rows.Scan(&name, &engine, &layout, &format, &sidecars, &indexes); err != nil {
 			return fmt.Errorf("identify TreeDB pgwire table: %w", err)
 		}
-		engine := "row"
-		if cfg.Arm == pgwireDoc {
-			engine = "document"
+		if name != cfg.Target {
+			continue
 		}
-		if !strings.Contains(strings.ToLower(ddl), "engine = "+engine) {
-			return fmt.Errorf("require TreeDB engine %s, got %q", engine, ddl)
+		if engine != wantEngine {
+			return fmt.Errorf("require TreeDB engine %s, got %q", wantEngine, engine)
 		}
+		if cfg.Arm == pgwireDoc && format != "bson" {
+			return fmt.Errorf("require TreeDB document_format=bson, got %q", format)
+		}
+		if cfg.Arm != pgwireDoc {
+			return nil
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		return validatePGWireDocumentIndex(ctx, cfg.Target, conn)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("identify TreeDB pgwire table: %w", err)
+	}
+	return fmt.Errorf("TreeDB pgwire table %q does not exist", cfg.Target)
+}
+
+func validatePGWireDocumentIndex(ctx context.Context, table string, conn *sql.Conn) error {
+	// The TreeDB virtual catalog exposes uniqueness, arity, and the index
+	// name. The launcher supplies the id field and int64 index definition.
+	const query = `SELECT i.indnatts, i.indisunique, i.indisvalid
+		FROM pg_catalog.pg_index i
+		JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+		JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid
+		WHERE t.relname = $1 AND ix.relname = $2 AND t.relnamespace = 2200`
+	var columns int
+	var unique, valid bool
+	err := conn.QueryRowContext(ctx, query, table, table+"_id_idx").Scan(&columns, &unique, &valid)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("identify TreeDB document id index: %w", err)
+	}
+	if columns != 1 || !unique || !valid {
+		return fmt.Errorf("require a valid, single-column unique TreeDB document index named %q", table+"_id_idx")
 	}
 	return nil
 }

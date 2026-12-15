@@ -27,10 +27,10 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 	if err != nil {
 		return b, err
 	}
-	var created bool
+	var createAttempted bool
 	b.cleanup = func(ctx context.Context) error {
 		err := admin.Close()
-		if !created {
+		if !createAttempted {
 			return err
 		}
 		// Use a fresh client in case the benchmark connection timed out.
@@ -38,28 +38,25 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 		if dropErr != nil {
 			return errors.Join(err, dropErr)
 		}
-		removed, dropErr := drop.DropCollection(nativeMetadataContext(ctx), cfg.Target)
-		if dropErr == nil && !removed {
-			dropErr = fmt.Errorf("owned collection %q was absent at cleanup", cfg.Target)
-		}
+		_, dropErr = drop.DropCollection(nativeMetadataContext(ctx), cfg.Target)
 		return errors.Join(err, dropErr, drop.Close())
 	}
 
 	index := collections.IndexDefinition{
 		Name: nativeIDIndex, Field: "id", ValueType: collections.IndexValueInt64, Unique: true,
 	}
-	list, err := admin.ListCollections(ctx)
-	if err != nil {
-		return b, err
-	}
-	var existing *collections.CollectionMeta
-	for i := range list {
-		if list[i].Name == cfg.Target {
-			existing = &list[i]
-			break
-		}
-	}
 	if cfg.Precreated {
+		list, err := admin.ListCollections(ctx)
+		if err != nil {
+			return b, err
+		}
+		var existing *collections.CollectionMeta
+		for i := range list {
+			if list[i].Name == cfg.Target {
+				existing = &list[i]
+				break
+			}
+		}
 		if existing == nil {
 			return b, fmt.Errorf("precreated NativeWire collection %q is absent", cfg.Target)
 		}
@@ -77,9 +74,7 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 			return b, fmt.Errorf("%w: precreated collection requires a unique ascending int64 id index named %s", errUnsupported, nativeIDIndex)
 		}
 	} else {
-		if existing != nil {
-			return b, fmt.Errorf("NativeWire collection %q already exists", cfg.Target)
-		}
+		createAttempted = true
 		_, err := admin.CreateCollection(nativeMetadataContext(ctx), collections.CollectionMeta{
 			Name:    cfg.Target,
 			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
@@ -88,7 +83,6 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 		if err != nil {
 			return b, err
 		}
-		created = true
 	}
 	handle, err := admin.OpenCollection(ctx, cfg.Target)
 	if err != nil {
