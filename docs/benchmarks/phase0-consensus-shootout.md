@@ -8,12 +8,14 @@
 
 ## Executive Summary (Headline Medians)
 
-| Driver | B1 2k-Part RSS / FDs / Bg Wire | B2 Write ops/s (p50 / p99) | B2 LinRead p99 / EvRead p99 | B3 S3 Express / Std ops/s | B4 500-Leader RTO99 | B5 Catch-Up / Fg p99 | B4+B6 Porcupine & Loss |
+| Driver | B1 2k-Part RSS / FDs / Mixed Wire* | B2 Write ops/s (p50 / p99) | B2 LinRead p99 / EvRead p99 | B3 S3 Express / Std ops/s | B4 500-Leader RTO99 | B5 Catch-Up / Fg p99 | B4+B6 Porcupine & Loss |
 |---|---|---:|---:|---:|---:|---:|---|
 | `etcd-multiraft` | 344.1 MiB / 40 / 519,762 B/s | 364.1 (87.61 / 127.72 ms) | 2.36 ms / 0.01 ms | N/A (Raft) | 3,258.3 ms | 1,615.9 ms / 188.13 ms | `6/6 ok`, `0` lost |
 | `safekeeper` | 136.9 MiB / 26 / 530,870 B/s | 337.1 (101.17 / 132.05 ms) | 2.30 ms / 0.01 ms | N/A (Raft) | 3,229.2 ms | 2,043.4 ms / 201.45 ms | `6/6 ok`, `0` lost |
-| `s3cas` | 80.7 MiB / 60 / 49,999 B/s | 3,242.4 (9.81 / 10.83 ms) | 2.25 ms / 0.02 ms | 3,177.6 / 681.6 | 766.4 ms | 1,475.0 ms / 1,478.46 ms | `6/6 ok`, `0` lost |
+| `s3cas` | 80.7 MiB / 60 / 49,999 B/s | 3,242.4 (9.81 / 10.83 ms) | 2.25 ms / 0.02 ms | 3,177.6 / 681.6 | 766.4 ms† | 1,475.0 ms / 1,478.46 ms | `6/6 ok`, `0` lost |
 | `dragonboat` | *unavailable* | *unavailable* | *unavailable* | *unavailable* | *unavailable* | *unavailable* | *unavailable* |
+
+*\*`B1` wire numbers are mixed-workload (active writes + background traffic) driver-specific counters with non-identical accounting across `FaultyNetwork` vs `S3Client`; see Section 4. †`B4` uses `S3Sim` `3ms PUT / 1ms GET`; see Section 2.*
 
 ## 1. Hardware, Software & Fairness Receipts
 
@@ -53,11 +55,22 @@ Every driver's exact on-disk and in-memory multiplexing topology is held explici
 
 ## 2. Claim Limits (Verbatim)
 
-> Measurements run on single-host local NVMe using simulated `FaultyNetwork` RTT (`1.5ms`) and loopback `S3Sim` (`4ms` / `40ms`), NOT live multi-AZ EC2 TCP or production AWS S3 / R2 endpoints. Results rank relative architectural trade-offs and validate linearizability under fault injection; real multi-host WAN + live S3/R2 validation is a Phase 1 gate.
+> Measurements run on single-host local NVMe using simulated `FaultyNetwork` RTT (`1.5ms`) and loopback `S3Sim` (per-cell configured latencies: `2ms/1ms` in `B1`, `4ms/2ms` in `B2`, `4ms/2ms` & `40ms/20ms` in `B3`, and `3ms/1ms` in `B4`/`B5`/`B6`), NOT live multi-AZ EC2 TCP or production AWS S3 / R2 endpoints. Results rank relative architectural trade-offs and validate linearizability under fault injection; real multi-host WAN + live S3/R2 validation is a Phase 1 gate.
+
+### Per-Cell `S3Sim` Latency Profile Disclosure (`clusterbench/cells.go` @ `997e880b`)
+
+| Cell | `S3Sim` PUT Latency | `S3Sim` GET Latency | Harness Source | Impact Notes |
+|---|---:|---:|---|---|
+| `B1` (`idle-density`) | `2 ms` | `1 ms` | `clusterbench/cells.go:342` | Governs `s3cas` active-slice write pacing (`~1,000 writes/s` at 2,000 partitions). |
+| `B2` (`oltp-3az`) | `4 ms` | `2 ms` | `clusterbench/cells.go:565` | Simulates S3 Express One Zone; governs `s3cas` write/read latency vs 3-AZ Raft `1.5ms` RTT + NVMe `fsync`. |
+| `B3` (`serverless-cas`) | `4 ms` / `40 ms` | `2 ms` / `20 ms` | `clusterbench/cells.go:818` | Explicit dual-tier sweep (`s3-express-4ms` and `s3-standard-40ms`). |
+| `B4` (`mass-failover`) | `3 ms` | `1 ms` | `clusterbench/cells.go:1010` | Faster than `B2`/`B3` Express (`4ms/2ms`) and Standard (`40ms/20ms`); directly lowers `s3cas` `766.4 ms` RTO99. |
+| `B5` (`snapshot-catchup`) | `3 ms` | `1 ms` | `clusterbench/cells.go:1345` | Common `objstore` snapshot transfer latency shared by all 3 drivers in `B5`. |
+| `B6` (`jepsen-nemesis`) | `3 ms` | `1 ms` | `clusterbench/cells.go:1544` | Governs `s3cas` commit/read latency and `s3-fault` recovery during nemesis steps. |
 
 Additional host-specific interpretation notes observed directly in the bare-metal data:
 
-1. **Single-NVMe Fsync Contention in `B2` / `B5`:** All 3 simulated nodes in `etcd-multiraft` and `safekeeper` contend on the same physical Samsung 990 EVO NVMe drive for `fsync()`, capping aggregate cluster commit rate at ~`233–235 fsyncs/s` (~`337–364 writes/s` under `32` concurrent writers across `32` partitions). In contrast, `s3cas` commits via simulated loopback `S3Sim` HTTP `PUT` (`4ms` latency, `0` local `fsync` calls), avoiding physical NVMe flush serialization.
+1. **Single-NVMe Fsync Contention in `B2` / `B5`:** All 3 simulated nodes in `etcd-multiraft` and `safekeeper` contend on the same physical Samsung 990 EVO NVMe drive for `fsync()`, capping aggregate cluster commit rate at ~`233–235 fsyncs/s` (~`337–364 writes/s` under `32` concurrent writers across `32` partitions). In contrast, `s3cas` commits via simulated loopback `S3Sim` HTTP `PUT` (`4ms` latency in `B2`, `0` local `fsync` calls), avoiding physical NVMe flush serialization.
 2. **Step-Bounded `B6` Campaign Wall Duration:** At commit `997e880b`, `runB6JepsenNemesis` (`clusterbench/cells.go`) executes a deterministic step-bounded `ScaleFull` schedule (`16` steps × `(1000ms fault + 1000ms recovery)` + final linearizable read sweep + post-heal progress check) and does not consume `-duration=60s`. Actual measured campaign wall durations (`b6.duration_sec`) were **`32.6–35.1 s`** per run (`32.8–35.5 s` total cell wall including setup/teardown; recorded verbatim in Section 9).
 
 ## 3. Explicit Unsupported & `N/A` Matrix Cells
@@ -71,60 +84,64 @@ Additional host-specific interpretation notes observed directly in the bare-meta
 
 ## 4. Cell `B1` — Idle Multi-Tenant Density (`idle-density`)
 
-- **Protocol:** `-scale=full -cells=B1 -duration=30s -fsync=true`, sweeping `1`, `100`, `500`, and `2,000` logical partitions (95% idle, 5% active at ~10 ops/s per active partition using up to 16 workers; `1.2s` settle + `30s` steady-state measurement window). Isolated single-driver OS process per driver.
+- **Protocol:** `-scale=full -cells=B1 -duration=30s -fsync=true`, sweeping `1`, `100`, `500`, and `2,000` logical partitions (95% idle, 5% active at ~10 ops/s per active partition using up to 16 workers; `1.2s` settle + `30s` steady-state measurement window; `S3Sim` at `2ms PUT / 1ms GET`). Isolated single-driver OS process per driver.
+- **Mixed-Workload & Wire Accounting Disclosure (`clusterbench/cells.go:491-521`):** Although the raw JSON fields are named `idle_cpu_pct` and `background_wire_bytes_per_sec`, both counters are measured across the **mixed-workload** `30s` window (95% idle + 5% active writes), so they include active write traffic as well as idle-group overhead. Moreover, wire-byte accounting differs by transport: `FaultyNetwork` (`etcd-multiraft` and `safekeeper`, `clusterbench/faultnet.go:269,508`) counts every delivered Raft frame at **both** sender (`WireBytesSent`) and receiver (`WireBytesRecv`), whereas `s3cas` reports single-endpoint HTTP object payload bytes written + read (`S3BytesWritten + S3BytesRead`). Accordingly, `B1` wire numbers are reported as driver-specific mixed-workload telemetry and are NOT presented as a cross-driver background-overhead multiplier.
 - **FD Ceiling Check (`ulimit -Hn = 1024`):** All three drivers succeeded cleanly at `2,000` partitions using **26–60 open FDs** (<6% of the `1,024` hard limit).
 
-| Driver | Partitions | Active / Touched | Active Writes (OK / Att) | RSS (MiB) | Heap (MiB) | Goroutines | Open FDs | Idle CPU | Bg Wire (B/s) | Active / Quiescent Groups | Disk (MiB) | Storage Layout |
+| Driver | Partitions | Active / Touched | Active Writes OK / Att (~ops/s) | RSS (MiB) | Heap (MiB) | Goroutines | Open FDs | Mixed-Workload CPU | Mixed Wire (B/s)* | Active / Quiescent Groups | Disk (MiB) | Storage Layout |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `etcd-multiraft` | 1 | 1 / 1 | 300 / 300 | 46.48 | 15.42 | 97 | 36 | 3.68% | 14,505 | 3 / 0 | 0.85 | `shared-prefixed-treedb-per-node` |
-| `etcd-multiraft` | 100 | 5 / 5 | 1,497 / 1,500 | 92.36 | 69.83 | 146 | 40 | 5.06% | 68,742 | 15 / 285 | 1.27 | `shared-prefixed-treedb-per-node` |
-| `etcd-multiraft` | 500 | 25 / 25 | 5,736 / 5,752 | 248.20 | 236.29 | 146 | 40 | 9.93% | 274,727 | 75 / 1,425 | 2.80 | `shared-prefixed-treedb-per-node` |
-| `etcd-multiraft` | 2,000 | 100 / 100 | 6,072 / 6,088 | 344.09 | 178.82 | 146 | 40 | 14.49% | 519,762 | 295 / 5,705 | 3.72 | `shared-prefixed-treedb-per-node` |
-| `safekeeper` | 1 | 1 / 1 | 300 / 300 | 37.98 | 8.84 | 49 | 26 | 3.81% | 15,603 | 3 / 0 | 0.34 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
-| `safekeeper` | 100 | 5 / 5 | 1,500 / 1,500 | 66.48 | 29.05 | 94 | 26 | 4.67% | 74,032 | 15 / 285 | 0.77 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
-| `safekeeper` | 500 | 25 / 25 | 6,287 / 6,303 | 92.52 | 23.54 | 95 | 26 | 8.48% | 291,351 | 75 / 1,425 | 2.47 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
-| `safekeeper` | 2,000 | 100 / 100 | 7,473 / 7,489 | 136.93 | 72.96 | 94 | 26 | 12.12% | 530,870 | 300 / 5,700 | 3.64 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
-| `s3cas` | 1 | 1 / 1 | 300 / 300 | 35.67 | 6.25 | 80 | 24 | 1.07% | 500 | 1 / 0 | 0.75 | `s3-cas-wal+local-treedb-nvme-cache` |
-| `s3cas` | 100 | 5 / 5 | 1,500 / 1,500 | 49.35 | 7.70 | 92 | 38 | 2.12% | 2,500 | 5 / 95 | 0.75 | `s3-cas-wal+local-treedb-nvme-cache` |
-| `s3cas` | 500 | 25 / 25 | 7,500 / 7,500 | 59.20 | 15.08 | 125 | 60 | 4.59% | 12,500 | 25 / 475 | 1.01 | `s3-cas-wal+local-treedb-nvme-cache` |
-| `s3cas` | 2,000 | 100 / 100 | 29,996 / 30,000 | 80.74 | 38.49 | 133 | 60 | 11.59% | 49,999 | 100 / 1,900 | 1.05 | `s3-cas-wal+local-treedb-nvme-cache` |
+| `etcd-multiraft` | 1 | 1 / 1 | 300 / 300 (10.0/s) | 46.48 | 15.42 | 97 | 36 | 3.68% | 14,505 | 3 / 0 | 0.85 | `shared-prefixed-treedb-per-node` |
+| `etcd-multiraft` | 100 | 5 / 5 | 1,497 / 1,500 (49.9/s) | 92.36 | 69.83 | 146 | 40 | 5.06% | 68,742 | 15 / 285 | 1.27 | `shared-prefixed-treedb-per-node` |
+| `etcd-multiraft` | 500 | 25 / 25 | 5,736 / 5,752 (191.2/s) | 248.20 | 236.29 | 146 | 40 | 9.93% | 274,727 | 75 / 1,425 | 2.80 | `shared-prefixed-treedb-per-node` |
+| `etcd-multiraft` | 2,000 | 100 / 100 | 6,072 / 6,088 (202.4/s) | 344.09 | 178.82 | 146 | 40 | 14.49% | 519,762 | 295 / 5,705 | 3.72 | `shared-prefixed-treedb-per-node` |
+| `safekeeper` | 1 | 1 / 1 | 300 / 300 (10.0/s) | 37.98 | 8.84 | 49 | 26 | 3.81% | 15,603 | 3 / 0 | 0.34 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
+| `safekeeper` | 100 | 5 / 5 | 1,500 / 1,500 (50.0/s) | 66.48 | 29.05 | 94 | 26 | 4.67% | 74,032 | 15 / 285 | 0.77 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
+| `safekeeper` | 500 | 25 / 25 | 6,287 / 6,303 (209.6/s) | 92.52 | 23.54 | 95 | 26 | 8.48% | 291,351 | 75 / 1,425 | 2.47 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
+| `safekeeper` | 2,000 | 100 / 100 | 7,473 / 7,489 (249.1/s) | 136.93 | 72.96 | 94 | 26 | 12.12% | 530,870 | 300 / 5,700 | 3.64 | `disaggregated-1-owner-treedb+wal-only-safekeepers` |
+| `s3cas` | 1 | 1 / 1 | 300 / 300 (10.0/s) | 35.67 | 6.25 | 80 | 24 | 1.07% | 500 | 1 / 0 | 0.75 | `s3-cas-wal+local-treedb-nvme-cache` |
+| `s3cas` | 100 | 5 / 5 | 1,500 / 1,500 (50.0/s) | 49.35 | 7.70 | 92 | 38 | 2.12% | 2,500 | 5 / 95 | 0.75 | `s3-cas-wal+local-treedb-nvme-cache` |
+| `s3cas` | 500 | 25 / 25 | 7,500 / 7,500 (250.0/s) | 59.20 | 15.08 | 125 | 60 | 4.59% | 12,500 | 25 / 475 | 1.01 | `s3-cas-wal+local-treedb-nvme-cache` |
+| `s3cas` | 2,000 | 100 / 100 | 29,996 / 30,000 (999.9/s) | 80.74 | 38.49 | 133 | 60 | 11.59% | 49,999 | 100 / 1,900 | 1.05 | `s3-cas-wal+local-treedb-nvme-cache` |
 
 **Key `B1` Takeaways (at `2,000` partitions):**
 
 - **Memory Density (`RSS`):** `s3cas` (**80.74 MiB**, ~23 KiB marginal RSS per partition from 1→2,000) < `safekeeper` (**136.93 MiB**, **2.51× lower** than `etcd-multiraft` due to holding only 1 TreeDB instance instead of 3) < `etcd-multiraft` (**344.09 MiB**).
 - **Zero Goroutine-per-Group Scaling:** Both `etcd-multiraft` (**146** goroutines flat from 100→2,000) and `safekeeper` (**94** goroutines flat from 100→2,000) confirm fixed sharded worker-pool scaling and `95.0%–95.1%` Raft group quiescence (`5,700–5,705 / 6,000`).
-- **Background Wire & Active Throughput:** `s3cas` emitted **49,999 B/s** (**10.4× less** than Raft's `519.8–530.9 KB/s`) while completing **29,996/30,000** active writes (`~1,000 ops/s`, `0` local fsyncs), whereas `safekeeper` (`7,473/7,489`, `7,962` fsyncs) and `etcd-multiraft` (`6,072/6,088`, `7,125` fsyncs) were paced by single-NVMe fsync serialization.
+- **Mixed-Workload CPU, Wire & Active Throughput:** At `2,000` partitions (`100` active), `s3cas` completed **`29,996/30,000` active writes (`~1,000 writes/s`, `0` local fsyncs, `2ms/1ms` `S3Sim`)** at **`11.59%` mixed-workload CPU** and **`49,999 B/s`** single-endpoint S3 payload traffic (with zero idle-partition heartbeats), whereas `safekeeper` (**`7,473/7,489` = `~249 writes/s`**, `7,962` fsyncs, `12.12%` CPU, `530,870 B/s` two-endpoint Raft wire) and `etcd-multiraft` (**`6,072/6,088` = `~202 writes/s`**, `7,125` fsyncs, `14.49%` CPU, `519,762 B/s` two-endpoint Raft wire) were paced by single-NVMe fsync serialization.
 
 ## 5. Cell `B2` — Sustained 3-AZ OLTP Write Throughput & Latency (`oltp-3az`)
 
-- **Protocol:** `3` independent repetitions × `30s`, `32` partitions, `32` concurrent writers, `4,096 B` values, simulated cross-AZ `-rtt=1.5ms` (`jitter=200µs`), real `-fsync=true`, `500` linearizable + `500` eventual read verification samples per run (`0` read errors, `0` payload mismatches across all 9 runs).
+- **Protocol:** `3` independent repetitions × `30s`, `32` partitions, `32` concurrent writers, `4,096 B` values, simulated cross-AZ `-rtt=1.5ms` (`jitter=200µs`), `S3Sim` `4ms PUT / 2ms GET` (`clusterbench/cells.go:565`), real `-fsync=true`, `500` linearizable + `500` eventual read verification samples per run (`0` read errors, `0` payload mismatches across all 9 runs).
+- **CPU Accounting Scope (`clusterbench/cells.go:659,768`):** At harness commit `997e880b`, `B2Result` does not emit a separate `t1 - t0` CPU delta; `telemetry.process_cpu_time` is cumulative OS process CPU (`getrusage`) sampled immediately after the `30s` write window finishes (including process startup and the 32-partition warmup, and *excluding* post-write read verification and teardown). To avoid mixing intervals with total cell wall `duration_ms`, **`CPU-s / 10k Writes`** below is computed directly as `process_cpu_time_sec / (total_writes / 10,000)` so every derived value reconciles identically with the raw columns.
 
 ### `B2` Aggregated Summary (Median and Min–Max across 3 Repetitions)
 
-| Driver | Write ops/s | Write p50 (ms) | Write p95 (ms) | Write p99 (ms) | LinRead p50 / p95 / p99 (ms) | EvRead p50 / p95 / p99 (ms) | Wire B / Logical MB | FSyncs/s | CPU Cores | CPU Cores / 10k ops/s |
+| Driver | Write ops/s | Write p50 (ms) | Write p95 (ms) | Write p99 (ms) | LinRead p50 / p95 / p99 (ms) | EvRead p50 / p95 / p99 (ms) | Wire B / Logical MB | FSyncs/s | Cumulative CPU (s)* | CPU-s / 10k Writes* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `etcd-multiraft` | **364.1 (335.5–364.5)** | 87.61 (87.19–93.28) | 115.03 (109.60–124.40) | 127.72 (122.20–154.07) | 2.17 / 2.27 / 2.36 | 0.00 / 0.00 / 0.01 | 2,242,235 (2,241,435–2,242,882) | 235.0 (218.9–236.8) | 0.12 (0.11–0.12) | 3.34 (3.32–3.41) |
-| `safekeeper` | **337.1 (335.6–341.6)** | 101.17 (99.01–101.36) | 126.69 (125.55–127.95) | 132.05 (130.81–135.35) | 2.17 / 2.25 / 2.30 | 0.00 / 0.01 / 0.01 | 2,243,644 (2,243,386–2,245,662) | 232.6 (231.5–233.3) | 0.10 (0.09–0.10) | 2.82 (2.76–2.84) |
-| `s3cas` | **3,242.4 (3,234.3–3,243.8)** | 9.81 (9.80–9.89) | 10.15 (10.13–10.16) | 10.83 (10.59–10.86) | 2.16 / 2.20 / 2.25 | 0.01 / 0.02 / 0.02 | 1,059,792 (1,059,501–1,059,909) | 0.0 (0.0–0.0) | 0.29 (0.28–0.30) | 0.91 (0.86–0.92) |
+| `etcd-multiraft` | **364.1 (335.5–364.5)** | 87.61 (87.19–93.28) | 115.03 (109.60–124.40) | 127.72 (122.20–154.07) | 2.17 / 2.27 / 2.36 | 0.00 / 0.00 / 0.01 | 2,242,235 (2,241,435–2,242,882) | 235.0 (218.9–236.8) | 3.99 (3.78–3.99) | **3.65 (3.65–3.75)** |
+| `safekeeper` | **337.1 (335.6–341.6)** | 101.17 (99.01–101.36) | 126.69 (125.55–127.95) | 132.05 (130.81–135.35) | 2.17 / 2.25 / 2.30 | 0.00 / 0.01 / 0.01 | 2,243,644 (2,243,386–2,245,662) | 232.6 (231.5–233.3) | 3.08 (3.05–3.08) | **3.04 (2.98–3.06)** |
+| `s3cas` | **3,242.4 (3,234.3–3,243.8)** | 9.81 (9.80–9.89) | 10.15 (10.13–10.16) | 10.83 (10.59–10.86) | 2.16 / 2.20 / 2.25 | 0.01 / 0.02 / 0.02 | 1,059,792 (1,059,501–1,059,909) | 0.0 (0.0–0.0) | 9.43 (8.91–9.54) | **0.97 (0.92–0.98)** |
 
 ### `B2` Raw Per-Repetition Measurements
 
-| Driver | Rep | Total Writes | Write ops/s | Write p50 (ms) | Write p95 (ms) | Write p99 (ms) | LinRead p50 / p99 (ms) | EvRead p50 / p99 (ms) | Wire B / Logical MB | FSync Count (fsyncs/s) | CPU Time (s) | CPU / 10k ops/s |
+| Driver | Rep | Total Writes | Write ops/s | Write p50 (ms) | Write p95 (ms) | Write p99 (ms) | LinRead p50 / p99 (ms) | EvRead p50 / p99 (ms) | Wire B / Logical MB | FSync Count (fsyncs/s) | Cumulative CPU (s)* | CPU-s / 10k Writes* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `etcd-multiraft` | 1 | 10,922 | 364.1 | 87.61 | 115.03 | 127.72 | 2.17 / 2.38 | 0.00 / 0.01 | 2,241,435 | 7,050 (235.0/s) | 3.99 | 3.32 |
-| `etcd-multiraft` | 2 | 10,935 | 364.5 | 87.19 | 109.60 | 122.20 | 2.17 / 2.36 | 0.00 / 0.02 | 2,242,235 | 7,105 (236.8/s) | 3.99 | 3.34 |
-| `etcd-multiraft` | 3 | 10,064 | 335.5 | 93.28 | 124.40 | 154.07 | 2.17 / 2.35 | 0.00 / 0.01 | 2,242,882 | 6,568 (218.9/s) | 3.78 | 3.41 |
-| `safekeeper` | 1 | 10,068 | 335.6 | 99.01 | 125.55 | 135.35 | 2.17 / 2.30 | 0.00 / 0.01 | 2,243,644 | 7,000 (233.3/s) | 3.08 | 2.84 |
-| `safekeeper` | 2 | 10,249 | 341.6 | 101.36 | 126.69 | 130.81 | 2.17 / 2.30 | 0.00 / 0.01 | 2,243,386 | 6,978 (232.6/s) | 3.05 | 2.76 |
-| `safekeeper` | 3 | 10,113 | 337.1 | 101.17 | 127.95 | 132.05 | 2.17 / 2.32 | 0.00 / 0.01 | 2,245,662 | 6,945 (231.5/s) | 3.08 | 2.82 |
-| `s3cas` | 1 | 97,276 | 3,242.4 | 9.80 | 10.13 | 10.83 | 2.16 / 2.26 | 0.01 / 0.02 | 1,059,501 | 0 (0.0/s) | 9.43 | 0.91 |
-| `s3cas` | 2 | 97,032 | 3,234.3 | 9.89 | 10.15 | 10.59 | 2.16 / 2.25 | 0.01 / 0.03 | 1,059,792 | 0 (0.0/s) | 8.91 | 0.86 |
-| `s3cas` | 3 | 97,318 | 3,243.8 | 9.81 | 10.16 | 10.86 | 2.15 / 2.22 | 0.01 / 0.02 | 1,059,909 | 0 (0.0/s) | 9.54 | 0.92 |
+| `etcd-multiraft` | 1 | 10,922 | 364.1 | 87.61 | 115.03 | 127.72 | 2.17 / 2.38 | 0.00 / 0.01 | 2,241,435 | 7,050 (235.0/s) | 3.99 | 3.65 |
+| `etcd-multiraft` | 2 | 10,935 | 364.5 | 87.19 | 109.60 | 122.20 | 2.17 / 2.36 | 0.00 / 0.02 | 2,242,235 | 7,105 (236.8/s) | 3.99 | 3.65 |
+| `etcd-multiraft` | 3 | 10,064 | 335.5 | 93.28 | 124.40 | 154.07 | 2.17 / 2.35 | 0.00 / 0.01 | 2,242,882 | 6,568 (218.9/s) | 3.78 | 3.75 |
+| `safekeeper` | 1 | 10,068 | 335.6 | 99.01 | 125.55 | 135.35 | 2.17 / 2.30 | 0.00 / 0.01 | 2,243,644 | 7,000 (233.3/s) | 3.08 | 3.06 |
+| `safekeeper` | 2 | 10,249 | 341.6 | 101.36 | 126.69 | 130.81 | 2.17 / 2.30 | 0.00 / 0.01 | 2,243,386 | 6,978 (232.6/s) | 3.05 | 2.98 |
+| `safekeeper` | 3 | 10,113 | 337.1 | 101.17 | 127.95 | 132.05 | 2.17 / 2.32 | 0.00 / 0.01 | 2,245,662 | 6,945 (231.5/s) | 3.08 | 3.04 |
+| `s3cas` | 1 | 97,276 | 3,242.4 | 9.80 | 10.13 | 10.83 | 2.16 / 2.26 | 0.01 / 0.02 | 1,059,501 | 0 (0.0/s) | 9.43 | 0.97 |
+| `s3cas` | 2 | 97,032 | 3,234.3 | 9.89 | 10.15 | 10.59 | 2.16 / 2.25 | 0.01 / 0.03 | 1,059,792 | 0 (0.0/s) | 8.91 | 0.92 |
+| `s3cas` | 3 | 97,318 | 3,243.8 | 9.81 | 10.16 | 10.86 | 2.15 / 2.22 | 0.01 / 0.02 | 1,059,909 | 0 (0.0/s) | 9.54 | 0.98 |
+
+*\*Cumulative process CPU sampled at end of the `30s` write window (`cells.go:659`, including startup/32-partition warmup; excluding post-write reads/teardown). `CPU-s / 10k Writes = process_cpu_sec / (total_writes / 10,000)`.*
 
 **Key `B2` Takeaways:**
 
-- **Raft Pair (`etcd-multiraft` vs `safekeeper`):** Both saturate the single physical NVMe drive at `232.6–235.0 fsyncs/s` (`364.1` vs `337.1` writes/s median; `2.14×` wire amplification replicating 4 KiB values to 2 followers). `safekeeper` uses **15.6% less CPU per 10k ops/s** (`2.82` vs `3.34` cores/10k ops/s) because only 1 active owner executes TreeDB indexing while log nodes append raw WAL frames only. Both deliver **`2.17 ms` median / `2.30–2.36 ms` p99 linearizable reads** (`1.5ms` simulated 3-AZ `ReadIndex` quorum RTT) and **`<=0.01 ms` p99 eventual reads**.
-- **Serverless CAS (`s3cas`):** Sustains **3,242.4 writes/s** (`9.81 ms` p50, `10.83 ms` p99, `1.01×` wire amplification, `0.91` CPU cores/10k ops/s) because `5ms` micro-batching amortizes `4ms` simulated `S3Sim` PUTs across concurrent writers with `0` local NVMe fsyncs. Linearizable reads (`2.16 ms` p50 / `2.25 ms` p99) pay a single `2ms` `S3Sim` `HEAD` fence check.
+- **Raft Pair (`etcd-multiraft` vs `safekeeper`):** Both saturate the single physical NVMe drive at `232.6–235.0 fsyncs/s` (`364.1` vs `337.1` writes/s median; `2.14×` wire amplification replicating 4 KiB values to 2 followers). `safekeeper` uses **16.7% less cumulative process CPU per 10k writes** (`3.04` vs `3.65` CPU-s / 10k writes; exact medians `3.041` vs `3.651`) because only 1 active owner executes TreeDB indexing while log nodes append raw WAL frames only. Both deliver **`2.17 ms` median / `2.30–2.36 ms` p99 linearizable reads** (`1.5ms` simulated 3-AZ `ReadIndex` quorum RTT) and **`<=0.01 ms` p99 eventual reads**.
+- **Serverless CAS (`s3cas`):** Sustains **3,242.4 writes/s** (`9.81 ms` p50, `10.83 ms` p99, `1.01×` wire amplification, `0.97` CPU-s / 10k writes) because `5ms` micro-batching amortizes `4ms` simulated `S3Sim` PUTs across concurrent writers with `0` local NVMe fsyncs. Linearizable reads (`2.16 ms` p50 / `2.25 ms` p99) pay a single `2ms` `S3Sim` `HEAD` fence check.
 
 ## 6. Cell `B3` — Serverless Object-Store CAS Tiers (`serverless-cas`)
 
@@ -158,7 +175,7 @@ Additional host-specific interpretation notes observed directly in the bare-meta
 
 ## 7. Cell `B4` — Mass Leader Failover & Linearizability (`mass-failover`)
 
-- **Protocol:** `3` independent repetitions (seeds `101`, `202`, `303`), `500` partitions with **all `500` leaders verified placed on node 1** (`initial_leader=1`), `32` concurrent writers for `5s`, followed by simultaneous `KillNode(1)`, concurrent probe of all `500` partitions until writable, final linearizable read sweep of every touched `(partition, key)`, Porcupine verification, and Jepsen EDN export.
+- **Protocol:** `3` independent repetitions (seeds `101`, `202`, `303`), `500` partitions with **all `500` leaders verified placed on node 1** (`initial_leader=1`), `32` concurrent writers for `5s` (`S3Sim` configured at `3ms PUT / 1ms GET`, `clusterbench/cells.go:1010`), followed by simultaneous `KillNode(1)`, concurrent probe of all `500` partitions until writable, final linearizable read sweep of every touched `(partition, key)`, Porcupine verification, and Jepsen EDN export.
 
 ### `B4` Aggregated Summary (Median and Min–Max across 3 Repetitions)
 
@@ -185,20 +202,24 @@ Additional host-specific interpretation notes observed directly in the bare-meta
 **Key `B4` Takeaways:**
 
 - **100% Safety Under 500-Leader Simultaneous Kill:** All **9/9 runs** recovered `500/500` partitions with **`porcupine=ok`**, **`0` committed-write loss**, and **`0` final linearizable read failures**.
-- **4.2× Faster Mass Failover on `s3cas`:** `s3cas` achieved **`766.4 ms` median RTO99** (`760.7–767.9 ms`, max `783.4 ms`) because surviving nodes lazily fence and mount partitions via S3 CAS without a 500-group Raft election + NVMe fsync storm. Both `safekeeper` (**`3,229.2 ms`** RTO99) and `etcd-multiraft` (**`3,258.3 ms`** RTO99) converged cleanly in ~3.2s across all 500 Raft groups.
+- **4.2× Faster Mass Failover on `s3cas` (under `3ms/1ms` `S3Sim`):** `s3cas` achieved **`766.4 ms` median RTO99** (`760.7–767.9 ms`, max `783.4 ms`) at `B4`'s configured `3ms PUT / 1ms GET` `S3Sim` profile (`cells.go:1010`) because surviving nodes lazily fence and mount partitions via S3 CAS without a 500-group Raft election + NVMe fsync storm (on slower `40ms/20ms` S3 Standard, lazy cold-mount failover latency scales upward with S3 RTT as quantified in `B3`). Both `safekeeper` (**`3,229.2 ms`** RTO99) and `etcd-multiraft` (**`3,258.3 ms`** RTO99) converged cleanly in ~3.2s across all 500 Raft groups.
 
 ## 8. Cell `B5` — Snapshot & Lagging Replica Catch-Up (`snapshot-catchup`)
 
-- **Protocol:** `3` independent repetitions, `3` nodes, `1` partition, `fsync=true`. Partition lagging follower (node 3), commit `4,096 × 4 KiB` (`16 MiB`) burst, start `4` concurrent foreground writers while executing `TriggerSnapshotAndRejoin` (immutable `treedb.dev/objstore` snapshot publish + heal + lagging replica rejoin), then verify **all `4,096/4,096` burst keys** via BOTH linearizable reads AND direct `GetFromNode` reads on the recovered lagging replica.
+- **Protocol:** `3` independent repetitions, `3` nodes, `1` partition, `fsync=true`, `S3Sim` `3ms PUT / 1ms GET` (`clusterbench/cells.go:1345`). Partition lagging follower (node 3), commit `4,096 × 4 KiB` (`16 MiB`) burst, start `4` concurrent foreground writers while executing `TriggerSnapshotAndRejoin` (immutable `treedb.dev/objstore` snapshot publish + heal + lagging replica rejoin), then verify all `4,096/4,096` burst keys (`clusterbench/cells.go:1463-1481`):
+  - **`etcd-multiraft` and `s3cas`** implement `ReplicaVerifyDriver` (`GetFromNode`), so all `4,096/4,096` keys are verified via **both** linearizable reads AND direct `GetFromNode` reads on the recovered lagging replica.
+  - **`safekeeper`** does **not** implement `ReplicaVerifyDriver` (`GetFromNode`); `cells.go:1473` skips the optional direct-replica check, so its `4,096/4,096` cell count reflects linearizable reads from the active owner (while `safekeeper`'s internal standby hydration path at `clusterbench/drivers/safekeeper/driver.go:1010-1017` verifies only a single tracked sample key when available, not a full 4,096-key direct standby scan).
 - **Baseline Disclosure:** Raft-stream snapshot baseline is **`N/A` for `s3cas`** (native `objstore` manifests). In `0A-1` (`997e880b`), both `etcd-multiraft` and `safekeeper` also implement `TriggerSnapshotAndRejoin` via `treedb.dev/objstore` immutable manifests over `S3Sim` (so all three drivers share the same `176.8 KiB` compressed snapshot payload).
 
 ### `B5` Aggregated Summary (Median and Min–Max across 3 Repetitions)
 
-| Driver | Catch-Up Wall (ms) | Snapshot (KiB) | Cross-Node / S3 Wire (KiB) | Replay Entries | Fg Write ops/s | Fg p50 (ms) | Fg p95 (ms) | Fg p99 (ms) | Verified Keys |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `etcd-multiraft` | **1,615.9 (1,591.1–1,627.9)** | 176.8 | 1,421.6 (1,398.4–1,597.1) | 0 (0–0) | **76.0 (75.2–89.8)** | 48.50 (39.10–50.42) | 69.18 (67.08–86.83) | **188.13 (186.16–211.03)** | 4,096 / 4,096 (3/3) |
-| `safekeeper` | **2,043.4 (1,945.8–2,348.7)** | 176.8 | 2,825.5 (2,817.0–3,065.3) | 94 (93–103) | **51.3 (42.7–53.4)** | 71.20 (67.75–80.50) | 85.68 (85.14–231.09) | **201.45 (200.44–334.48)** | 4,096 / 4,096 (3/3) |
-| `s3cas` | **1,475.0 (1,445.3–1,480.4)** | 176.8 | 1,106.6 (1,106.6–1,122.7) | 0 (0–0) | **2.7 (2.7–2.8)** | 1,478.45 (1,448.56–1,483.78) | 1,478.46 (1,448.57–1,483.79) | **1,478.46 (1,448.57–1,483.79)** | 4,096 / 4,096 (3/3) |
+| Driver | Catch-Up Wall (ms) | Snapshot (KiB) | Cross-Node / S3 Wire (KiB) | Replay Entries | Fg Write ops/s | Fg p50 (ms) | Fg p95 (ms) | Fg p99 (ms) | Verified Keys (Scope) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `etcd-multiraft` | **1,615.9 (1,591.1–1,627.9)** | 176.8 | 1,421.6 (1,398.4–1,597.1) | 0 (0–0) | **76.0 (75.2–89.8)** | 48.50 (39.10–50.42) | 69.18 (67.08–86.83) | **188.13 (186.16–211.03)** | 4,096/4,096 (lin + direct replica) |
+| `safekeeper` | **2,043.4 (1,945.8–2,348.7)** | 176.8 | 2,825.5 (2,817.0–3,065.3) | 94 (93–103) | **51.3 (42.7–53.4)** | 71.20 (67.75–80.50) | 85.68 (85.14–231.09) | **201.45 (200.44–334.48)** | 4,096/4,096 (lin owner + 1-key standby sample)* |
+| `s3cas` | **1,475.0 (1,445.3–1,480.4)** | 176.8 | 1,106.6 (1,106.6–1,122.7) | 0 (0–0) | **2.7 (2.7–2.8)** | 1,478.45 (1,448.56–1,483.78) | 1,478.46 (1,448.57–1,483.79) | **1,478.46 (1,448.57–1,483.79)** | 4,096/4,096 (lin + direct replica) |
+
+*\*`safekeeper` does not implement `ReplicaVerifyDriver` (`GetFromNode`); see Protocol note above.*
 
 ### `B5` Raw Per-Repetition Measurements
 
@@ -246,11 +267,12 @@ Additional host-specific interpretation notes observed directly in the bare-meta
 | `safekeeper` | `kill-leader`, `kill-majority`, `kill-node`, `partition-halves`, `partition-majorities-ring`, `partition-one`, `pause-node`, `s3-fault` *(plus `heal` between every fault and at final cleanup)* |
 | `s3cas` | `kill-leader`, `kill-majority`, `kill-node`, `partition-halves`, `partition-node-fallback`, `partition-one`, `pause-node`, `s3-fault` *(note: `partition-majorities-ring` cleanly falls back to `partition-node-fallback` because `s3cas` has no inter-node Raft link matrix; `heal` runs between every fault and at final cleanup)* |
 
-## 10. Archived Jepsen EDN Log Inventory (for `0A-3` Knossos Cross-Verification)
+## 10. Machine-Readable Scorecard Archive & Jepsen EDN Inventory
 
-All **18 Jepsen-conformant EDN histories** (`9` from `B4`, `9` from `B6`; **472,741 total EDN events**, **49.42 MiB** total) were validated for strict monotonic `:index 0..N-1` framing and archived locally under the coordinator scratch archive (`scratch/shootout/edn/`) alongside all 42 raw JSON/Markdown stage scorecards (`scratch/shootout/stage*.{json,md}`).
+- **Committed Machine-Readable Scorecard Archive (in this repository):** All 42 bare-metal `B1`–`B6` per-repetition telemetry records, reconciled `B2` CPU/write metrics, and EDN digest metadata are committed alongside this report at **[`docs/benchmarks/phase0-consensus-shootout-summary.json`](./phase0-consensus-shootout-summary.json)**.
+- **Full Jepsen EDN Event Histories (`49.42 MiB` / `472,741` events):** All **18 Jepsen-conformant EDN histories** (`9` from `B4`, `9` from `B6`) were validated for strict monotonic `:index 0..N-1` framing and hashed below. To avoid bloating git history with ~50 MiB of raw event logs, the full `.edn` files are intentionally omitted from git; readers can regenerate equivalent Jepsen EDN histories deterministically with the pinned commit and seeded commands in Section 11 and cross-verify them via Track `0A-3`'s `make jepsen-verify-edn`.
 
-| Archive Path | Size (MiB) | Total EDN Events | `:invoke` | `:ok` | `:fail` | Client `:info` | `:nemesis` Events | SHA-256 (prefix) |
+| Recorded EDN File | Size (MiB) | Total EDN Events | `:invoke` | `:ok` | `:fail` | Client `:info` | `:nemesis` Events | SHA-256 (prefix) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `edn/b4_rep1/etcd-multiraft.b4.edn` | 1.30 | 12,347 | 6,173 | 6,141 | 0 | 32 | 1 | `a685333f261fe689` |
 | `edn/b4_rep1/s3cas.b4.edn` | 4.89 | 46,833 | 23,416 | 23,416 | 0 | 0 | 1 | `84b122baca63ccec` |
@@ -284,25 +306,28 @@ go build -trimpath -o bin/treedb-cluster-bench ./cmd/treedb_cluster_bench
 
 ### Stage 1 — `B1` Idle Multi-Tenant Density (`1, 100, 500, 2000` partitions × `30s`)
 ```bash
+failed=0
 for drv in etcd-multiraft safekeeper s3cas; do
   rm -rf /tmp/treedb-clusterbench-b1
   ./bin/treedb-cluster-bench -scale=full -cells=B1 -drivers="$drv" -duration=30s -fsync=true \
     -data-dir=/tmp/treedb-clusterbench-b1 \
     -out-json="/tmp/treedb-clusterbench-out/stage1_b1_${drv}.json" \
-    -out-md="/tmp/treedb-clusterbench-out/stage1_b1_${drv}.md"
+    -out-md="/tmp/treedb-clusterbench-out/stage1_b1_${drv}.md" || failed=1
   rm -rf /tmp/treedb-clusterbench-b1
 done
+test "$failed" -eq 0
 ```
 
 ### Stage 2 — `B2` (`3 × 30s`, `rtt=1.5ms`, `fsync=true`) & `B3` (`3 × 20s`, `s3cas` `4ms` & `40ms`)
 ```bash
+failed=0
 for r in 1 2 3; do
   for drv in etcd-multiraft safekeeper s3cas; do
     rm -rf /tmp/treedb-clusterbench-b2
     ./bin/treedb-cluster-bench -scale=full -cells=B2 -drivers="$drv" -duration=30s -rtt=1.5ms -fsync=true \
       -data-dir=/tmp/treedb-clusterbench-b2 \
       -out-json="/tmp/treedb-clusterbench-out/stage2_b2_rep${r}_${drv}.json" \
-      -out-md="/tmp/treedb-clusterbench-out/stage2_b2_rep${r}_${drv}.md"
+      -out-md="/tmp/treedb-clusterbench-out/stage2_b2_rep${r}_${drv}.md" || failed=1
     rm -rf /tmp/treedb-clusterbench-b2
   done
 done
@@ -312,13 +337,15 @@ for r in 1 2 3; do
   ./bin/treedb-cluster-bench -scale=full -cells=B3 -drivers=s3cas -duration=20s -fsync=true \
     -data-dir=/tmp/treedb-clusterbench-b3 \
     -out-json="/tmp/treedb-clusterbench-out/stage2_b3_rep${r}.json" \
-    -out-md="/tmp/treedb-clusterbench-out/stage2_b3_rep${r}.md"
+    -out-md="/tmp/treedb-clusterbench-out/stage2_b3_rep${r}.md" || failed=1
   rm -rf /tmp/treedb-clusterbench-b3
 done
+test "$failed" -eq 0
 ```
 
 ### Stage 3 — `B4` (`3 reps`, `500` leaders, seeds `101/202/303` + EDN) & `B5` (`3 reps`, `4,096` burst keys)
 ```bash
+failed=0
 seeds=(101 202 303)
 for idx in 0 1 2; do
   r=$((idx + 1)); seed=${seeds[$idx]}
@@ -329,7 +356,7 @@ for idx in 0 1 2; do
       -data-dir=/tmp/treedb-clusterbench-b4 -jepsen-seed="$seed" \
       -jepsen-edn="/tmp/treedb-clusterbench-edn/b4_rep${r}/" \
       -out-json="/tmp/treedb-clusterbench-out/stage3_b4_rep${r}_${drv}.json" \
-      -out-md="/tmp/treedb-clusterbench-out/stage3_b4_rep${r}_${drv}.md"
+      -out-md="/tmp/treedb-clusterbench-out/stage3_b4_rep${r}_${drv}.md" || failed=1
     rm -rf /tmp/treedb-clusterbench-b4
   done
 done
@@ -340,14 +367,16 @@ for r in 1 2 3; do
     ./bin/treedb-cluster-bench -scale=full -cells=B5 -drivers="$drv" -fsync=true \
       -data-dir=/tmp/treedb-clusterbench-b5 \
       -out-json="/tmp/treedb-clusterbench-out/stage3_b5_rep${r}_${drv}.json" \
-      -out-md="/tmp/treedb-clusterbench-out/stage3_b5_rep${r}_${drv}.md"
+      -out-md="/tmp/treedb-clusterbench-out/stage3_b5_rep${r}_${drv}.md" || failed=1
     rm -rf /tmp/treedb-clusterbench-b5
   done
 done
+test "$failed" -eq 0
 ```
 
 ### Stage 4 — `B6` Jepsen Nemesis Campaign (`3` seeds `101/202/303` × `3` drivers + EDN)
 ```bash
+failed=0
 for seed in 101 202 303; do
   mkdir -p "/tmp/treedb-clusterbench-edn/b6_seed${seed}"
   for drv in etcd-multiraft safekeeper s3cas; do
@@ -356,8 +385,9 @@ for seed in 101 202 303; do
       -data-dir=/tmp/treedb-clusterbench-b6 -jepsen-seed="$seed" \
       -jepsen-edn="/tmp/treedb-clusterbench-edn/b6_seed${seed}/" \
       -out-json="/tmp/treedb-clusterbench-out/stage4_b6_seed${seed}_${drv}.json" \
-      -out-md="/tmp/treedb-clusterbench-out/stage4_b6_seed${seed}_${drv}.md"
+      -out-md="/tmp/treedb-clusterbench-out/stage4_b6_seed${seed}_${drv}.md" || failed=1
     rm -rf /tmp/treedb-clusterbench-b6
   done
 done
+test "$failed" -eq 0
 ```
