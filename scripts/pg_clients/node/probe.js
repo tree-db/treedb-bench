@@ -27,7 +27,10 @@ async function run(db) {
       await tx.exec("ROLLBACK TO SAVEPOINT s");
       stage = "check";
       assert.equal((await tx.rows(select))[0].label, "committed");
-      await tx.exec(`UPDATE ${table} SET label='uncommitted' WHERE id=1`);
+      stage = "update_before_rollback";
+      const changed = await tx.rows(`UPDATE ${table} SET label='uncommitted' WHERE id=1 RETURNING label`);
+      assert.deepEqual(changed.map(row => row.label), ["uncommitted"]);
+      assert.deepEqual((await tx.rows(select)).map(row => row.label), ["uncommitted"]);
       stage = "rollback";
       throw rollback;
     });
@@ -79,7 +82,8 @@ async function drizzle() {
   }
 }
 
-(process.argv[2] === "drizzle" ? drizzle() : prisma()).then(
+module.exports = { run };
+if (require.main === module) (process.argv[2] === "drizzle" ? drizzle() : prisma()).then(
   () => console.log(JSON.stringify({ status: "passed", stage, value: "committed" })),
   e => {
     console.log(JSON.stringify({ status: "failed", stage, sqlstate: e.meta?.code || e.cause?.code || (e.severity && e.code) }));

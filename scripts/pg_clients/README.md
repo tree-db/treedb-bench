@@ -11,6 +11,7 @@ uv pip install -r requirements.txt
 (cd node && npm ci --ignore-scripts && ./node_modules/.bin/prisma generate)
 (cd go && go vet -trimpath ./... && go test -trimpath ./... && go build -trimpath -o probe .)
 .venv/bin/python -m unittest
+node --test node/probe.test.js
 .venv/bin/python run.py --engine-sha "$ENGINE_SHA" --out /tmp/clients.json
 ```
 

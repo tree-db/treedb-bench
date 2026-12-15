@@ -69,8 +69,16 @@ async def asyncpg_probe():
                 await conn.execute(sql)
             else:
                 check(await conn.fetchval(sql), expected)
-    finally:
+    except BaseException:
+        try:
+            await conn.close(timeout=5)
+        except Exception:
+            pass  # Preserve the first failing stage and its SQLSTATE.
+        raise
+    else:
+        stage = "close"
         await conn.close(timeout=5)
+        stage = "readback"
 
 
 def sqlalchemy_probe():

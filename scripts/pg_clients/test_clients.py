@@ -20,3 +20,18 @@ class ClientTests(unittest.TestCase):
     def test_dsn_not_logged(self):
         msg = '{"status":"failed","stage":"insert","detail":"postgres://user:secret@example"}'
         self.assertNotIn("secret", str(run.parse(msg, 1)))
+
+    def test_asyncpg_close_preserves_first_error(self):
+        import asyncio
+        import os
+        import sys
+        from unittest.mock import AsyncMock
+        with patch.dict(os.environ, PROBE_TABLE="test", PROBE_DSN="unused"):
+            import probe
+        conn = AsyncMock()
+        conn.execute.side_effect = RuntimeError("original")
+        conn.close.side_effect = TimeoutError()
+        with patch.dict(sys.modules, asyncpg=AsyncMock(connect=AsyncMock(return_value=conn))):
+            with self.assertRaisesRegex(RuntimeError, "original"):
+                asyncio.run(probe.asyncpg_probe())
+        conn.close.assert_awaited_once_with(timeout=5)

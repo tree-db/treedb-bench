@@ -12,7 +12,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 CLIENTS = ("psycopg", "asyncpg", "sqlalchemy", "pgx", "gorm", "prisma", "drizzle")
 STAGES = ("setup", "connect", "migrate", "introspect", "insert", "upsert", "begin",
-          "savepoint", "update", "restore", "check", "rollback", "readback", "close")
+          "savepoint", "update", "restore", "check", "update_before_rollback", "rollback", "readback", "close")
 
 
 def parse(stdout, code):
