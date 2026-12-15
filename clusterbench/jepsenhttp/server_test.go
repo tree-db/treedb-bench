@@ -708,3 +708,65 @@ func TestServer_ShutdownBeforeServeNeverBlocks(t *testing.T) {
 		}
 	}
 }
+
+type linkMatrixMockDriver struct {
+	*minimalMockDriver
+	ringCalls atomic.Int64
+}
+
+func (m *linkMatrixMockDriver) BlockLink(int, int) error         { return nil }
+func (m *linkMatrixMockDriver) SetPartitionGroups([][]int) error { return nil }
+func (m *linkMatrixMockDriver) SetMajoritiesRing() error {
+	m.ringCalls.Add(1)
+	return nil
+}
+
+func TestServer_PartitionMajoritiesRingRejectsFewerThanThreeNodes(t *testing.T) {
+	for _, nodes := range []int{1, 2} {
+		mock := &linkMatrixMockDriver{minimalMockDriver: newMinimalMockDriver()}
+		srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+			Driver:     mock,
+			Nodes:      nodes,
+			Partitions: 1,
+		})
+		if err != nil {
+			t.Fatalf("nodes=%d NewServer: %v", nodes, err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		resp, raw := doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis", `{"action":"partition-majorities-ring"}`)
+		ts.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("nodes=%d expected 400 for partition-majorities-ring, got %d body=%s", nodes, resp.StatusCode, raw)
+		}
+		var errResp jepsenhttp.ErrorResponse
+		if err := json.Unmarshal(raw, &errResp); err != nil {
+			t.Fatalf("nodes=%d unmarshal error: %v", nodes, err)
+		}
+		if errResp.Code != "invalid_cluster_size" || errResp.Ambiguous {
+			t.Fatalf("nodes=%d unexpected error payload: %+v", nodes, errResp)
+		}
+		if mock.ringCalls.Load() != 0 {
+			t.Fatalf("nodes=%d SetMajoritiesRing must not be called for < 3 nodes", nodes)
+		}
+	}
+
+	// 3-node cluster succeeds and delegates to SetMajoritiesRing.
+	mock3 := &linkMatrixMockDriver{minimalMockDriver: newMinimalMockDriver()}
+	srv3, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     mock3,
+		Nodes:      3,
+		Partitions: 1,
+	})
+	if err != nil {
+		t.Fatalf("nodes=3 NewServer: %v", err)
+	}
+	ts3 := httptest.NewServer(srv3.Handler())
+	defer ts3.Close()
+	resp, raw := doJSON(t, http.MethodPost, ts3.URL+"/v1/admin/nemesis", `{"action":"partition-majorities-ring"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("nodes=3 expected 200 for partition-majorities-ring, got %d body=%s", resp.StatusCode, raw)
+	}
+	if mock3.ringCalls.Load() != 1 {
+		t.Fatalf("nodes=3 expected 1 SetMajoritiesRing call, got %d", mock3.ringCalls.Load())
+	}
+}

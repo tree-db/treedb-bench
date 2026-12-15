@@ -51,16 +51,16 @@
 (def ^:private register-values ["v0" "v1" "v2" "v3" "v4"])
 
 (def ^:private http-bridge-supported-faults
+  "Disruptive faults selectable via --nemesis in http-bridge mode.
+  Recovery-only actions (:heal, :restart-node, :resume-node) are invoked
+  internally during recovery phases and are excluded from --nemesis."
   #{:partition-one
     :partition-halves
     :partition-majorities-ring
     :kill-leader
     :kill-node
-    :restart-node
     :pause-node
-    :resume-node
-    :s3-fault
-    :heal})
+    :s3-fault})
 
 (def ^:private os-container-supported-faults
   #{:partition-majorities-ring
@@ -75,7 +75,6 @@
   {:partition-majorities-ring :link_matrix
    :partition-halves          :link_matrix
    :pause-node                :pause_node
-   :resume-node               :pause_node
    :s3-fault                  :s3_fault
    :kill-leader               :leader_aware})
 
@@ -460,11 +459,13 @@
               (catch Throwable _ nil)))
           urls)))
 
-(defn- os-kill-process-nemesis
+(defn os-kill-process-nemesis
   "Phase 1 OS-level SIGKILL nemesis for standalone treedb-cluster containers.
   - Fails closed if `pkill` exits non-zero (never masks missing process via `|| true`).
   - For :kill-leader, queries /v1/health to target the actual leader and fails
-    honestly rather than killing a random follower if no leader is identifiable."
+    honestly rather than killing a random follower if no leader is identifiable.
+  - On :restart-node with no tracked killed nodes, returns a clean no-op instead
+    of restarting healthy nodes."
   [proc-pattern restart-cmd]
   (let [killed-atom (atom #{})]
     (reify nemesis/Nemesis
@@ -506,16 +507,16 @@
                                 :error "kill-leader failed: unable to identify active leader from /v1/health"}))
 
             :restart-node
-            (let [targets (let [ks (vec @killed-atom)]
-                            (if (seq ks) ks nodes))]
+            (let [targets (vec (sort @killed-atom))]
               (cond
+                (empty? targets)
+                (assoc op :value {:ok true :action "restart-node" :restarted []})
+
                 (str/blank? restart-cmd)
                 (assoc op :value {:ok false
                                   :action "restart-node"
-                                  :error "restart-node failed: --restart-cmd must be configured for OS kill nemesis"})
-
-                (empty? targets)
-                (assoc op :value {:ok true :action "restart-node" :restarted []})
+                                  :targets targets
+                                  :error "restart-node failed: --restart-cmd must be configured to restart killed nodes"})
 
                 :else
                 (try
@@ -646,28 +647,31 @@
     :heal})
 
 (defn- nemesis-generator [mode nodes faults interval-sec]
-  (let [interval (max 1 (long (or interval-sec 3)))]
+  (let [interval (max 1 (long (or interval-sec 3)))
+        warmup (min interval 1)]
     (if (or (= mode :none) (empty? faults))
       nil
       (case mode
         :http-bridge
-        (cycle
-         (mapcat (fn [fault]
-                   [(gen/sleep interval)
-                    {:type :info :f fault}
-                    (gen/sleep interval)
-                    {:type :info :f :heal}])
-                 faults))
+        (cons (gen/sleep warmup)
+              (cycle
+               (mapcat (fn [fault]
+                         [{:type :info :f fault}
+                          (gen/sleep interval)
+                          {:type :info :f :heal}
+                          (gen/sleep interval)])
+                       faults)))
 
         :os-container
-        (cycle
-         (mapcat (fn [fault]
-                   (let [[start-op stop-op] (os-fault-ops nodes fault)]
-                     [(gen/sleep interval)
-                      start-op
-                      (gen/sleep interval)
-                      stop-op]))
-                 faults))
+        (cons (gen/sleep warmup)
+              (cycle
+               (mapcat (fn [fault]
+                         (let [[start-op stop-op] (os-fault-ops nodes fault)]
+                           [start-op
+                            (gen/sleep interval)
+                            stop-op
+                            (gen/sleep interval)]))
+                       faults)))
 
         nil))))
 
@@ -700,75 +704,99 @@
 
     :else false))
 
+(def ^:private os-start-f->fault
+  {:start-partition-ring   :partition-majorities-ring
+   :start-partition-halves :partition-halves
+   :start-partition-one    :partition-one
+   :start-pause            :pause-node
+   :kill-node              :kill-node
+   :kill-leader            :kill-leader
+   :bump-clock             :clock})
+
+(defn- canonical-fault-name [nem-mode f]
+  (case nem-mode
+    :os-container (get os-start-f->fault f f)
+    f))
+
 (defn nemesis-checker
   "Verifies that every invoked nemesis action actually succeeded (zero HTTP/OS
-  rejections or errors), at least one fault injected successfully when a nemesis
-  is enabled, and final heal/recovery succeeded."
+  rejections or errors), every requested disruptive fault type was successfully
+  injected at least once, and final heal/recovery succeeded."
   [nem-mode faults]
-  (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [nem-events (filterv #(= :nemesis (:process %)) history)]
-        (if (or (= nem-mode :none) (empty? faults))
-          {:valid? true
-           :mode nem-mode
-           :events (count nem-events)}
-          (let [error-events (->> nem-events
-                                  (filter #(nemesis-error-value? (:value %)))
-                                  (mapv (fn [op]
-                                          {:index (:index op)
-                                           :f (:f op)
-                                           :value (:value op)})))
-                completions (case nem-mode
-                              :http-bridge (filterv #(map? (:value %)) nem-events)
-                              (vec (take-nth 2 (rest nem-events))))
-                stop-fn (case nem-mode
-                          :http-bridge #(contains? #{:heal :stop} (:f %))
-                          #(contains? os-stop-fs (:f %)))
-                fault-completions (filterv #(not (stop-fn %)) completions)
-                heal-completions (filterv stop-fn completions)
-                ok-faults (filterv (fn [op]
-                                     (let [v (:value op)]
-                                       (and (not (nemesis-error-value? v))
-                                            (if (= nem-mode :http-bridge)
-                                              (true? (:ok v))
-                                              true))))
-                                   fault-completions)
-                ok-heals (filterv (fn [op]
-                                    (let [v (:value op)]
-                                      (and (not (nemesis-error-value? v))
-                                           (if (= nem-mode :http-bridge)
-                                             (true? (:ok v))
-                                             true))))
-                                  heal-completions)
-                last-heal (last heal-completions)
-                final-heal-ok? (boolean
-                                (and (some? last-heal)
-                                     (not (nemesis-error-value? (:value last-heal)))
-                                     (if (= nem-mode :http-bridge)
-                                       (true? (:ok (:value last-heal)))
-                                       true)))
-                errors (cond-> []
-                         (seq error-events)
-                         (conj {:reason :nemesis-action-failed
-                                :count (count error-events)
-                                :events error-events})
-
-                         (zero? (count ok-faults))
-                         (conj {:reason :zero-successful-fault-injections
-                                :faults-requested faults
-                                :completions (count completions)})
-
-                         (not final-heal-ok?)
-                         (conj {:reason :final-heal-failed
-                                :last-heal last-heal}))]
-            {:valid? (empty? errors)
+  (let [requested (vec (distinct faults))]
+    (reify checker/Checker
+      (check [_ _test history _opts]
+        (let [nem-events (filterv #(= :nemesis (:process %)) history)]
+          (if (or (= nem-mode :none) (empty? requested))
+            {:valid? true
              :mode nem-mode
-             :faults-requested faults
-             :nemesis-events (count nem-events)
-             :successful-faults (count ok-faults)
-             :successful-heals (count ok-heals)
-             :final-heal-ok? final-heal-ok?
-             :errors errors}))))))
+             :events (count nem-events)}
+            (let [error-events (->> nem-events
+                                    (filter #(nemesis-error-value? (:value %)))
+                                    (mapv (fn [op]
+                                            {:index (:index op)
+                                             :f (:f op)
+                                             :value (:value op)})))
+                  completions (case nem-mode
+                                :http-bridge (filterv #(map? (:value %)) nem-events)
+                                (vec (take-nth 2 (rest nem-events))))
+                  stop-fn (case nem-mode
+                            :http-bridge #(contains? #{:heal :stop} (:f %))
+                            #(contains? os-stop-fs (:f %)))
+                  fault-completions (filterv #(not (stop-fn %)) completions)
+                  heal-completions (filterv stop-fn completions)
+                  ok-faults (filterv (fn [op]
+                                       (let [v (:value op)]
+                                         (and (not (nemesis-error-value? v))
+                                              (if (= nem-mode :http-bridge)
+                                                (true? (:ok v))
+                                                true))))
+                                     fault-completions)
+                  observed-faults (into #{} (map #(canonical-fault-name nem-mode (:f %)) ok-faults))
+                  missing-faults (vec (remove observed-faults requested))
+                  ok-heals (filterv (fn [op]
+                                      (let [v (:value op)]
+                                        (and (not (nemesis-error-value? v))
+                                             (if (= nem-mode :http-bridge)
+                                               (true? (:ok v))
+                                               true))))
+                                    heal-completions)
+                  last-heal (last heal-completions)
+                  final-heal-ok? (boolean
+                                  (and (some? last-heal)
+                                       (not (nemesis-error-value? (:value last-heal)))
+                                       (if (= nem-mode :http-bridge)
+                                         (true? (:ok (:value last-heal)))
+                                         true)))
+                  errors (cond-> []
+                           (seq error-events)
+                           (conj {:reason :nemesis-action-failed
+                                  :count (count error-events)
+                                  :events error-events})
+
+                           (zero? (count ok-faults))
+                           (conj {:reason :zero-successful-fault-injections
+                                  :faults-requested requested
+                                  :completions (count completions)})
+
+                           (seq missing-faults)
+                           (conj {:reason :missing-fault-coverage
+                                  :missing-faults missing-faults
+                                  :observed-faults (vec (sort observed-faults))})
+
+                           (not final-heal-ok?)
+                           (conj {:reason :final-heal-failed
+                                  :last-heal last-heal}))]
+              {:valid? (empty? errors)
+               :mode nem-mode
+               :faults-requested requested
+               :observed-faults (vec (sort observed-faults))
+               :missing-faults missing-faults
+               :nemesis-events (count nem-events)
+               :successful-faults (count ok-faults)
+               :successful-heals (count ok-heals)
+               :final-heal-ok? final-heal-ok?
+               :errors errors})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Workloads
@@ -911,7 +939,7 @@
     :default "http-bridge"
     :validate [#(contains? #{"http-bridge" "os-container" "none"} (str/lower-case %))
                "Must be 'http-bridge', 'os-container', or 'none'"]]
-   [nil "--nemesis FAULTS" "Comma-separated faults (http-bridge: partition-majorities-ring,partition-one,partition-halves,kill-leader,kill-node,pause-node,s3-fault,all,none; os-container: partition-majorities-ring,partition-halves,partition-one,pause-node,kill-node,kill-leader,clock,all,none)"
+   [nil "--nemesis FAULTS" "Comma-separated disruptive faults (http-bridge: partition-majorities-ring,partition-one,partition-halves,kill-leader,kill-node,pause-node,s3-fault,all,none; os-container: partition-majorities-ring,partition-halves,partition-one,pause-node,kill-node,kill-leader,clock,all,none)"
     :default "partition-majorities-ring"]
    [nil "--nemesis-interval SEC" "Seconds between nemesis fault start and heal"
     :default 3

@@ -621,6 +621,10 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotImplemented, "not_implemented", fmt.Sprintf("driver %q does not implement LinkMatrixDriver for partition-majorities-ring", s.driverName), false)
 			return
 		}
+		if s.nodes < 3 {
+			writeError(w, http.StatusBadRequest, "invalid_cluster_size", "partition-majorities-ring requires at least 3 nodes", false)
+			return
+		}
 		if err := lm.SetMajoritiesRing(); err != nil {
 			s.writeDriverError(w, err, false)
 			return
