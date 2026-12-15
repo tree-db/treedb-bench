@@ -13,9 +13,8 @@ import (
 	"strings"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/protocol/nativewire"
 	"treedb.dev/collections/vectorpartition"
+	backenddb "treedb.dev/engine/db"
 )
 
 // m8ProductionMultiGroupAssetsV1 is persistent M3 asset materialization for
@@ -147,9 +146,6 @@ func newM8ProductionMultiGroupAssetsWithRouterV2(vectors [][]float64, groups []s
 	return h, nil
 }
 
-func (h *m8ProductionMultiGroupAssetsV1) RouterSource() nativewire.VectorPartitionCoordinatorRouterSourceV1 {
-	return m8TopologyRouterSourceV1{collection: h.collection, manifest: h.manifest}
-}
 func (h *m8ProductionMultiGroupAssetsV1) Close() error {
 	if h == nil {
 		return nil
@@ -235,42 +231,6 @@ func m8ValidateRetainedM3ProvenanceV1(cfg config, descriptor m3VariantDescriptor
 
 func openM8ProductionExistingAssetSetV1(dir string) (_ *m8ProductionMultiGroupAssetsV1, err error) {
 	return openM8ProductionExistingAssetSetModeV1(dir, true)
-}
-
-func m8RetainedOracleDomainCountsV1(cfg config) ([]int, error) {
-	domains, _, err := m8RetainedOracleShapesV1(cfg)
-	return domains, err
-}
-
-// Read both shapes under the same validated retained owner. Opening the same
-// database again merely to count representatives wastes I/O and can mix states.
-func m8RetainedOracleShapesV1(cfg config) ([]int, []int, error) {
-	dirs := cfg.m8VariantDBs
-	if cfg.m8ExistingDB != "" {
-		dirs = []string{cfg.m8ExistingDB}
-	}
-	counts := make([]int, 0, len(dirs))
-	representativeCounts := make([]int, 0, len(dirs))
-	for _, dir := range dirs {
-		assets, err := openM8ProductionExistingAssetSetV1(dir)
-		if err != nil {
-			return nil, nil, fmt.Errorf("open retained M8 manifest for work planning: %w", err)
-		}
-		partitions, domains := assets.manifest.PartitionCount, assets.manifest.DomainCount
-		representatives := assets.status.Representatives
-		if err := assets.Close(); err != nil {
-			return nil, nil, fmt.Errorf("close retained M8 manifest after work planning: %w", err)
-		}
-		if uint64(partitions) != uint64(cfg.partitions) || domains < 1 || domains > partitions {
-			return nil, nil, errors.New("retained M8 manifest does not match configured physical packs or logical domains")
-		}
-		if representatives < uint64(domains) || representatives > uint64(vectorpartition.DefaultRouterConfigV1().MaxRepresentatives) {
-			return nil, nil, errors.New("retained M8 representative count is outside the admitted model bounds")
-		}
-		counts = append(counts, int(domains))
-		representativeCounts = append(representativeCounts, int(representatives))
-	}
-	return counts, representativeCounts, nil
 }
 
 func openM8ProductionExistingAssetSetModeV1(dir string, readOnly bool) (_ *m8ProductionMultiGroupAssetsV1, err error) {
@@ -716,29 +676,6 @@ func m8RelabelTopologyManifestV1(local collections.VectorPartitionManifestV1, gr
 	return cloned, nil
 }
 
-type m8TopologyRouterSourceV1 struct {
-	collection *collections.Collection
-	manifest   collections.VectorPartitionManifestV1
-}
-
-func (s m8TopologyRouterSourceV1) OpenVectorPartitionCoordinatorRouterV1(ctx context.Context, index string, generation uint64) (nativewire.VectorPartitionCoordinatorRouterV1, error) {
-	router, err := (nativewire.CollectionVectorPartitionCoordinatorRouterSourceV1{Collection: s.collection}).OpenVectorPartitionCoordinatorRouterV1(ctx, index, generation)
-	if err != nil {
-		return nil, err
-	}
-	return m8TopologyRouterV1{VectorPartitionCoordinatorRouterV1: router, manifest: s.manifest}, nil
-}
-
-type m8TopologyRouterV1 struct {
-	nativewire.VectorPartitionCoordinatorRouterV1
-	manifest collections.VectorPartitionManifestV1
-}
-
-func (r m8TopologyRouterV1) Status() collections.VectorPartitionRouterRuntimeStatusV1 {
-	status := r.VectorPartitionCoordinatorRouterV1.Status()
-	status.Manifest = r.manifest
-	return status
-}
 func m8GroupAssetSetDigestV1(group string, manifest collections.VectorPartitionManifestV1) string {
 	var fields []string
 	for _, asset := range manifest.Assets {

@@ -1,7 +1,5 @@
 // treedb_vector_partition_bench is the pre-alpha deterministic oracle and
-// bounded qualification harness. Its system subcommands use the public
-// OperationsV1 TCP boundary and the production Raft topology; the older M8
-// loopback remains separate and cannot be selected by system-node configs.
+// local partition / HNSW benchmark harness.
 package main
 
 import (
@@ -29,9 +27,8 @@ import (
 	"unsafe"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/protocol/nativewire"
 	"treedb.dev/collections/vectorpartition"
+	backenddb "treedb.dev/engine/db"
 )
 
 const (
@@ -77,7 +74,6 @@ const (
 	memorySlackDenominator            = 4
 	memoryBudgetScope                 = "modeled_peak_live_bytes_v1: contiguous generated float64 fixture/query matrices and row headers; exact/selected top-k candidates; representative routing; persisted router ingest JSON/IDs/slices and source-row capture; HNSW partition JSON plus decoded JSON/vector batch; HNSW query merge and cache; 25% allocation slack; excludes TreeDB engine/index internals, Go runtime/GC metadata, and artifact/CLI encoding"
 	benchmarkWorkScope                = "benchmark_owned_vector_query_corpus_visits_v1: checksum exact truth once; mandatory truth plus enabled exhaustive/routing corpus passes for every probe/overlap row; excludes TreeDB HNSW engine-internal search work"
-	m8BenchmarkWorkScope              = "m8_query_passes_v1: measured coordinator requests, warmup/endpoint preflight, cached exhaustive attribution, and exact/approximate/local-HNSW attribution passes; excludes the pre-existing canonical source oracle and engine-internal HNSW work"
 	partitionAssignmentGraphV1        = "graph"
 	partitionAssignmentStableIDHashV1 = "stable_id_hash"
 	// shardPlanModeOffV1 keeps the operator-declared partition count
@@ -85,96 +81,60 @@ const (
 	// makes the explicit hot-byte budget authoritative: an explicit -partitions
 	// count remains the logical graph-domain count while physical packs and their
 	// capacities are derived before any artifact is built.
-	shardPlanModeOffV1         = "off"
-	shardPlanModeByteBoundedV1 = "byte_bounded"
-	// The canonical M8 corpus permits up to maxVectors primary memberships and
-	// up to one full duplicate membership per source row. At 64 conservative
-	// candidate bytes per membership, 128 MiB keeps that complete comparison
-	// bounded while allowing the required 1M + 20% overlap preflight to run.
-	m8ProductionCandidateBudgetBytesV1   uint64 = 128 << 20
-	defaultRouterScoreBudgetV3                  = 1024
-	defaultRouterPolicyDiagnosticWidthV1        = 64
-	defaultRouterPolicyDiagnosticBeamV1         = 96
+	shardPlanModeOffV1                   = "off"
+	shardPlanModeByteBoundedV1           = "byte_bounded"
+	defaultRouterScoreBudgetV3           = 1024
+	defaultRouterPolicyDiagnosticWidthV1 = 64
+	defaultRouterPolicyDiagnosticBeamV1  = 96
 )
 
 const partitionAssignmentGraphRepartitionedV1 = "graph_repartitioned"
 
 type config struct {
-	dataset                   string
-	partitions                int
-	probes                    []int
-	overlaps                  []float64
-	topK                      int
-	recallTarget              float64
-	seed                      int64
-	format                    string
-	out                       string
-	stages                    map[string]bool
-	command                   []string
-	maxVectors                int
-	maxBytes                  int64
-	baseSHA                   string
-	headSHA                   string
-	sourceCheckout            string
-	m3BuildDirty              bool
-	hnsw                      *treeDBPartitionHNSW
-	memory                    benchmarkMemoryPlan
-	stage                     string
-	m3PersistDir              string
-	m3IndexEpoch              uint64
-	m3FinalOfflineGraph       bool
-	m8ExistingDB              string
-	m8VariantDBs              []string
-	m8OracleDomainCounts      []int
-	partitionAssignment       string
-	partitionTruthOracle      bool
-	shardPlanMode             string
-	shardPlanTargetBytes      uint64
-	shardPlanRatio            float64
-	shardPlan                 vectorpartition.ShardPlanV1
-	homePacking               *vectorpartition.HomePackingReceiptV1
-	kahipPython               string
-	kahipPythonSHA256         string
-	kahipScript               string
-	kahipAdapterSHA256        string
-	kahipSource               string
-	kahipTimeout              time.Duration
-	partition                 vectorpartition.Config
-	partitionHNSWM            int
-	partitionHNSWEfC          int
-	router                    *treeDBRepresentativeRouter
-	coordinator               *m6CoordinatorHarnessV1
-	routerConfig              vectorpartition.RouterConfigV1
-	routerCandidates          int
-	sourceHNSWDegree          int
-	mode                      string
-	raftGroups                int
-	raftNodes                 int
-	concurrency               []int
-	warmup                    int
-	m8MeasuredRepetitions     int
-	profiles                  string
-	m8MatrixOut               string
-	m8MatrixProfiles          string
-	efSearch                  []int
-	m8MaxRSSBytes             uint64
-	m8MaxAssetBytes           uint64
-	m8MaxExactTruthVisits     int64
-	m8QualityDiagnostics      bool
-	m8QualityTraceQueries     int
-	m8RouterPolicyDiagnostics bool
-	m8RouterPolicyWidth       int
-	// Runtime work-planner inputs from the actual retained router models.
-	m8RouterPolicyRepresentativeCounts []int
-	m8TruthCache                       string
-	m8TruthCacheSHA256                 string
-	m8MembershipProbes                 int
-	m8MembershipPackLimit              int
-	m3MaxBenchmarkVisits               int64
-	m8CoordinatorLimits                nativewire.VectorPartitionCoordinatorLimitsV1
-	m8ShardLimits                      nativewire.VectorPartitionShardSearchLimitsV1
-	// The final qualifier and its exact child replay admit the offline M16 control.
-	m8FinalOfflineGraph bool
+	dataset              string
+	partitions           int
+	probes               []int
+	overlaps             []float64
+	topK                 int
+	recallTarget         float64
+	seed                 int64
+	format               string
+	out                  string
+	stages               map[string]bool
+	command              []string
+	maxVectors           int
+	maxBytes             int64
+	baseSHA              string
+	headSHA              string
+	sourceCheckout       string
+	m3BuildDirty         bool
+	hnsw                 *treeDBPartitionHNSW
+	memory               benchmarkMemoryPlan
+	stage                string
+	m3PersistDir         string
+	m3IndexEpoch         uint64
+	m3FinalOfflineGraph  bool
+	partitionAssignment  string
+	partitionTruthOracle bool
+	shardPlanMode        string
+	shardPlanTargetBytes uint64
+	shardPlanRatio       float64
+	shardPlan            vectorpartition.ShardPlanV1
+	homePacking          *vectorpartition.HomePackingReceiptV1
+	kahipPython          string
+	kahipPythonSHA256    string
+	kahipScript          string
+	kahipAdapterSHA256   string
+	kahipSource          string
+	kahipTimeout         time.Duration
+	partition            vectorpartition.Config
+	partitionHNSWM       int
+	partitionHNSWEfC     int
+	router               *treeDBRepresentativeRouter
+	routerConfig         vectorpartition.RouterConfigV1
+	routerCandidates     int
+	sourceHNSWDegree     int
+	m3MaxBenchmarkVisits int64
 }
 
 type kahipRequestPartitioner struct{}
@@ -414,32 +374,31 @@ type metricsV1 struct {
 	MappedBytes             int64   `json:"mapped_bytes"`
 }
 type runResult struct {
-	SchemaVersion      int                      `json:"schema_version"`
-	ResultKind         string                   `json:"result_kind"`
-	ProductionEvidence bool                     `json:"production_evidence"`
-	Command            []string                 `json:"command"`
-	BaseSHA            string                   `json:"base_sha"`
-	HeadSHA            string                   `json:"head_sha"`
-	GoVersion          string                   `json:"go_version"`
-	Hardware           string                   `json:"hardware_context"`
-	GOMAXPROCS         int                      `json:"gomaxprocs"`
-	GoMemoryLimitBytes int64                    `json:"go_memory_limit_bytes"`
-	Dataset            fixtureManifest          `json:"dataset"`
-	Partitions         int                      `json:"partitions"`
-	Overlap            float64                  `json:"overlap"`
-	Probes             int                      `json:"probes"`
-	TopK               int                      `json:"top_k"`
-	RecallTarget       float64                  `json:"recall_target"`
-	Seed               int64                    `json:"seed"`
-	MemoryBudgetBytes  int64                    `json:"memory_budget_bytes"`
-	ModeledPeakBytes   int64                    `json:"modeled_peak_bytes"`
-	MemoryBudgetScope  string                   `json:"memory_budget_scope"`
-	Warmup             int                      `json:"warmup"`
-	Samples            int                      `json:"samples"`
-	TimedBoundary      string                   `json:"timed_boundary"`
-	Stages             []stageResult            `json:"stages"`
-	Metrics            metricsV1                `json:"metrics"`
-	Coordinator        *m6CoordinatorEvidenceV1 `json:"coordinator,omitempty"`
+	SchemaVersion      int             `json:"schema_version"`
+	ResultKind         string          `json:"result_kind"`
+	ProductionEvidence bool            `json:"production_evidence"`
+	Command            []string        `json:"command"`
+	BaseSHA            string          `json:"base_sha"`
+	HeadSHA            string          `json:"head_sha"`
+	GoVersion          string          `json:"go_version"`
+	Hardware           string          `json:"hardware_context"`
+	GOMAXPROCS         int             `json:"gomaxprocs"`
+	GoMemoryLimitBytes int64           `json:"go_memory_limit_bytes"`
+	Dataset            fixtureManifest `json:"dataset"`
+	Partitions         int             `json:"partitions"`
+	Overlap            float64         `json:"overlap"`
+	Probes             int             `json:"probes"`
+	TopK               int             `json:"top_k"`
+	RecallTarget       float64         `json:"recall_target"`
+	Seed               int64           `json:"seed"`
+	MemoryBudgetBytes  int64           `json:"memory_budget_bytes"`
+	ModeledPeakBytes   int64           `json:"modeled_peak_bytes"`
+	MemoryBudgetScope  string          `json:"memory_budget_scope"`
+	Warmup             int             `json:"warmup"`
+	Samples            int             `json:"samples"`
+	TimedBoundary      string          `json:"timed_boundary"`
+	Stages             []stageResult   `json:"stages"`
+	Metrics            metricsV1       `json:"metrics"`
 }
 
 type treeDBRepresentativeRouter struct {
@@ -538,24 +497,6 @@ func run(args []string, stdout io.Writer) error {
 	if len(args) > 0 && args[0] == "local-hnsw-repair-m-timing" {
 		return runLocalHNSWRepairMTimingV1(args[1:], stdout)
 	}
-	if len(args) > 0 && args[0] == "local-hnsw-final-qualification" {
-		return runLocalHNSWFinalQualificationV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "system-node" {
-		return runVectorPartitionSystemNodeV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "system-check-topology" {
-		return runVectorPartitionSystemCheckTopologyV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "system-search" {
-		return runVectorPartitionSystemSearchV1(args[1:], stdout)
-	}
-	if len(args) > 0 && (args[0] == "hc-bridge" || args[0] == "system-hc-bridge") {
-		return runVectorPartitionHCBridgeV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "system-bench" {
-		return runVectorPartitionSystemBenchV1(args[1:], stdout)
-	}
 	if len(args) > 0 && args[0] == "system-export-dataset" {
 		return runVectorPartitionSystemExportDatasetV1(args[1:], stdout)
 	}
@@ -567,24 +508,6 @@ func run(args []string, stdout io.Writer) error {
 	}
 	if len(args) > 0 && args[0] == "import-fixture" {
 		return runImportFixtureV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "validate-qualification" {
-		return runValidateQualification(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "replay-m8-report" {
-		return runReplayM8ReportV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "whole-collection-reference" {
-		return runM8WholeCollectionReferenceV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "physical-resources" {
-		return runM8PhysicalResourcesV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "serving-resources" {
-		return runM8ServingResourcesV1(args[1:], stdout)
-	}
-	if len(args) > 0 && args[0] == "compare-m8-scaling" {
-		return runM8ScalingComparisonV1(args[1:], stdout)
 	}
 	return runWithRuntimeCapabilities(args, stdout, currentBenchmarkRuntimeCapabilities())
 }
@@ -759,14 +682,14 @@ func runWithRuntimeCapabilities(args []string, stdout io.Writer, capabilities be
 	if err != nil {
 		return err
 	}
-	if (cfg.stage == "router" || cfg.stage == m6CoordinatorStageV1 || cfg.stage == m8ProductionMultiGroupModeV1) && !capabilities.vectorPartitionNamespacePersistence {
-		return fmt.Errorf("%w: persisted M4/M6 evidence requires durable vector-partition lifecycle publication", collections.ErrVectorPartitionNamespacePersistenceUnsupportedV1)
+	if cfg.stage == "router" && !capabilities.vectorPartitionNamespacePersistence {
+		return fmt.Errorf("%w: persisted M4 router evidence requires durable vector-partition lifecycle publication", collections.ErrVectorPartitionNamespacePersistenceUnsupportedV1)
 	}
 	if cfg.stage == "overlap,partition_index" && !capabilities.vectorPartitionNamespacePersistence {
 		return fmt.Errorf("%w: M3 partition-index evidence requires durable vector-partition lifecycle publication", collections.ErrVectorPartitionNamespacePersistenceUnsupportedV1)
 	}
 	command := "treedb_vector_partition_bench"
-	if cfg.stage == "overlap,partition_index" || cfg.stage == m8ProductionMultiGroupModeV1 {
+	if cfg.stage == "overlap,partition_index" {
 		command, err = os.Executable()
 		if err != nil {
 			return fmt.Errorf("resolve benchmark executable: %w", err)
@@ -800,7 +723,7 @@ func runWithRuntimeCapabilities(args []string, stdout io.Writer, capabilities be
 		if err == nil && cfg.partitionTruthOracle {
 			err = validatePartitionTruthOracleWithCaps(fixture, cfg.partitions, cfg.topK, cfg.partition.Degree, cfg.maxVectors, maxBenchmarkWorkUnits, cfg.maxBytes)
 		}
-	} else if cfg.stage == "overlap,partition_index" || cfg.stage == m6CoordinatorStageV1 || cfg.stage == m8ProductionMultiGroupModeV1 {
+	} else if cfg.stage == "overlap,partition_index" {
 		err = validateM3FixtureWithCaps(fixture, cfg.maxVectors, cfg.maxBytes)
 	} else {
 		err = validateFixtureWithCaps(fixture, cfg.maxVectors, cfg.maxBytes)
@@ -821,26 +744,6 @@ func runWithRuntimeCapabilities(args []string, stdout io.Writer, capabilities be
 	}
 	if cfg.seed != fixture.Seed {
 		return fmt.Errorf("-seed %d does not match fixture seed %d", cfg.seed, fixture.Seed)
-	}
-	if cfg.stage == m8ProductionMultiGroupModeV1 {
-		if cfg.topK > fixture.Vectors {
-			return errors.New("top-k cannot exceed fixture vectors")
-		}
-		if cfg.topK > nativewire.DefaultVectorPartitionShardSearchLimitsV1().MaxTopK {
-			return fmt.Errorf("top-k cannot exceed M8 shard limit %d", nativewire.DefaultVectorPartitionShardSearchLimitsV1().MaxTopK)
-		}
-		cfg.m8OracleDomainCounts, cfg.m8RouterPolicyRepresentativeCounts, err = m8RetainedOracleShapesV1(cfg)
-		if err != nil {
-			return err
-		}
-		if _, err := validateM8BenchmarkWork(cfg, fixture, maxBenchmarkWorkUnits, cfg.maxBytes); err != nil {
-			return err
-		}
-		vectors, queries, err := m8ProductionFixtureDataV1(cfg, fixture)
-		if err != nil {
-			return err
-		}
-		return runM8ProductionMultiGroupV1(cfg, fixture, vectors, queries, stdout)
 	}
 	if cfg.stage == "partition" || cfg.stage == "overlap,partition_index" {
 		// The partition builder owns only the frozen vector corpus and its own
@@ -925,7 +828,7 @@ func runWithRuntimeCapabilities(args []string, stdout io.Writer, capabilities be
 			runErr = errors.Join(runErr, cfg.hnsw.Close())
 		}()
 	}
-	if cfg.stage == "router" || cfg.stage == m6CoordinatorStageV1 {
+	if cfg.stage == "router" {
 		buildCPUStart, buildCPUAvailable := vectorPartitionBenchmarkCPUNanos()
 		cfg.router, err = newTreeDBRepresentativeRouter(vectors, cfg.partitions, cfg.routerConfig, cfg.routerCandidates, cfg.sourceHNSWDegree)
 		if err != nil {
@@ -942,16 +845,6 @@ func runWithRuntimeCapabilities(args []string, stdout io.Writer, capabilities be
 		defer func() {
 			runErr = errors.Join(runErr, cfg.router.Close())
 		}()
-		if cfg.stage == m6CoordinatorStageV1 {
-			cfg.coordinator, err = newM6CoordinatorHarnessV1(cfg.router, vectors, cfg.partitions)
-			if err != nil {
-				return fmt.Errorf("build M6 local-service coordinator stage: %w", err)
-			}
-			coordinator := cfg.coordinator
-			defer func() {
-				runErr = errors.Join(runErr, coordinator.Close())
-			}()
-		}
 	}
 	for _, overlap := range cfg.overlaps {
 		for _, probes := range cfg.probes {
@@ -979,40 +872,16 @@ func runWithRuntimeCapabilities(args []string, stdout io.Writer, capabilities be
 	return nil
 }
 
-func m8ProductionFixtureDataV1(cfg config, fixture fixtureManifest) ([][]float64, [][]float64, error) {
-	// The matrix parent owns descriptor validation and subprocess orchestration
-	// only. Each fresh child reconstructs and verifies the corpus, so retaining a
-	// second copy in the blocked parent would make machine peak memory exceed the
-	// independently reported child RSS.
-	if len(cfg.m8VariantDBs) > 0 {
-		return nil, nil, nil
-	}
-	vectors, queries, err := loadFixtureDataV1(cfg.dataset, fixture)
-	if err != nil {
-		return nil, nil, err
-	}
-	if fixtureChecksumFromData(vectors, queries) != fixture.Checksum {
-		return nil, nil, errors.New("fixture checksum does not match generated vector/query/truth stream")
-	}
-	return vectors, queries, nil
-}
-
 func parseConfig(args []string) (config, error) {
 	cfg := config{
 		format: "json", topK: 10, recallTarget: .9, seed: 1, stage: "simulation",
-		warmup:              1,
 		partitionAssignment: partitionAssignmentGraphV1,
 		shardPlanMode:       shardPlanModeOffV1, shardPlanRatio: -1,
 		kahipTimeout: kahipDefaultTimeout,
 		partition:    vectorpartition.DefaultConfig(), routerConfig: vectorpartition.DefaultRouterConfigV1(),
 		routerCandidates: defaultRouterScoreBudgetV3, sourceHNSWDegree: partitionHNSWDegree,
-		m8MaxRSSBytes: uint64(maxFixtureBytes), m8MaxAssetBytes: uint64(maxFixtureBytes), m8MaxExactTruthVisits: maxBenchmarkWorkUnits,
-		m8CoordinatorLimits: nativewire.DefaultVectorPartitionCoordinatorLimitsV1(),
-		m8ShardLimits:       nativewire.DefaultVectorPartitionShardSearchLimitsV1(),
 	}
-	cfg.m8CoordinatorLimits.MaxCandidateBytes = m8ProductionCandidateBudgetBytesV1
-	cfg.m8ShardLimits.MaxCandidateBytes = m8ProductionCandidateBudgetBytesV1
-	var probes, overlap, concurrency, efSearch, m8VariantDBs string
+	var probes, overlap string
 	var stages string
 	var routerMaxVectors int
 	fs := flag.NewFlagSet("treedb_vector_partition_bench", flag.ContinueOnError)
@@ -1025,37 +894,13 @@ func parseConfig(args []string) (config, error) {
 	fs.Int64Var(&cfg.seed, "seed", cfg.seed, "fixture generation seed (must match manifest)")
 	fs.StringVar(&cfg.baseSHA, "base-sha", "", "explicit immutable base revision for retained replay provenance")
 	fs.StringVar(&cfg.headSHA, "head-sha", "", "explicit immutable head revision for retained replay provenance")
-	fs.StringVar(&cfg.sourceCheckout, "source-checkout", "", "canonical Git toplevel used for retained M3/M8 replay provenance")
+	fs.StringVar(&cfg.sourceCheckout, "source-checkout", "", "canonical Git toplevel used for retained M3 replay provenance")
 	fs.StringVar(&cfg.format, "format", cfg.format, "json or text")
 	fs.StringVar(&cfg.out, "out", "", "artifact directory")
-	fs.StringVar(&cfg.stage, "stage", cfg.stage, "simulation, partition, overlap,partition_index, router, or distributed_simulation_or_cluster")
-	fs.StringVar(&cfg.mode, "mode", "", "production_multi_group (canonical M8 alias for -stage)")
-	fs.IntVar(&cfg.raftGroups, "raft-groups", 0, "M8 data Raft group count")
-	fs.IntVar(&cfg.raftNodes, "raft-nodes-per-group", 3, "M8 Raft members per data group (currently exactly 3)")
-	fs.StringVar(&concurrency, "concurrency", "1", "comma-separated M8 query concurrency")
-	fs.IntVar(&cfg.warmup, "warmup", cfg.warmup, "M8 minimum untimed topology warmup requests before the measured sweep (0 disables approximate warmup)")
-	fs.IntVar(&cfg.m8MeasuredRepetitions, "m8-measured-repetitions", 1, "M8 measured windows per coordinate (1..10); alternate coordinate order, share untimed attribution")
-	fs.StringVar(&efSearch, "ef-search", "128", "comma-separated M8 local HNSW ef_search values")
-	fs.StringVar(&cfg.profiles, "profiles", "", "M8 profile artifact directory")
-	fs.StringVar(&cfg.m8MatrixOut, "m8-matrix-out", "", "internal matrix-wide output root for child cleanliness checks")
-	fs.StringVar(&cfg.m8MatrixProfiles, "m8-matrix-profiles", "", "internal matrix-wide profile root for child cleanliness checks")
-	fs.StringVar(&cfg.m3PersistDir, "m3-persist-db", "", "retain the single overlap,partition_index row as a persistent TreeDB directory for downstream service benchmarks")
+	fs.StringVar(&cfg.stage, "stage", cfg.stage, "simulation, partition, overlap,partition_index, or router")
+	fs.StringVar(&cfg.m3PersistDir, "m3-persist-db", "", "retain the single overlap,partition_index row as a persistent TreeDB directory for downstream benchmarks")
 	fs.Uint64Var(&cfg.m3IndexEpoch, "m3-index-epoch", 0, "schema generation for the fresh M3 source index; zero preserves historical definitions, one supports public lifecycle fixtures")
-	fs.BoolVar(&cfg.m3FinalOfflineGraph, "m3-final-offline-graph", false, "materialize the final qualifier's retained M16/eFC128 offline graph control")
-	fs.StringVar(&cfg.m8ExistingDB, "m8-existing-db", "", "read-only existing TreeDB M3 asset directory for production_multi_group; never rebuilt or deleted")
-	fs.StringVar(&m8VariantDBs, "m8-variant-dbs", "", "comma-separated retained M3 directories for the strict three-variant production matrix")
-	fs.Uint64Var(&cfg.m8MaxRSSBytes, "m8-max-rss-bytes", cfg.m8MaxRSSBytes, "hard process peak-RSS acceptance bound for production_multi_group")
-	fs.Uint64Var(&cfg.m8MaxAssetBytes, "m8-max-persistent-asset-bytes", cfg.m8MaxAssetBytes, "hard persistent derived-asset byte bound for production_multi_group")
-	fs.Int64Var(&cfg.m8MaxExactTruthVisits, "m8-max-exact-truth-visits", cfg.m8MaxExactTruthVisits, "hard exact source-query visit bound for production_multi_group")
-	fs.BoolVar(&cfg.m8QualityDiagnostics, "m8-quality-diagnostics", false, "enable versioned offline coverage-cost/no-coarsening attribution (top-k <= 10); ordinary search is unchanged")
-	fs.IntVar(&cfg.m8QualityTraceQueries, "m8-quality-trace-queries", 0, "sample the first 0..8 quality queries with structurally bounded existing local traces")
-	fs.BoolVar(&cfg.m8RouterPolicyDiagnostics, "m8-router-policy-diagnostics", false, "compare router ranking policies offline on identical candidates; requires -m8-quality-diagnostics and does not change serving")
-	fs.IntVar(&cfg.m8RouterPolicyWidth, "m8-router-policy-width", 0, "nearest returned representatives used by the offline flat-HNSW diagnostic; zero uses the bounded default")
-	fs.StringVar(&cfg.m8TruthCache, "m8-truth-cache", "", "external canonical exact-truth cache directory; identity-bound and fail-closed")
-	fs.StringVar(&cfg.m8TruthCacheSHA256, "m8-truth-cache-sha256", "", "independently trusted SHA-256 of the canonical truth-cache artifact required for cache reuse")
-	fs.IntVar(&cfg.m8MembershipProbes, "m8-membership-probes", 0, "read-only retained membership feasibility gate logical-domain limit; 1..2 with pack limit")
-	fs.IntVar(&cfg.m8MembershipPackLimit, "m8-membership-pack-limit", 0, "read-only retained membership feasibility gate expanded physical-pack limit")
-	fs.BoolVar(&cfg.m8FinalOfflineGraph, "m8-final-offline-graph", false, "replay the final qualifier's retained offline graph control")
+	fs.BoolVar(&cfg.m3FinalOfflineGraph, "m3-final-offline-graph", false, "materialize the retained M16/eFC128 offline graph control")
 	fs.StringVar(&cfg.partitionAssignment, "partition-assignment", cfg.partitionAssignment, "partition assignment for partition/M3 stages: graph or stable_id_hash")
 	fs.StringVar(&cfg.shardPlanMode, "shard-plan", cfg.shardPlanMode, "off keeps -partitions as both logical and physical; byte_bounded treats it as the graph-domain count and derives physical packs from the hot-byte budget")
 	fs.Uint64Var(&cfg.shardPlanTargetBytes, "shard-plan-target-hot-bytes", 0, "explicit per-pack hot-byte budget for -shard-plan byte_bounded; zero inherits the selected portable default")
@@ -1090,12 +935,9 @@ func parseConfig(args []string) (config, error) {
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
-	routerCandidatesSet, routerMaxVectorsSet := false, false
+	routerMaxVectorsSet := false
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "router-score-budget":
-			routerCandidatesSet = true
-		case "router-max-vectors":
+		if f.Name == "router-max-vectors" {
 			routerMaxVectorsSet = true
 		}
 	})
@@ -1108,58 +950,18 @@ func parseConfig(args []string) (config, error) {
 	if cfg.partition.MaxDistanceWork < 1 || cfg.partition.MaxPartitionWork < 1 || cfg.m3MaxBenchmarkVisits < 1 {
 		return config{}, errors.New("partition work and M3 benchmark-visit limits must be positive")
 	}
-	if cfg.m8TruthCacheSHA256 != "" && (cfg.m8TruthCache == "" || len(cfg.m8TruthCacheSHA256) != sha256.Size*2 || strings.ToLower(cfg.m8TruthCacheSHA256) != cfg.m8TruthCacheSHA256) {
-		return config{}, errors.New("-m8-truth-cache-sha256 must be lowercase 64-hex")
-	}
-	if cfg.m8TruthCacheSHA256 != "" {
-		if decoded, err := hex.DecodeString(cfg.m8TruthCacheSHA256); err != nil || len(decoded) != sha256.Size {
-			return config{}, errors.New("-m8-truth-cache-sha256 must be lowercase 64-hex")
-		}
-	}
-	if (cfg.m8MembershipProbes == 0) != (cfg.m8MembershipPackLimit == 0) {
-		return config{}, errors.New("-m8-membership-probes and -m8-membership-pack-limit must be supplied together")
-	}
-	if cfg.mode != "" {
-		if cfg.mode != m8ProductionMultiGroupModeV1 || cfg.stage != "simulation" {
-			return config{}, errors.New("-mode supports only production_multi_group and cannot be combined with -stage")
-		}
-		cfg.stage = cfg.mode
-	}
 	// The offline M2 builder does not execute M0 probe simulations. Preserve
 	// the simulation requirement while allowing the issue's partition-stage
 	// invocation to omit a meaningless -probes flag.
-	if (cfg.stage == "partition" || cfg.stage == "overlap,partition_index" || cfg.stage == "router" || cfg.stage == m6CoordinatorStageV1) && probes == "" {
+	if (cfg.stage == "partition" || cfg.stage == "overlap,partition_index" || cfg.stage == "router") && probes == "" {
 		probes = "1"
-	}
-	if cfg.stage == m8ProductionMultiGroupModeV1 && probes == "" {
-		probes = strconv.Itoa(cfg.partitions)
 	}
 	var err error
 	if cfg.probes, err = parseInts(probes); err != nil {
 		return config{}, fmt.Errorf("probes: %w", err)
 	}
-	if cfg.stage == m8ProductionMultiGroupModeV1 && !routerCandidatesSet {
-		cfg.routerCandidates = defaultRouterScoreBudgetV3
-	}
 	if cfg.overlaps, err = parseFloats(overlap); err != nil {
 		return config{}, fmt.Errorf("overlap: %w", err)
-	}
-	if cfg.concurrency, err = parseInts(concurrency); err != nil {
-		return config{}, fmt.Errorf("concurrency: %w", err)
-	}
-	if cfg.efSearch, err = parseInts(efSearch); err != nil {
-		return config{}, fmt.Errorf("ef-search: %w", err)
-	}
-	if m8VariantDBs != "" {
-		seen := map[string]bool{}
-		for _, item := range strings.Split(m8VariantDBs, ",") {
-			item = strings.TrimSpace(item)
-			if item == "" || seen[item] {
-				return config{}, errors.New("-m8-variant-dbs requires distinct nonempty paths")
-			}
-			seen[item] = true
-			cfg.m8VariantDBs = append(cfg.m8VariantDBs, item)
-		}
 	}
 	// The byte-bounded planner owns the physical pack count. It needs the
 	// authoritative fixture row count and dimensions, which are only loaded
@@ -1183,7 +985,7 @@ func parseConfig(args []string) (config, error) {
 		}
 	}
 	plannedPartitions := cfg.shardPlanMode == shardPlanModeByteBoundedV1 && cfg.partitions == 0
-	if cfg.dataset == "" || cfg.out == "" || !plannedPartitions && cfg.partitions < 1 || cfg.partitions > maxPartitions || cfg.topK < 1 || cfg.maxVectors < 1 || cfg.maxVectors > maxVectors || cfg.maxBytes < 8 || cfg.maxBytes > maxFixtureBytes || cfg.format != "json" && cfg.format != "text" || cfg.stage != "simulation" && cfg.stage != "partition" && cfg.stage != "overlap,partition_index" && cfg.stage != "router" && cfg.stage != m6CoordinatorStageV1 && cfg.stage != m8ProductionMultiGroupModeV1 || cfg.routerCandidates < 1 {
+	if cfg.dataset == "" || cfg.out == "" || !plannedPartitions && cfg.partitions < 1 || cfg.partitions > maxPartitions || cfg.topK < 1 || cfg.maxVectors < 1 || cfg.maxVectors > maxVectors || cfg.maxBytes < 8 || cfg.maxBytes > maxFixtureBytes || cfg.format != "json" && cfg.format != "text" || cfg.stage != "simulation" && cfg.stage != "partition" && cfg.stage != "overlap,partition_index" && cfg.stage != "router" || cfg.routerCandidates < 1 {
 		return config{}, errors.New("dataset, out, positive bounded partitions/top-k, and json|text format are required")
 	}
 	if err := validateSourceHNSWDegree(cfg.sourceHNSWDegree); err != nil {
@@ -1202,35 +1004,6 @@ func parseConfig(args []string) (config, error) {
 			return config{}, errors.New("overlap must be finite in [0,1]")
 		}
 	}
-	if cfg.stage == m8ProductionMultiGroupModeV1 {
-		if cfg.m8MaxRSSBytes == 0 || cfg.m8MaxAssetBytes == 0 || cfg.m8MaxExactTruthVisits < 1 {
-			return config{}, errors.New("production_multi_group requires positive RSS, persistent-asset, and exact-truth bounds")
-		}
-		if cfg.raftGroups < 2 || cfg.raftGroups > 64 || cfg.raftGroups > cfg.partitions || cfg.raftNodes != 3 || cfg.partitions < 4 {
-			return config{}, errors.New("production_multi_group requires 2..64 groups, exactly 3 nodes/group, at least 4 partitions, and groups <= partitions")
-		}
-		coordinatorLimits := nativewire.DefaultVectorPartitionCoordinatorLimitsV1()
-		if cfg.partitions > coordinatorLimits.MaxSelectedPartitions {
-			return config{}, fmt.Errorf("production_multi_group requires at most %d partitions", coordinatorLimits.MaxSelectedPartitions)
-		}
-		if len(cfg.concurrency) == 0 || len(cfg.efSearch) == 0 || cfg.warmup < 0 || cfg.warmup > 10_000 || cfg.m8MeasuredRepetitions < 1 || cfg.m8MeasuredRepetitions > 10 {
-			return config{}, errors.New("production_multi_group requires non-empty concurrency and ef-search sweeps, warmup in [0,10000], and measured repetitions in [1,10]")
-		}
-		for _, value := range cfg.concurrency {
-			if value < 1 || value > 256 {
-				return config{}, errors.New("each concurrency must be in [1,256]")
-			}
-		}
-		shardLimits := nativewire.DefaultVectorPartitionShardSearchLimitsV1()
-		for _, value := range cfg.efSearch {
-			if value < cfg.topK || value > shardLimits.MaxEfSearch {
-				return config{}, fmt.Errorf("each ef-search must be in [%d,%d]", cfg.topK, shardLimits.MaxEfSearch)
-			}
-		}
-		if !allUnique(cfg.probes) || !allUnique(cfg.efSearch) || !allUnique(cfg.concurrency) || !allUnique(cfg.overlaps) {
-			return config{}, errors.New("production_multi_group requires distinct probes, ef-search, concurrency, and overlap values")
-		}
-	}
 	if cfg.m3PersistDir != "" && (cfg.stage != "overlap,partition_index" || len(cfg.overlaps) != 1) {
 		return config{}, errors.New("-m3-persist-db requires stage overlap,partition_index with exactly one overlap ratio")
 	}
@@ -1242,24 +1015,6 @@ func parseConfig(args []string) (config, error) {
 	}
 	if cfg.routerCandidates < 1 || cfg.routerCandidates > collections.MaxVectorPartitionRouterScoreBudgetV3 {
 		return config{}, errors.New("router score budget must be in [1,1000000]")
-	}
-	if cfg.m8RouterPolicyDiagnostics && !cfg.m8QualityDiagnostics || cfg.m8RouterPolicyWidth < 0 || cfg.m8RouterPolicyWidth > defaultRouterPolicyDiagnosticBeamV1 || cfg.m8RouterPolicyWidth != 0 && !cfg.m8RouterPolicyDiagnostics {
-		return config{}, errors.New("router policy diagnostics require quality diagnostics and a width in the diagnostic beam bound")
-	}
-	if cfg.m8QualityDiagnostics && (cfg.stage != m8ProductionMultiGroupModeV1 || cfg.topK > 10) || cfg.m8QualityTraceQueries < 0 || cfg.m8QualityTraceQueries > m8QualityTraceMaxQueriesV1 || cfg.m8QualityTraceQueries > 0 && !cfg.m8QualityDiagnostics {
-		return config{}, errors.New("quality diagnostics require production_multi_group, top-k <= 10, and a trace sample in [0,8]")
-	}
-	if cfg.m8MembershipProbes != 0 && (cfg.stage != m8ProductionMultiGroupModeV1 || cfg.m8MembershipProbes < 1 || cfg.m8MembershipProbes > 2 || cfg.m8MembershipPackLimit < 1 || cfg.m8MembershipPackLimit > cfg.partitions || cfg.topK > 10 || cfg.m8TruthCache == "" || cfg.m8TruthCacheSHA256 == "" || cfg.m8ExistingDB == "" && len(cfg.m8VariantDBs) == 0) {
-		return config{}, errors.New("membership feasibility requires retained production_multi_group assets, trusted truth cache, top-k <= 10, P in [1,2], and a bounded physical-pack limit")
-	}
-	if cfg.m8ExistingDB != "" && cfg.stage != m8ProductionMultiGroupModeV1 {
-		return config{}, errors.New("-m8-existing-db requires production_multi_group")
-	}
-	if cfg.m8FinalOfflineGraph && (cfg.stage != m8ProductionMultiGroupModeV1 || cfg.m8ExistingDB == "" || len(cfg.m8VariantDBs) != 0) {
-		return config{}, errors.New("-m8-final-offline-graph requires production_multi_group with one existing database")
-	}
-	if len(cfg.m8VariantDBs) > 0 && (cfg.stage != m8ProductionMultiGroupModeV1 || cfg.m8ExistingDB != "" || len(cfg.m8VariantDBs) != 3) {
-		return config{}, errors.New("-m8-variant-dbs requires production_multi_group, exactly three directories, and no -m8-existing-db")
 	}
 	if cfg.partitionAssignment != partitionAssignmentGraphV1 && cfg.partitionAssignment != partitionAssignmentStableIDHashV1 {
 		return config{}, errors.New("-partition-assignment must be graph or stable_id_hash")
@@ -1344,26 +1099,9 @@ func parseConfig(args []string) (config, error) {
 	if cfg.stage == "router" && stages == "all" {
 		stages = "exact_representative_routing,approximate_representative_routing"
 	}
-	if cfg.stage == m6CoordinatorStageV1 && stages == "all" {
-		stages = m6CoordinatorAttributionStageV1
-	}
 	cfg.stages = stageSet(stages)
 	if len(cfg.stages) == 0 {
 		return config{}, errors.New("stages must name known stages or all")
-	}
-	if cfg.stage == m6CoordinatorStageV1 &&
-		(len(cfg.stages) != 1 || !cfg.stages[m6CoordinatorAttributionStageV1]) {
-		return config{}, errors.New("distributed_simulation_or_cluster requires only the M6 local-service coordinator attribution stage")
-	}
-	if cfg.stage == m6CoordinatorStageV1 {
-		shardLimits := nativewire.DefaultVectorPartitionShardSearchLimitsV1()
-		if cfg.partitions > m6CoordinatorMaxGroupsV1 || cfg.topK > shardLimits.MaxTopK ||
-			len(cfg.overlaps) != 1 || cfg.overlaps[0] != 0 {
-			return config{}, fmt.Errorf(
-				"distributed_simulation_or_cluster local-service evidence requires at most %d partitions, top-k at most %d, and exactly one zero overlap row",
-				m6CoordinatorMaxGroupsV1, shardLimits.MaxTopK,
-			)
-		}
 	}
 	cfg.partition.Seed = cfg.seed
 	cfg.partition.Partitions = cfg.partitions
@@ -1813,10 +1551,6 @@ func stageSet(raw string) map[string]bool {
 	}
 	for _, s := range strings.Split(raw, ",") {
 		s = strings.TrimSpace(s)
-		if s == m6CoordinatorAttributionStageV1 {
-			out[s] = true
-			continue
-		}
 		matched := false
 		for _, known := range knownStages {
 			if s == known {
@@ -1851,20 +1585,6 @@ func allUnique[T comparable](values []T) bool {
 		seen[value] = struct{}{}
 	}
 	return true
-}
-
-// m8WarmupCountAndConcurrencyV1 preserves an explicit zero-warmup request;
-// otherwise it primes the approximate router at the greatest measured client
-// concurrency before timed cells begin.
-func m8WarmupCountAndConcurrencyV1(cfg config) (count, concurrency int) {
-	concurrency = 1
-	for _, value := range cfg.concurrency {
-		concurrency = max(concurrency, value)
-	}
-	if cfg.warmup == 0 {
-		return 0, concurrency
-	}
-	return max(cfg.warmup, concurrency), concurrency
 }
 
 func parseFloats(raw string) ([]float64, error) {
@@ -2273,824 +1993,6 @@ type m3BenchmarkWorkPlan struct {
 	VectorQueryVisits           int64
 }
 
-type m8BenchmarkWorkPlan struct {
-	QualityDiagnosticWorkUnits           int64
-	QualityDiagnosticBytes               int64
-	RouterPolicyDiagnosticWorkUnits      int64
-	RouterPolicyDiagnosticBytes          int64
-	FixtureChecksumVectorVisits          int64
-	ExactTruthVectorVisits               int64
-	ExactWorkVectorVisits                int64
-	MeasuredQueryRequests                int64
-	WarmupAndPreflightQueryRequests      int64
-	AttributionQueryPasses               int64
-	MaxMembershipOracleSubsets           int64
-	MembershipOracleSubsetEvaluations    int64
-	MembershipOracleWorkUnits            int64
-	MembershipFeasibilityWorkUnits       int64
-	MembershipFeasibilityScratchBytes    int64
-	MembershipFeasibilityPopulationBytes int64
-	MembershipFeasibilityRetainedBytes   int64
-	SelectedPartitionSetupWorkUnits      int64
-	AttributionLinearWorkUnits           int64
-	FinalMembershipLinearScans           int64
-	FinalMembershipPairComparisons       int64
-	AttributionDiagnosticWorkUnits       int64
-	QueryRequests                        int64
-	RetainedCoordinatorCells             int64
-	RetainedCoordinatorResults           int64
-	PreflightResponseBytes               int64
-	PreflightQueryConversionBytes        int64
-	CurrentCellOutcomes                  int64
-	CurrentCellOutcomeBytes              int64
-	CurrentQueryConversionBytes          int64
-	FixtureResidentBytes                 int64
-	SourceSnapshotBytes                  int64
-	ExactTruthBytes                      int64
-	RetainedCoordinatorBytes             int64
-	CompleteAttemptReceiptBytes          int64
-	QualityDiagnosticReceiptBytes        int64
-	RouterPolicyDiagnosticReceiptBytes   int64
-	MeasurementReceiptBytes              int64
-	RetainedAttributionMatrices          int64
-	RetainedAttributionResults           int64
-	RetainedAttributionBytes             int64
-	AttributionMergeScratchResults       int64
-	AttributionMergeScratchBytes         int64
-	AttributionLiveResultSets            int64
-	AttributionLiveResultBytes           int64
-	AttributionApproximateRouteBytes     int64
-	AttributionQueryConversionBytes      int64
-	AttributionPrimaryHomeMapBytes       int64
-	AttributionFinalMembershipBytes      int64
-	AttributionHomeBuildScratchBytes     int64
-	ModeledPeakBytes                     int64
-}
-
-// m8MembershipFeasibilityPopulationBytesV1 separates the construction peak
-// from the immutable query/pack receipt retained after publication.
-func m8MembershipFeasibilityPopulationBytesV1(m fixtureManifest, cfg config, domains int) (population, retained int64, err error) {
-	if m.Vectors < 1 || m.Queries < 1 || cfg.topK < 1 || cfg.partitions < 1 || domains < 1 || domains > cfg.partitions || cfg.m8MembershipProbes < 1 || cfg.m8MembershipPackLimit < 1 || cfg.m8MembershipPackLimit > cfg.partitions {
-		return 0, 0, errors.New("cannot plan M8 membership feasibility population")
-	}
-	truthWidth := int64(min(cfg.topK, m.Vectors))
-	truthIDs, err := memoryMul(int64(m.Queries), truthWidth)
-	if err != nil {
-		return 0, 0, err
-	}
-	truthIDs = min(truthIDs, int64(m.Vectors))
-	maxPackMemberships := min(cfg.partitions, collections.DefaultVectorPartitionManifestLimits().MaxMembershipsPerVector+1)
-	maxDomainMemberships := min(domains, maxPackMemberships)
-
-	mapEntries, err := memoryMul(truthIDs, 6*memoryMapEntryBytes+2*int64(unsafe.Sizeof([]uint32{})))
-	if err != nil {
-		return 0, 0, err
-	}
-	membershipValues, err := memoryMul(2, truthIDs, int64(maxPackMemberships+maxDomainMemberships), int64(unsafe.Sizeof(uint32(0))))
-	if err != nil {
-		return 0, 0, err
-	}
-	queryEvidence, err := memoryMul(int64(m.Queries), int64(unsafe.Sizeof(m8MembershipFeasibilityQueryV1{}))+sha256.Size*2)
-	if err != nil {
-		return 0, 0, err
-	}
-	selectedDomains, err := memoryMul(2, int64(m.Queries), int64(cfg.m8MembershipProbes), int64(unsafe.Sizeof(uint32(0))))
-	if err != nil {
-		return 0, 0, err
-	}
-	expandedPacks, err := memoryMul(2, int64(m.Queries), int64(cfg.m8MembershipPackLimit), int64(unsafe.Sizeof(uint32(0))))
-	if err != nil {
-		return 0, 0, err
-	}
-	packEvidence, err := memoryMul(int64(cfg.partitions), int64(unsafe.Sizeof(m8MembershipFeasibilityPackV1{})))
-	if err != nil {
-		return 0, 0, err
-	}
-	domainGraphEvidence, err := memoryMul(int64(domains), int64(unsafe.Sizeof(m8MembershipFeasibilityDomainGraphV1{})))
-	if err != nil {
-		return 0, 0, err
-	}
-	retained, err = memoryAdd(queryEvidence, selectedDomains, expandedPacks, packEvidence, domainGraphEvidence)
-	if err != nil {
-		return 0, 0, err
-	}
-	domainHeaders, err := memoryMul(int64(domains), int64(unsafe.Sizeof([]uint32{})))
-	if err != nil {
-		return 0, 0, err
-	}
-	domainPackValues, err := memoryMul(2, int64(cfg.partitions), int64(unsafe.Sizeof(uint32(0))))
-	if err != nil {
-		return 0, 0, err
-	}
-	packOwnersAndCosts, err := memoryMul(int64(cfg.partitions), int64(unsafe.Sizeof(uint32(0)))+int64(unsafe.Sizeof(int64(0))))
-	if err != nil {
-		return 0, 0, err
-	}
-	domainPackLayout, err := memoryAdd(domainHeaders, domainPackValues, packOwnersAndCosts)
-	if err != nil {
-		return 0, 0, err
-	}
-	queryIDs, err := memoryMul(truthWidth, int64(unsafe.Sizeof("")))
-	if err != nil {
-		return 0, 0, err
-	}
-	coverageMasks, err := memoryMul(int64(domains), int64(unsafe.Sizeof(uint16(0))))
-	if err != nil {
-		return 0, 0, err
-	}
-	seenMemberships, err := memoryMul(int64(maxPackMemberships), memoryMapEntryBytes)
-	if err != nil {
-		return 0, 0, err
-	}
-	seenTruthIDs, err := memoryMul(truthWidth, memoryMapEntryBytes)
-	if err != nil {
-		return 0, 0, err
-	}
-	perQueryScratch, err := memoryAdd(queryIDs, coverageMasks, seenMemberships, seenTruthIDs)
-	if err != nil {
-		return 0, 0, err
-	}
-	population, err = memoryAdd(mapEntries, membershipValues, retained, domainPackLayout, perQueryScratch)
-	return population, retained, err
-}
-
-func validateM8BenchmarkWork(cfg config, m fixtureManifest, capUnits, capBytes int64) (m8BenchmarkWorkPlan, error) {
-	if capUnits < 1 || capBytes < 1 || cfg.partitions < 1 || cfg.topK < 1 || m.Vectors < 1 || m.Queries < 1 || m.Dimensions < 1 || len(cfg.overlaps) == 0 || len(cfg.probes) == 0 || len(cfg.efSearch) == 0 || len(cfg.concurrency) == 0 {
-		return m8BenchmarkWorkPlan{}, errors.New("cannot plan M8 benchmark work without positive caps, a valid fixture/top-k, and complete sweeps")
-	}
-	plan := m8BenchmarkWorkPlan{}
-	variantRuns := int64(1)
-	var supportedOverlaps int64
-	for _, overlap := range cfg.overlaps {
-		if overlap == 0 {
-			supportedOverlaps++
-		}
-	}
-	if cfg.m8ExistingDB != "" {
-		// A retained descriptor supplies the materialized overlap policy. The
-		// single-variant runner validates that the one configured overlap equals
-		// that descriptor, including for a nonzero overlap child.
-		supportedOverlaps = 1
-	}
-	if len(cfg.m8VariantDBs) > 0 {
-		// Each immutable matrix variant executes the complete single-overlap
-		// child path in its own process. Work is cumulative across children,
-		// while all retained result and attribution matrices below model the
-		// peak of one sequential child.
-		variantRuns = int64(len(cfg.m8VariantDBs))
-		supportedOverlaps = 1
-	}
-	oracleRuns, err := memoryMul(supportedOverlaps, variantRuns)
-	if err != nil {
-		return plan, err
-	}
-	oracleDomainCounts := cfg.m8OracleDomainCounts
-	if len(oracleDomainCounts) == 0 {
-		oracleDomainCounts = make([]int, int(oracleRuns))
-		for i := range oracleDomainCounts {
-			oracleDomainCounts[i] = cfg.partitions
-		}
-	} else if int64(len(oracleDomainCounts)) != oracleRuns {
-		return plan, errors.New("cannot plan M8 membership-oracle work without one logical-domain count per run")
-	}
-	plan.QualityDiagnosticWorkUnits, plan.QualityDiagnosticBytes, err = m8PlanQualityDiagnosticsV1(cfg, m, oracleDomainCounts, capUnits, capBytes)
-	if err != nil {
-		return plan, err
-	}
-	plan.RouterPolicyDiagnosticWorkUnits, plan.RouterPolicyDiagnosticBytes, err = m8PlanRouterPolicyDiagnosticsV1(cfg, m, oracleDomainCounts, capUnits, capBytes)
-	if err != nil {
-		return plan, err
-	}
-	qualityCells, err := memoryMul(int64(len(cfg.probes)), int64(len(cfg.efSearch)))
-	if err != nil {
-		return plan, err
-	}
-	for _, domains := range oracleDomainCounts {
-		qualityRows, err := m8QualityDiagnosticRowBytesV1(cfg, m, domains, qualityCells)
-		if err != nil {
-			return plan, err
-		}
-		plan.QualityDiagnosticReceiptBytes = max(plan.QualityDiagnosticReceiptBytes, qualityRows)
-		policyRows, err := m8RouterPolicyDiagnosticReceiptBytesV1(cfg, m, domains)
-		if err != nil {
-			return plan, err
-		}
-		plan.RouterPolicyDiagnosticReceiptBytes = max(plan.RouterPolicyDiagnosticReceiptBytes, policyRows)
-	}
-	if cfg.m8MembershipProbes != 0 {
-		for _, domains := range oracleDomainCounts {
-			work, scratch, err := m8MembershipFeasibilityPlanV1(m.Queries, min(cfg.topK, m.Vectors), domains, cfg.m8MembershipProbes)
-			if err != nil {
-				return plan, err
-			}
-			plan.MembershipFeasibilityWorkUnits, err = memoryAdd(plan.MembershipFeasibilityWorkUnits, work)
-			if err != nil {
-				return plan, err
-			}
-			plan.MembershipFeasibilityScratchBytes = max(plan.MembershipFeasibilityScratchBytes, scratch)
-			population, retained, err := m8MembershipFeasibilityPopulationBytesV1(m, cfg, domains)
-			if err != nil {
-				return plan, err
-			}
-			plan.MembershipFeasibilityPopulationBytes, err = memoryAdd(plan.MembershipFeasibilityPopulationBytes, population)
-			if err != nil {
-				return plan, err
-			}
-			plan.MembershipFeasibilityRetainedBytes, err = memoryAdd(plan.MembershipFeasibilityRetainedBytes, retained)
-			if err != nil {
-				return plan, err
-			}
-		}
-		if plan.MembershipFeasibilityWorkUnits > capUnits || plan.MembershipFeasibilityScratchBytes > capBytes || plan.MembershipFeasibilityPopulationBytes > capBytes {
-			return plan, fmt.Errorf("modeled M8 membership feasibility exceeds resource caps: work=%d scratch_bytes=%d population_bytes=%d", plan.MembershipFeasibilityWorkUnits, plan.MembershipFeasibilityScratchBytes, plan.MembershipFeasibilityPopulationBytes)
-		}
-	}
-	var membershipOracleSubsetsPerSweep int64
-	var membershipOracleWorkPerQuerySweep int64
-	var probeSum int64
-	truthWords := int64((cfg.topK + 63) / 64)
-	for _, probes := range cfg.probes {
-		if probes < 1 || probes > cfg.partitions {
-			return plan, errors.New("cannot plan M8 benchmark work with an invalid probe count")
-		}
-		nextProbeSum, err := memoryAdd(probeSum, int64(probes))
-		if err != nil {
-			return plan, err
-		}
-		probeSum = nextProbeSum
-		if supportedOverlaps == 0 {
-			continue
-		}
-		for _, domainCount := range oracleDomainCounts {
-			if domainCount < 1 || domainCount > cfg.partitions || probes > domainCount {
-				return plan, errors.New("cannot plan M8 benchmark work with an invalid logical-domain probe count")
-			}
-			if cfg.m8QualityDiagnostics {
-				// The new cache computes both cost curves once per query; its
-				// bounded DP work replaces this legacy subset/probe coordinate.
-				continue
-			}
-			combinations, err := m8MembershipOracleCombinationCountV1(domainCount, probes, maxBenchmarkWorkUnits)
-			if err != nil {
-				return plan, err
-			}
-			plan.MaxMembershipOracleSubsets = max(plan.MaxMembershipOracleSubsets, combinations)
-			membershipOracleSubsetsPerSweep, err = memoryAdd(membershipOracleSubsetsPerSweep, combinations)
-			if err != nil {
-				return plan, err
-			}
-			membershipPreparation, err := memoryMul(int64(cfg.topK), int64(domainCount))
-			if err != nil {
-				return plan, err
-			}
-			oracleWork := membershipPreparation
-			if probes != domainCount {
-				// The pruned combination walk has C(domains+1, probes)
-				// calls including its root and one popcount per leaf.
-				nodes, err := m8MembershipOracleCombinationCountV1(domainCount+1, probes, maxBenchmarkWorkUnits)
-				if err != nil {
-					return plan, err
-				}
-				wordOperations, err := memoryMul(nodes-1+combinations, truthWords)
-				if err != nil {
-					return plan, err
-				}
-				oracleWork, err = memoryAdd(oracleWork, wordOperations)
-				if err != nil {
-					return plan, err
-				}
-			}
-			// The primary-home oracle counts each truth result, sorts every
-			// domain count, and walks the selected probe counts. Charge a
-			// conservative quadratic sort bound so the shared oracle cap covers
-			// both the primary-home and final-membership ladders.
-			primarySortWork, err := memoryMul(int64(domainCount), int64(domainCount))
-			if err != nil {
-				return plan, err
-			}
-			primaryOracleWork, err := memoryAdd(int64(cfg.topK), primarySortWork, int64(probes))
-			if err != nil {
-				return plan, err
-			}
-			oracleWork, err = memoryAdd(oracleWork, primaryOracleWork)
-			if err != nil {
-				return plan, err
-			}
-			membershipOracleWorkPerQuerySweep, err = memoryAdd(membershipOracleWorkPerQuerySweep, oracleWork)
-			if err != nil {
-				return plan, err
-			}
-		}
-	}
-	truthCap := cfg.m8MaxExactTruthVisits
-	if truthCap == 0 { // direct planner callers retain an independent conservative cap.
-		truthCap = maxBenchmarkWorkUnits
-	}
-	exactTruthVisits, err := memoryMul(int64(m.Vectors), int64(m.Queries))
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	maxFinalMemberships := int64(1)
-	if cfg.m8ExistingDB != "" || len(cfg.m8VariantDBs) > 0 {
-		maxFinalMemberships += vectorpartition.MaxOverlapMembershipsPerVector
-	}
-	truthPairs, err := memoryMul(int64(cfg.topK), int64(cfg.topK-1))
-	if err != nil {
-		return plan, err
-	}
-	truthPairs /= 2
-	attributionCells, err := memoryMul(supportedOverlaps, variantRuns, int64(len(cfg.probes)), int64(len(cfg.efSearch)))
-	if err != nil {
-		return plan, err
-	}
-	// Every attribution cell builds selected-partition sets twice. Approximate
-	// routing is preflighted across the complete query set before approximate
-	// searches, so query conversion also runs once for that preflight and once
-	// for the exact/diagnostic pass. The remaining
-	// linear work charges query conversion, result parity/recall, primary-home
-	// truth/count scans, final-membership truth/rank scans, cell setup, and the
-	// coordinator parity pass. The 25 truth-result passes are 1 parity pass,
-	// five 4-pass recall calculations, and two passes in each diagnostic.
-	plan.SelectedPartitionSetupWorkUnits, err = memoryMul(int64(m.Queries), supportedOverlaps, variantRuns, int64(len(cfg.efSearch)), 2, probeSum)
-	if err != nil {
-		return plan, err
-	}
-	queryProjectionWork, err := memoryMul(2, int64(m.Queries), int64(m.Dimensions), attributionCells)
-	if err != nil {
-		return plan, err
-	}
-	truthResultWork, err := memoryMul(int64(m.Queries), int64(cfg.topK), attributionCells, 25)
-	if err != nil {
-		return plan, err
-	}
-	cellSetupPerCell, err := memoryAdd(int64(cfg.partitions), int64(cfg.topK))
-	if err != nil {
-		return plan, err
-	}
-	cellSetupWork, err := memoryMul(attributionCells, cellSetupPerCell)
-	if err != nil {
-		return plan, err
-	}
-	coordinatorParityWork, err := memoryMul(int64(m.Queries), int64(cfg.topK), supportedOverlaps, variantRuns, int64(len(cfg.probes)), int64(len(cfg.efSearch)), int64(len(cfg.concurrency)), int64(max(1, cfg.m8MeasuredRepetitions)))
-	if err != nil {
-		return plan, err
-	}
-	plan.AttributionLinearWorkUnits, err = memoryAdd(queryProjectionWork, truthResultWork, cellSetupWork, coordinatorParityWork)
-	if err != nil {
-		return plan, err
-	}
-	// Each final-membership list is first validated as sorted, then visited to
-	// compute coverage. Pair intersections remain a separate two-list bound.
-	plan.FinalMembershipLinearScans, err = memoryMul(int64(m.Queries), int64(cfg.topK), attributionCells, 2*maxFinalMemberships)
-	if err != nil {
-		return plan, err
-	}
-	plan.FinalMembershipPairComparisons, err = memoryMul(int64(m.Queries), truthPairs, attributionCells, 2*maxFinalMemberships)
-	if err != nil {
-		return plan, err
-	}
-	plan.AttributionDiagnosticWorkUnits, err = memoryAdd(plan.SelectedPartitionSetupWorkUnits, plan.AttributionLinearWorkUnits, plan.FinalMembershipLinearScans, plan.FinalMembershipPairComparisons)
-	if err != nil {
-		return plan, err
-	}
-	totalDiagnosticWork, err := memoryAdd(plan.AttributionDiagnosticWorkUnits, plan.QualityDiagnosticWorkUnits, plan.RouterPolicyDiagnosticWorkUnits, plan.MembershipFeasibilityWorkUnits)
-	if err != nil {
-		return plan, err
-	}
-	if (cfg.m8QualityDiagnostics || cfg.m8MembershipProbes != 0) && totalDiagnosticWork > capUnits {
-		return plan, fmt.Errorf("M8 combined attribution/diagnostic work %d exceeds %d", totalDiagnosticWork, capUnits)
-	}
-	if plan.AttributionDiagnosticWorkUnits > capUnits {
-		return plan, fmt.Errorf("modeled M8 attribution diagnostics exceed %d-operation cap: truth_results_per_query=%d truth_pairs_per_query=%d attribution_cells=%d max_memberships_per_truth_result=%d selected_partition_setup=%d linear_bookkeeping=%d linear_membership_scans=%d pair_comparisons=%d total=%d", capUnits, cfg.topK, truthPairs, attributionCells, maxFinalMemberships, plan.SelectedPartitionSetupWorkUnits, plan.AttributionLinearWorkUnits, plan.FinalMembershipLinearScans, plan.FinalMembershipPairComparisons, plan.AttributionDiagnosticWorkUnits)
-	}
-	plan.MembershipOracleSubsetEvaluations, err = memoryMul(membershipOracleSubsetsPerSweep, int64(m.Queries))
-	if err != nil {
-		return plan, err
-	}
-	plan.MembershipOracleWorkUnits, err = memoryMul(membershipOracleWorkPerQuerySweep, int64(m.Queries))
-	if err != nil {
-		return plan, err
-	}
-	if plan.MembershipOracleWorkUnits > capUnits {
-		return plan, fmt.Errorf("modeled M8 membership-oracle work exceeds %d-operation cap: max_subsets_per_query=%d subset_evaluations=%d bounded_operations=%d", capUnits, plan.MaxMembershipOracleSubsets, plan.MembershipOracleSubsetEvaluations, plan.MembershipOracleWorkUnits)
-	}
-	// Every child reconstructs and checksum-binds its fixture, then computes the
-	// canonical exact oracle. Cache reuse avoids a compute in the common path but
-	// never weakens the preflight bound for the worst admissible execution.
-	fixtureChecksumVisits, err := memoryMul(exactTruthVisits, variantRuns)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	canonicalTruthVisits, err := memoryMul(exactTruthVisits, variantRuns)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	exactWorkVisits, err := memoryAdd(fixtureChecksumVisits, canonicalTruthVisits)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	if exactWorkVisits > truthCap {
-		return m8BenchmarkWorkPlan{FixtureChecksumVectorVisits: fixtureChecksumVisits, ExactTruthVectorVisits: canonicalTruthVisits, ExactWorkVectorVisits: exactWorkVisits}, fmt.Errorf("modeled M8 exact source-query work exceeds %d-visit cap: fixture_checksum_vector_visits=%d exact_truth_vector_visits=%d exact_work_vector_visits=%d; set -m8-max-exact-truth-visits explicitly for a declared qualification run", truthCap, fixtureChecksumVisits, canonicalTruthVisits, exactWorkVisits)
-	}
-	measuredPerRun, err := memoryMul(supportedOverlaps, int64(len(cfg.probes)), int64(len(cfg.efSearch)), int64(len(cfg.concurrency)), int64(m.Queries), int64(max(1, cfg.m8MeasuredRepetitions)))
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	measured, err := memoryMul(measuredPerRun, variantRuns)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	// Production M8 also performs one exhaustive endpoint preflight and, when
-	// enabled, enough approximate warmup requests to prime the largest measured
-	// client pool.
-	warmupCount, warmupConcurrency := m8WarmupCountAndConcurrencyV1(cfg)
-	warmupAndPreflightPerRun, err := memoryAdd(int64(warmupCount), 1)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	warmupAndPreflight, err := memoryMul(warmupAndPreflightPerRun, variantRuns)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	// Attribution runs once after measured overlap/concurrency rows. For every
-	// query/probe/ef cell it executes exact-route exact, approximate-route exact,
-	// exact-route local-HNSW, and approximate-route local-HNSW passes;
-	// the exhaustive partition-union pass is cached once per query.
-	var attributionPerRun int64
-	if supportedOverlaps > 0 {
-		attributionStages, stageErr := memoryMul(4, int64(len(cfg.probes)), int64(len(cfg.efSearch)), int64(m.Queries))
-		if stageErr != nil {
-			return m8BenchmarkWorkPlan{}, stageErr
-		}
-		attributionPerRun, err = memoryAdd(int64(m.Queries), attributionStages)
-		if err != nil {
-			return m8BenchmarkWorkPlan{}, err
-		}
-	}
-	attribution, err := memoryMul(attributionPerRun, variantRuns)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	requests, err := memoryAdd(measured, warmupAndPreflight, attribution)
-	if err != nil {
-		return m8BenchmarkWorkPlan{}, err
-	}
-	plan.FixtureChecksumVectorVisits = fixtureChecksumVisits
-	plan.ExactTruthVectorVisits = canonicalTruthVisits
-	plan.ExactWorkVectorVisits = exactWorkVisits
-	plan.MeasuredQueryRequests = measured
-	plan.WarmupAndPreflightQueryRequests = warmupAndPreflight
-	plan.AttributionQueryPasses = attribution
-	plan.QueryRequests = requests
-	if requests > capUnits {
-		return plan, fmt.Errorf("modeled M8 benchmark work exceeds %d-unit cap (%s): measured_query_requests=%d warmup_and_preflight_query_requests=%d attribution_query_passes=%d query_requests=%d", capUnits, m8BenchmarkWorkScope, measured, warmupAndPreflight, attribution, requests)
-	}
-
-	rows, err := memoryAdd(int64(m.Vectors), int64(m.Queries))
-	if err != nil {
-		return plan, err
-	}
-	fixtureValues, err := memoryMul(rows, int64(m.Dimensions), 8)
-	if err != nil {
-		return plan, err
-	}
-	fixtureRows, err := memoryMul(rows, int64(unsafe.Sizeof([]float64{})))
-	if err != nil {
-		return plan, err
-	}
-	plan.FixtureResidentBytes, err = memoryAdd(fixtureValues, fixtureRows)
-	if err != nil {
-		return plan, err
-	}
-	sourceRowBytes, err := memoryAdd(
-		int64(unsafe.Sizeof(collections.VectorPartitionRouterSourceRowV1{})),
-		documentIDStorageBytes,
-		int64(m.Dimensions)*4,
-	)
-	if err != nil {
-		return plan, err
-	}
-	plan.SourceSnapshotBytes, err = memoryMul(int64(m.Vectors), sourceRowBytes)
-	if err != nil {
-		return plan, err
-	}
-
-	// M8 owns the deterministic doc-%06d corpus even when reopening retained
-	// assets, so documentIDStorageBytes bounds its result string storage. The
-	// much larger transport stable-ID limit is not reachable by this harness.
-	resultBytes, err := memoryAdd(int64(unsafe.Sizeof(m8CanonicalResultV1{})), documentIDStorageBytes)
-	if err != nil {
-		return plan, err
-	}
-	perQueryResults, err := memoryMul(int64(cfg.topK), resultBytes)
-	if err != nil {
-		return plan, err
-	}
-	perQueryResults, err = memoryAdd(int64(unsafe.Sizeof([]m8CanonicalResultV1{})), perQueryResults)
-	if err != nil {
-		return plan, err
-	}
-	plan.ExactTruthBytes, err = memoryMul(int64(m.Queries), perQueryResults)
-	if err != nil {
-		return plan, err
-	}
-
-	plan.RetainedCoordinatorCells, err = memoryMul(supportedOverlaps, int64(len(cfg.probes)), int64(len(cfg.efSearch)), int64(len(cfg.concurrency)), int64(max(1, cfg.m8MeasuredRepetitions)))
-	if err != nil {
-		return plan, err
-	}
-	plan.RetainedCoordinatorResults, err = memoryMul(plan.RetainedCoordinatorCells, int64(m.Queries), int64(cfg.topK))
-	if err != nil {
-		return plan, err
-	}
-	perResultMatrix, err := memoryMul(int64(m.Queries), perQueryResults)
-	if err != nil {
-		return plan, err
-	}
-	perCellResults, err := memoryAdd(int64(unsafe.Sizeof(m8MeasuredCellV1{})), perResultMatrix)
-	if err != nil {
-		return plan, err
-	}
-	attemptBytes, err := memoryMul(int64(m.Queries), int64(unsafe.Sizeof(m8MeasuredAttemptV1{}))+8)
-	if err != nil {
-		return plan, err
-	}
-	perCellResults, err = memoryAdd(perCellResults, attemptBytes, int64(unsafe.Sizeof(m8MeasurementAccountingV1{})))
-	if err != nil {
-		return plan, err
-	}
-	plan.RetainedCoordinatorBytes, err = memoryMul(plan.RetainedCoordinatorCells, perCellResults)
-	if err != nil {
-		return plan, err
-	}
-	// Bound complete terminal records for every success, refusal, timeout,
-	// cancellation and invalid response, plus canonical IDs/scores/durations and
-	// ordinary row metadata before any measured work.
-	perQueryJSON, err := memoryMul(int64(cfg.topK), documentIDStorageBytes+16)
-	if err != nil {
-		return plan, err
-	}
-	perQueryJSON, err = memoryAdd(perQueryJSON, m8AttemptJSONMaxBytesV1, 128)
-	if err != nil {
-		return plan, err
-	}
-	perCellJSON, err := memoryMul(int64(m.Queries), perQueryJSON)
-	if err != nil {
-		return plan, err
-	}
-	perCellJSON, err = memoryAdd(perCellJSON, 64<<10)
-	if err != nil {
-		return plan, err
-	}
-	plan.CompleteAttemptReceiptBytes, err = memoryMul(plan.RetainedCoordinatorCells, perCellJSON)
-	if err != nil {
-		return plan, err
-	}
-	// Quality and router-policy evidence is copied into every repeated row and
-	// those rows are copied into the measurement transcript. Reuse the quality
-	// planner's row estimator and the router receipt's probe-width bound so the
-	// file cap cannot pass on the smaller ordinary-row model and fail only after
-	// collection.
-	plan.MeasurementReceiptBytes, err = memoryAdd(plan.CompleteAttemptReceiptBytes, plan.QualityDiagnosticReceiptBytes, plan.RouterPolicyDiagnosticReceiptBytes)
-	if err != nil {
-		return plan, err
-	}
-	if plan.MeasurementReceiptBytes > m8CompleteMeasurementMaxBytesV1 {
-		return plan, fmt.Errorf("complete M8 measurement receipt bound %d exceeds %d bytes (attempts=%d quality_diagnostics=%d router_policy_diagnostics=%d); reduce the declared matrix", plan.MeasurementReceiptBytes, m8CompleteMeasurementMaxBytesV1, plan.CompleteAttemptReceiptBytes, plan.QualityDiagnosticReceiptBytes, plan.RouterPolicyDiagnosticReceiptBytes)
-	}
-	maxMeasuredProbes, maxEFSearch, maxConcurrency := 0, 0, 0
-	for _, probes := range cfg.probes {
-		maxMeasuredProbes = max(maxMeasuredProbes, probes)
-	}
-	for _, efSearch := range cfg.efSearch {
-		maxEFSearch = max(maxEFSearch, efSearch)
-	}
-	for _, concurrency := range cfg.concurrency {
-		maxConcurrency = max(maxConcurrency, concurrency)
-	}
-	// The exhaustive endpoint preflight is a distinct, single-response phase.
-	// Timed and warmup requests use at most the configured probe count.
-	neighborBytes, err := memoryMul(int64(cfg.topK), int64(unsafe.Sizeof(nativewire.VectorPartitionCoordinatorNeighborV1{}))+documentIDStorageBytes)
-	if err != nil {
-		return plan, err
-	}
-	responseBytes := func(base int64, probes, requestIDBytes int) (int64, error) {
-		partitionBytes, err := memoryMul(int64(probes), int64(unsafe.Sizeof(uint32(0))))
-		if err != nil {
-			return 0, err
-		}
-		groups := min(probes, cfg.raftGroups)
-		if groups < 1 {
-			groups = probes // conservative for direct planner callers without parsed defaults
-		}
-		groupBytes, err := memoryMul(int64(groups), int64(unsafe.Sizeof("")))
-		if err != nil {
-			return 0, err
-		}
-		return memoryAdd(base, neighborBytes, partitionBytes, groupBytes, int64(requestIDBytes))
-	}
-	plan.PreflightResponseBytes, err = responseBytes(int64(unsafe.Sizeof(nativewire.VectorPartitionCoordinatorResponseV1{})), cfg.partitions, len("m8-endpoint-preflight"))
-	if err != nil {
-		return plan, err
-	}
-	perOutcomeBytes, err := responseBytes(int64(unsafe.Sizeof(m8ProductionCellOutcomeV1{})), maxMeasuredProbes, len(fmt.Sprintf("m8-q-%06d-p-%04d-ef-%06d-c-%03d", max(0, m.Queries-1), maxMeasuredProbes, maxEFSearch, maxConcurrency)))
-	if err != nil {
-		return plan, err
-	}
-	// Timed cells retain one response per query. Enabled warmup workers can
-	// concurrently hold full responses before each worker summarizes one, so
-	// charge that larger transient response set too.
-	measuredOutcomes, activeMeasuredWorkers := 0, 0
-	if supportedOverlaps > 0 {
-		measuredOutcomes, activeMeasuredWorkers = m.Queries, min(m.Queries, maxConcurrency)
-	}
-	plan.CurrentCellOutcomes = int64(max(measuredOutcomes, min(warmupCount, warmupConcurrency)))
-	plan.CurrentCellOutcomeBytes, err = memoryMul(plan.CurrentCellOutcomes, perOutcomeBytes)
-	if err != nil {
-		return plan, err
-	}
-	activeWarmupWorkers := min(warmupCount, warmupConcurrency)
-	plan.CurrentQueryConversionBytes, err = memoryMul(int64(max(activeMeasuredWorkers, activeWarmupWorkers)), int64(m.Dimensions), 4)
-	if err != nil {
-		return plan, err
-	}
-	plan.PreflightQueryConversionBytes, err = memoryMul(int64(m.Dimensions), 4)
-	if err != nil {
-		return plan, err
-	}
-	if supportedOverlaps > 0 {
-		plan.AttributionQueryConversionBytes, err = memoryMul(int64(m.Dimensions), 4)
-		if err != nil {
-			return plan, err
-		}
-		maxProbes := 0
-		for _, probes := range cfg.probes {
-			maxProbes = max(maxProbes, probes)
-		}
-		truthIDs, truthIDErr := memoryMul(int64(m.Queries), int64(cfg.topK))
-		if truthIDErr != nil {
-			return plan, truthIDErr
-		}
-		truthIDs = min(truthIDs, int64(m.Vectors))
-		plan.AttributionPrimaryHomeMapBytes, err = memoryMul(truthIDs, memoryMapEntryBytes)
-		if err != nil {
-			return plan, err
-		}
-		// Conservatively allow every overlap membership in the corpus to land on
-		// a truth result; actual M1 per-vector caps only reduce this bound.
-		membershipValues, membershipErr := memoryAdd(truthIDs, int64(m.Vectors))
-		if membershipErr != nil {
-			return plan, membershipErr
-		}
-		finalMapEntries, mapErr := memoryMul(truthIDs, memoryMapEntryBytes+int64(unsafe.Sizeof([]uint32{})))
-		if mapErr != nil {
-			return plan, mapErr
-		}
-		// append growth keeps backing capacity below twice the retained length.
-		membershipStorage, storageErr := memoryMul(2, membershipValues, int64(unsafe.Sizeof(uint32(0))))
-		if storageErr != nil {
-			return plan, storageErr
-		}
-		plan.AttributionFinalMembershipBytes, err = memoryAdd(finalMapEntries, membershipStorage)
-		if err != nil {
-			return plan, err
-		}
-		plan.AttributionHomeBuildScratchBytes, err = memoryMul(truthIDs, 3*memoryMapEntryBytes)
-		if err != nil {
-			return plan, err
-		}
-		attributionCells, attributionErr := memoryMul(int64(len(cfg.probes)), int64(len(cfg.efSearch)))
-		if attributionErr != nil {
-			return plan, attributionErr
-		}
-		plan.RetainedAttributionMatrices, err = memoryAdd(attributionCells, 1) // local matrices plus cached exhaustive union
-		if err != nil {
-			return plan, err
-		}
-		plan.RetainedAttributionResults, err = memoryMul(plan.RetainedAttributionMatrices, int64(m.Queries), int64(cfg.topK))
-		if err != nil {
-			return plan, err
-		}
-		plan.RetainedAttributionBytes, err = memoryMul(plan.RetainedAttributionMatrices, perResultMatrix)
-		if err != nil {
-			return plan, err
-		}
-		attributionMetadata, err := memoryMul(attributionCells, int64(unsafe.Sizeof(m8AttributionCellV1{}))+memoryMapEntryBytes+32)
-		if err != nil {
-			return plan, err
-		}
-		plan.RetainedAttributionBytes, err = memoryAdd(plan.RetainedAttributionBytes, attributionMetadata)
-		if err != nil {
-			return plan, err
-		}
-		// Exact-route exact, approximate-route exact, and exact-route local
-		// results remain live while approximate-route local search runs. Each
-		// result owns its canonical IDs; the approximate local result is retained
-		// directly in its matrix and is already included above.
-		plan.AttributionLiveResultSets = 3
-		plan.AttributionLiveResultBytes, err = memoryMul(plan.AttributionLiveResultSets, perQueryResults)
-		if err != nil {
-			return plan, err
-		}
-		// The all-query approximate-route preflight retains one selected partition
-		// slice per query until coverage is known, avoiding a second route before
-		// the approximate search stages.
-		routeValues, routeErr := memoryMul(int64(m.Queries), int64(maxProbes), int64(unsafe.Sizeof(uint32(0))))
-		if routeErr != nil {
-			return plan, routeErr
-		}
-		routeHeaders, routeErr := memoryMul(int64(m.Queries), int64(unsafe.Sizeof([]uint32{})))
-		if routeErr != nil {
-			return plan, routeErr
-		}
-		plan.AttributionApproximateRouteBytes, err = memoryAdd(routeValues, routeHeaders)
-		if err != nil {
-			return plan, err
-		}
-		// The exhaustive attribution search is the largest merge. It reserves one
-		// partition-count by top-k input buffer, canonicalization copies that full
-		// buffer, and the input retains one owned document-ID allocation per
-		// candidate. Duplicate suppression holds at most top-k map entries. The
-		// returned top-k is copied into a right-sized retained matrix above.
-		plan.AttributionMergeScratchResults, err = memoryMul(2, int64(cfg.partitions), int64(cfg.topK))
-		if err != nil {
-			return plan, err
-		}
-		plan.AttributionMergeScratchBytes, err = memoryMul(plan.AttributionMergeScratchResults, int64(unsafe.Sizeof(m8CanonicalResultV1{})))
-		if err != nil {
-			return plan, err
-		}
-		attributionMergeIDBytes, err := memoryMul(int64(cfg.partitions), int64(cfg.topK), documentIDStorageBytes)
-		if err != nil {
-			return plan, err
-		}
-		attributionMergeMapBytes, err := memoryMul(int64(cfg.topK), memoryMapEntryBytes)
-		if err != nil {
-			return plan, err
-		}
-		plan.AttributionMergeScratchBytes, err = memoryAdd(plan.AttributionMergeScratchBytes, attributionMergeIDBytes, attributionMergeMapBytes)
-		if err != nil {
-			return plan, err
-		}
-	}
-	// The owned FP32 source snapshot remains live while exact truth accumulates;
-	// it is released before measured coordinator results begin accumulating.
-	sourceOraclePeak, err := memoryAdd(plan.FixtureResidentBytes, plan.SourceSnapshotBytes, plan.ExactTruthBytes)
-	if err != nil {
-		return plan, err
-	}
-	// The immutable feasibility receipt is attached to the report before warmup
-	// and remains live through measurement and attribution.
-	measurementBase, err := memoryAdd(plan.FixtureResidentBytes, plan.ExactTruthBytes, plan.MembershipFeasibilityRetainedBytes, plan.RetainedCoordinatorBytes)
-	if err != nil {
-		return plan, err
-	}
-	measurementPeak, err := memoryAdd(measurementBase, plan.CurrentCellOutcomeBytes, plan.CurrentQueryConversionBytes)
-	if err != nil {
-		return plan, err
-	}
-	preflightPeak, err := memoryAdd(plan.FixtureResidentBytes, plan.ExactTruthBytes, plan.MembershipFeasibilityRetainedBytes, plan.PreflightResponseBytes, plan.PreflightQueryConversionBytes)
-	if err != nil {
-		return plan, err
-	}
-	membershipFeasibilityPeak, err := memoryAdd(plan.FixtureResidentBytes, plan.SourceSnapshotBytes, plan.ExactTruthBytes, plan.MembershipFeasibilityPopulationBytes, plan.MembershipFeasibilityScratchBytes)
-	if err != nil {
-		return plan, err
-	}
-	attributionHomeBuildPeak, err := memoryAdd(measurementBase, plan.SourceSnapshotBytes, plan.AttributionPrimaryHomeMapBytes, plan.AttributionFinalMembershipBytes, plan.AttributionHomeBuildScratchBytes)
-	if err != nil {
-		return plan, err
-	}
-	attributionPeak, err := memoryAdd(measurementBase, plan.AttributionPrimaryHomeMapBytes, plan.AttributionFinalMembershipBytes, plan.RetainedAttributionBytes, plan.AttributionMergeScratchBytes, plan.AttributionLiveResultBytes, plan.AttributionApproximateRouteBytes, plan.AttributionQueryConversionBytes)
-	if err != nil {
-		return plan, err
-	}
-	attributionPeak, err = memoryAdd(attributionPeak, plan.QualityDiagnosticBytes, plan.RouterPolicyDiagnosticBytes)
-	if err != nil {
-		return plan, err
-	}
-	// Transcript/report encoding and validation can coexist with retained rows.
-	// Charge encoder growth, copied output and decoded receipt independently of
-	// the existing diagnostic cache/serialization envelope.
-	serializationScratch, err := memoryMul(plan.MeasurementReceiptBytes, 4)
-	if err != nil {
-		return plan, err
-	}
-	serializationPeak, err := memoryAdd(attributionPeak, serializationScratch)
-	if err != nil {
-		return plan, err
-	}
-	peak := max(sourceOraclePeak, preflightPeak, membershipFeasibilityPeak, measurementPeak, attributionHomeBuildPeak, attributionPeak, serializationPeak)
-	plan.ModeledPeakBytes, err = memoryScaleCeil(peak, memorySlackNumerator, memorySlackDenominator)
-	if err != nil {
-		return plan, err
-	}
-	if plan.ModeledPeakBytes > capBytes {
-		return plan, fmt.Errorf("modeled M8 benchmark-owned memory %d exceeds -max-fixture-bytes %d: fixture_resident_bytes=%d source_snapshot_bytes=%d exact_truth_bytes=%d membership_feasibility_population_bytes=%d membership_feasibility_retained_bytes=%d membership_feasibility_scratch_bytes=%d retained_coordinator_cells=%d retained_coordinator_results=%d retained_coordinator_bytes=%d preflight_response_bytes=%d preflight_query_conversion_bytes=%d current_cell_outcomes=%d current_cell_outcome_bytes=%d current_query_conversion_bytes=%d retained_attribution_matrices=%d retained_attribution_results=%d retained_attribution_bytes=%d attribution_merge_scratch_results=%d attribution_merge_scratch_bytes=%d attribution_live_result_sets=%d attribution_live_result_bytes=%d attribution_approximate_route_bytes=%d attribution_query_conversion_bytes=%d attribution_primary_home_map_bytes=%d attribution_final_membership_bytes=%d attribution_home_build_scratch_bytes=%d", plan.ModeledPeakBytes, capBytes, plan.FixtureResidentBytes, plan.SourceSnapshotBytes, plan.ExactTruthBytes, plan.MembershipFeasibilityPopulationBytes, plan.MembershipFeasibilityRetainedBytes, plan.MembershipFeasibilityScratchBytes, plan.RetainedCoordinatorCells, plan.RetainedCoordinatorResults, plan.RetainedCoordinatorBytes, plan.PreflightResponseBytes, plan.PreflightQueryConversionBytes, plan.CurrentCellOutcomes, plan.CurrentCellOutcomeBytes, plan.CurrentQueryConversionBytes, plan.RetainedAttributionMatrices, plan.RetainedAttributionResults, plan.RetainedAttributionBytes, plan.AttributionMergeScratchResults, plan.AttributionMergeScratchBytes, plan.AttributionLiveResultSets, plan.AttributionLiveResultBytes, plan.AttributionApproximateRouteBytes, plan.AttributionQueryConversionBytes, plan.AttributionPrimaryHomeMapBytes, plan.AttributionFinalMembershipBytes, plan.AttributionHomeBuildScratchBytes)
-	}
-	return plan, nil
-}
-
 func validateM3BenchmarkWork(cfg config, m fixtureManifest, capUnits int64) (m3BenchmarkWorkPlan, error) {
 	if capUnits < 1 || len(cfg.overlaps) == 0 {
 		return m3BenchmarkWorkPlan{}, errors.New("cannot plan M3 benchmark work without a positive cap and overlap rows")
@@ -3182,11 +2084,6 @@ func validateBenchmarkWork(cfg config, m fixtureManifest, capUnits int64) (bench
 	if stages["treedb_partition_local_hnsw"] {
 		passesPerSimulation++ // representative selection; HNSW engine work is excluded
 	}
-	if stages[m6CoordinatorAttributionStageV1] {
-		// Persisted M4 representative scoring and local M5 exact shard scans.
-		// Reserve one additional pass for the all-partition FP32 parity oracle.
-		passesPerSimulation += 3
-	}
 
 	simulationRows, err := memoryMul(int64(len(cfg.probes)), int64(len(cfg.overlaps)))
 	if err != nil {
@@ -3265,8 +2162,7 @@ func planBenchmarkMemory(cfg config, m fixtureManifest) (benchmarkMemoryPlan, er
 		cfg.stages["exact_representative_routing"] ||
 		cfg.stages["approximate_representative_routing"] ||
 		cfg.stages["exact_partition_local"] ||
-		cfg.stages["end_to_end_distributed_simulation"] ||
-		cfg.stages[m6CoordinatorAttributionStageV1]
+		cfg.stages["end_to_end_distributed_simulation"]
 	if needsSelectedTopK {
 		simulationWork, err = memoryAdd(simulationWork, int64(cfg.partitions), int64(maxProbes)*8)
 		if err != nil {
@@ -3277,11 +2173,10 @@ func planBenchmarkMemory(cfg config, m fixtureManifest) (benchmarkMemoryPlan, er
 		cfg.stages["approximate_representative_routing"] ||
 		cfg.stages["exact_partition_local"] ||
 		cfg.stages["treedb_partition_local_hnsw"] ||
-		cfg.stages["end_to_end_distributed_simulation"] ||
-		cfg.stages[m6CoordinatorAttributionStageV1]
+		cfg.stages["end_to_end_distributed_simulation"]
 	if needsRepresentatives {
 		representativeCount := int64(cfg.partitions)
-		if cfg.stage == "router" || cfg.stage == m6CoordinatorStageV1 {
+		if cfg.stage == "router" {
 			representativeCount = min(int64(cfg.routerConfig.RepresentativeBudget), 2*int64(m.Vectors)-int64(cfg.partitions))
 		}
 		representativeValues, mulErr := memoryMul(representativeCount, int64(m.Dimensions), 8)
@@ -3301,34 +2196,12 @@ func planBenchmarkMemory(cfg config, m fixtureManifest) (benchmarkMemoryPlan, er
 			return benchmarkMemoryPlan{}, err
 		}
 	}
-	if cfg.stages[m6CoordinatorAttributionStageV1] {
-		mergeCandidates, mulErr := memoryMul(k, int64(maxProbes))
-		if mulErr != nil {
-			return benchmarkMemoryPlan{}, mulErr
-		}
-		coordinatorWork, mulErr := memoryMul(
-			mergeCandidates,
-			int64(unsafe.Sizeof(nativewire.VectorPartitionCoordinatorNeighborV1{}))+documentIDStorageBytes+memoryMapEntryBytes,
-		)
-		if mulErr != nil {
-			return benchmarkMemoryPlan{}, mulErr
-		}
-		simulationWork, err = memoryAdd(
-			simulationWork,
-			coordinatorWork,
-			int64(maxProbes)*256,
-			int64(m.Dimensions)*4,
-		)
-		if err != nil {
-			return benchmarkMemoryPlan{}, err
-		}
-	}
 
 	plan := benchmarkMemoryPlan{
 		FixtureResidentBytes: fixtureResident,
 		SimulationWorkBytes:  simulationWork,
 	}
-	if cfg.stage == "router" || cfg.stage == m6CoordinatorStageV1 {
+	if cfg.stage == "router" {
 		jsonRowBytes, mulErr := memoryMul(int64(m.Dimensions), hnswJSONFloatBytes+1)
 		if mulErr != nil {
 			return benchmarkMemoryPlan{}, mulErr
@@ -4304,9 +3177,6 @@ func simulate(cfg config, m fixtureManifest, v, q [][]float64, probes int, overl
 	if cfg.stages == nil {
 		cfg.stages = stageSet("all")
 	}
-	if cfg.stage == m6CoordinatorStageV1 {
-		return simulateM6CoordinatorV1(cfg, m, v, q, probes, overlap)
-	}
 	if overlap != 0 { /* M0 reports budget only; M3 owns membership copies. */
 	}
 	totals := map[string]float64{}
@@ -4542,8 +3412,7 @@ func dedupeStable(in []neighbor) []neighbor {
 func validateResult(r runResult) error {
 	if r.SchemaVersion != schemaVersion ||
 		r.ResultKind != "simulation_only" &&
-			r.ResultKind != "router_local_path_evidence" &&
-			r.ResultKind != m6CoordinatorResultKindV1 ||
+			r.ResultKind != "router_local_path_evidence" ||
 		r.ProductionEvidence || len(r.Stages) == 0 {
 		return errors.New("invalid result schema or production labeling")
 	}
@@ -4564,7 +3433,7 @@ func validateResult(r runResult) error {
 			math.IsNaN(s.AllocsPerOp) || math.IsInf(s.AllocsPerOp, 0) || s.AllocsPerOp < 0 {
 			return errors.New("invalid stage allocation metric")
 		}
-		if (r.ResultKind == "router_local_path_evidence" || r.ResultKind == m6CoordinatorResultKindV1) &&
+		if r.ResultKind == "router_local_path_evidence" &&
 			(s.Name == "exact_representative_routing" || s.Name == "approximate_representative_routing") {
 			if s.Searches != uint64(s.Queries) || s.RepresentativeCount == 0 ||
 				s.CandidateBudget == 0 || s.RouterSemantics != m8RouterSemanticsV4 ||
@@ -4607,8 +3476,7 @@ func validateResult(r runResult) error {
 		return errors.New("invalid benchmark-owned memory budget evidence")
 	}
 	if r.Metrics.MeasurementStatus != "simulation_not_measured" &&
-		r.Metrics.MeasurementStatus != "router_local_production_path_no_raft" &&
-		r.Metrics.MeasurementStatus != m6CoordinatorMeasurementV1 {
+		r.Metrics.MeasurementStatus != "router_local_production_path_no_raft" {
 		return errors.New("unknown metric measurement status")
 	}
 	for _, x := range []float64{r.Metrics.BytesPerVector, r.Metrics.Balance, r.Metrics.ReplicationFactor, r.Metrics.UnassignedOverlapBudget, r.Metrics.RoutedPartitionRecall, r.Metrics.CoarseningRecall, r.Metrics.ApproximateRouterRecall, r.Metrics.HNSWRecallLoss, r.Metrics.QPS, r.Metrics.RecallAt1, r.Metrics.RecallAt10, r.Metrics.RecallAt100, r.Metrics.BytesPerOp, r.Metrics.AllocsPerOp} {
@@ -4616,7 +3484,7 @@ func validateResult(r runResult) error {
 			return errors.New("non-finite metric")
 		}
 	}
-	if r.ResultKind == "router_local_path_evidence" || r.ResultKind == m6CoordinatorResultKindV1 {
+	if r.ResultKind == "router_local_path_evidence" {
 		if r.Metrics.BuildWallNanos <= 0 ||
 			r.Metrics.SourceHNSWDegree < 1 ||
 			r.Metrics.SourceHNSWDegree > maxSourceHNSWDegree ||
@@ -4629,13 +3497,6 @@ func validateResult(r runResult) error {
 			r.Metrics.PeakRSSAvailable && r.Metrics.PeakRSSBytes <= 0 {
 			return errors.New("router result lacks build/storage evidence")
 		}
-	}
-	if r.ResultKind == m6CoordinatorResultKindV1 {
-		if err := validateM6CoordinatorEvidenceV1(r); err != nil {
-			return err
-		}
-	} else if r.Coordinator != nil {
-		return errors.New("non-M6 result contains coordinator evidence")
 	}
 	return nil
 }
@@ -4655,7 +3516,6 @@ func writeArtifacts(out string, r runResult) error {
 	hnswSummary := "not selected"
 	exactRouterSummary := "not selected"
 	approximateRouterSummary := "not selected"
-	coordinatorSummary := "not selected"
 	for _, s := range r.Stages {
 		if s.Name == "end_to_end_distributed_simulation" && s.Available {
 			stageSummary = fmt.Sprintf("recall@%d: %.4f", r.TopK, s.RecallAtK)
@@ -4669,12 +3529,6 @@ func writeArtifacts(out string, r runResult) error {
 		if s.Name == "approximate_representative_routing" && s.Available {
 			approximateRouterSummary = fmt.Sprintf("recall@%d: %.4f; candidate_budget=%d; candidates=%d; edges=%d; p50/p95/p99=%d/%d/%d ns; bytes/op=%.1f; allocs/op=%.1f", r.TopK, s.RecallAtK, s.CandidateBudget, s.Candidates, s.Edges, s.P50Nanos, s.P95Nanos, s.P99Nanos, s.BytesPerOp, s.AllocsPerOp)
 		}
-		if s.Name == m6CoordinatorAttributionStageV1 && s.Available {
-			coordinatorSummary = fmt.Sprintf(
-				"recall@%d: %.4f; local-service p50/p95/p99=%d/%d/%d ns; candidates=%d",
-				r.TopK, s.RecallAtK, s.P50Nanos, s.P95Nanos, s.P99Nanos, s.Candidates,
-			)
-		}
 	}
 	title := "TreeDB vector partition M0 simulation"
 	disclaimer := "Simulation only; not production Raft evidence."
@@ -4682,19 +3536,11 @@ func writeArtifacts(out string, r runResult) error {
 		title = "TreeDB vector partition M4 local router evidence"
 		disclaimer = "Local persisted router-path evidence only; not production Raft or M8 acceptance evidence."
 	}
-	if r.ResultKind == m6CoordinatorResultKindV1 {
-		title = "TreeDB vector partition M6 local-service simulation"
-		disclaimer = "Local in-process M5 contract simulation only; not production network, Raft read-proof, remote-service, or M8 acceptance evidence."
-	}
-	md := fmt.Sprintf("# %s\n\n**%s**\n\n- fixture: `%s` (%s)\n- seed: %d\n- GOMAXPROCS: %d\n- Go memory limit: %d bytes\n- source HNSW degree: %d\n- modeled benchmark-owned peak: %d/%d bytes\n- memory budget scope: %s\n- probes: %d/%d\n- overlap budget: %.6g\n- exact representative routing: %s\n- approximate representative routing: %s\n- TreeDB partition-local HNSW: %s\n- end-to-end simulation: %s\n- M6 coordinator local-service simulation: %s\n- timed boundary: %s\n", title, disclaimer, r.Dataset.Fixture, r.Dataset.Checksum, r.Seed, r.GOMAXPROCS, r.GoMemoryLimitBytes, r.Metrics.SourceHNSWDegree, r.ModeledPeakBytes, r.MemoryBudgetBytes, r.MemoryBudgetScope, r.Probes, r.Partitions, r.Overlap, exactRouterSummary, approximateRouterSummary, hnswSummary, stageSummary, coordinatorSummary, r.TimedBoundary)
+	md := fmt.Sprintf("# %s\n\n**%s**\n\n- fixture: `%s` (%s)\n- seed: %d\n- GOMAXPROCS: %d\n- Go memory limit: %d bytes\n- source HNSW degree: %d\n- modeled benchmark-owned peak: %d/%d bytes\n- memory budget scope: %s\n- probes: %d/%d\n- overlap budget: %.6g\n- exact representative routing: %s\n- approximate representative routing: %s\n- TreeDB partition-local HNSW: %s\n- end-to-end simulation: %s\n- timed boundary: %s\n", title, disclaimer, r.Dataset.Fixture, r.Dataset.Checksum, r.Seed, r.GOMAXPROCS, r.GoMemoryLimitBytes, r.Metrics.SourceHNSWDegree, r.ModeledPeakBytes, r.MemoryBudgetBytes, r.MemoryBudgetScope, r.Probes, r.Partitions, r.Overlap, exactRouterSummary, approximateRouterSummary, hnswSummary, stageSummary, r.TimedBoundary)
 	return os.WriteFile(filepath.Join(out, name+".md"), []byte(md), 0644)
 }
 func artifactBasename(r runResult) string {
-	prefix := "simulation"
-	if r.ResultKind == m6CoordinatorResultKindV1 {
-		prefix = "m6_local_service"
-	}
-	return fmt.Sprintf("%s_f%s_s%016x_n%d_p%d_o%016x_t%s_k%d", prefix, r.Dataset.Checksum, uint64(r.Seed), r.Partitions, r.Probes, math.Float64bits(r.Overlap), artifactStageSetChecksum(r.Stages), r.TopK)
+	return fmt.Sprintf("simulation_f%s_s%016x_n%d_p%d_o%016x_t%s_k%d", r.Dataset.Checksum, uint64(r.Seed), r.Partitions, r.Probes, math.Float64bits(r.Overlap), artifactStageSetChecksum(r.Stages), r.TopK)
 }
 
 func artifactStageSetChecksum(stages []stageResult) string {
