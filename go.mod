@@ -8,7 +8,7 @@ require (
 	github.com/buger/jsonparser v1.1.2
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.8.0
-	github.com/glycerine/yogadb v0.24.1
+	github.com/glycerine/yogadb v0.25.12
 	github.com/mattn/go-sqlite3 v1.14.42
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
@@ -20,7 +20,7 @@ require (
 	go.uber.org/goleak v1.3.0
 	golang.org/x/sys v0.48.0
 	gonum.org/v1/plot v0.16.0
-	treedb.dev v0.1.3-0.20261214125929-96c3930a0109
+	treedb.dev v0.1.3-0.20261215061825-5b4520eec6dc
 )
 
 require (
@@ -91,7 +91,7 @@ require (
 	github.com/prometheus/procfs v0.9.0 // indirect
 	github.com/rogpeppe/go-internal v1.13.1 // indirect
 	github.com/stretchr/testify v1.11.1 // indirect
-	github.com/tidwall/btree v1.8.1 // indirect
+	github.com/tidwall/btree v1.8.2 // indirect
 	github.com/tidwall/gjson v1.14.3 // indirect
 	github.com/tidwall/grect v0.1.4 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
@@ -101,7 +101,7 @@ require (
 	github.com/tphakala/simd v1.0.22 // indirect
 	github.com/tree-db/compress v1.20.5-treedb.1 // indirect
 	github.com/tree-db/go-crc32-asm v0.1.0 // indirect
-	github.com/tree-db/minlz v0.1.1 // indirect
+	github.com/tree-db/minlz v0.2.0 // indirect
 	github.com/tree-db/raft v1.7.3-treedb.1 // indirect
 	github.com/tree-db/raft-boltdb/v2 v2.3.1-treedb.1 // indirect
 	github.com/twpayne/go-geom v1.6.1 // indirect
@@ -110,7 +110,7 @@ require (
 	github.com/xdg-go/stringprep v1.0.4 // indirect
 	github.com/xujiajun/utils v0.0.0-20220904132955-5f7c5b914235 // indirect
 	github.com/youmark/pkcs8 v0.0.0-20240726163527-a2c0da244d78 // indirect
-	github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380 // indirect
+	github.com/zeebo/xxh3 v1.2.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.1.0 // indirect
 	go.opentelemetry.io/otel v1.37.0 // indirect
 	go.opentelemetry.io/otel/metric v1.37.0 // indirect
