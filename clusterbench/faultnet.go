@@ -487,7 +487,6 @@ func (l *faultLink) run() {
 			l.net.droppedFrames.Add(int64(len(batch)))
 			return false
 		}
-		var sent int64
 		for _, f := range batch {
 			if !l.net.CanDeliver(l.from, l.to) {
 				l.net.droppedFrames.Add(1)
@@ -495,6 +494,10 @@ func (l *faultLink) run() {
 			}
 			binary.BigEndian.PutUint32(hdr[0:4], uint32(int32(l.from)))
 			binary.BigEndian.PutUint32(hdr[4:8], uint32(len(f.payload)))
+			// Account wireBytesSent strictly BEFORE writing to bw so even
+			// intermediate >64 KiB bufio flushes or immediate loopback wakeups
+			// on serveConn observe wireBytesSent happens-before delivery.
+			l.net.wireBytesSent.Add(int64(8 + len(f.payload)))
 			if _, err := bw.Write(hdr[:]); err != nil {
 				closeConn()
 				return false
@@ -505,13 +508,11 @@ func (l *faultLink) run() {
 					return false
 				}
 			}
-			sent += int64(8 + len(f.payload))
 		}
 		if err := bw.Flush(); err != nil {
 			closeConn()
 			return false
 		}
-		l.net.wireBytesSent.Add(sent)
 		return true
 	}
 
@@ -900,13 +901,13 @@ func (p *faultTCPProxy) pipe(src, dst net.Conn, inbound bool) {
 				case <-t.C:
 				}
 			}
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
-			}
 			if inbound {
 				p.net.wireBytesRecv.Add(int64(n))
 			} else {
 				p.net.wireBytesSent.Add(int64(n))
+			}
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
 			}
 		}
 		if err != nil {
