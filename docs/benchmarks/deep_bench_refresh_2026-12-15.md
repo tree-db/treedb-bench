@@ -32,8 +32,9 @@ retains `_id` and the `age_1` range index in addition to the listed extra
 secondary indexes. **Foreground** stops at the last client acknowledgement;
 **Settled** includes post-load `FlushAll()` + `Checkpoint()` (TreeDB) or
 `fsync:1` (MongoDB). TreeDB wins **21/21 Foreground** and **21/21 Settled**
-cells across all three write policies, with every tier monotonically scaling
-from `idx=0` to `idx=32`.
+cells across all three write policies, scaling from `idx=0` to `idx=32`
+(Relaxed and Fast decrease at every step; Durable has a small +1.5%
+single-run bounce from `idx=1` to `idx=2`).
 
 ### Durable (`command_wal_durable` vs. MongoDB `w:1, j:true`)
 
@@ -83,14 +84,14 @@ GF(2) zero-gap CRC, EWMA adaptive group commit, TinyLFU/scan-window admission)
 plus `#279` cache-line-isolated scan-window counters:
 
 - **Raw TreeDB engine (`unified-bench`, 800k keys):**
-  - `Random Read Parallel` rose **+7.9%** (`3,172,229` → **3,422,207 ops/s**,
-    `wal_on_fast` checkpoint) and **+15.9%** (`2,874,475` → **3,332,650 ops/s**,
+  - `Random Read Parallel` rose **+7.9%** (`3,173,088` → **3,422,207 ops/s**,
+    `wal_on_fast` checkpoint) and **+15.9%** (`2,874,360` → **3,332,650 ops/s**,
     `wal_on_fast` no-checkpoint), while `fast` checkpoint held **5,404,264 ops/s**.
-  - `Random Read Parallel Acquire Snapshot` jumped **+23.3%** (`631,554` →
-    **778,815 ops/s**, `wal_on_fast` checkpoint) and **+119.2%** (`1,332,095` →
+  - `Random Read Parallel Acquire Snapshot` jumped **+23.3%** (`631,720` →
+    **778,815 ops/s**, `wal_on_fast` checkpoint) and **+119.2%** (`1,332,142` →
     **2,919,398 ops/s**, `wal_on_fast` no-checkpoint).
-  - `Random Read Batch` rose **+12.5%** (`446,356` → **502,190 ops/s**,
-    `wal_on_fast` checkpoint) and **+13.8%** (`410,636` → **467,183 ops/s**,
+  - `Random Read Batch` rose **+12.5%** (`446,249` → **502,190 ops/s**,
+    `wal_on_fast` checkpoint) and **+13.8%** (`410,393` → **467,183 ops/s**,
     `fast` checkpoint).
   - `Batch Write` rose **+4.6%** (`7,577,888` → **7,924,791 ops/s**,
     `wal_on_fast` checkpoint) and **+7.6%** (`6,973,938` → **7,506,376 ops/s**,
