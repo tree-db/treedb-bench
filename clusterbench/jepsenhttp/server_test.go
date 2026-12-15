@@ -1,0 +1,634 @@
+package jepsenhttp_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-bench/clusterbench"
+	"github.com/tree-db/treedb-bench/clusterbench/drivers/etcdmultiraft"
+	"github.com/tree-db/treedb-bench/clusterbench/jepsenhttp"
+)
+
+// minimalMockDriver implements ONLY clusterbench.ClusterDriver (and NONE of
+// CASDriver, AppendTxnDriver, LinkMatrixDriver, PauseableDriver, S3FaultDriver,
+// or LeaderAwareDriver) to verify strict fail-closed HTTP 501 behavior.
+type minimalMockDriver struct {
+	mu           sync.Mutex
+	kv           map[string][]byte
+	getCalls     atomic.Int64
+	putCalls     atomic.Int64
+	putErr       error
+	getErr       error
+	partitioned  []int
+	killed       []int
+	restarted    []int
+	healedCount  int
+	snapRequests []uint64
+}
+
+func newMinimalMockDriver() *minimalMockDriver {
+	return &minimalMockDriver{
+		kv: make(map[string][]byte),
+	}
+}
+
+func (m *minimalMockDriver) Name() string { return "minimal-mock" }
+
+func (m *minimalMockDriver) Start(context.Context, clusterbench.ClusterConfig) error { return nil }
+
+func (m *minimalMockDriver) Put(_ context.Context, partition uint64, key, val []byte) error {
+	m.putCalls.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.putErr != nil {
+		return m.putErr
+	}
+	m.kv[string(key)] = append([]byte(nil), val...)
+	return nil
+}
+
+func (m *minimalMockDriver) Get(_ context.Context, partition uint64, key []byte, _ clusterbench.ReadConsistency) ([]byte, bool, error) {
+	m.getCalls.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.getErr != nil {
+		return nil, false, m.getErr
+	}
+	v, ok := m.kv[string(key)]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), v...), true, nil
+}
+
+func (m *minimalMockDriver) Delete(_ context.Context, _ uint64, key []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.kv, string(key))
+	return nil
+}
+
+func (m *minimalMockDriver) KillNode(_ context.Context, nodeID int) error {
+	m.mu.Lock()
+	m.killed = append(m.killed, nodeID)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *minimalMockDriver) RestartNode(_ context.Context, nodeID int) error {
+	m.mu.Lock()
+	m.restarted = append(m.restarted, nodeID)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *minimalMockDriver) PartitionNode(nodeID int) error {
+	m.mu.Lock()
+	m.partitioned = append(m.partitioned, nodeID)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *minimalMockDriver) HealNetwork() error {
+	m.mu.Lock()
+	m.healedCount++
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *minimalMockDriver) SetLinkDelay(time.Duration, time.Duration) {}
+
+func (m *minimalMockDriver) TriggerSnapshotAndRejoin(_ context.Context, partition uint64, laggingNodeID int) (clusterbench.SnapshotRejoinResult, error) {
+	m.mu.Lock()
+	m.snapRequests = append(m.snapRequests, partition)
+	m.mu.Unlock()
+	return clusterbench.SnapshotRejoinResult{
+		Partition:     partition,
+		LaggingNodeID: laggingNodeID,
+		SnapshotID:    "mock-snap-1",
+		SnapshotBytes: 1024,
+		WireBytes:     1024,
+		ReplayEntries: 2,
+		Duration:      5 * time.Millisecond,
+	}, nil
+}
+
+func (m *minimalMockDriver) Telemetry(context.Context) (clusterbench.ClusterTelemetry, error) {
+	return clusterbench.ClusterTelemetry{StorageLayout: "mock"}, nil
+}
+
+func (m *minimalMockDriver) Close() error { return nil }
+
+func doJSON(t *testing.T, method, url, body string) (*http.Response, []byte) {
+	t.Helper()
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		t.Fatalf("NewRequest(%s %s): %v", method, url, err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do(%s %s): %v", method, url, err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll(%s %s): %v", method, url, err)
+	}
+	return resp, raw
+}
+
+func TestServer_FailClosed501WhenOptionalInterfacesMissing(t *testing.T) {
+	mock := newMinimalMockDriver()
+	srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     mock,
+		Nodes:      3,
+		Partitions: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Health must honestly advertise all optional capabilities as false.
+	resp, raw := doJSON(t, http.MethodGet, ts.URL+"/v1/health", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health status=%d body=%s", resp.StatusCode, raw)
+	}
+	var health jepsenhttp.HealthResponse
+	if err := json.Unmarshal(raw, &health); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
+	}
+	if health.Capabilities.CAS || health.Capabilities.AppendTxn || health.Capabilities.LinkMatrix ||
+		health.Capabilities.PauseNode || health.Capabilities.S3Fault || health.Capabilities.LeaderAware {
+		t.Fatalf("expected all optional capabilities false for minimal mock, got %+v", health.Capabilities)
+	}
+
+	// /v1/kv/cas must strictly fail closed with HTTP 501 and NEVER call Get/Put.
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/cas",
+		`{"partition":1,"key":"k1","expected_exists":false,"new_value":"v1"}`)
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("expected 501 for /v1/kv/cas without CASDriver, got %d body=%s", resp.StatusCode, raw)
+	}
+	var errResp jepsenhttp.ErrorResponse
+	if err := json.Unmarshal(raw, &errResp); err != nil {
+		t.Fatalf("unmarshal cas 501: %v", err)
+	}
+	if errResp.Code != "not_implemented" || errResp.Ambiguous {
+		t.Fatalf("unexpected cas 501 payload: %+v", errResp)
+	}
+
+	// /v1/txn/append must strictly fail closed with HTTP 501 and NEVER call Get/Put.
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/txn/append",
+		`{"partition":1,"ops":[{"type":"r","key":"k1"},{"type":"append","key":"k1","value":1}]}`)
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("expected 501 for /v1/txn/append without AppendTxnDriver, got %d body=%s", resp.StatusCode, raw)
+	}
+	if mock.getCalls.Load() != 0 || mock.putCalls.Load() != 0 {
+		t.Fatalf("server must never emulate CAS/TxnAppend via Get/Put (got get=%d put=%d)",
+			mock.getCalls.Load(), mock.putCalls.Load())
+	}
+
+	// Unsupported nemesis actions must return HTTP 501 rather than silently faking them.
+	for _, action := range []string{
+		"partition-majorities-ring",
+		"partition-halves",
+		"pause-node",
+		"resume-node",
+		"s3-fault",
+		"kill-leader",
+	} {
+		resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis",
+			`{"action":"`+action+`","node":1}`)
+		if resp.StatusCode != http.StatusNotImplemented {
+			t.Fatalf("action %q: expected 501 on minimal mock, got %d body=%s", action, resp.StatusCode, raw)
+		}
+	}
+
+	// Core ClusterDriver nemesis actions (partition-one, kill-node, restart-node, heal) still succeed.
+	for _, payload := range []string{
+		`{"action":"partition-one","node":2}`,
+		`{"action":"kill-node","node":3}`,
+		`{"action":"restart-node","node":3}`,
+		`{"action":"heal"}`,
+	} {
+		resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis", payload)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("payload %s: expected 200, got %d body=%s", payload, resp.StatusCode, raw)
+		}
+	}
+}
+
+func TestServer_ValidationAndErrorClassification(t *testing.T) {
+	mock := newMinimalMockDriver()
+	srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:       mock,
+		Nodes:        3,
+		Partitions:   2,
+		MaxBodyBytes: 256,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Wrong HTTP method -> 405.
+	resp, _ := doJSON(t, http.MethodPost, ts.URL+"/v1/health", `{}`)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /v1/health, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, http.MethodGet, ts.URL+"/v1/kv/read", "")
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /v1/kv/read, got %d", resp.StatusCode)
+	}
+
+	// Invalid partition -> 400.
+	resp, raw := doJSON(t, http.MethodPost, ts.URL+"/v1/kv/read", `{"partition":0,"key":"k1"}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for partition=0, got %d body=%s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/read", `{"partition":3,"key":"k1"}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for partition=3, got %d body=%s", resp.StatusCode, raw)
+	}
+
+	// Invalid consistency -> 400.
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/read", `{"partition":1,"key":"k1","consistency":"stale"}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid consistency, got %d body=%s", resp.StatusCode, raw)
+	}
+
+	// Trailing JSON token -> 400.
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/write", `{"partition":1,"key":"k1","value":"v1"}{"extra":1}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing JSON, got %d body=%s", resp.StatusCode, raw)
+	}
+
+	// Oversized request body -> 413.
+	bigVal := strings.Repeat("x", 512)
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/write", `{"partition":1,"key":"k1","value":"`+bigVal+`"}`)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d body=%s", resp.StatusCode, raw)
+	}
+
+	// Deterministic ErrPreconditionFail -> 412 with ambiguous=false.
+	mock.mu.Lock()
+	mock.putErr = clusterbench.ErrPreconditionFail
+	mock.mu.Unlock()
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/write", `{"partition":1,"key":"k1","value":"v1"}`)
+	if resp.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("expected 412 for ErrPreconditionFail, got %d body=%s", resp.StatusCode, raw)
+	}
+	var errResp jepsenhttp.ErrorResponse
+	if err := json.Unmarshal(raw, &errResp); err != nil {
+		t.Fatalf("unmarshal 412: %v", err)
+	}
+	if errResp.Ambiguous || errResp.Code != "precondition_failed" {
+		t.Fatalf("unexpected 412 payload: %+v", errResp)
+	}
+
+	// Ambiguous write timeout -> 504 with ambiguous=true.
+	mock.mu.Lock()
+	mock.putErr = clusterbench.ErrAmbiguousWrite
+	mock.mu.Unlock()
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/write", `{"partition":1,"key":"k1","value":"v1"}`)
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 for ErrAmbiguousWrite, got %d body=%s", resp.StatusCode, raw)
+	}
+	errResp = jepsenhttp.ErrorResponse{}
+	if err := json.Unmarshal(raw, &errResp); err != nil {
+		t.Fatalf("unmarshal 504: %v", err)
+	}
+	if !errResp.Ambiguous || errResp.Code != "ambiguous_write" {
+		t.Fatalf("unexpected 504 payload: %+v", errResp)
+	}
+
+	// Read timeout -> 504 with ambiguous=false (reads are side-effect-free).
+	mock.mu.Lock()
+	mock.putErr = nil
+	mock.getErr = context.DeadlineExceeded
+	mock.mu.Unlock()
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/kv/read", `{"partition":1,"key":"k1"}`)
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 for read timeout, got %d body=%s", resp.StatusCode, raw)
+	}
+	errResp = jepsenhttp.ErrorResponse{}
+	if err := json.Unmarshal(raw, &errResp); err != nil {
+		t.Fatalf("unmarshal read 504: %v", err)
+	}
+	if errResp.Ambiguous || errResp.Code != "timeout" {
+		t.Fatalf("unexpected read 504 payload: %+v", errResp)
+	}
+}
+
+func TestServer_RoundTripEtcdMultiRaftAndNemesis(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+		PutLatency: 1 * time.Millisecond,
+		GetLatency: 500 * time.Microsecond,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Sim: %v", err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	drv := etcdmultiraft.New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:        3,
+		Partitions:   2,
+		DataDir:      t.TempDir(),
+		LinkDelay:    500 * time.Microsecond,
+		LinkJitter:   100 * time.Microsecond,
+		FSync:        false,
+		ObjStoreURL:  s3.URL(),
+		S3PutLatency: 1 * time.Millisecond,
+		S3GetLatency: 500 * time.Microsecond,
+	}); err != nil {
+		t.Fatalf("etcdmultiraft.Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     drv,
+		S3Sim:      s3,
+		Nodes:      3,
+		Partitions: 2,
+		Seed:       42,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Verify Serve + graceful Shutdown over a real TCP listener.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(ln)
+	}()
+	defer func() {
+		sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer scancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+		if err := <-serveDone; err != nil {
+			t.Errorf("Serve returned error: %v", err)
+		}
+	}()
+
+	// 1. GET /v1/health
+	resp, raw := doJSON(t, http.MethodGet, baseURL+"/v1/health", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health status=%d body=%s", resp.StatusCode, raw)
+	}
+	var health jepsenhttp.HealthResponse
+	if err := json.Unmarshal(raw, &health); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
+	}
+	if !health.OK || health.Driver != "etcd-multiraft" || health.Nodes != 3 || health.Partitions != 2 {
+		t.Fatalf("unexpected health header: %+v", health)
+	}
+	if !health.Capabilities.CAS || !health.Capabilities.AppendTxn || !health.Capabilities.LinkMatrix ||
+		!health.Capabilities.PauseNode || !health.Capabilities.S3Fault || !health.Capabilities.LeaderAware {
+		t.Fatalf("expected all capabilities true for etcd-multiraft, got %+v", health.Capabilities)
+	}
+
+	// 2. Read missing key -> found=false.
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/read",
+		`{"partition":1,"key":"reg-1","consistency":"linearizable"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("read missing status=%d body=%s", resp.StatusCode, raw)
+	}
+	var rr jepsenhttp.ReadResponse
+	if err := json.Unmarshal(raw, &rr); err != nil {
+		t.Fatalf("unmarshal read: %v", err)
+	}
+	if rr.Found {
+		t.Fatalf("expected found=false for missing key, got %+v", rr)
+	}
+
+	// 3. Write -> linearizable & eventual read -> exact value.
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/write",
+		`{"partition":1,"key":"reg-1","value":"hello"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("write status=%d body=%s", resp.StatusCode, raw)
+	}
+	for _, cons := range []string{"linearizable", "eventual"} {
+		resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/read",
+			`{"partition":1,"key":"reg-1","consistency":"`+cons+`"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("read(%s) status=%d body=%s", cons, resp.StatusCode, raw)
+		}
+		rr = jepsenhttp.ReadResponse{}
+		if err := json.Unmarshal(raw, &rr); err != nil {
+			t.Fatalf("unmarshal read(%s): %v", cons, err)
+		}
+		if !rr.Found || rr.Value != "hello" {
+			t.Fatalf("read(%s) got %+v, want found=true value=hello", cons, rr)
+		}
+	}
+
+	// 4. CAS: mismatch returns swapped=false, match returns swapped=true.
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/cas",
+		`{"partition":1,"key":"reg-1","expected_exists":true,"expected_value":"wrong","new_value":"v2"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cas mismatch status=%d body=%s", resp.StatusCode, raw)
+	}
+	var cr jepsenhttp.CASResponse
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		t.Fatalf("unmarshal cas mismatch: %v", err)
+	}
+	if cr.Swapped || !cr.ActualExists || cr.ActualValue != "hello" {
+		t.Fatalf("unexpected cas mismatch result: %+v", cr)
+	}
+
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/cas",
+		`{"partition":1,"key":"reg-1","expected_exists":true,"expected_value":"hello","new_value":"v2"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cas match status=%d body=%s", resp.StatusCode, raw)
+	}
+	cr = jepsenhttp.CASResponse{}
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		t.Fatalf("unmarshal cas match: %v", err)
+	}
+	if !cr.Swapped || !cr.ActualExists || cr.ActualValue != "v2" {
+		t.Fatalf("unexpected cas match result: %+v", cr)
+	}
+
+	// CAS create-if-absent on new key.
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/cas",
+		`{"partition":1,"key":"reg-new","expected_exists":false,"new_value":"init"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cas create status=%d body=%s", resp.StatusCode, raw)
+	}
+	cr = jepsenhttp.CASResponse{}
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		t.Fatalf("unmarshal cas create: %v", err)
+	}
+	if !cr.Swapped || !cr.ActualExists || cr.ActualValue != "init" {
+		t.Fatalf("unexpected cas create result: %+v", cr)
+	}
+
+	// Delete + verify missing.
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/delete",
+		`{"partition":1,"key":"reg-new"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete status=%d body=%s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/read",
+		`{"partition":1,"key":"reg-new"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("read deleted status=%d body=%s", resp.StatusCode, raw)
+	}
+	rr = jepsenhttp.ReadResponse{}
+	_ = json.Unmarshal(raw, &rr)
+	if rr.Found {
+		t.Fatalf("expected deleted key found=false, got %+v", rr)
+	}
+
+	// 5. /v1/txn/append: multi-key Elle list-append with empty list [] and value 0 preserved!
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/txn/append",
+		`{"partition":1,"ops":[{"type":"r","key":"l1"},{"type":"append","key":"l1","value":0},{"type":"append","key":"l1","value":42},{"type":"r","key":"l1"},{"type":"append","key":"l2","value":7}]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("txn/append status=%d body=%s", resp.StatusCode, raw)
+	}
+	if !bytes.Contains(raw, []byte(`"result":[]`)) {
+		t.Fatalf("expected explicit empty JSON array \"result\":[] for unwritten list read, got %s", raw)
+	}
+	if !bytes.Contains(raw, []byte(`"value":0`)) {
+		t.Fatalf("expected explicit \"value\":0 preserved in JSON response, got %s", raw)
+	}
+	var tr jepsenhttp.TxnAppendResponse
+	if err := json.Unmarshal(raw, &tr); err != nil {
+		t.Fatalf("unmarshal txn/append: %v", err)
+	}
+	if len(tr.Ops) != 5 || tr.Ops[3].Result == nil || len(*tr.Ops[3].Result) != 2 || (*tr.Ops[3].Result)[0] != 0 || (*tr.Ops[3].Result)[1] != 42 {
+		t.Fatalf("unexpected txn/append result: %+v raw=%s", tr, raw)
+	}
+
+	// Bad append op (missing value) -> 400.
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/txn/append",
+		`{"partition":1,"ops":[{"type":"append","key":"l1"}]}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for append missing value, got %d body=%s", resp.StatusCode, raw)
+	}
+
+	// 6. /v1/admin/nemesis full catalog round-trip.
+	nemesisSteps := []struct {
+		payload string
+		action  string
+	}{
+		{`{"action":"partition-one","partition":1,"seed":7}`, "partition-one"},
+		{`{"action":"heal"}`, "heal"},
+		{`{"action":"partition-halves","seed":11}`, "partition-halves"},
+		{`{"action":"heal"}`, "heal"},
+		{`{"action":"partition-majorities-ring","duration_ms":60}`, "partition-majorities-ring"},
+		{`{"action":"pause-node","node":2}`, "pause-node"},
+		{`{"action":"resume-node","node":2}`, "resume-node"},
+		{`{"action":"s3-fault","s3_fault":{"extra_put_latency_ms":5,"error_503_rate":0.25},"seed":99}`, "s3-fault"},
+		{`{"action":"heal"}`, "heal"},
+		{`{"action":"kill-leader","partition":1}`, "kill-leader"},
+		{`{"action":"heal"}`, "heal"},
+	}
+	for _, step := range nemesisSteps {
+		resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/admin/nemesis", step.payload)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("nemesis %s status=%d body=%s", step.payload, resp.StatusCode, raw)
+		}
+		var nr jepsenhttp.NemesisResponse
+		if err := json.Unmarshal(raw, &nr); err != nil {
+			t.Fatalf("unmarshal nemesis %s: %v", step.payload, err)
+		}
+		if !nr.OK || nr.Action != step.action {
+			t.Fatalf("unexpected nemesis response for %s: %+v", step.payload, nr)
+		}
+	}
+
+	// Confirm cluster serves linearizable read after full nemesis sequence.
+	var postHealOK bool
+	for attempt := 0; attempt < 30; attempt++ {
+		resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/kv/read",
+			`{"partition":1,"key":"reg-1","consistency":"linearizable"}`)
+		if resp.StatusCode == http.StatusOK {
+			rr = jepsenhttp.ReadResponse{}
+			if json.Unmarshal(raw, &rr) == nil && rr.Found && rr.Value == "v2" {
+				postHealOK = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !postHealOK {
+		t.Fatalf("cluster did not serve linearizable post-heal read of reg-1=v2")
+	}
+
+	// 7. /v1/admin/snapshot round-trip.
+	resp, raw = doJSON(t, http.MethodPost, baseURL+"/v1/admin/snapshot", `{"partition":1}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("snapshot status=%d body=%s", resp.StatusCode, raw)
+	}
+	var sr jepsenhttp.SnapshotResponse
+	if err := json.Unmarshal(raw, &sr); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if !sr.OK || sr.Partition != 1 || sr.SnapshotID == "" || sr.SnapshotBytes <= 0 || sr.WireBytes < sr.SnapshotBytes {
+		t.Fatalf("unexpected snapshot response: %+v", sr)
+	}
+
+	// 8. Concurrent traffic + nemesis under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		workerID := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				_, _ = doJSON(t, http.MethodPost, baseURL+"/v1/kv/write",
+					`{"partition":2,"key":"race-k","value":"w"}`)
+				_, _ = doJSON(t, http.MethodPost, baseURL+"/v1/kv/read",
+					`{"partition":2,"key":"race-k","consistency":"linearizable"}`)
+				if workerID == 0 && j == 3 {
+					_, _ = doJSON(t, http.MethodPost, baseURL+"/v1/admin/nemesis",
+						`{"action":"partition-majorities-ring","duration_ms":40}`)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Compile-time check that NewServer rejects nil Driver cleanly.
+func TestNewServer_NilDriverRejected(t *testing.T) {
+	if _, err := jepsenhttp.NewServer(jepsenhttp.Config{}); err == nil {
+		t.Fatalf("expected error for nil Driver")
+	}
+	// Verify errors.Is sentinel sanity used in tests.
+	if !errors.Is(clusterbench.ErrAmbiguousWrite, clusterbench.ErrAmbiguousWrite) {
+		t.Fatalf("sentinel mismatch")
+	}
+}

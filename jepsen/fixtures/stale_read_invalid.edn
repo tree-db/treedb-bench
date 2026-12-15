@@ -1,0 +1,6 @@
+{:index 0, :time 1000, :type :invoke, :process 0, :f :write, :value ["p1/jk0" "v1"]}
+{:index 1, :time 2000, :type :ok, :process 0, :f :write, :value ["p1/jk0" "v1"]}
+{:index 2, :time 3000, :type :invoke, :process 1, :f :write, :value ["p1/jk0" "v2"]}
+{:index 3, :time 4000, :type :ok, :process 1, :f :write, :value ["p1/jk0" "v2"]}
+{:index 4, :time 5000, :type :invoke, :process 2, :f :read, :value ["p1/jk0" nil]}
+{:index 5, :time 6000, :type :ok, :process 2, :f :read, :value ["p1/jk0" "v1"]}
