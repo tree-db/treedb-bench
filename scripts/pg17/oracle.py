@@ -177,6 +177,10 @@ def session(dsn, group, report, side):
                 raise ValueError("schema isolation failed")
             for case in group:
                 observed.append(observe(conn, case.sql))
+        except TimeoutError:
+            # SIGALRM has fired. Never issue cleanup SQL on a stalled channel.
+            conn.close()
+            raise
         finally:
             if not conn.closed:
                 if conn.info.transaction_status.name != "IDLE":

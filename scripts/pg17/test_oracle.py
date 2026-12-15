@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import MagicMock, patch
+import sys
 
-from oracle import Case, cases, compare, evaluate, freeze, summary
+from oracle import Case, cases, compare, evaluate, freeze, session, summary
 
 
 class Oracle(unittest.TestCase):
@@ -41,6 +43,19 @@ class Oracle(unittest.TestCase):
             self.assertEqual(result["status"], status)
         wrong = dict(self.base, error="42P01")
         self.assertEqual(evaluate(case, wrong, wrong)["status"], "invalid-control")
+
+    def test_timeout_skips_cleanup_sql(self):
+        driver = MagicMock()
+        conn = driver.connect.return_value.__enter__.return_value
+        conn.info.server_version = 170005
+        conn.closed = False
+        conn.close.side_effect = lambda: setattr(conn, "closed", True)
+        conn.execute.side_effect = [None, None, TimeoutError("no response")]
+        with patch.dict(sys.modules, psycopg=driver):
+            with self.assertRaises(TimeoutError):
+                session("private", [], {"versions": {}}, "reference")
+        conn.close.assert_called_once_with()
+        self.assertEqual(conn.execute.call_count, 3)
 
     def test_catalog(self):
         names = [case.name for group in cases().values() for case in group]
