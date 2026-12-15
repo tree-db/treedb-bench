@@ -23,6 +23,12 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) > 0 && args[0] == "serve-jepsen" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runServeJepsen(ctx, args[1:], nil)
+	}
+
 	fs := flag.NewFlagSet("treedb-cluster-bench", flag.ContinueOnError)
 	var (
 		driversFlag  = fs.String("drivers", "all", "Comma-separated driver names or 'all'")

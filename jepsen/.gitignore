@@ -1,0 +1,8 @@
+store/
+target/
+.lein-deps-sum
+.lein-failures
+.lein-plugins/
+.lein-repl-history
+.nrepl-port
+pom.xml

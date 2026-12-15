@@ -1,0 +1,109 @@
+# Official Jepsen Docker Compose stack for TreeDB:
+#
+# Phase 0 (default):
+#   Runs the Go `treedb-cluster-bench serve-jepsen` HTTP bridge alongside the
+#   official Clojure Jepsen control container (Knossos + Elle).
+#
+#   Example:
+#     docker compose -f jepsen/docker/docker-compose.yml run --rm jepsen-control \
+#       test --bridge-url http://treedb-bridge:18080 --workload register \
+#       --nemesis-mode http-bridge --nemesis partition-majorities-ring \
+#       --concurrency 4 --time-limit 15
+#
+# Phase 1 (`--profile os-container`):
+#   Spins up 3 Debian SSH-enabled container nodes (`n1`, `n2`, `n3`) with
+#   NET_ADMIN capability for real iptables/tc partitions and SIGKILL/SIGSTOP
+#   nemeses against standalone `treedb-cluster` binaries mounted under /opt/treedb.
+#   (SYS_TIME is intentionally omitted because Linux containers share the host
+#   realtime clock; use isolated VMs or libfaketime for `--nemesis clock`.)
+
+services:
+  treedb-bridge:
+    image: golang:1.26-bookworm
+    working_dir: /repo
+    volumes:
+      - ../..:/repo
+    command:
+      - /bin/bash
+      - -lc
+      - >-
+        go run ./cmd/treedb_cluster_bench serve-jepsen
+        -listen=0.0.0.0:18080
+        -driver=${JEPSEN_DRIVER:-etcd-multiraft}
+        -nodes=${JEPSEN_NODES:-3}
+        -partitions=${JEPSEN_PARTITIONS:-4}
+        -fsync=${JEPSEN_FSYNC:-false}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18080/v1/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    ports:
+      - "127.0.0.1:18080:18080"
+
+  jepsen-control:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: control
+    depends_on:
+      treedb-bridge:
+        condition: service_healthy
+    volumes:
+      - ../store:/jepsen/store
+      - jepsen-m2:/root/.m2
+    command:
+      - test
+      - --bridge-url
+      - http://treedb-bridge:18080
+      - --workload
+      - ${JEPSEN_WORKLOAD:-register}
+      - --nemesis-mode
+      - http-bridge
+      - --nemesis
+      - ${JEPSEN_NEMESIS:-partition-majorities-ring}
+      - --partitions
+      - "${JEPSEN_PARTITIONS:-4}"
+      - --concurrency
+      - "${JEPSEN_CONCURRENCY:-4}"
+      - --time-limit
+      - "${JEPSEN_TIME_LIMIT:-15}"
+
+  n1:
+    profiles: ["os-container"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: os-node
+    hostname: n1
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ${TREEDB_CLUSTER_BIN_DIR:-../../bin}:/opt/treedb:ro
+
+  n2:
+    profiles: ["os-container"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: os-node
+    hostname: n2
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ${TREEDB_CLUSTER_BIN_DIR:-../../bin}:/opt/treedb:ro
+
+  n3:
+    profiles: ["os-container"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: os-node
+    hostname: n3
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ${TREEDB_CLUSTER_BIN_DIR:-../../bin}:/opt/treedb:ro
+
+volumes:
+  jepsen-m2:
