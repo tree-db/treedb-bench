@@ -90,6 +90,10 @@ type Driver struct {
 	ownerMu     sync.Mutex
 	ownerClosed bool
 	owner       *ownerInstance
+
+	// Optional test hooks for deterministic paginated remote tail testing.
+	remoteTailMaxBytes uint32
+	onRemoteTailPage   func(page int, nextAfterLSN uint64)
 }
 
 type ownerPartState struct {
@@ -839,7 +843,8 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	start := time.Now()
-	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv()
+	s3Start := d.s3Client.Stats()
+	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv() + s3Start.BytesSent + s3Start.BytesRecv
 
 	committedLSN, err := d.safekeeperReadIndex(ctx, partition)
 	if err != nil {
@@ -1020,7 +1025,8 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		caughtUpLSN = appliedLSN
 	}
 
-	wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv()
+	s3End := d.s3Client.Stats()
+	wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv() + s3End.BytesSent + s3End.BytesRecv
 	return clusterbench.SnapshotRejoinResult{
 		Partition:     partition,
 		LaggingNodeID: laggingNodeID,
@@ -1336,6 +1342,7 @@ type skWireTailReq struct {
 type skWireTailResp struct {
 	reqID        uint64
 	errMsg       string
+	compacted    bool
 	snapMeta     *shared.PartitionSnapshotMeta
 	firstIdx     uint64
 	nextAfterLSN uint64
@@ -1383,6 +1390,9 @@ func encodeWireTailResp(resp skWireTailResp) []byte {
 	}
 	if resp.hasMore {
 		flags |= 1 << 2
+	}
+	if resp.compacted {
+		flags |= 1 << 3
 	}
 
 	total := 1 + 8 + 1 + 8 + 8
@@ -1443,6 +1453,7 @@ func decodeWireTailResp(raw []byte) (skWireTailResp, error) {
 	hasErr := flags&(1<<0) != 0
 	hasSnap := flags&(1<<1) != 0
 	resp.hasMore = flags&(1<<2) != 0
+	resp.compacted = flags&(1<<3) != 0
 	off := 26
 
 	if hasErr {
@@ -1505,12 +1516,19 @@ func decodeWireTailResp(raw []byte) (skWireTailResp, error) {
 }
 
 func (d *Driver) fetchTailRemote(ctx context.Context, ownerNode *skNode, sourceNodeID int, partition, afterLSN, upToLSN uint64, requireContiguous bool) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
+	const maxCompactionRestarts = 3
+	maxBytes := d.remoteTailMaxBytes
+	if maxBytes == 0 {
+		maxBytes = remoteTailChunkBytes
+	}
+
 	var (
 		snapMeta  *shared.PartitionSnapshotMeta
 		firstIdx  uint64
 		allFrames []logFrame
 		curAfter  = afterLSN
 		curReqCon = requireContiguous
+		restarts  = 0
 	)
 	for page := 0; page < 4096; page++ {
 		reqID := d.reqSeq.Add(1)
@@ -1529,7 +1547,7 @@ func (d *Driver) fetchTailRemote(ctx context.Context, ownerNode *skNode, sourceN
 			partition:         partition,
 			afterLSN:          curAfter,
 			upToLSN:           upToLSN,
-			maxBytes:          remoteTailChunkBytes,
+			maxBytes:          maxBytes,
 			requireContiguous: curReqCon,
 		})
 		accepted, sendErr := d.net.SendChecked(ownerNode.id, sourceNodeID, reqPayload)
@@ -1569,8 +1587,37 @@ func (d *Driver) fetchTailRemote(ctx context.Context, ownerNode *skNode, sourceN
 		if waitErr != nil {
 			return nil, 0, nil, waitErr
 		}
+
+		// Detect compaction gaps on subsequent pages (or compacted errors).
+		// On page > 0, curReqCon is ALWAYS true so a concurrent compaction can
+		// never silently skip entries between pages.
+		compactedGap := resp.compacted || (page > 0 && resp.firstIdx > curAfter+1)
+		if compactedGap {
+			if requireContiguous || page == 0 {
+				if resp.errMsg != "" {
+					return nil, 0, nil, fmt.Errorf("%w: %s", raft.ErrCompacted, resp.errMsg)
+				}
+				return nil, 0, nil, fmt.Errorf("%w: remote WAL tail compacted mid-pagination past LSN %d (firstIdx=%d)", raft.ErrCompacted, curAfter, resp.firstIdx)
+			}
+			restarts++
+			if restarts > maxCompactionRestarts {
+				return nil, 0, nil, fmt.Errorf("%w: remote WAL tail compacted repeatedly (%d restarts) for partition %d", raft.ErrCompacted, restarts, partition)
+			}
+			// Discard partial pages and restart cleanly from page 0 to fetch
+			// the fresh snapshot metadata and contiguous tail!
+			snapMeta = nil
+			firstIdx = 0
+			allFrames = nil
+			curAfter = afterLSN
+			curReqCon = false
+			page = -1
+			continue
+		}
 		if resp.errMsg != "" {
 			return nil, 0, nil, errors.New(resp.errMsg)
+		}
+		if page > 0 && len(resp.frames) > 0 && resp.frames[0].lsn <= curAfter {
+			return nil, 0, nil, fmt.Errorf("safekeeper: non-monotonic remote WAL tail page (got lsn=%d <= curAfter=%d)", resp.frames[0].lsn, curAfter)
 		}
 		if page == 0 {
 			snapMeta = resp.snapMeta
@@ -1583,8 +1630,13 @@ func (d *Driver) fetchTailRemote(ctx context.Context, ownerNode *skNode, sourceN
 		if resp.nextAfterLSN <= curAfter {
 			return nil, 0, nil, fmt.Errorf("safekeeper: tail RPC pagination stalled at LSN %d", curAfter)
 		}
+		if d.onRemoteTailPage != nil {
+			d.onRemoteTailPage(page, resp.nextAfterLSN)
+		}
 		curAfter = resp.nextAfterLSN
-		curReqCon = false
+		// Always require strict contiguity on page > 0 so concurrent log
+		// compaction can never silently skip unapplied entries between pages!
+		curReqCon = true
 	}
 	return nil, 0, nil, fmt.Errorf("safekeeper: tail RPC exceeded max pagination chunks for partition %d", partition)
 }
@@ -2275,7 +2327,9 @@ func (n *skNode) handleRemoteTailReq(fromNode int, req skWireTailReq) {
 
 	snapMeta, firstIdx, frames, err := n.readTail(rctx, req.partition, req.afterLSN, req.upToLSN, req.requireContiguous)
 	if err != nil {
+		resp.firstIdx = firstIdx
 		resp.errMsg = err.Error()
+		resp.compacted = errors.Is(err, raft.ErrCompacted)
 		_, _ = n.drv.net.SendChecked(n.id, fromNode, encodeWireTailResp(resp))
 		return
 	}
@@ -2531,7 +2585,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 			if cmd.requireContiguous {
 				cmd.tailCh <- skTailReply{
 					firstIdx: firstIdx,
-					err:      fmt.Errorf("safekeeper: log compacted past LSN %d (first retained index %d > %d)", cmd.afterLSN, firstIdx, cmd.afterLSN+1),
+					err:      fmt.Errorf("%w: safekeeper log compacted past LSN %d (first retained index %d > %d)", raft.ErrCompacted, cmd.afterLSN, firstIdx, cmd.afterLSN+1),
 				}
 				return
 			}

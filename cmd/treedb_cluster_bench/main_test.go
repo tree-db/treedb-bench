@@ -80,5 +80,8 @@ func TestCLI_SmokeAllDriversB5ReportsNonZeroS3Telemetry(t *testing.T) {
 		if tel.S3PutCount == 0 || tel.S3GetCount == 0 || tel.S3BytesWritten == 0 || tel.S3BytesRead == 0 {
 			t.Fatalf("driver %s B5 reported zero S3 telemetry against suite-owned ObjStoreURL: %+v", r.Driver, tel)
 		}
+		if r.B5 == nil || r.B5.SnapshotBytes <= 0 || r.B5.WireBytes < r.B5.SnapshotBytes {
+			t.Fatalf("driver %s B5 WireBytes must include object-store transfer (>= SnapshotBytes): b5=%+v", r.Driver, r.B5)
+		}
 	}
 }

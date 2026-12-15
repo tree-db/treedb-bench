@@ -894,7 +894,8 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		return clusterbench.SnapshotRejoinResult{}, clusterbench.ErrInvalidPartition
 	}
 	start := time.Now()
-	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv()
+	s3Start := d.s3Client.Stats()
+	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv() + s3Start.BytesSent + s3Start.BytesRecv
 
 	d.wakePartition(partition)
 	leader := d.pickLeaderNode(partition)
@@ -937,7 +938,8 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 				if verr := d.verifyLaggingReplicaKeys(ctx, lagNode, partition, snapSample); verr != nil {
 					return clusterbench.SnapshotRejoinResult{}, verr
 				}
-				wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv()
+				s3End := d.s3Client.Stats()
+				wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv() + s3End.BytesSent + s3End.BytesRecv
 				return clusterbench.SnapshotRejoinResult{
 					Partition:     partition,
 					LaggingNodeID: laggingNodeID,

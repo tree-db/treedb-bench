@@ -1012,3 +1012,160 @@ func TestSafekeeper_RemoteOwnerWALFetchUsesFaultyNetwork(t *testing.T) {
 		t.Fatalf("expected partitioned remote owner %d fetchCommittedTail through newer LSN %d to fail", remoteOwnerID, newerLSN)
 	}
 }
+
+func TestSafekeeper_RemoteTailPaginationDetectsMidFetchCompaction(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{PutLatency: time.Millisecond, GetLatency: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		FSync:       false,
+		ObjStoreURL: s3.URL(),
+		Extra:       map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	// Write 10 keys of 2 KiB each (~20 KiB total), capturing an interior LSN
+	// after key 5 to use as the mid-fetch compaction point!
+	payload := bytes.Repeat([]byte("P"), 2048)
+	var midLSN uint64
+	for i := 0; i < 10; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("pg-%02d", i)), payload); err != nil {
+			t.Fatalf("Put pg-%02d: %v", i, err)
+		}
+		if i == 5 {
+			lsn, rerr := drv.safekeeperReadIndex(ctx, 1)
+			if rerr != nil {
+				t.Fatalf("safekeeperReadIndex mid: %v", rerr)
+			}
+			midLSN = lsn
+		}
+	}
+	finalLSN, err := drv.safekeeperReadIndex(ctx, 1)
+	if err != nil {
+		t.Fatalf("safekeeperReadIndex final: %v", err)
+	}
+	leader := drv.pickLogLeader(1)
+	if leader == nil {
+		t.Fatal("expected active Safekeeper leader")
+	}
+	remoteOwnerID := 2
+	if leader.id == 2 {
+		remoteOwnerID = 3
+	}
+	drv.mu.RLock()
+	remoteNode := drv.logNodes[remoteOwnerID]
+	drv.mu.RUnlock()
+
+	// Force small 4 KiB remote tail pages so fetching 10x2KiB keys spans >= 5 pages!
+	drv.remoteTailMaxBytes = 4096
+
+	// Subtest A: requireContiguous=true MUST fail closed with raft.ErrCompacted
+	// when compaction advances FirstIndex past page 0's nextAfterLSN!
+	compactedOnce := false
+	midMeta := shared.PartitionSnapshotMeta{
+		Partition:    1,
+		Prefix:       "safekeeper/p1/mid-snap",
+		SnapshotID:   "sk-mid",
+		AppliedIndex: midLSN,
+	}
+	midMetaBytes, _ := json.Marshal(midMeta)
+	drv.onRemoteTailPage = func(page int, nextAfterLSN uint64) {
+		if page == 0 && !compactedOnce {
+			compactedOnce = true
+			if nextAfterLSN >= midLSN {
+				t.Errorf("expected page 0 nextAfterLSN (%d) < midLSN (%d)", nextAfterLSN, midLSN)
+				return
+			}
+			if cerr := leader.compactLog(ctx, 1, midLSN, midMetaBytes); cerr != nil {
+				t.Errorf("mid-fetch compactLog(%d): %v", midLSN, cerr)
+			}
+		}
+	}
+	_, _, _, err = drv.fetchTailRemote(ctx, remoteNode, leader.id, 1, 0, finalLSN, true)
+	if !errors.Is(err, raft.ErrCompacted) {
+		t.Fatalf("expected requireContiguous=true mid-fetch compaction to fail closed with raft.ErrCompacted, got: %v", err)
+	}
+	if !compactedOnce {
+		t.Fatal("expected mid-fetch compaction hook to have fired on page 0")
+	}
+
+	// Subtest B: requireContiguous=false MUST discard partial page 0 on
+	// mid-fetch compaction, restart cleanly from page 0, and return the fresh
+	// snapshot metadata + complete contiguous suffix > newSnapLSN!
+	// Write 6 more keys and compact to snap2LSN right after page 0 of the new fetch!
+	var snap2LSN uint64
+	for i := 10; i < 16; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("pg-%02d", i)), payload); err != nil {
+			t.Fatalf("Put pg-%02d: %v", i, err)
+		}
+		if i == 12 {
+			lsn, rerr := drv.safekeeperReadIndex(ctx, 1)
+			if rerr != nil {
+				t.Fatalf("safekeeperReadIndex snap2: %v", rerr)
+			}
+			snap2LSN = lsn
+		}
+	}
+	final2LSN, err := drv.safekeeperReadIndex(ctx, 1)
+	if err != nil {
+		t.Fatalf("safekeeperReadIndex final2: %v", err)
+	}
+	snap2Meta := shared.PartitionSnapshotMeta{
+		Partition:    1,
+		Prefix:       "safekeeper/p1/snap2",
+		SnapshotID:   "sk-snap2",
+		AppliedIndex: snap2LSN,
+	}
+	snap2MetaBytes, _ := json.Marshal(snap2Meta)
+	compactedTwice := false
+	drv.onRemoteTailPage = func(page int, nextAfterLSN uint64) {
+		if page == 0 && !compactedTwice {
+			compactedTwice = true
+			if cerr := leader.compactLog(ctx, 1, snap2LSN, snap2MetaBytes); cerr != nil {
+				t.Errorf("mid-fetch compactLog(%d): %v", snap2LSN, cerr)
+			}
+		}
+	}
+	gotMeta, gotFirstIdx, gotFrames, err := drv.fetchTailRemote(ctx, remoteNode, leader.id, 1, midLSN, final2LSN, false)
+	if err != nil {
+		t.Fatalf("expected requireContiguous=false mid-fetch compaction to restart cleanly, got err: %v", err)
+	}
+	if !compactedTwice {
+		t.Fatal("expected second mid-fetch compaction hook to have fired")
+	}
+	if gotMeta == nil || gotMeta.AppliedIndex != snap2LSN || gotMeta.SnapshotID != "sk-snap2" {
+		t.Fatalf("expected restarted fetch to return fresh snapshot meta (AppliedIndex=%d), got %+v", snap2LSN, gotMeta)
+	}
+	if gotFirstIdx != snap2LSN+1 {
+		t.Fatalf("expected restarted fetch firstIdx=%d, got %d", snap2LSN+1, gotFirstIdx)
+	}
+	seenKeys := make(map[string]bool)
+	for _, fr := range gotFrames {
+		if fr.lsn <= snap2LSN {
+			t.Fatalf("restarted fetch leaked stale pre-compaction frame lsn=%d <= snap2LSN=%d", fr.lsn, snap2LSN)
+		}
+		if len(fr.cmdBytes) > 0 {
+			if cmd, derr := shared.DecodeCommand(fr.cmdBytes); derr == nil && cmd.Op == shared.CmdPut {
+				seenKeys[string(cmd.Key)] = true
+			}
+		}
+	}
+	for i := 13; i < 16; i++ {
+		k := fmt.Sprintf("pg-%02d", i)
+		if !seenKeys[k] {
+			t.Fatalf("restarted fetch missing post-compaction tail key %q (seen=%v)", k, seenKeys)
+		}
+	}
+}

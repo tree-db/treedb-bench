@@ -858,6 +858,8 @@ func (d *Driver) GetFromNode(ctx context.Context, nodeID int, partition uint64, 
 // the published snapshot + any concurrent foreground WAL tail.
 func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64, laggingNodeID int) (clusterbench.SnapshotRejoinResult, error) {
 	start := time.Now()
+	s3Start := d.s3cli.Stats()
+	wireStart := s3Start.BytesSent + s3Start.BytesRecv
 	ps, err := d.getPartState(partition)
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, err
@@ -917,12 +919,14 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		return clusterbench.SnapshotRejoinResult{}, mountErr
 	}
 
+	s3End := d.s3cli.Stats()
+	wireEnd := s3End.BytesSent + s3End.BytesRecv
 	return clusterbench.SnapshotRejoinResult{
 		Partition:     partition,
 		LaggingNodeID: laggingNodeID,
 		SnapshotID:    meta.SnapshotID,
 		SnapshotBytes: meta.SnapshotBytes,
-		WireBytes:     meta.SnapshotBytes,
+		WireBytes:     wireEnd - wireStart,
 		ReplayEntries: replayEntries,
 		Duration:      time.Since(start),
 	}, nil
