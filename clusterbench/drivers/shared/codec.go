@@ -302,16 +302,46 @@ func TreeDBGet(db *treedb.DB, key []byte) ([]byte, bool, error) {
 // ApplyCommandWithResult executes cmd atomically against db (must be called on
 // the serialized state-machine apply path) and returns the CAS/Txn result.
 func ApplyCommandWithResult(db *treedb.DB, cmd Command) (CommandResult, error) {
+	return ApplyCommandWithMeta(db, cmd, nil, nil)
+}
+
+// ApplyCommandWithMeta executes cmd against db and, when metaKey is non-empty,
+// writes metaKey=metaVal in the exact same atomic treedb.Batch so persisted
+// applied indices stay crash-consistent with non-idempotent mutations such as
+// TxnAppend.
+func ApplyCommandWithMeta(db *treedb.DB, cmd Command, metaKey, metaVal []byte) (CommandResult, error) {
 	switch cmd.Op {
 	case CmdPut:
 		val := cmd.Val
 		if val == nil {
 			val = []byte{}
 		}
-		return CommandResult{}, db.Set(PartitionKey(cmd.Partition, cmd.Key), val)
+		if len(metaKey) == 0 {
+			return CommandResult{}, db.Set(PartitionKey(cmd.Partition, cmd.Key), val)
+		}
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		if err := b.Set(PartitionKey(cmd.Partition, cmd.Key), val); err != nil {
+			return CommandResult{}, err
+		}
+		if err := b.Set(metaKey, metaVal); err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{}, b.Write()
 
 	case CmdDelete:
-		return CommandResult{}, db.Delete(PartitionKey(cmd.Partition, cmd.Key))
+		if len(metaKey) == 0 {
+			return CommandResult{}, db.Delete(PartitionKey(cmd.Partition, cmd.Key))
+		}
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		if err := b.Delete(PartitionKey(cmd.Partition, cmd.Key)); err != nil {
+			return CommandResult{}, err
+		}
+		if err := b.Set(metaKey, metaVal); err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{}, b.Write()
 
 	case CmdCAS:
 		pk := PartitionKey(cmd.Partition, cmd.Key)
@@ -321,6 +351,11 @@ func ApplyCommandWithResult(db *treedb.DB, cmd Command) (CommandResult, error) {
 		}
 		matches := curExists == cmd.ExpectedExists && (!cmd.ExpectedExists || bytes.Equal(curVal, cmd.ExpectedVal))
 		if !matches {
+			if len(metaKey) > 0 {
+				if err := db.Set(metaKey, metaVal); err != nil {
+					return CommandResult{}, err
+				}
+			}
 			return CommandResult{
 				CASSwapped:   false,
 				ActualVal:    curVal,
@@ -331,8 +366,25 @@ func ApplyCommandWithResult(db *treedb.DB, cmd Command) (CommandResult, error) {
 		if newVal == nil {
 			newVal = []byte{}
 		}
-		if err := db.Set(pk, newVal); err != nil {
-			return CommandResult{}, err
+		if len(metaKey) == 0 {
+			if err := db.Set(pk, newVal); err != nil {
+				return CommandResult{}, err
+			}
+		} else {
+			b := db.NewBatch()
+			if err := b.Set(pk, newVal); err != nil {
+				_ = b.Close()
+				return CommandResult{}, err
+			}
+			if err := b.Set(metaKey, metaVal); err != nil {
+				_ = b.Close()
+				return CommandResult{}, err
+			}
+			err := b.Write()
+			_ = b.Close()
+			if err != nil {
+				return CommandResult{}, err
+			}
 		}
 		return CommandResult{
 			CASSwapped:   true,
@@ -388,10 +440,16 @@ func ApplyCommandWithResult(db *treedb.DB, cmd Command) (CommandResult, error) {
 				return CommandResult{}, fmt.Errorf("shared: unknown TxnAppendOpKind %d", op.Kind)
 			}
 		}
-		if len(dirtyKeys) > 0 {
+		if len(dirtyKeys) > 0 || len(metaKey) > 0 {
 			b := db.NewBatch()
 			for k := range dirtyKeys {
 				if err := b.Set(PartitionKey(cmd.Partition, []byte(k)), encodeInt64List(lists[k])); err != nil {
+					_ = b.Close()
+					return CommandResult{}, err
+				}
+			}
+			if len(metaKey) > 0 {
+				if err := b.Set(metaKey, metaVal); err != nil {
 					_ = b.Close()
 					return CommandResult{}, err
 				}
@@ -407,6 +465,21 @@ func ApplyCommandWithResult(db *treedb.DB, cmd Command) (CommandResult, error) {
 	default:
 		return CommandResult{}, fmt.Errorf("shared: unknown cmd op %d", cmd.Op)
 	}
+}
+
+// EncodeUint64 encodes v in 8-byte big-endian form.
+func EncodeUint64(v uint64) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], v)
+	return b[:]
+}
+
+// DecodeUint64 decodes an 8-byte big-endian uint64.
+func DecodeUint64(raw []byte) (uint64, bool) {
+	if len(raw) != 8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(raw), true
 }
 
 // ApplyCommand applies a single Command to db.

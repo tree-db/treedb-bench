@@ -249,6 +249,18 @@ func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, isRes
 		lastSnapMeta *shared.PartitionSnapshotMeta
 	)
 
+	// Read persisted appliedIndex from TreeDB so restart replay never
+	// double-applies non-idempotent mutations (such as TxnAppend) over existing
+	// TreeDB state.
+	var persistedApplied uint64
+	if rawIdx, found, err := shared.TreeDBGet(n.db, shared.MetaKey("applied_idx", partition)); err != nil {
+		return nil, fmt.Errorf("read persisted applied_idx for partition %d: %w", partition, err)
+	} else if found {
+		if idx, ok := shared.DecodeUint64(rawIdx); ok {
+			persistedApplied = idx
+		}
+	}
+
 	// Replay WAL records into MemoryStorage in exact write order.
 	for _, rec := range walRecs {
 		switch rec.Type {
@@ -266,9 +278,13 @@ func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, isRes
 					snapTerm = snap.GetMetadata().GetTerm()
 					if len(snap.GetData()) > 0 {
 						var meta shared.PartitionSnapshotMeta
-						if err := json.Unmarshal(snap.GetData(), &meta); err == nil {
-							lastSnapMeta = &meta
+						if err := json.Unmarshal(snap.GetData(), &meta); err != nil {
+							return nil, fmt.Errorf("decode wal snapshot meta for partition %d: %w", partition, err)
 						}
+						if meta.Prefix == "" {
+							return nil, fmt.Errorf("wal snapshot meta for partition %d has empty prefix", partition)
+						}
+						lastSnapMeta = &meta
 					}
 				}
 			}
@@ -310,12 +326,20 @@ func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, isRes
 		}
 	}
 
-	// If a persisted snapshot exists on restart, ensure local TreeDB matches it
-	// before Raft replays committed tail entries (snapIndex .. hs.Commit].
-	if isRestart && lastSnapMeta != nil && lastSnapMeta.Prefix != "" {
+	// If a persisted snapshot covers entries beyond TreeDB's persisted
+	// applied_idx, restore it before replaying the Raft WAL tail; fail closed
+	// if restoration fails rather than starting with stale/missing state.
+	if isRestart && lastSnapMeta != nil && snapIndex > persistedApplied {
 		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = shared.RestorePartitionSnapshot(rctx, n.db, partition, n.drv.objStoreURL, lastSnapMeta.Prefix, n.snapWorkDir)
+		_, restErr := shared.RestorePartitionSnapshot(rctx, n.db, partition, n.drv.objStoreURL, lastSnapMeta.Prefix, n.snapWorkDir)
 		cancel()
+		if restErr != nil {
+			return nil, fmt.Errorf("restore persisted snapshot %q on restart: %w", lastSnapMeta.Prefix, restErr)
+		}
+		if err := n.db.Set(shared.MetaKey("applied_idx", partition), shared.EncodeUint64(snapIndex)); err != nil {
+			return nil, fmt.Errorf("persist restored snapshot applied_idx %d: %w", snapIndex, err)
+		}
+		persistedApplied = snapIndex
 	}
 
 	lastIdx, _ := storage.LastIndex()
@@ -348,13 +372,14 @@ func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, isRes
 	}
 
 	g := &raftGroup{
-		partition:    partition,
-		rn:           rn,
-		storage:      storage,
-		appliedIndex: snapIndex,
-		active:       true,
-		pendingProps: make(map[uint64]*propWaiter),
-		pendingReads: make(map[uint64]*readWaiter),
+		partition:             partition,
+		rn:                    rn,
+		storage:               storage,
+		appliedIndex:          snapIndex,
+		persistedAppliedIndex: persistedApplied,
+		active:                true,
+		pendingProps:          make(map[uint64]*propWaiter),
+		pendingReads:          make(map[uint64]*readWaiter),
 	}
 	if _, cs, err := storage.InitialState(); err == nil && cs != nil && len(cs.Voters) > 0 {
 		g.confState = cs
@@ -700,6 +725,9 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		lagNode := d.nodes[laggingNodeID]
 		d.mu.RUnlock()
 		if lagNode != nil {
+			if snapErr := lagNode.groupSnapshotError(ctx, partition); snapErr != nil {
+				return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("etcdmultiraft: lagging node %d snapshot restore failed: %w", laggingNodeID, snapErr)
+			}
 			idx := lagNode.groupAppliedIndex(ctx, partition)
 			if idx >= snapMeta.AppliedIndex {
 				wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv()
@@ -891,17 +919,20 @@ type raftWorker struct {
 }
 
 type raftGroup struct {
-	partition           uint64
-	rn                  *raft.RawNode
-	storage             *raft.MemoryStorage
-	confState           *raftpb.ConfState
-	appliedIndex        uint64
-	commitIndex         uint64
-	leaderCommittedTerm uint64
-	active              bool
-	idleTicks           int
-	pendingProps        map[uint64]*propWaiter
-	pendingReads        map[uint64]*readWaiter
+	partition             uint64
+	rn                    *raft.RawNode
+	storage               *raft.MemoryStorage
+	confState             *raftpb.ConfState
+	appliedIndex          uint64
+	persistedAppliedIndex uint64
+	commitIndex           uint64
+	leaderCommittedTerm   uint64
+	lastSnapErr           error
+	pendingSnapReady      *raft.Ready
+	active                bool
+	idleTicks             int
+	pendingProps          map[uint64]*propWaiter
+	pendingReads          map[uint64]*readWaiter
 }
 
 type propReply struct {
@@ -939,6 +970,7 @@ const (
 	cmdReadIndex
 	cmdSnapshot
 	cmdAppliedIdx
+	cmdSnapErr
 )
 
 type workerCmd struct {
@@ -952,6 +984,7 @@ type workerCmd struct {
 	readCh    chan readReply
 	snapCh    chan snapReply
 	appliedCh chan uint64
+	errCh     chan error
 }
 
 type snapReply struct {
@@ -1108,6 +1141,26 @@ func (n *raftNode) groupAppliedIndex(ctx context.Context, partition uint64) uint
 		return 0
 	case <-ctx.Done():
 		return 0
+	}
+}
+
+func (n *raftNode) groupSnapshotError(ctx context.Context, partition uint64) error {
+	ch := make(chan error, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- workerCmd{kind: cmdSnapErr, partition: partition, errCh: ch}:
+	case <-n.ctx.Done():
+		return errNodeStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-ch:
+		return err
+	case <-n.ctx.Done():
+		return errNodeStopped
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -1359,6 +1412,13 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 		} else {
 			cmd.appliedCh <- 0
 		}
+
+	case cmdSnapErr:
+		if g, ok := w.allGroups[cmd.partition]; ok {
+			cmd.errCh <- g.lastSnapErr
+		} else {
+			cmd.errCh <- nil
+		}
 	}
 }
 
@@ -1381,11 +1441,41 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 
 	for part, g := range dirty {
 		delete(dirty, part)
-		if !g.rn.HasReady() {
-			w.updateLeaderCache(g)
-			continue
+		var rd raft.Ready
+		if g.pendingSnapReady != nil {
+			rd = *g.pendingSnapReady
+		} else {
+			if !g.rn.HasReady() {
+				w.updateLeaderCache(g)
+				continue
+			}
+			rd = g.rn.Ready()
 		}
-		rd := g.rn.Ready()
+
+		// If Ready contains a snapshot, decode & restore its objstore payload
+		// into TreeDB BEFORE persisting WALRecordSnapshot, applying to
+		// MemoryStorage, advancing appliedIndex, or calling rn.Advance(rd).
+		if !raft.IsEmptySnap(rd.Snapshot) {
+			snapIdx := rd.Snapshot.GetMetadata().GetIndex()
+			if err := w.restoreReadySnapshot(g, rd.Snapshot); err != nil {
+				rdCopy := rd
+				g.pendingSnapReady = &rdCopy
+				g.lastSnapErr = err
+				for id, pw := range g.pendingProps {
+					pw.ch <- propReply{err: err}
+					delete(g.pendingProps, id)
+				}
+				for id, rw := range g.pendingReads {
+					rw.ch <- readReply{err: err}
+					delete(g.pendingReads, id)
+				}
+				continue
+			}
+			g.pendingSnapReady = nil
+			g.lastSnapErr = nil
+			g.persistedAppliedIndex = snapIdx
+		}
+
 		items = append(items, readyItem{g: g, rd: rd})
 
 		if !raft.IsEmptySnap(rd.Snapshot) {
@@ -1442,15 +1532,6 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 			g.appliedIndex = rd.Snapshot.GetMetadata().GetIndex()
 			if g.appliedIndex > g.commitIndex {
 				g.commitIndex = g.appliedIndex
-			}
-			if len(rd.Snapshot.GetData()) > 0 {
-				var meta shared.PartitionSnapshotMeta
-				if err := json.Unmarshal(rd.Snapshot.GetData(), &meta); err == nil && meta.Prefix != "" {
-					_, _ = shared.RestorePartitionSnapshot(
-						w.node.ctx, w.node.db, g.partition,
-						w.node.drv.objStoreURL, meta.Prefix, w.node.snapWorkDir,
-					)
-				}
 			}
 		}
 		if len(rd.Entries) > 0 {
@@ -1551,10 +1632,97 @@ func (w *raftWorker) serveReadyReads(g *raftGroup) {
 	}
 }
 
-func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) error {
-	var cmds []shared.Command
-	var donePropIDs []uint64
+func (w *raftWorker) restoreReadySnapshot(g *raftGroup, snap *raftpb.Snapshot) error {
+	data := snap.GetData()
+	snapIdx := snap.GetMetadata().GetIndex()
+	if len(data) == 0 {
+		return fmt.Errorf("etcdmultiraft: partition %d snapshot at index %d missing metadata payload", g.partition, snapIdx)
+	}
+	var meta shared.PartitionSnapshotMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return fmt.Errorf("etcdmultiraft: partition %d decode snapshot metadata: %w", g.partition, err)
+	}
+	if meta.Prefix == "" {
+		return fmt.Errorf("etcdmultiraft: partition %d snapshot metadata has empty prefix", g.partition)
+	}
+	if _, err := shared.RestorePartitionSnapshot(
+		w.node.ctx, w.node.db, g.partition,
+		w.node.drv.objStoreURL, meta.Prefix, w.node.snapWorkDir,
+	); err != nil {
+		return fmt.Errorf("etcdmultiraft: partition %d restore snapshot %q: %w", g.partition, meta.Prefix, err)
+	}
+	if err := w.node.db.Set(shared.MetaKey("applied_idx", g.partition), shared.EncodeUint64(snapIdx)); err != nil {
+		return fmt.Errorf("etcdmultiraft: partition %d persist snapshot applied_idx %d: %w", g.partition, snapIdx, err)
+	}
+	return nil
+}
 
+func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) error {
+	metaKey := shared.MetaKey("applied_idx", g.partition)
+
+	// Collect consecutive simple Put/Delete mutations above persistedAppliedIndex
+	// into one atomic TreeDB batch (including applied_idx) while executing CAS
+	// and TxnAppend individually with atomic applied_idx persistence so restart
+	// replay can never duplicate non-idempotent mutations.
+	type pendingSimple struct {
+		idx    uint64
+		propID uint64
+		cmd    shared.Command
+	}
+	var simpleBuf []pendingSimple
+	flushSimple := func() error {
+		if len(simpleBuf) == 0 {
+			return nil
+		}
+		lastIdx := simpleBuf[len(simpleBuf)-1].idx
+		b := n.db.NewBatch()
+		for _, item := range simpleBuf {
+			pk := shared.PartitionKey(item.cmd.Partition, item.cmd.Key)
+			if item.cmd.Op == shared.CmdPut {
+				val := item.cmd.Val
+				if val == nil {
+					val = []byte{}
+				}
+				if err := b.Set(pk, val); err != nil {
+					_ = b.Close()
+					return err
+				}
+			} else {
+				if err := b.Delete(pk); err != nil {
+					_ = b.Close()
+					return err
+				}
+			}
+		}
+		if err := b.Set(metaKey, shared.EncodeUint64(lastIdx)); err != nil {
+			_ = b.Close()
+			return err
+		}
+		err := b.Write()
+		_ = b.Close()
+		if err != nil {
+			for _, item := range simpleBuf {
+				if pw, ok := g.pendingProps[item.propID]; ok {
+					pw.ch <- propReply{err: err}
+					delete(g.pendingProps, item.propID)
+				}
+			}
+			simpleBuf = simpleBuf[:0]
+			return err
+		}
+		g.persistedAppliedIndex = lastIdx
+		g.appliedIndex = lastIdx
+		for _, item := range simpleBuf {
+			if pw, ok := g.pendingProps[item.propID]; ok {
+				pw.ch <- propReply{}
+				delete(g.pendingProps, item.propID)
+			}
+		}
+		simpleBuf = simpleBuf[:0]
+		return nil
+	}
+
+	var lastUnflushedMeta uint64
 	for _, e := range entries {
 		idx := e.GetIndex()
 		if idx <= g.appliedIndex {
@@ -1562,6 +1730,9 @@ func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) er
 		}
 		switch e.GetType() {
 		case raftpb.EntryConfChange:
+			if err := flushSimple(); err != nil {
+				return err
+			}
 			cc := &raftpb.ConfChange{}
 			if err := proto.Unmarshal(e.GetData(), cc); err == nil {
 				cs := g.rn.ApplyConfChange(cc)
@@ -1569,7 +1740,14 @@ func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) er
 					g.confState = cs
 				}
 			}
+			g.appliedIndex = idx
+			if idx > g.persistedAppliedIndex {
+				lastUnflushedMeta = idx
+			}
 		case raftpb.EntryConfChangeV2:
+			if err := flushSimple(); err != nil {
+				return err
+			}
 			cc := &raftpb.ConfChangeV2{}
 			if err := proto.Unmarshal(e.GetData(), cc); err == nil {
 				cs := g.rn.ApplyConfChange(cc)
@@ -1577,40 +1755,78 @@ func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) er
 					g.confState = cs
 				}
 			}
+			g.appliedIndex = idx
+			if idx > g.persistedAppliedIndex {
+				lastUnflushedMeta = idx
+			}
 		case raftpb.EntryNormal:
 			data := e.GetData()
-			if len(data) >= 8 {
-				propID := binary.BigEndian.Uint64(data[0:8])
-				if cmd, err := shared.DecodeCommand(data[8:]); err == nil {
-					cmds = append(cmds, cmd)
-					donePropIDs = append(donePropIDs, propID)
+			if len(data) < 8 {
+				// Blank leader no-op entry.
+				if err := flushSimple(); err != nil {
+					return err
 				}
+				g.appliedIndex = idx
+				if idx > g.persistedAppliedIndex {
+					lastUnflushedMeta = idx
+				}
+				break
+			}
+			propID := binary.BigEndian.Uint64(data[0:8])
+			cmd, derr := shared.DecodeCommand(data[8:])
+			if derr != nil {
+				if err := flushSimple(); err != nil {
+					return err
+				}
+				if pw, ok := g.pendingProps[propID]; ok {
+					pw.ch <- propReply{err: derr}
+					delete(g.pendingProps, propID)
+				}
+				g.appliedIndex = idx
+				break
+			}
+
+			// Skip TreeDB application if already durably persisted before restart
+			// so non-idempotent mutations (TxnAppend) are never double-applied!
+			if idx <= g.persistedAppliedIndex {
+				g.appliedIndex = idx
+				break
+			}
+
+			if cmd.Op == shared.CmdPut || cmd.Op == shared.CmdDelete {
+				simpleBuf = append(simpleBuf, pendingSimple{idx: idx, propID: propID, cmd: cmd})
+			} else {
+				if err := flushSimple(); err != nil {
+					return err
+				}
+				res, aerr := shared.ApplyCommandWithMeta(n.db, cmd, metaKey, shared.EncodeUint64(idx))
+				if pw, ok := g.pendingProps[propID]; ok {
+					pw.ch <- propReply{res: res, err: aerr}
+					delete(g.pendingProps, propID)
+				}
+				if aerr != nil {
+					return aerr
+				}
+				g.persistedAppliedIndex = idx
+				g.appliedIndex = idx
+				lastUnflushedMeta = 0
 			}
 		}
-		g.appliedIndex = idx
 		if term := e.GetTerm(); term > g.leaderCommittedTerm {
 			g.leaderCommittedTerm = term
 		}
 	}
 
-	var (
-		results  []shared.CommandResult
-		applyErr error
-	)
-	if len(cmds) > 0 {
-		results, applyErr = shared.ApplyCommandsBatch(n.db, cmds)
+	if err := flushSimple(); err != nil {
+		return err
 	}
-	for i, propID := range donePropIDs {
-		if pw, ok := g.pendingProps[propID]; ok {
-			var res shared.CommandResult
-			if i < len(results) {
-				res = results[i]
-			}
-			pw.ch <- propReply{res: res, err: applyErr}
-			delete(g.pendingProps, propID)
+	if lastUnflushedMeta > g.persistedAppliedIndex {
+		if err := n.db.Set(metaKey, shared.EncodeUint64(lastUnflushedMeta)); err != nil {
+			return err
 		}
+		g.persistedAppliedIndex = lastUnflushedMeta
 	}
-	return applyErr
+	return nil
 }
 
 // -----------------------------------------------------------------------------

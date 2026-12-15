@@ -61,6 +61,10 @@ const walFrameHeaderSize = 4 + 4 + 8 + 1 // totalLen + crc32 + groupID + recType
 // intact CRC32-checked records, truncates any torn tail, and starts the single
 // group-commit writer goroutine.
 func OpenGroupWAL(dir string, fsync bool) (*GroupWAL, []WALRecord, error) {
+	return openGroupWAL(dir, fsync, replayWALFile)
+}
+
+func openGroupWAL(dir string, fsync bool, replayFn func(*os.File) ([]WALRecord, int64, error)) (*GroupWAL, []WALRecord, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -70,7 +74,7 @@ func OpenGroupWAL(dir string, fsync bool) (*GroupWAL, []WALRecord, error) {
 		return nil, nil, fmt.Errorf("shared wal: open %q: %w", walPath, err)
 	}
 
-	recovered, validOffset, err := replayWALFile(f)
+	recovered, validOffset, err := replayFn(f)
 	if err != nil {
 		_ = f.Close()
 		return nil, nil, err
@@ -100,18 +104,19 @@ func replayWALFile(f *os.File) ([]WALRecord, int64, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, 0, err
 	}
+	return replayWALReader(f)
+}
+
+func replayWALReader(r io.Reader) ([]WALRecord, int64, error) {
 	var (
 		records []WALRecord
 		offset  int64
 		hdr     [walFrameHeaderSize]byte
 	)
 	for {
-		n, err := io.ReadFull(f, hdr[:])
-		if err == io.EOF {
-			break
-		}
-		if err == io.ErrUnexpectedEOF {
-			// Torn tail header from crash: stop at last valid offset.
+		n, err := io.ReadFull(r, hdr[:])
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			// Clean EOF or torn tail header from crash: stop at last valid offset.
 			break
 		}
 		if err != nil {
@@ -131,9 +136,12 @@ func replayWALFile(f *os.File) ([]WALRecord, int64, error) {
 		}
 		payload := make([]byte, payloadLen)
 		if payloadLen > 0 {
-			if _, err := io.ReadFull(f, payload); err != nil {
-				// Torn tail payload from crash.
-				break
+			if _, err := io.ReadFull(r, payload); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					// Torn tail payload from crash: stop at last valid offset.
+					break
+				}
+				return nil, offset, fmt.Errorf("shared wal: read payload at %d: %w", offset, err)
 			}
 		}
 		h := crc32.NewIEEE()

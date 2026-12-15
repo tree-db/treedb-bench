@@ -124,8 +124,10 @@ type B4Result struct {
 	FailoverRTO50MS     float64               `json:"failover_rto_50_ms"`
 	FailoverRTO99MS     float64               `json:"failover_rto_99_ms"`
 	FailoverRTOMaxMS    float64               `json:"failover_rto_max_ms"`
+	FinalReadsFailed    int                   `json:"final_reads_failed,omitempty"`
 	Linearizability     LinearizabilityResult `json:"linearizability"`
 	EDNPath             string                `json:"edn_path,omitempty"`
+	VizPath             string                `json:"viz_path,omitempty"`
 }
 
 // B5Result holds B5 (snapshot-catchup) metrics.
@@ -146,14 +148,15 @@ type B5Result struct {
 // B6Result holds B6 (jepsen-nemesis) campaign metrics, Porcupine result, and
 // Jepsen EDN / HTML visualization artifact paths.
 type B6Result struct {
-	Nodes           int                   `json:"nodes"`
-	Partitions      int                   `json:"partitions"`
-	Clients         int                   `json:"clients"`
-	Nemesis         NemesisSummary        `json:"nemesis"`
-	Linearizability LinearizabilityResult `json:"linearizability"`
-	EDNPath         string                `json:"edn_path,omitempty"`
-	VizPath         string                `json:"viz_path,omitempty"`
-	DurationSec     float64               `json:"duration_sec"`
+	Nodes            int                   `json:"nodes"`
+	Partitions       int                   `json:"partitions"`
+	Clients          int                   `json:"clients"`
+	FinalReadsFailed int                   `json:"final_reads_failed,omitempty"`
+	Nemesis          NemesisSummary        `json:"nemesis"`
+	Linearizability  LinearizabilityResult `json:"linearizability"`
+	EDNPath          string                `json:"edn_path,omitempty"`
+	VizPath          string                `json:"viz_path,omitempty"`
+	DurationSec      float64               `json:"duration_sec"`
 }
 
 // CellResult wraps the output of executing one benchmark cell on one driver.
@@ -272,8 +275,8 @@ func summarizeCellMetric(res CellResult) string {
 		return fmt.Sprintf("catchup=%.1fms, snap=%.1f KiB, fgWrite p99=%.2fms",
 			res.B5.CatchupWallMS, float64(res.B5.SnapshotBytes)/1024.0, res.B5.ForegroundWriteLatency.P99MS)
 	case res.B6 != nil:
-		return fmt.Sprintf("seed=%d steps=%d porcupine=%s lost=%d ops=%d",
-			res.B6.Nemesis.Seed, res.B6.Nemesis.StepsExecuted,
+		return fmt.Sprintf("seed=%d steps=%d/%d porcupine=%s lost=%d ops=%d",
+			res.B6.Nemesis.Seed, res.B6.Nemesis.StepsSucceeded, res.B6.Nemesis.StepsAttempted,
 			res.B6.Linearizability.PorcupineStatus, res.B6.Linearizability.CommittedWritesLost,
 			res.B6.Linearizability.TotalOps)
 	default:
@@ -406,8 +409,8 @@ func renderB6Section(results []CellResult) string {
 			}
 			artifacts = strings.Join(parts, ", ")
 		}
-		rows = append(rows, fmt.Sprintf("| `%s` | %d | %d | %d | %d | `%s` | %d / %d | %d | %s |",
-			r.Driver, b6.Nodes, b6.Partitions, b6.Nemesis.Seed, b6.Nemesis.StepsExecuted,
+		rows = append(rows, fmt.Sprintf("| `%s` | %d | %d | %d | %d/%d | `%s` | %d / %d | %d | %s |",
+			r.Driver, b6.Nodes, b6.Partitions, b6.Nemesis.Seed, b6.Nemesis.StepsSucceeded, b6.Nemesis.StepsAttempted,
 			b6.Linearizability.PorcupineStatus, b6.Linearizability.CommittedWritesLost,
 			b6.Linearizability.CommittedWrites, b6.Linearizability.TotalOps, artifacts))
 	}
@@ -415,7 +418,7 @@ func renderB6Section(results []CellResult) string {
 		return ""
 	}
 	return "## B6: Jepsen Nemesis Linearizability Campaign (`jepsen-nemesis`)\n\n" +
-		"| Driver | Nodes | Partitions | Seed | Fault Steps | Porcupine | Lost / Committed Writes | Recorded Ops | Artifacts |\n" +
+		"| Driver | Nodes | Partitions | Seed | Fault Steps (OK/Att) | Porcupine | Lost / Committed Writes | Recorded Ops | Artifacts |\n" +
 		"|---|---:|---:|---:|---:|---|---:|---:|---|\n" +
 		strings.Join(rows, "\n") + "\n\n"
 }

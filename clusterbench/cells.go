@@ -43,6 +43,13 @@ type SuiteConfig struct {
 	JepsenSeed         int64
 }
 
+var (
+	finalReadRetryTimeoutB4 = 5 * time.Second
+	finalReadRetryTimeoutB6 = 8 * time.Second
+	nemesisFaultDurSmokeB6  = 200 * time.Millisecond
+	nemesisRecovDurSmokeB6  = 250 * time.Millisecond
+)
+
 // NormalizeCellName canonicalizes cell aliases (e.g. "b1", "idle-density" -> "B1").
 func NormalizeCellName(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -72,6 +79,16 @@ func RunSuite(ctx context.Context, cfg SuiteConfig) (*SuiteReport, error) {
 	if len(cfg.Drivers) == 0 {
 		cfg.Drivers = ListDrivers()
 	}
+	// Validate every requested driver name against strict filesystem-safe rules
+	// and the driver registry BEFORE creating or deleting any directories.
+	for _, drvName := range cfg.Drivers {
+		if err := ValidateDriverName(drvName); err != nil {
+			return nil, err
+		}
+		if !HasDriver(drvName) {
+			return nil, fmt.Errorf("clusterbench: unknown driver %q (registered: %v)", drvName, ListDrivers())
+		}
+	}
 	if len(cfg.Cells) == 0 {
 		cfg.Cells = []string{"B1", "B2", "B3", "B4", "B5", "B6"}
 	}
@@ -97,9 +114,12 @@ func RunSuite(ctx context.Context, cfg SuiteConfig) (*SuiteReport, error) {
 		dataRoot = tmp
 		cleanupRoot = true
 	}
+	cleanDataRoot := filepath.Clean(dataRoot)
 	if cleanupRoot {
-		defer func() { _ = os.RemoveAll(dataRoot) }()
+		defer func() { _ = os.RemoveAll(cleanDataRoot) }()
 	}
+
+	autoDumpVizDir := resolveAutoDumpVizDir(cfg, cleanupRoot)
 
 	report := &SuiteReport{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
@@ -115,15 +135,21 @@ func RunSuite(ctx context.Context, cfg SuiteConfig) (*SuiteReport, error) {
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
-			cellDir := filepath.Join(dataRoot, fmt.Sprintf("%s-%s", drvName, cell))
-			_ = os.MkdirAll(cellDir, 0o755)
-			res := runOneCell(ctx, drvName, cell, cfg, cellDir, multiRun)
+			cellDir, err := safeCellDir(cleanDataRoot, drvName, cell)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(cellDir, 0o755); err != nil {
+				return nil, fmt.Errorf("clusterbench: create cell dir %q: %w", cellDir, err)
+			}
+			res := runOneCell(ctx, drvName, cell, cfg, cellDir, autoDumpVizDir, multiRun)
 			if !res.Passed {
 				report.Passed = false
 			}
 			report.Results = append(report.Results, res)
-			// Reclaim temporary per-cell data promptly to avoid disk bloat across sweeps.
-			if cleanupRoot {
+			// Reclaim temporary per-cell data promptly only when verified strictly
+			// inside the suite-owned temporary dataRoot.
+			if cleanupRoot && isStrictlyWithinDir(cleanDataRoot, cellDir) {
 				_ = os.RemoveAll(cellDir)
 			}
 		}
@@ -132,7 +158,47 @@ func RunSuite(ctx context.Context, cfg SuiteConfig) (*SuiteReport, error) {
 	return report, nil
 }
 
-func runOneCell(ctx context.Context, drvName, cell string, cfg SuiteConfig, cellDir string, multiDriver bool) CellResult {
+func safeCellDir(cleanRoot, drvName, cell string) (string, error) {
+	if err := ValidateDriverName(drvName); err != nil {
+		return "", err
+	}
+	cellDir := filepath.Clean(filepath.Join(cleanRoot, fmt.Sprintf("%s-%s", drvName, cell)))
+	if !isStrictlyWithinDir(cleanRoot, cellDir) {
+		return "", fmt.Errorf("clusterbench: refusing unsafe cell directory %q outside %q", cellDir, cleanRoot)
+	}
+	return cellDir, nil
+}
+
+func isStrictlyWithinDir(parent, child string) bool {
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(child))
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolveAutoDumpVizDir picks a persistent directory outside disposable cell
+// scratch dirs so auto-dumped Porcupine Illegal HTML timelines survive cleanup.
+func resolveAutoDumpVizDir(cfg SuiteConfig, cleanupRoot bool) string {
+	if cfg.JepsenVizPath != "" {
+		if strings.HasSuffix(cfg.JepsenVizPath, string(os.PathSeparator)) || strings.HasSuffix(cfg.JepsenVizPath, "/") {
+			return cfg.JepsenVizPath
+		}
+		if info, err := os.Stat(cfg.JepsenVizPath); err == nil && info.IsDir() {
+			return cfg.JepsenVizPath
+		}
+		return filepath.Dir(cfg.JepsenVizPath)
+	}
+	if !cleanupRoot && cfg.DataRoot != "" {
+		return filepath.Join(filepath.Clean(cfg.DataRoot), "porcupine-failures")
+	}
+	return filepath.Join(os.TempDir(), "clusterbench-porcupine-failures")
+}
+
+func runOneCell(ctx context.Context, drvName, cell string, cfg SuiteConfig, cellDir, autoDumpVizDir string, multiDriver bool) CellResult {
 	start := time.Now()
 	res := CellResult{
 		Driver: drvName,
@@ -161,8 +227,9 @@ func runOneCell(ctx context.Context, drvName, cell string, cfg SuiteConfig, cell
 			}
 		}
 	case "B4":
-		res.B4, res.Telemetry, err = runB4MassFailover(ctx, drvName, cfg, cellDir, multiDriver)
+		res.B4, res.Telemetry, err = runB4MassFailover(ctx, drvName, cfg, cellDir, autoDumpVizDir, multiDriver)
 		res.Passed = err == nil && res.B4 != nil &&
+			res.B4.FinalReadsFailed == 0 &&
 			res.B4.Linearizability.Passed &&
 			res.B4.Linearizability.CommittedWritesLost == 0 &&
 			res.B4.PartitionsRecovered >= int(math.Ceil(0.99*float64(res.B4.Partitions)))
@@ -170,10 +237,17 @@ func runOneCell(ctx context.Context, drvName, cell string, cfg SuiteConfig, cell
 		res.B5, res.Telemetry, err = runB5SnapshotCatchup(ctx, drvName, cfg, cellDir)
 		res.Passed = err == nil && res.B5 != nil && res.B5.VerifiedKeys >= res.B5.BurstKeys
 	case "B6":
-		res.B6, res.Telemetry, err = runB6JepsenNemesis(ctx, drvName, cfg, cellDir, multiDriver)
+		res.B6, res.Telemetry, err = runB6JepsenNemesis(ctx, drvName, cfg, cellDir, autoDumpVizDir, multiDriver)
 		res.Passed = err == nil && res.B6 != nil &&
+			res.B6.FinalReadsFailed == 0 &&
+			len(res.B6.Nemesis.Errors) == 0 &&
+			res.B6.Nemesis.StepsSucceeded == res.B6.Nemesis.StepsAttempted &&
+			res.B6.Nemesis.StepsSucceeded > 0 &&
 			res.B6.Linearizability.Passed &&
 			res.B6.Linearizability.CommittedWritesLost == 0
+		if err == nil && res.B6 != nil && len(res.B6.Nemesis.Errors) > 0 {
+			err = fmt.Errorf("B6 nemesis campaign had %d failure(s): %s", len(res.B6.Nemesis.Errors), res.B6.Nemesis.Errors[0])
+		}
 	default:
 		err = fmt.Errorf("unsupported cell %q", cell)
 	}
@@ -768,7 +842,7 @@ func runB3ServerlessCAS(ctx context.Context, drvName string, cfg SuiteConfig, ce
 // B4: Mass Leader Failover & Linearizability (mass-failover)
 // -----------------------------------------------------------------------------
 
-func runB4MassFailover(ctx context.Context, drvName string, cfg SuiteConfig, cellDir string, multiDriver bool) (*B4Result, ClusterTelemetry, error) {
+func runB4MassFailover(ctx context.Context, drvName string, cfg SuiteConfig, cellDir, autoDumpVizDir string, multiDriver bool) (*B4Result, ClusterTelemetry, error) {
 	parts, writers := 16, 8
 	preFaultDur := 450 * time.Millisecond
 	switch cfg.Scale {
@@ -975,7 +1049,9 @@ func runB4MassFailover(ctx context.Context, drvName string, cfg SuiteConfig, cel
 	wg.Wait()
 
 	// Final linearizable verification sweep across every touched (partition, key)
-	// strictly after all writers have stopped.
+	// strictly after all writers have stopped. Every touched key MUST succeed
+	// with a linearizable observation; unreachable reads fail B4 rather than
+	// being silently dropped as OutcomeAmbiguous.
 	touchedKeys := make([]partitionKey, 0, len(touchedMap))
 	for pk := range touchedMap {
 		touchedKeys = append(touchedKeys, pk)
@@ -986,18 +1062,51 @@ func runB4MassFailover(ctx context.Context, drvName string, cfg SuiteConfig, cel
 		}
 		return touchedKeys[i].key < touchedKeys[j].key
 	})
+	var (
+		finalReadFailures int
+		firstReadErr      error
+	)
 	for _, pk := range touchedKeys {
 		if ctx.Err() != nil {
-			break
+			return nil, ClusterTelemetry{}, fmt.Errorf("B4 final linearizable verification cancelled: %w", ctx.Err())
 		}
-		gctx, gcancel := context.WithTimeout(ctx, 5*time.Second)
-		sNS := time.Now().UnixNano()
-		val, found, gerr := drv.Get(gctx, pk.partition, []byte(pk.key), ReadLinearizable)
-		eNS := time.Now().UnixNano()
-		gcancel()
-		outcome := OutcomeOK
+		var (
+			val   []byte
+			found bool
+			gerr  error
+			sNS   int64
+			eNS   int64
+		)
+		deadline := time.Now().Add(finalReadRetryTimeoutB4)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			gctx, gcancel := context.WithTimeout(ctx, 2*time.Second)
+			sNS = time.Now().UnixNano()
+			val, found, gerr = drv.Get(gctx, pk.partition, []byte(pk.key), ReadLinearizable)
+			eNS = time.Now().UnixNano()
+			gcancel()
+			if gerr == nil {
+				break
+			}
+			_ = SleepContext(ctx, 25*time.Millisecond)
+		}
+		if ctx.Err() != nil {
+			return nil, ClusterTelemetry{}, fmt.Errorf("B4 final linearizable verification cancelled: %w", ctx.Err())
+		}
 		if gerr != nil {
-			outcome = OutcomeAmbiguous
+			finalReadFailures++
+			if firstReadErr == nil {
+				firstReadErr = fmt.Errorf("p%d/%s: %w", pk.partition, pk.key, gerr)
+			}
+			history.Record(OpRecord{
+				ClientID:  9999,
+				Partition: pk.partition,
+				Key:       pk.key,
+				Kind:      OpGet,
+				StartNS:   sNS,
+				EndNS:     eNS,
+				Outcome:   OutcomeErr,
+			})
+			continue
 		}
 		history.Record(OpRecord{
 			ClientID:  9999,
@@ -1008,7 +1117,7 @@ func runB4MassFailover(ctx context.Context, drvName string, cfg SuiteConfig, cel
 			OutFound:  found,
 			StartNS:   sNS,
 			EndNS:     eNS,
-			Outcome:   outcome,
+			Outcome:   OutcomeOK,
 		})
 	}
 
@@ -1025,26 +1134,38 @@ func runB4MassFailover(ctx context.Context, drvName string, cfg SuiteConfig, cel
 	linRes := VerifyLinearizabilityWithOptions(history.Snapshot(), VerifyOptions{
 		Timeout:        30 * time.Second,
 		VizPath:        vizPath,
-		AutoDumpVizDir: cellDir,
+		AutoDumpVizDir: autoDumpVizDir,
 		Label:          fmt.Sprintf("%s-b4", drvName),
 	})
+
+	if vizPath != "" && linRes.VizError != "" {
+		return nil, tel, fmt.Errorf("B4 write Porcupine viz: %s", linRes.VizError)
+	}
 
 	ednPath := ""
 	if cfg.JepsenEDNPath != "" {
 		ednPath = scopedArtifactPath(cfg.JepsenEDNPath, drvName, "B4", ".edn", multiDriver)
-		_ = WriteJepsenEDNFile(ednPath, history.Snapshot(), history.SnapshotNemesis())
+		if err := WriteJepsenEDNFile(ednPath, history.Snapshot(), history.SnapshotNemesis()); err != nil {
+			return nil, tel, fmt.Errorf("B4 write EDN %q: %w", ednPath, err)
+		}
 	}
 
-	return &B4Result{
+	b4Res := &B4Result{
 		Partitions:          parts,
 		KilledNodeID:        1,
 		PartitionsRecovered: len(okRTO),
 		FailoverRTO50MS:     rtoLat.P50MS,
 		FailoverRTO99MS:     rtoLat.P99MS,
 		FailoverRTOMaxMS:    rtoLat.MaxMS,
+		FinalReadsFailed:    finalReadFailures,
 		Linearizability:     linRes,
 		EDNPath:             ednPath,
-	}, tel, nil
+		VizPath:             linRes.VizPath,
+	}
+	if finalReadFailures > 0 {
+		return b4Res, tel, fmt.Errorf("B4 final linearizable verification failed on %d/%d keys (first: %v)", finalReadFailures, len(touchedKeys), firstReadErr)
+	}
+	return b4Res, tel, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -1207,14 +1328,14 @@ func runB5SnapshotCatchup(ctx context.Context, drvName string, cfg SuiteConfig, 
 // B6: Jepsen Nemesis Linearizability Campaign (jepsen-nemesis)
 // -----------------------------------------------------------------------------
 
-func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, cellDir string, multiDriver bool) (*B6Result, ClusterTelemetry, error) {
+func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, cellDir, autoDumpVizDir string, multiDriver bool) (*B6Result, ClusterTelemetry, error) {
 	nodes, parts, clients := 3, 4, 6
 	nemCfg := NemesisConfig{
 		Seed:           cfg.JepsenSeed,
 		Nodes:          nodes,
 		Partitions:     parts,
-		FaultDuration:  200 * time.Millisecond,
-		RecoveryWindow: 250 * time.Millisecond,
+		FaultDuration:  nemesisFaultDurSmokeB6,
+		RecoveryWindow: nemesisRecovDurSmokeB6,
 		Steps:          5,
 		Actions: []NemesisAction{
 			NemesisPartitionOne,
@@ -1412,7 +1533,9 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 	close(stopClients)
 	wg.Wait()
 
-	// Final linearizable verification sweep across every touched key.
+	// Final linearizable verification sweep across every touched key. Every
+	// touched key MUST produce a valid linearizable read after heal; any
+	// context cancellation or unreachable read fails B6.
 	touchedKeys := make([]partitionKey, 0, len(touchedMap))
 	for pk := range touchedMap {
 		touchedKeys = append(touchedKeys, pk)
@@ -1423,9 +1546,13 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 		}
 		return touchedKeys[i].key < touchedKeys[j].key
 	})
+	var (
+		finalReadFailures int
+		firstReadErr      error
+	)
 	for _, pk := range touchedKeys {
 		if ctx.Err() != nil {
-			break
+			return nil, ClusterTelemetry{}, fmt.Errorf("B6 final linearizable verification cancelled: %w", ctx.Err())
 		}
 		var (
 			val   []byte
@@ -1435,7 +1562,7 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 			eNS   int64
 		)
 		// Retry briefly after heal so Raft election / cold-mount recovery settles.
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(finalReadRetryTimeoutB6)
 		for time.Now().Before(deadline) && ctx.Err() == nil {
 			gctx, gcancel := context.WithTimeout(ctx, 2*time.Second)
 			sNS = time.Now().UnixNano()
@@ -1447,9 +1574,24 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 			}
 			_ = SleepContext(ctx, 25*time.Millisecond)
 		}
-		outcome := OutcomeOK
+		if ctx.Err() != nil {
+			return nil, ClusterTelemetry{}, fmt.Errorf("B6 final linearizable verification cancelled: %w", ctx.Err())
+		}
 		if gerr != nil {
-			outcome = OutcomeAmbiguous
+			finalReadFailures++
+			if firstReadErr == nil {
+				firstReadErr = fmt.Errorf("p%d/%s: %w", pk.partition, pk.key, gerr)
+			}
+			history.Record(OpRecord{
+				ClientID:  clients + 1,
+				Partition: pk.partition,
+				Key:       pk.key,
+				Kind:      OpGet,
+				StartNS:   sNS,
+				EndNS:     eNS,
+				Outcome:   OutcomeErr,
+			})
+			continue
 		}
 		history.Record(OpRecord{
 			ClientID:  clients + 1,
@@ -1460,7 +1602,7 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 			OutFound:  found,
 			StartNS:   sNS,
 			EndNS:     eNS,
-			Outcome:   outcome,
+			Outcome:   OutcomeOK,
 		})
 	}
 
@@ -1468,9 +1610,13 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 	linRes := VerifyLinearizabilityWithOptions(history.Snapshot(), VerifyOptions{
 		Timeout:        30 * time.Second,
 		VizPath:        vizPath,
-		AutoDumpVizDir: cellDir,
+		AutoDumpVizDir: autoDumpVizDir,
 		Label:          fmt.Sprintf("%s-b6-seed%d", drvName, cfg.JepsenSeed),
 	})
+
+	if vizPath != "" && linRes.VizError != "" {
+		return nil, ClusterTelemetry{}, fmt.Errorf("B6 write Porcupine viz: %s", linRes.VizError)
+	}
 
 	ednPath := ""
 	if cfg.JepsenEDNPath != "" {
@@ -1481,16 +1627,21 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 	}
 
 	tel, _ := drv.Telemetry(ctx)
-	return &B6Result{
-		Nodes:           nodes,
-		Partitions:      parts,
-		Clients:         clients,
-		Nemesis:         nemSummary,
-		Linearizability: linRes,
-		EDNPath:         ednPath,
-		VizPath:         linRes.VizPath,
-		DurationSec:     time.Since(startTime).Seconds(),
-	}, tel, nil
+	b6Res := &B6Result{
+		Nodes:            nodes,
+		Partitions:       parts,
+		Clients:          clients,
+		FinalReadsFailed: finalReadFailures,
+		Nemesis:          nemSummary,
+		Linearizability:  linRes,
+		EDNPath:          ednPath,
+		VizPath:          linRes.VizPath,
+		DurationSec:      time.Since(startTime).Seconds(),
+	}
+	if finalReadFailures > 0 {
+		return b6Res, tel, fmt.Errorf("B6 final linearizable verification failed on %d/%d keys (first: %v)", finalReadFailures, len(touchedKeys), firstReadErr)
+	}
+	return b6Res, tel, nil
 }
 
 func classifyWriteOutcome(err error) OpOutcome {

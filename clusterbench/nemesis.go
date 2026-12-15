@@ -77,18 +77,23 @@ type NemesisConfig struct {
 	Actions        []NemesisAction
 }
 
-// NemesisSummary captures what faults were injected during a campaign.
+// NemesisSummary captures what faults were attempted and succeeded during a
+// Jepsen nemesis campaign.
 type NemesisSummary struct {
-	Seed            int64           `json:"seed"`
-	StepsExecuted   int             `json:"steps_executed"`
-	ActionsExecuted []NemesisAction `json:"actions_executed"`
-	EventsLogged    int             `json:"events_logged"`
-	Errors          []string        `json:"errors,omitempty"`
+	Seed             int64           `json:"seed"`
+	StepsAttempted   int             `json:"steps_attempted"`
+	StepsSucceeded   int             `json:"steps_succeeded"`
+	AttemptedActions []NemesisAction `json:"attempted_actions"`
+	SucceededActions []NemesisAction `json:"succeeded_actions,omitempty"`
+	EventsLogged     int             `json:"events_logged"`
+	Errors           []string        `json:"errors,omitempty"`
 }
 
 // RunNemesisSchedule executes a deterministic-seeded Jepsen nemesis campaign
 // against drv, logging every fault start/stop into history as :process :nemesis
-// and always healing + restarting killed nodes before returning.
+// and always healing + restarting killed nodes before returning. Any fault
+// injection or recovery error is recorded in NemesisSummary.Errors so callers
+// can fail the campaign instead of passing a degraded run.
 func RunNemesisSchedule(
 	ctx context.Context,
 	drv ClusterDriver,
@@ -139,23 +144,29 @@ func RunNemesisSchedule(
 
 	healEverything := func(reason string) {
 		record(NemesisHeal, "start", reason)
-		_ = drv.HealNetwork()
+		if err := drv.HealNetwork(); err != nil {
+			summary.Errors = append(summary.Errors, fmt.Sprintf("heal(%s): %v", reason, err))
+		}
 		if s3sim != nil {
 			s3sim.ClearFaults()
 		}
 		if s3d, ok := drv.(S3FaultDriver); ok {
-			_ = s3d.ClearS3Fault()
+			if err := s3d.ClearS3Fault(); err != nil {
+				summary.Errors = append(summary.Errors, fmt.Sprintf("clear-s3-fault(%s): %v", reason, err))
+			}
 		}
 		if pd, ok := drv.(PauseableDriver); ok {
 			for id := range pausedNodes {
-				_ = pd.ResumeNode(id)
+				if err := pd.ResumeNode(id); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("resume node %d (%s): %v", id, reason, err))
+				}
 			}
 		}
 		clear(pausedNodes)
 		for id := range killedNodes {
 			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if err := drv.RestartNode(rctx, id); err != nil {
-				summary.Errors = append(summary.Errors, fmt.Sprintf("restart node %d: %v", id, err))
+				summary.Errors = append(summary.Errors, fmt.Sprintf("restart node %d (%s): %v", id, reason, err))
 			}
 			cancel()
 		}
@@ -176,18 +187,18 @@ func RunNemesisSchedule(
 
 	for step := 0; step < steps; step++ {
 		if ctx.Err() != nil {
+			summary.Errors = append(summary.Errors, fmt.Sprintf("nemesis cancelled at step %d/%d: %v", step, steps, ctx.Err()))
 			break
 		}
-		// Pick deterministically: iterate through catalog first so smoke runs
-		// cover distinct fault classes, then shuffle deterministically for longer runs.
 		var act NemesisAction
 		if step < len(actions) {
 			act = actions[step]
 		} else {
 			act = actions[rng.Intn(len(actions))]
 		}
-		summary.StepsExecuted++
-		summary.ActionsExecuted = append(summary.ActionsExecuted, act)
+		summary.StepsAttempted++
+		summary.AttemptedActions = append(summary.AttemptedActions, act)
+		errCountBefore := len(summary.Errors)
 
 		switch act {
 		case NemesisPartitionOne:
@@ -198,7 +209,9 @@ func RunNemesisSchedule(
 				summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", act, err))
 			}
 			_ = SleepContext(ctx, cfg.FaultDuration)
-			_ = drv.HealNetwork()
+			if err := drv.HealNetwork(); err != nil {
+				summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", act, err))
+			}
 			record(act, "stop", detail)
 
 		case NemesisPartitionHalves:
@@ -224,11 +237,15 @@ func RunNemesisSchedule(
 				}
 			} else {
 				for _, id := range left {
-					_ = drv.PartitionNode(id)
+					if err := drv.PartitionNode(id); err != nil {
+						summary.Errors = append(summary.Errors, fmt.Sprintf("%s(%d): %v", act, id, err))
+					}
 				}
 			}
 			_ = SleepContext(ctx, cfg.FaultDuration)
-			_ = drv.HealNetwork()
+			if err := drv.HealNetwork(); err != nil {
+				summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", act, err))
+			}
 			record(act, "stop", detail)
 
 		case NemesisPartitionMajoritiesRing:
@@ -239,10 +256,14 @@ func RunNemesisSchedule(
 					summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", act, err))
 				}
 			} else {
-				_ = drv.PartitionNode(1)
+				if err := drv.PartitionNode(1); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s(fallback): %v", act, err))
+				}
 			}
 			_ = SleepContext(ctx, cfg.FaultDuration)
-			_ = drv.HealNetwork()
+			if err := drv.HealNetwork(); err != nil {
+				summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", act, err))
+			}
 			record(act, "stop", detail)
 
 		case NemesisKillLeader:
@@ -325,14 +346,20 @@ func RunNemesisSchedule(
 					pausedNodes[target] = true
 				}
 			} else {
-				_ = drv.PartitionNode(target)
+				if err := drv.PartitionNode(target); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s(fallback %d): %v", act, target, err))
+				}
 			}
 			_ = SleepContext(ctx, cfg.FaultDuration)
 			if pd, ok := drv.(PauseableDriver); ok && pausedNodes[target] {
-				_ = pd.ResumeNode(target)
+				if err := pd.ResumeNode(target); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("resume(%d): %v", target, err))
+				}
 				delete(pausedNodes, target)
 			} else {
-				_ = drv.HealNetwork()
+				if err := drv.HealNetwork(); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", act, err))
+				}
 			}
 			record(act, "stop", detail)
 
@@ -349,14 +376,18 @@ func RunNemesisSchedule(
 				s3sim.SetFaultInjection(fcfg)
 			}
 			if s3d, ok := drv.(S3FaultDriver); ok {
-				_ = s3d.SetS3Fault(fcfg)
+				if err := s3d.SetS3Fault(fcfg); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", act, err))
+				}
 			}
 			_ = SleepContext(ctx, cfg.FaultDuration)
 			if s3sim != nil {
 				s3sim.ClearFaults()
 			}
 			if s3d, ok := drv.(S3FaultDriver); ok {
-				_ = s3d.ClearS3Fault()
+				if err := s3d.ClearS3Fault(); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s clear: %v", act, err))
+				}
 			}
 			record(act, "stop", detail)
 
@@ -364,7 +395,13 @@ func RunNemesisSchedule(
 			healEverything("scheduled")
 		}
 
+		if len(summary.Errors) == errCountBefore {
+			summary.StepsSucceeded++
+			summary.SucceededActions = append(summary.SucceededActions, act)
+		}
+
 		if err := SleepContext(ctx, cfg.RecoveryWindow); err != nil {
+			summary.Errors = append(summary.Errors, fmt.Sprintf("nemesis recovery wait cancelled after step %d/%d: %v", step+1, steps, err))
 			break
 		}
 	}

@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,5 +92,85 @@ func TestSafekeeper_CRUDStandbyTakeoverCASAndSnapshot(t *testing.T) {
 	}
 	if snapRes.SnapshotBytes <= 0 {
 		t.Fatalf("expected SnapshotBytes > 0, got %+v", snapRes)
+	}
+}
+
+func TestSafekeeper_TriggerSnapshotAndRejoinPropagatesStandbyFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{PutLatency: time.Millisecond, GetLatency: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	// Proxy in front of S3Sim that allows PUTs (so snapshot publish succeeds)
+	// while failing GET/HEAD with HTTP 503 when blockReads is enabled (so
+	// standby hydration fails and MUST propagate out of TriggerSnapshotAndRejoin).
+	var blockReads atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockReads.Load() && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, s3.URL()+r.URL.RequestURI(), r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		for k, vv := range resp.Header {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	drv := New()
+	err = drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		FSync:       false,
+		ObjStoreURL: proxy.URL,
+		Extra:       map[string]string{"initial_leader": "1"},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	for i := 0; i < 6; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("k%d", i)), []byte("val")); err != nil {
+			t.Fatalf("Put %d: %v", i, err)
+		}
+	}
+
+	lagNode := 3
+	if lid, ok := drv.LeaderNode(1); ok && lid == lagNode {
+		lagNode = 2
+	}
+	if err := drv.PartitionNode(lagNode); err != nil {
+		t.Fatalf("PartitionNode: %v", err)
+	}
+	for i := 6; i < 12; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("k%d", i)), []byte("val2")); err != nil {
+			t.Fatalf("Put %d: %v", i, err)
+		}
+	}
+
+	blockReads.Store(true)
+	if _, err := drv.TriggerSnapshotAndRejoin(ctx, 1, lagNode); err == nil {
+		t.Fatal("expected TriggerSnapshotAndRejoin to propagate standby snapshot restore failure, got nil")
 	}
 }

@@ -188,11 +188,35 @@ var (
 	registry   = make(map[string]DriverFactory)
 )
 
+// ValidateDriverName ensures a driver name is safe for registry lookup and
+// filesystem path construction (no path separators, "..", whitespace, or
+// control characters).
+func ValidateDriverName(name string) error {
+	if name == "" {
+		return errors.New("clusterbench: empty driver name")
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("clusterbench: invalid driver name %q", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return fmt.Errorf("clusterbench: invalid character %q in driver name %q", c, name)
+		}
+	}
+	if filepath.Base(name) != name || name[0] == '.' {
+		return fmt.Errorf("clusterbench: unsafe driver name %q", name)
+	}
+	return nil
+}
+
 // RegisterDriver registers a named ClusterDriver factory. Calling
 // RegisterDriver again with the same name overwrites the previous registration.
 func RegisterDriver(name string, factory DriverFactory) {
-	if name == "" {
-		panic("clusterbench: RegisterDriver called with empty name")
+	if err := ValidateDriverName(name); err != nil {
+		panic(err.Error())
 	}
 	if factory == nil {
 		panic("clusterbench: RegisterDriver called with nil factory")
@@ -202,8 +226,22 @@ func RegisterDriver(name string, factory DriverFactory) {
 	registry[name] = factory
 }
 
+// HasDriver reports whether a driver with the given name is registered.
+func HasDriver(name string) bool {
+	if err := ValidateDriverName(name); err != nil {
+		return false
+	}
+	registryMu.RLock()
+	_, ok := registry[name]
+	registryMu.RUnlock()
+	return ok
+}
+
 // NewDriver instantiates a registered ClusterDriver by name.
 func NewDriver(name string) (ClusterDriver, error) {
+	if err := ValidateDriverName(name); err != nil {
+		return nil, err
+	}
 	registryMu.RLock()
 	factory, ok := registry[name]
 	registryMu.RUnlock()

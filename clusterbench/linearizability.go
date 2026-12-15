@@ -190,6 +190,7 @@ type LinearizabilityResult struct {
 	CommittedWrites     int                        `json:"committed_writes"`
 	CommittedWritesLost int                        `json:"committed_writes_lost"`
 	VizPath             string                     `json:"viz_path,omitempty"`
+	VizError            string                     `json:"viz_error,omitempty"`
 	Violations          []LinearizabilityViolation `json:"violations,omitempty"`
 }
 
@@ -475,10 +476,12 @@ func VerifyLinearizabilityWithOptions(records []OpRecord, opts VerifyOptions) Li
 		vizPath = filepath.Join(dir, fmt.Sprintf("porcupine-illegal-%s-%d.html", label, time.Now().UnixNano()))
 	}
 	if vizPath != "" {
-		if err := os.MkdirAll(filepath.Dir(vizPath), 0o755); err == nil {
-			if err := porcupine.VisualizePath(model, info, vizPath); err == nil {
-				res.VizPath = vizPath
-			}
+		if err := os.MkdirAll(filepath.Dir(vizPath), 0o755); err != nil {
+			res.VizError = fmt.Sprintf("create viz dir for %q: %v", vizPath, err)
+		} else if err := porcupine.VisualizePath(model, info, vizPath); err != nil {
+			res.VizError = fmt.Sprintf("write porcupine viz %q: %v", vizPath, err)
+		} else {
+			res.VizPath = vizPath
 		}
 	}
 

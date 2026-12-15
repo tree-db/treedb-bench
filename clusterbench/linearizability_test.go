@@ -163,3 +163,27 @@ func TestVerifyLinearizability_CASAndInfoCAS(t *testing.T) {
 		t.Fatalf("expected impossible :info CAS transition to fail Porcupine linearizability")
 	}
 }
+
+func TestVerifyLinearizability_ReportsExplicitVizWriteError(t *testing.T) {
+	ops := []OpRecord{
+		{ClientID: 1, Partition: 1, Key: "k", Kind: OpPut, InVal: "v1", StartNS: 10, EndNS: 20, Outcome: OutcomeOK},
+		{ClientID: 2, Partition: 1, Key: "k", Kind: OpGet, OutFound: true, OutVal: "v1", StartNS: 30, EndNS: 40, Outcome: OutcomeOK},
+	}
+	blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badViz := filepath.Join(blockerFile, "viz.html")
+
+	res := VerifyLinearizabilityWithOptions(ops, VerifyOptions{VizPath: badViz})
+	// Linearizability verdict itself stays separate from viz export failure.
+	if !res.Passed || res.PorcupineStatus != "ok" {
+		t.Fatalf("expected linearizability verdict to remain ok, got %+v", res)
+	}
+	if res.VizPath != "" {
+		t.Fatalf("expected empty VizPath on write failure, got %q", res.VizPath)
+	}
+	if res.VizError == "" {
+		t.Fatal("expected non-empty VizError when explicit VizPath cannot be written")
+	}
+}

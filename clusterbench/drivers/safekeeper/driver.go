@@ -724,27 +724,94 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: lagging node %d did not reach LSN %d", laggingNodeID, snapLSN)
 	}
 
-	// Also verify Standby Owner hydration from S3Sim + live WAL tail replay
-	// into a fresh TreeDB instance (without disrupting foreground writes).
+	// Hydrate a fresh Standby Owner from the published S3Sim snapshot + live
+	// Safekeeper WAL tail replay, propagating every error and verifying the
+	// reconstructed state before reporting success.
 	standbyDir, err := os.MkdirTemp(d.cfg.DataDir, "standby-rejoin-*")
-	if err == nil {
-		defer func() { _ = os.RemoveAll(standbyDir) }()
-		if stDB, oerr := shared.OpenTreeDB(filepath.Join(standbyDir, "treedb"), false); oerr == nil {
-			_, _ = shared.RestorePartitionSnapshot(ctx, stDB, partition, d.objStoreURL, meta.Prefix, standbyDir)
-			if tailLSN, rerr := d.safekeeperReadIndex(ctx, partition); rerr == nil && tailLSN > snapLSN {
-				if _, frames, ferr := d.fetchCommittedTail(ctx, partition, snapLSN, tailLSN); ferr == nil {
-					for _, fr := range frames {
-						if len(fr.cmdBytes) > 0 {
-							if cmd, derr := shared.DecodeCommand(fr.cmdBytes); derr == nil {
-								_, _ = shared.ApplyCommandWithResult(stDB, cmd)
-							}
-						}
-					}
-					caughtUpLSN = tailLSN
+	if err != nil {
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: create standby tempdir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(standbyDir) }()
+
+	stDB, err := shared.OpenTreeDB(filepath.Join(standbyDir, "treedb"), false)
+	if err != nil {
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: open standby treedb: %w", err)
+	}
+	restoredKeys, err := shared.RestorePartitionSnapshot(ctx, stDB, partition, d.objStoreURL, meta.Prefix, standbyDir)
+	if err != nil {
+		_ = stDB.Close()
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: restore standby snapshot %q: %w", meta.Prefix, err)
+	}
+	if restoredKeys != meta.KeyCount {
+		_ = stDB.Close()
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: standby restored %d keys, want %d from snapshot %q", restoredKeys, meta.KeyCount, meta.SnapshotID)
+	}
+
+	tailLSN, err := d.safekeeperReadIndex(ctx, partition)
+	if err != nil {
+		_ = stDB.Close()
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: standby tail ReadIndex: %w", err)
+	}
+
+	var (
+		verifyKey  []byte
+		verifyVal  []byte
+		hasVerify  bool
+		replayed   uint64
+		appliedLSN = snapLSN
+	)
+	if tailLSN > snapLSN {
+		_, frames, err := d.fetchCommittedTail(ctx, partition, snapLSN, tailLSN)
+		if err != nil {
+			_ = stDB.Close()
+			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: fetch standby WAL tail (%d..%d]: %w", snapLSN, tailLSN, err)
+		}
+		for _, fr := range frames {
+			if fr.lsn <= appliedLSN {
+				continue
+			}
+			if fr.lsn > tailLSN {
+				break
+			}
+			if len(fr.cmdBytes) > 0 {
+				cmd, derr := shared.DecodeCommand(fr.cmdBytes)
+				if derr != nil {
+					_ = stDB.Close()
+					return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: decode standby WAL tail frame lsn=%d: %w", fr.lsn, derr)
+				}
+				if _, aerr := shared.ApplyCommandWithResult(stDB, cmd); aerr != nil {
+					_ = stDB.Close()
+					return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: apply standby WAL tail frame lsn=%d: %w", fr.lsn, aerr)
+				}
+				replayed++
+				if cmd.Op == shared.CmdPut {
+					verifyKey = append([]byte(nil), cmd.Key...)
+					verifyVal = append([]byte(nil), cmd.Val...)
+					hasVerify = true
+				} else if cmd.Op == shared.CmdDelete && hasVerify && string(cmd.Key) == string(verifyKey) {
+					hasVerify = false
 				}
 			}
-			_ = stDB.Close()
+			appliedLSN = fr.lsn
 		}
+		if appliedLSN < tailLSN {
+			appliedLSN = tailLSN
+		}
+	}
+
+	// Verify reconstructed standby TreeDB contains the expected applied state.
+	if hasVerify {
+		got, found, gerr := shared.TreeDBGet(stDB, shared.PartitionKey(partition, verifyKey))
+		if gerr != nil || !found || string(got) != string(verifyVal) {
+			_ = stDB.Close()
+			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: standby verification mismatch for key %q: found=%v err=%v", string(verifyKey), found, gerr)
+		}
+	}
+	if err := stDB.Close(); err != nil {
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: close standby treedb: %w", err)
+	}
+	if appliedLSN > caughtUpLSN {
+		caughtUpLSN = appliedLSN
 	}
 
 	wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv()
@@ -754,7 +821,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		SnapshotID:    meta.SnapshotID,
 		SnapshotBytes: meta.SnapshotBytes,
 		WireBytes:     wireEnd - wireStart,
-		ReplayEntries: caughtUpLSN - snapLSN,
+		ReplayEntries: replayed,
 		Duration:      time.Since(start),
 	}, nil
 }

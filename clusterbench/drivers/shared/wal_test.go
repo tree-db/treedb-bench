@@ -3,6 +3,8 @@ package shared
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -76,5 +78,85 @@ func TestGroupWAL_GroupCommitAndCrashRecovery(t *testing.T) {
 		if r.Type != WALRecordEntries || !bytes.Equal(r.Payload, []byte("entry-payload")) {
 			t.Fatalf("unexpected recovered record: %+v", r)
 		}
+	}
+}
+
+type failAfterNReader struct {
+	data    []byte
+	pos     int
+	failAt  int
+	failErr error
+}
+
+func (r *failAfterNReader) Read(p []byte) (int, error) {
+	if r.pos >= r.failAt {
+		return 0, r.failErr
+	}
+	avail := r.failAt - r.pos
+	if len(p) > avail {
+		p = p[:avail]
+	}
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func TestGroupWAL_NonEOFPayloadReadErrorPreservesWAL(t *testing.T) {
+	dir := t.TempDir()
+	wal, _, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL: %v", err)
+	}
+	if err := wal.Append(context.Background(), []WALRecord{
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("first-record-payload")},
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("second-record-payload-longer")},
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	walPath := filepath.Join(dir, "wal.log")
+	origBytes, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	firstFrameLen := walFrameHeaderSize + len("first-record-payload")
+	// Fail mid-way through the second frame's payload with a non-EOF I/O error.
+	failAt := firstFrameLen + walFrameHeaderSize + 5
+	eio := errors.New("simulated EIO")
+
+	_, _, err = openGroupWAL(dir, false, func(f *os.File) ([]WALRecord, int64, error) {
+		raw, rerr := io.ReadAll(f)
+		if rerr != nil {
+			return nil, 0, rerr
+		}
+		return replayWALReader(&failAfterNReader{data: raw, failAt: failAt, failErr: eio})
+	})
+	if !errors.Is(err, eio) {
+		t.Fatalf("expected non-EOF payload read error %v to propagate, got %v", eio, err)
+	}
+
+	// Verify wal.log was NOT truncated on disk!
+	afterBytes, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatalf("ReadFile after failed replay: %v", err)
+	}
+	if !bytes.Equal(origBytes, afterBytes) {
+		t.Fatalf("WAL file was modified/truncated on non-EOF error: orig=%d after=%d", len(origBytes), len(afterBytes))
+	}
+
+	// Reopening cleanly recovers both intact records.
+	wal2, recs, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL clean reopen: %v", err)
+	}
+	defer func() { _ = wal2.Close() }()
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 intact WAL records preserved, got %d", len(recs))
 	}
 }
