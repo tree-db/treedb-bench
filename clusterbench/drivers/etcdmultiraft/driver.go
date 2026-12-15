@@ -134,7 +134,7 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	}
 
 	for id := 1; id <= cfg.Nodes; id++ {
-		n, err := d.startNode(ctx, id, initialLeader == id)
+		n, err := d.startNode(ctx, id, false)
 		if err != nil {
 			_ = d.Close()
 			return err
@@ -142,6 +142,33 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 		d.mu.Lock()
 		d.nodes[id] = n
 		d.mu.Unlock()
+	}
+
+	// Wait for all nodes to persist & apply bootstrap ConfChange entries so
+	// hasUnappliedConfChanges is false across the cluster before campaigning.
+	d.mu.RLock()
+	startedNodes := make([]*raftNode, 0, len(d.nodes))
+	for id := 1; id <= cfg.Nodes; id++ {
+		if n := d.nodes[id]; n != nil {
+			startedNodes = append(startedNodes, n)
+		}
+	}
+	initNode := d.nodes[initialLeader]
+	d.mu.RUnlock()
+
+	for _, n := range startedNodes {
+		if err := n.waitBootDone(ctx); err != nil {
+			_ = d.Close()
+			return err
+		}
+	}
+	// Campaign on the intended initial leader AFTER bootstrap ConfChanges are
+	// applied and all peers are registered on FaultyNetwork.
+	if initNode != nil {
+		initNode.campaignBootstrapped()
+	}
+	for _, n := range startedNodes {
+		n.startTicking()
 	}
 
 	// Wait briefly for initial leader election on partition 1 so fast callers
@@ -159,7 +186,7 @@ func (d *Driver) validPartition(partition uint64) bool {
 	return partition >= 1 && d.cfg.Partitions > 0 && partition <= uint64(d.cfg.Partitions)
 }
 
-func (d *Driver) startNode(ctx context.Context, nodeID int, campaignInit bool) (*raftNode, error) {
+func (d *Driver) startNode(ctx context.Context, nodeID int, startTick bool) (*raftNode, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -195,7 +222,7 @@ func (d *Driver) startNode(ctx context.Context, nodeID int, campaignInit bool) (
 		numWorkers = 1
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	nodeCtx, cancel := context.WithCancel(context.Background())
 	n := &raftNode{
 		id:          nodeID,
 		drv:         d,
@@ -204,7 +231,7 @@ func (d *Driver) startNode(ctx context.Context, nodeID int, campaignInit bool) (
 		db:          db,
 		wal:         wal,
 		partHealth:  make([]partHealth, d.cfg.Partitions),
-		ctx:         ctx,
+		ctx:         nodeCtx,
 		cancel:      cancel,
 		workers:     make([]*raftWorker, numWorkers),
 	}
@@ -216,11 +243,12 @@ func (d *Driver) startNode(ctx context.Context, nodeID int, campaignInit bool) (
 			allGroups:    make(map[uint64]*raftGroup),
 			activeGroups: make(map[uint64]*raftGroup),
 			inbox:        make(chan workerCmd, 2048),
+			bootDone:     make(chan struct{}),
 		}
 	}
 
 	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
-		g, err := n.initGroup(ctx, p, recByGroup[p], campaignInit)
+		g, err := n.initGroup(ctx, p, recByGroup[p])
 		if err != nil {
 			cancel()
 			_ = wal.Close()
@@ -246,13 +274,46 @@ func (d *Driver) startNode(ctx context.Context, nodeID int, campaignInit bool) (
 		n.wg.Add(1)
 		go w.run()
 	}
-	n.wg.Add(1)
-	go n.tickLoop()
+	if startTick {
+		if err := n.waitBootDone(ctx); err != nil {
+			n.stop()
+			return nil, err
+		}
+		n.startTicking()
+	}
 
 	return n, nil
 }
 
-func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []shared.WALRecord, campaignInit bool) (*raftGroup, error) {
+func (n *raftNode) waitBootDone(ctx context.Context) error {
+	for _, w := range n.workers {
+		select {
+		case <-w.bootDone:
+		case <-n.ctx.Done():
+			return errNodeStopped
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (n *raftNode) startTicking() {
+	n.wg.Add(1)
+	go n.tickLoop()
+}
+
+func (n *raftNode) campaignBootstrapped() {
+	for _, w := range n.workers {
+		select {
+		case w.inbox <- workerCmd{kind: cmdCampaignAll}:
+		case <-n.ctx.Done():
+			return
+		}
+	}
+}
+
+func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []shared.WALRecord) (*raftGroup, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -405,9 +466,6 @@ func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []sh
 		if err := rn.Bootstrap(n.drv.peers); err != nil {
 			return nil, fmt.Errorf("Bootstrap: %w", err)
 		}
-		if campaignInit {
-			_ = rn.Campaign()
-		}
 	}
 
 	g := &raftGroup{
@@ -416,6 +474,7 @@ func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []sh
 		storage:               storage,
 		appliedIndex:          snapIndex,
 		persistedAppliedIndex: persistedApplied,
+		bootstrapped:          needBootstrap,
 		active:                true,
 		pendingProps:          make(map[uint64]*propWaiter),
 		pendingReads:          make(map[uint64]*readWaiter),
@@ -633,7 +692,7 @@ func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
 		return nil
 	}
 
-	n, err := d.startNode(ctx, nodeID, false)
+	n, err := d.startNode(ctx, nodeID, true)
 	if err != nil {
 		return err
 	}
@@ -972,6 +1031,7 @@ type raftWorker struct {
 	allGroups    map[uint64]*raftGroup
 	activeGroups map[uint64]*raftGroup
 	inbox        chan workerCmd
+	bootDone     chan struct{}
 	tickPending  atomic.Bool
 }
 
@@ -988,6 +1048,7 @@ type raftGroup struct {
 	pendingSnapReady       *raft.Ready
 	pendingSnapRestoredIdx uint64
 	applyErr               error
+	bootstrapped           bool
 	active                 bool
 	idleTicks              int
 	pendingProps           map[uint64]*propWaiter
@@ -1031,6 +1092,7 @@ const (
 	cmdAppliedIdx
 	cmdSnapErr
 	cmdApplyErr
+	cmdCampaignAll
 )
 
 type workerCmd struct {
@@ -1329,11 +1391,13 @@ func (w *raftWorker) run() {
 	defer w.failAllPending()
 
 	dirty := make(map[uint64]*raftGroup, len(w.allGroups))
-	// Initial Ready drain so bootstrap entries persist immediately.
+	// Initial Ready drain so bootstrap ConfChange entries persist and apply
+	// immediately before Campaign() is issued or traffic is served.
 	for part, g := range w.allGroups {
 		dirty[part] = g
 	}
 	w.flushDirty(dirty)
+	close(w.bootDone)
 
 	for {
 		select {
@@ -1603,6 +1667,19 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 		} else {
 			cmd.errCh <- nil
 		}
+
+	case cmdCampaignAll:
+		for part, g := range w.allGroups {
+			if !g.bootstrapped || g.applyErr != nil {
+				continue
+			}
+			st := g.rn.BasicStatus()
+			if st.Lead == 0 && st.RaftState != raft.StateLeader {
+				w.wakeGroup(g)
+				_ = g.rn.Campaign()
+				dirty[part] = g
+			}
+		}
 	}
 }
 
@@ -1779,8 +1856,9 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 					w.node.setPartitionApplyErr(g.partition, werr)
 					w.node.leaderCache.Store(g.partition, cachedLeaderInfo{})
 				}
+				ambErr := fmt.Errorf("%w: %v", clusterbench.ErrAmbiguousWrite, werr)
 				for id, pw := range g.pendingProps {
-					pw.ch <- propReply{err: werr}
+					pw.ch <- propReply{err: ambErr}
 					delete(g.pendingProps, id)
 				}
 				for id, rw := range g.pendingReads {
@@ -1843,8 +1921,9 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 				g.applyErr = fmt.Errorf("etcdmultiraft: partition %d apply committed entries: %w", g.partition, err)
 				w.node.setPartitionApplyErr(g.partition, g.applyErr)
 				w.node.leaderCache.Store(g.partition, cachedLeaderInfo{})
+				ambErr := fmt.Errorf("%w: %v", clusterbench.ErrAmbiguousWrite, g.applyErr)
 				for id, pw := range g.pendingProps {
-					pw.ch <- propReply{err: g.applyErr}
+					pw.ch <- propReply{err: ambErr}
 					delete(g.pendingProps, id)
 				}
 				for id, rw := range g.pendingReads {

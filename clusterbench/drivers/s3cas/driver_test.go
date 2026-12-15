@@ -102,12 +102,17 @@ func TestS3CAS_MicroBatchFencingColdMountCASAndSnapshot(t *testing.T) {
 	}
 
 	// 5. Snapshot compaction + lagging node cold-mount rejoin.
+	// With zero writes between snapshot publish and cold-mount rejoin,
+	// ReplayEntries must be 0 (excluding the fencing segment itself!).
 	snapRes, err := drv.TriggerSnapshotAndRejoin(ctx, 1, 3)
 	if err != nil {
 		t.Fatalf("TriggerSnapshotAndRejoin: %v", err)
 	}
 	if snapRes.SnapshotBytes <= 0 {
 		t.Fatalf("expected SnapshotBytes > 0, got %+v", snapRes)
+	}
+	if snapRes.ReplayEntries != 0 {
+		t.Fatalf("expected ReplayEntries=0 when no data frames landed after snapshot (must exclude fence records), got %d", snapRes.ReplayEntries)
 	}
 	got, found, err = drv.Get(ctx, 1, []byte("k19"), clusterbench.ReadLinearizable)
 	if err != nil || !found || !bytes.Equal(got, []byte("v19")) {

@@ -11,13 +11,12 @@ import (
 )
 
 type ednEvent struct {
-	timeNS    int64
-	sortOrder int // 0 = invoke, 1 = nemesis, 2 = completion
-	seq       int
-	evType    string // ":invoke", ":ok", ":fail", ":info"
-	process   string // integer string or ":nemesis"
-	f         string // ":write", ":read", ":delete", ":cas", or ":<nemesis-action>"
-	valueEDN  string // e.g. `["k1" "v1"]` or `:start`
+	timeNS   int64
+	seq      int
+	evType   string // ":invoke", ":ok", ":fail", ":info"
+	process  string // integer string or ":nemesis"
+	f        string // ":write", ":read", ":delete", ":cas", or ":<nemesis-action>"
+	valueEDN string // e.g. `["k1" "v1"]` or `:start`
 }
 
 // WriteJepsenEDN exports client operations and nemesis lifecycle events as a
@@ -120,13 +119,12 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 		fName := ednOpFunction(op.Kind)
 
 		events = append(events, ednEvent{
-			timeNS:    op.StartNS,
-			sortOrder: 0,
-			seq:       seq,
-			evType:    ":invoke",
-			process:   proc,
-			f:         fName,
-			valueEDN:  ednInvokeValue(op, keyStr),
+			timeNS:   op.StartNS,
+			seq:      seq,
+			evType:   ":invoke",
+			process:  proc,
+			f:        fName,
+			valueEDN: ednInvokeValue(op, keyStr),
 		})
 		seq++
 
@@ -136,13 +134,12 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 		}
 		evType := ednOutcomeType(op)
 		events = append(events, ednEvent{
-			timeNS:    endNS,
-			sortOrder: 2,
-			seq:       seq,
-			evType:    evType,
-			process:   proc,
-			f:         fName,
-			valueEDN:  ednCompleteValue(op, keyStr),
+			timeNS:   endNS,
+			seq:      seq,
+			evType:   evType,
+			process:  proc,
+			f:        fName,
+			valueEDN: ednCompleteValue(op, keyStr),
 		})
 		seq++
 
@@ -159,23 +156,24 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 			val = fmt.Sprintf("[%s %s]", ednKeyword(nev.Phase), ednString(nev.Detail))
 		}
 		events = append(events, ednEvent{
-			timeNS:    nev.TimeNS,
-			sortOrder: 1,
-			seq:       seq,
-			evType:    ":info",
-			process:   ":nemesis",
-			f:         ednKeyword(nev.Action),
-			valueEDN:  val,
+			timeNS:   nev.TimeNS,
+			seq:      seq,
+			evType:   ":info",
+			process:  ":nemesis",
+			f:        ednKeyword(nev.Action),
+			valueEDN: val,
 		})
 		seq++
 	}
 
+	// Sort strictly by (timeNS, seq). Because sortedOps places sequential ops
+	// from the same process in chronological/recorded order with
+	// invoke(A).seq < complete(A).seq < invoke(B).seq < complete(B).seq, equal
+	// timestamps always preserve invoke-before-complete for zero-duration ops
+	// AND complete(A)-before-invoke(B) for adjacent same-process ops (A.EndNS == B.StartNS).
 	sort.Slice(events, func(i, j int) bool {
 		if events[i].timeNS != events[j].timeNS {
 			return events[i].timeNS < events[j].timeNS
-		}
-		if events[i].sortOrder != events[j].sortOrder {
-			return events[i].sortOrder < events[j].sortOrder
 		}
 		return events[i].seq < events[j].seq
 	})

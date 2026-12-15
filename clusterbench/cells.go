@@ -142,7 +142,14 @@ func RunSuite(ctx context.Context, cfg SuiteConfig) (*SuiteReport, error) {
 			if err := os.MkdirAll(cellDir, 0o755); err != nil {
 				return nil, fmt.Errorf("clusterbench: create cell dir %q: %w", cellDir, err)
 			}
-			res := runOneCell(ctx, drvName, cell, cfg, cellDir, autoDumpVizDir, multiRun)
+			// Always allocate a unique per-invocation run directory beneath cellDir
+			// so repeated RunSuite invocations against a caller-supplied DataRoot
+			// never reopen stale TreeDB/WAL state against a fresh S3Sim or history.
+			runDir, err := os.MkdirTemp(cellDir, "run-*")
+			if err != nil {
+				return nil, fmt.Errorf("clusterbench: create cell run dir in %q: %w", cellDir, err)
+			}
+			res := runOneCell(ctx, drvName, cell, cfg, runDir, autoDumpVizDir, multiRun)
 			if !res.Passed {
 				report.Passed = false
 			}
@@ -213,12 +220,21 @@ func runOneCell(ctx context.Context, drvName, cell string, cfg SuiteConfig, cell
 		res.Passed = err == nil
 	case "B2":
 		res.B2, res.Telemetry, err = runB2OLTP3AZ(ctx, drvName, cfg, cellDir)
-		res.Passed = err == nil && res.B2 != nil && res.B2.TotalWrites > 0
+		res.Passed = err == nil && res.B2 != nil &&
+			res.B2.TotalWrites > 0 &&
+			res.B2.LinearizableReadLat.Count > 0 &&
+			res.B2.EventualReadLat.Count > 0 &&
+			res.B2.LinearizableReadMismatches == 0
 	case "B3":
 		res.B3, res.Telemetry, err = runB3ServerlessCAS(ctx, drvName, cfg, cellDir)
 		res.Passed = err == nil && res.B3 != nil && len(res.B3.Tiers) > 0
 		if res.Passed {
 			for _, t := range res.B3.Tiers {
+				if t.WriteOps <= 0 {
+					res.Passed = false
+					err = fmt.Errorf("B3 tier %s timed workload recorded 0 successful writes", t.TierName)
+					break
+				}
 				if t.ContentionWins != 1 || t.Contention412s != t.ContentionRacers-1 {
 					res.Passed = false
 					err = fmt.Errorf("B3 tier %s CAS contention mismatch: wins=%d 412s=%d", t.TierName, t.ContentionWins, t.Contention412s)
@@ -351,6 +367,7 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 			S3GetLatency: 1 * time.Millisecond,
 		}
 		if err := drv.Start(ctx, ccfg); err != nil {
+			_ = drv.Close()
 			_ = s3.Close()
 			_ = os.RemoveAll(subDir)
 			return nil, lastTel, fmt.Errorf("B1 start(%d): %w", parts, err)
@@ -582,29 +599,43 @@ func runB2OLTP3AZ(ctx context.Context, drvName string, cfg SuiteConfig, cellDir 
 		}{part: 1, key: []byte("warm")})
 	}
 
-	// Measure linearizable vs eventual read latency.
+	// Measure linearizable vs eventual read latency and verify returned payloads!
 	linLats := make([]time.Duration, 0, readSamples)
 	evLats := make([]time.Duration, 0, readSamples)
+	var (
+		linReadErrors     int
+		linReadMismatches int
+		evReadErrors      int
+		evReadMismatches  int
+	)
 	for i := 0; i < readSamples; i++ {
 		if ctx.Err() != nil {
-			break
+			return nil, ClusterTelemetry{}, fmt.Errorf("B2 read measurement cancelled: %w", ctx.Err())
 		}
 		target := writtenKeys[i%len(writtenKeys)]
 		rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
 		rs := time.Now()
-		_, found, rerr := drv.Get(rctx, target.part, target.key, ReadLinearizable)
+		got, found, rerr := drv.Get(rctx, target.part, target.key, ReadLinearizable)
 		rlat := time.Since(rs)
 		rcancel()
-		if rerr == nil && found {
+		if rerr != nil {
+			linReadErrors++
+		} else if !found || !bytes.Equal(got, payload) {
+			linReadMismatches++
+		} else {
 			linLats = append(linLats, rlat)
 		}
 
 		ectx, ecancel := context.WithTimeout(ctx, 3*time.Second)
 		es := time.Now()
-		_, found, eerr := drv.Get(ectx, target.part, target.key, ReadEventual)
+		egot, efound, eerr := drv.Get(ectx, target.part, target.key, ReadEventual)
 		elat := time.Since(es)
 		ecancel()
-		if eerr == nil && found {
+		if eerr != nil {
+			evReadErrors++
+		} else if !efound || !bytes.Equal(egot, payload) {
+			evReadMismatches++
+		} else {
 			evLats = append(evLats, elat)
 		}
 	}
@@ -632,23 +663,37 @@ func runB2OLTP3AZ(ctx context.Context, drvName string, cfg SuiteConfig, cellDir 
 		fsyncs = 0
 	}
 
-	return &B2Result{
-		Partitions:            parts,
-		ValueBytes:            valBytes,
-		LinkDelayMS:           float64(rtt) / float64(time.Millisecond),
-		FSync:                 cfg.FSync,
-		DurationSec:           sec,
-		TotalWrites:           writes,
-		WriteOpsPerSec:        float64(writes) / sec,
-		WriteLatency:          ComputeLatencySummary(writeLats),
-		LinearizableReadLat:   ComputeLatencySummary(linLats),
-		EventualReadLat:       ComputeLatencySummary(evLats),
-		WireBytesSent:         wireSent,
-		WireBytesRecv:         wireRecv,
-		WireBytesPerLogicalMB: wirePerLogicalMB,
-		FSyncCount:            fsyncs,
-		FSyncsPerSec:          float64(fsyncs) / sec,
-	}, t1, nil
+	b2Res := &B2Result{
+		Partitions:                 parts,
+		ValueBytes:                 valBytes,
+		LinkDelayMS:                float64(rtt) / float64(time.Millisecond),
+		FSync:                      cfg.FSync,
+		DurationSec:                sec,
+		TotalWrites:                writes,
+		WriteOpsPerSec:             float64(writes) / sec,
+		WriteLatency:               ComputeLatencySummary(writeLats),
+		LinearizableReadLat:        ComputeLatencySummary(linLats),
+		EventualReadLat:            ComputeLatencySummary(evLats),
+		LinearizableReadErrors:     linReadErrors,
+		LinearizableReadMismatches: linReadMismatches,
+		EventualReadErrors:         evReadErrors,
+		EventualReadMismatches:     evReadMismatches,
+		WireBytesSent:              wireSent,
+		WireBytesRecv:              wireRecv,
+		WireBytesPerLogicalMB:      wirePerLogicalMB,
+		FSyncCount:                 fsyncs,
+		FSyncsPerSec:               float64(fsyncs) / sec,
+	}
+	if linReadMismatches > 0 {
+		return b2Res, t1, fmt.Errorf("B2 linearizable read payload mismatch/missing on %d/%d samples", linReadMismatches, readSamples)
+	}
+	if len(linLats) == 0 {
+		return b2Res, t1, fmt.Errorf("B2 collected 0 valid linearizable read samples (%d errors, %d mismatches)", linReadErrors, linReadMismatches)
+	}
+	if len(evLats) == 0 {
+		return b2Res, t1, fmt.Errorf("B2 collected 0 valid eventual read samples (%d errors, %d mismatches)", evReadErrors, evReadMismatches)
+	}
+	return b2Res, t1, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -737,6 +782,7 @@ func runB3ServerlessCAS(ctx context.Context, drvName string, cfg SuiteConfig, ce
 			},
 		}
 		if err := drv.Start(ctx, ccfg); err != nil {
+			_ = drv.Close()
 			_ = s3.Close()
 			_ = os.RemoveAll(subDir)
 			return nil, lastTel, fmt.Errorf("B3 %s start: %w", tier.name, err)
@@ -845,12 +891,13 @@ func runB3ServerlessCAS(ctx context.Context, drvName string, cfg SuiteConfig, ce
 			return nil, lastTel, fmt.Errorf("B3 %s cold-mount handoff did not converge within 15s", tier.name)
 		}
 
+		tierWrites := ops.Load()
 		out.Tiers = append(out.Tiers, B3TierResult{
 			TierName:           tier.name,
 			S3PutLatencyMS:     float64(tier.putLat) / float64(time.Millisecond),
 			S3GetLatencyMS:     float64(tier.getLat) / float64(time.Millisecond),
-			WriteOps:           ops.Load(),
-			WriteOpsPerSec:     float64(ops.Load()) / wElapsed,
+			WriteOps:           tierWrites,
+			WriteOpsPerSec:     float64(tierWrites) / wElapsed,
 			WriteLatency:       ComputeLatencySummary(lats),
 			ContentionRacers:   racers,
 			ContentionWins:     int(wins.Load()),
@@ -858,6 +905,9 @@ func runB3ServerlessCAS(ctx context.Context, drvName string, cfg SuiteConfig, ce
 			ColdMountHandoffMS: handoffMS,
 			S3Stats:            s3Stats,
 		})
+		if tierWrites <= 0 {
+			return out, lastTel, fmt.Errorf("B3 %s timed workload recorded 0 successful writes", tier.name)
+		}
 	}
 
 	return out, lastTel, nil
@@ -940,6 +990,20 @@ func runB4MassFailover(ctx context.Context, drvName string, cfg SuiteConfig, cel
 			EndNS:     eNS,
 			Outcome:   OutcomeOK,
 		})
+	}
+
+	// Verify initial_leader=1 actually placed partition leaders on node 1
+	// BEFORE killing node 1 so B4 genuinely exercises mass leader failover!
+	if ld, ok := drv.(LeaderAwareDriver); ok {
+		leadersOnNode1 := 0
+		for p := 1; p <= parts; p++ {
+			if lid, found := ld.LeaderNode(uint64(p)); found && lid == 1 {
+				leadersOnNode1++
+			}
+		}
+		if leadersOnNode1 < parts {
+			return nil, ClusterTelemetry{}, fmt.Errorf("B4 initial_leader=1 check failed: only %d/%d partitions led by node 1 before KillNode(1)", leadersOnNode1, parts)
+		}
 	}
 
 	// Start active writers across partitions while injecting KillNode(1).

@@ -16,6 +16,7 @@ type mockCellDriver struct {
 	name             string
 	mu               sync.Mutex
 	data             map[partitionKey][]byte
+	startedDirs      *[]string
 	failGetsAfterOp  bool
 	getsBlocked      atomic.Bool
 	returnStaleReads bool
@@ -37,7 +38,12 @@ func newMockCellDriver(name string, opts func(*mockCellDriver)) *mockCellDriver 
 }
 
 func (m *mockCellDriver) Name() string { return m.name }
-func (m *mockCellDriver) Start(context.Context, ClusterConfig) error {
+func (m *mockCellDriver) Start(_ context.Context, cfg ClusterConfig) error {
+	if m.startedDirs != nil {
+		m.mu.Lock()
+		*m.startedDirs = append(*m.startedDirs, cfg.DataDir)
+		m.mu.Unlock()
+	}
 	return nil
 }
 func (m *mockCellDriver) Put(_ context.Context, partition uint64, key, val []byte) error {
@@ -488,4 +494,132 @@ func TestRunNemesisSchedule_FailsUnknownActionAndMissingS3FaultTarget(t *testing
 	if len(summary.Errors) < 2 {
 		t.Fatalf("expected errors for both missing S3 fault target and unknown action, got %v", summary.Errors)
 	}
+}
+
+func TestRunSuite_RepeatedRunsAgainstSharedDataRootUseIsolatedRunDirs(t *testing.T) {
+	var dirs []string
+	const drvName = "mock-isolated-rundir"
+	RegisterDriver(drvName, func() ClusterDriver {
+		m := newMockCellDriver(drvName, nil)
+		m.startedDirs = &dirs
+		return m
+	})
+	t.Cleanup(func() {
+		registryMu.Lock()
+		delete(registry, drvName)
+		registryMu.Unlock()
+	})
+
+	dataRoot := t.TempDir()
+	for i := 0; i < 2; i++ {
+		rep, err := RunSuite(context.Background(), SuiteConfig{
+			Drivers:            []string{drvName},
+			Cells:              []string{"B4"},
+			Scale:              ScaleSmoke,
+			DataRoot:           dataRoot,
+			PartitionsOverride: 1,
+			DurationOverride:   20 * time.Millisecond,
+		})
+		if err != nil || !rep.Passed {
+			t.Fatalf("run %d failed: rep=%+v err=%v", i, rep, err)
+		}
+	}
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 Start DataDirs, got %v", dirs)
+	}
+	if dirs[0] == dirs[1] {
+		t.Fatalf("repeated RunSuite invocations reused the same DataDir %q!", dirs[0])
+	}
+	for _, d := range dirs {
+		if !isStrictlyWithinDir(dataRoot, d) {
+			t.Fatalf("run dir %q not inside DataRoot %q", d, dataRoot)
+		}
+	}
+}
+
+func TestB2_FailsOnPayloadMismatchOrMissingReads(t *testing.T) {
+	const drvBadPayload = "mock-b2-bad-payload"
+	registerTempMockDriver(t, drvBadPayload, func(m *mockCellDriver) {
+		m.returnStaleReads = true
+	})
+	rep, err := RunSuite(context.Background(), SuiteConfig{
+		Drivers:            []string{drvBadPayload},
+		Cells:              []string{"B2"},
+		Scale:              ScaleSmoke,
+		PartitionsOverride: 1,
+		DurationOverride:   25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if rep.Passed || len(rep.Results) != 1 || rep.Results[0].Passed {
+		t.Fatalf("expected B2 to FAIL on linearizable payload mismatch, got %+v", rep)
+	}
+	if !strings.Contains(rep.Results[0].Error, "linearizable read payload mismatch") {
+		t.Fatalf("expected payload mismatch diagnostic, got %q", rep.Results[0].Error)
+	}
+
+	const drvErrReads = "mock-b2-err-reads"
+	registerTempMockDriver(t, drvErrReads, func(m *mockCellDriver) {
+		m.getsBlocked.Store(true)
+	})
+	rep2, err := RunSuite(context.Background(), SuiteConfig{
+		Drivers:            []string{drvErrReads},
+		Cells:              []string{"B2"},
+		Scale:              ScaleSmoke,
+		PartitionsOverride: 1,
+		DurationOverride:   25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if rep2.Passed || len(rep2.Results) != 1 || rep2.Results[0].Passed {
+		t.Fatalf("expected B2 to FAIL when 0 valid read samples are collected, got %+v", rep2)
+	}
+	if !strings.Contains(rep2.Results[0].Error, "0 valid linearizable read samples") {
+		t.Fatalf("expected 0 valid read samples diagnostic, got %q", rep2.Results[0].Error)
+	}
+}
+
+func TestB3_FailsWhenTimedWritesRecordZeroOps(t *testing.T) {
+	const drvName = "mock-b3-zero-writes"
+	// Reject timed writes while allowing post-KillNode handoff write? Even
+	// simpler: rejecting all writes fails B3 on handoff OR timed writes; let's
+	// reject ONLY keys starting with "b3-w" so handoff succeeds and the timed
+	// write check is directly exercised!
+	RegisterDriver(drvName, func() ClusterDriver {
+		return &mockB3ZeroTimedWritesDriver{mockCellDriver: newMockCellDriver(drvName, nil)}
+	})
+	t.Cleanup(func() {
+		registryMu.Lock()
+		delete(registry, drvName)
+		registryMu.Unlock()
+	})
+
+	rep, err := RunSuite(context.Background(), SuiteConfig{
+		Drivers:          []string{drvName},
+		Cells:            []string{"B3"},
+		Scale:            ScaleSmoke,
+		DurationOverride: 25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if rep.Passed || len(rep.Results) != 1 || rep.Results[0].Passed {
+		t.Fatalf("expected B3 to FAIL when timed workload produces 0 writes, got %+v", rep)
+	}
+	if !strings.Contains(rep.Results[0].Error, "0 successful writes") {
+		t.Fatalf("expected 0 successful writes error, got %q", rep.Results[0].Error)
+	}
+}
+
+type mockB3ZeroTimedWritesDriver struct {
+	*mockCellDriver
+}
+
+func (m *mockB3ZeroTimedWritesDriver) Put(ctx context.Context, partition uint64, key, val []byte) error {
+	if strings.HasPrefix(string(key), "b3-w") {
+		return errors.New("simulated timed write failure")
+	}
+	return m.mockCellDriver.Put(ctx, partition, key, val)
 }

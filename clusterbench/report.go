@@ -79,21 +79,25 @@ type B1Result struct {
 
 // B2Result holds B2 (oltp-3az) metrics.
 type B2Result struct {
-	Partitions            int            `json:"partitions"`
-	ValueBytes            int            `json:"value_bytes"`
-	LinkDelayMS           float64        `json:"link_delay_ms"`
-	FSync                 bool           `json:"fsync"`
-	DurationSec           float64        `json:"duration_sec"`
-	TotalWrites           int64          `json:"total_writes"`
-	WriteOpsPerSec        float64        `json:"write_ops_per_sec"`
-	WriteLatency          LatencySummary `json:"write_latency"`
-	LinearizableReadLat   LatencySummary `json:"linearizable_read_latency"`
-	EventualReadLat       LatencySummary `json:"eventual_read_latency"`
-	WireBytesSent         int64          `json:"wire_bytes_sent"`
-	WireBytesRecv         int64          `json:"wire_bytes_recv"`
-	WireBytesPerLogicalMB float64        `json:"wire_bytes_per_logical_mb"`
-	FSyncCount            int64          `json:"fsync_count"`
-	FSyncsPerSec          float64        `json:"fsyncs_per_sec"`
+	Partitions                 int            `json:"partitions"`
+	ValueBytes                 int            `json:"value_bytes"`
+	LinkDelayMS                float64        `json:"link_delay_ms"`
+	FSync                      bool           `json:"fsync"`
+	DurationSec                float64        `json:"duration_sec"`
+	TotalWrites                int64          `json:"total_writes"`
+	WriteOpsPerSec             float64        `json:"write_ops_per_sec"`
+	WriteLatency               LatencySummary `json:"write_latency"`
+	LinearizableReadLat        LatencySummary `json:"linearizable_read_latency"`
+	EventualReadLat            LatencySummary `json:"eventual_read_latency"`
+	LinearizableReadErrors     int            `json:"linearizable_read_errors,omitempty"`
+	LinearizableReadMismatches int            `json:"linearizable_read_mismatches,omitempty"`
+	EventualReadErrors         int            `json:"eventual_read_errors,omitempty"`
+	EventualReadMismatches     int            `json:"eventual_read_mismatches,omitempty"`
+	WireBytesSent              int64          `json:"wire_bytes_sent"`
+	WireBytesRecv              int64          `json:"wire_bytes_recv"`
+	WireBytesPerLogicalMB      float64        `json:"wire_bytes_per_logical_mb"`
+	FSyncCount                 int64          `json:"fsync_count"`
+	FSyncsPerSec               float64        `json:"fsyncs_per_sec"`
 }
 
 // B3TierResult holds metrics for a single S3 latency tier in B3 (serverless-cas).

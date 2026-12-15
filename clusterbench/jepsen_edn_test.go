@@ -151,3 +151,33 @@ func TestJepsenEDN_RetiresProcessIDOnInfo(t *testing.T) {
 		t.Fatalf("expected 2 retired process IDs, got %d (%v)\n%s", len(retired), retired, edn)
 	}
 }
+
+func TestJepsenEDN_PreservesSameProcessOrderOnTimestampTie(t *testing.T) {
+	// Adjacent sequential operations on process 0 sharing exact boundary
+	// timestamps (A.EndNS == B.StartNS == 200) plus a zero-duration op C
+	// ([200, 200]) and subsequent op D ([200, 300]).
+	ops := []OpRecord{
+		{ClientID: 0, Partition: 1, Key: "k", Kind: OpPut, InVal: "v1", StartNS: 100, EndNS: 200, Outcome: OutcomeOK},
+		{ClientID: 0, Partition: 1, Key: "k", Kind: OpGet, OutFound: true, OutVal: "v1", StartNS: 200, EndNS: 200, Outcome: OutcomeOK},
+		{ClientID: 0, Partition: 1, Key: "k", Kind: OpPut, InVal: "v2", StartNS: 200, EndNS: 300, Outcome: OutcomeOK},
+	}
+	edn := FormatJepsenEDN(ops, nil)
+	lines := strings.Split(strings.TrimSpace(edn), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("expected 6 EDN lines, got %d:\n%s", len(lines), edn)
+	}
+	// Verify strict invoke/complete alternation on process 0!
+	wantPatterns := []string{
+		`:type :invoke, :process 0, :f :write, :value ["k" "v1"]`,
+		`:type :ok, :process 0, :f :write, :value ["k" "v1"]`,
+		`:type :invoke, :process 0, :f :read, :value ["k" nil]`,
+		`:type :ok, :process 0, :f :read, :value ["k" "v1"]`,
+		`:type :invoke, :process 0, :f :write, :value ["k" "v2"]`,
+		`:type :ok, :process 0, :f :write, :value ["k" "v2"]`,
+	}
+	for i, want := range wantPatterns {
+		if !strings.Contains(lines[i], want) {
+			t.Fatalf("line %d mismatch:\n got: %s\nwant substring: %s\nfull EDN:\n%s", i, lines[i], want, edn)
+		}
+	}
+}

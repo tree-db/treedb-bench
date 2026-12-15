@@ -474,12 +474,12 @@ func TestSafekeeper_WALFailureHaltsGroupAndRejectsRequests(t *testing.T) {
 	}
 	payload := make([]byte, 16)
 	binary.BigEndian.PutUint64(payload[0:8], 9999)
-	if _, err := leader.propose(ctx, 1, 9999, payload); err == nil {
-		t.Fatal("expected propose on leader with failed WAL to fail")
+	if _, err := leader.propose(ctx, 1, 9999, payload); !errors.Is(err, clusterbench.ErrAmbiguousWrite) {
+		t.Fatalf("expected in-flight propose on leader with failed WAL to wrap ErrAmbiguousWrite, got: %v", err)
 	}
-	// Subsequent propose, readIndex, and readTail on the halted group MUST fail promptly!
-	if _, err := leader.propose(ctx, 1, 10000, payload); err == nil || !strings.Contains(err.Error(), "wal append failed") {
-		t.Fatalf("expected subsequent propose to fail with halted WAL error, got: %v", err)
+	// Subsequent propose, readIndex, and readTail on the halted group MUST fail promptly with plain halt error!
+	if _, err := leader.propose(ctx, 1, 10000, payload); err == nil || !strings.Contains(err.Error(), "wal append failed") || errors.Is(err, clusterbench.ErrAmbiguousWrite) {
+		t.Fatalf("expected subsequent propose to fail with plain halted WAL error, got: %v", err)
 	}
 	if _, err := leader.readIndex(ctx, 1); err == nil || !strings.Contains(err.Error(), "wal append failed") {
 		t.Fatalf("expected readIndex on halted group to fail with halted WAL error, got: %v", err)
@@ -617,5 +617,35 @@ func TestSafekeeper_OwnerHydratingRejectsReadEventualUntilRepaired(t *testing.T)
 	got, found, err = drv.Get(ctx, 1, []byte("hk-0"), clusterbench.ReadEventual)
 	if err != nil || !found || !bytes.Equal(got, val) {
 		t.Fatalf("expected ReadEventual to succeed after hydration repaired, len=%d found=%v err=%v", len(got), found, err)
+	}
+}
+
+func TestSafekeeper_InitialLeaderPlacesAllPartitionsOnNode1(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const parts = 8
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: parts,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	for p := uint64(1); p <= parts; p++ {
+		if err := drv.Put(ctx, p, []byte("k"), []byte("v")); err != nil {
+			t.Fatalf("Put p%d: %v", p, err)
+		}
+	}
+	for p := uint64(1); p <= parts; p++ {
+		lid, ok := drv.LeaderNode(p)
+		if !ok || lid != 1 {
+			t.Fatalf("partition %d leader=%d (ok=%v), want node 1 (initial_leader=1)", p, lid, ok)
+		}
 	}
 }

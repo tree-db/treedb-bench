@@ -276,10 +276,11 @@ func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterb
 	if err := shared.ValidateTxnAppendOps(ops); err != nil {
 		return nil, err
 	}
+	opsCopy := append([]clusterbench.TxnAppendOp(nil), ops...)
 	res, err := d.submitWrite(ctx, shared.Command{
 		Op:        shared.CmdTxnAppend,
 		Partition: partition,
-		TxnOps:    ops,
+		TxnOps:    opsCopy,
 	})
 	if err != nil {
 		return nil, err
@@ -380,7 +381,7 @@ func (d *Driver) flushBatch(ps *partState, batch []*writeWaiter) {
 	ps.ioMu.Lock()
 	defer ps.ioMu.Unlock()
 
-	node, err := d.ensureMountedLocked(ctx, ps, 0)
+	node, _, err := d.ensureMountedLocked(ctx, ps, 0)
 	if err != nil {
 		for _, w := range batch {
 			w.done <- writeReply{err: err}
@@ -461,7 +462,7 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 	ps.ioMu.Lock()
 	defer ps.ioMu.Unlock()
 
-	node, err := d.ensureMountedLocked(ctx, ps, 0)
+	node, _, err := d.ensureMountedLocked(ctx, ps, 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -476,7 +477,7 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 			// nextSeq already exists -> we were fenced! Cold-mount fresh state.
 			ps.mounted = false
 			d.activeMounts.Add(-1)
-			node, err = d.ensureMountedLocked(ctx, ps, 0)
+			node, _, err = d.ensureMountedLocked(ctx, ps, 0)
 			if err != nil {
 				return nil, false, err
 			}
@@ -497,12 +498,14 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 }
 
 // ensureMountedLocked ensures ps is actively mounted with an exclusive epoch
-// fence on a healthy node (or preferredNodeID if > 0). Caller holds ps.ioMu.
-func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferredNodeID int) (*s3Node, error) {
+// fence on a healthy node (or preferredNodeID if > 0), returning the mounted
+// node and the exact number of WAL data commands replayed during cold-mount
+// hydration (excluding fencing records). Caller holds ps.ioMu.
+func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferredNodeID int) (*s3Node, uint64, error) {
 	if ps.mounted {
 		node := d.healthyNode(ps.ownerNodeID)
 		if node != nil && node.gen == ps.ownerGen && (preferredNodeID == 0 || preferredNodeID == ps.ownerNodeID) {
-			return node, nil
+			return node, 0, nil
 		}
 		ps.mounted = false
 		ps.ownerGen = 0
@@ -511,7 +514,7 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 
 	targetNode := d.pickMountNode(ps.partition, preferredNodeID)
 	if targetNode == nil {
-		return nil, errors.New("s3cas: no healthy node available to mount partition")
+		return nil, 0, errors.New("s3cas: no healthy node available to mount partition")
 	}
 
 	// 1. Atomically claim epoch+1 on p/<partition>/manifest.json using If-None-Match / If-Match.
@@ -522,7 +525,7 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 	)
 	for attempt := 0; attempt < 16; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
 		raw, curETag, gerr := d.s3cli.Get(ctx, mKey)
 		if errors.Is(gerr, clusterbench.ErrObjectNotFound) {
@@ -536,13 +539,13 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 			if errors.Is(perr, clusterbench.ErrPreconditionFail) {
 				continue
 			}
-			return nil, perr
+			return nil, 0, perr
 		}
 		if gerr != nil {
-			return nil, gerr
+			return nil, 0, gerr
 		}
 		if err := json.Unmarshal(raw, &man); err != nil {
-			return nil, fmt.Errorf("s3cas: decode manifest: %w", err)
+			return nil, 0, fmt.Errorf("s3cas: decode manifest: %w", err)
 		}
 		man.Epoch++
 		enc, _ := json.Marshal(man)
@@ -554,10 +557,10 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 		if errors.Is(perr, clusterbench.ErrPreconditionFail) {
 			continue
 		}
-		return nil, perr
+		return nil, 0, perr
 	}
 	if etag == "" {
-		return nil, errors.New("s3cas: manifest epoch CAS exhausted retries")
+		return nil, 0, errors.New("s3cas: manifest epoch CAS exhausted retries")
 	}
 
 	// 2. List WAL objects to discover max existing seq, then atomically place
@@ -565,7 +568,7 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 	prefix := walPrefix(ps.partition)
 	objs, err := d.s3cli.List(ctx, prefix)
 	if err != nil {
-		return nil, fmt.Errorf("s3cas: list wal: %w", err)
+		return nil, 0, fmt.Errorf("s3cas: list wal: %w", err)
 	}
 	var existingSeqs []uint64
 	maxSeq := man.LastCompactedSeq
@@ -586,7 +589,7 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 	fenced := false
 	for attempt := 0; attempt < 32; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
 		_, ferr := d.s3cli.PutIfNoneMatch(ctx, walKey(ps.partition, fenceSeq), fenceFrame)
 		if ferr == nil {
@@ -600,10 +603,10 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 			fenceSeq++
 			continue
 		}
-		return nil, ferr
+		return nil, 0, ferr
 	}
 	if !fenced {
-		return nil, errors.New("s3cas: WAL fence If-None-Match exhausted retries")
+		return nil, 0, errors.New("s3cas: WAL fence If-None-Match exhausted retries")
 	}
 
 	// 3. Hydrate local TreeDB cache: clear partition range -> restore immutable
@@ -611,20 +614,23 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 	targetNode.closeMu.RLock()
 	if targetNode.closed {
 		targetNode.closeMu.RUnlock()
-		return nil, errors.New("s3cas: target node closed during mount")
+		return nil, 0, errors.New("s3cas: target node closed during mount")
 	}
 	if err := clearPartitionTreeDB(targetNode.db, ps.partition); err != nil {
 		targetNode.closeMu.RUnlock()
-		return nil, err
+		return nil, 0, err
 	}
 	if man.SnapshotPrefix != "" {
 		if _, err := shared.RestorePartitionSnapshot(ctx, targetNode.db, ps.partition, d.objStoreURL, man.SnapshotPrefix, targetNode.snapWorkDir); err != nil {
 			targetNode.closeMu.RUnlock()
-			return nil, fmt.Errorf("s3cas: restore snapshot %q: %w", man.SnapshotPrefix, err)
+			return nil, 0, fmt.Errorf("s3cas: restore snapshot %q: %w", man.SnapshotPrefix, err)
 		}
 	}
 	sort.Slice(existingSeqs, func(i, j int) bool { return existingSeqs[i] < existingSeqs[j] })
-	var prevSeq uint64
+	var (
+		prevSeq      uint64
+		replayedCmds uint64
+	)
 	for _, seq := range existingSeqs {
 		if seq <= man.LastCompactedSeq || seq >= fenceSeq || seq == prevSeq {
 			continue
@@ -633,18 +639,19 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 		raw, _, gerr := d.s3cli.Get(ctx, walKey(ps.partition, seq))
 		if gerr != nil {
 			targetNode.closeMu.RUnlock()
-			return nil, fmt.Errorf("s3cas: replay wal seq %d: %w", seq, gerr)
+			return nil, 0, fmt.Errorf("s3cas: replay wal seq %d: %w", seq, gerr)
 		}
 		kind, cmds, derr := decodeWALFrame(raw)
 		if derr != nil {
 			targetNode.closeMu.RUnlock()
-			return nil, derr
+			return nil, 0, derr
 		}
 		if kind == walFrameData && len(cmds) > 0 {
 			if _, aerr := shared.ApplyCommandsBatch(targetNode.db, cmds); aerr != nil {
 				targetNode.closeMu.RUnlock()
-				return nil, aerr
+				return nil, 0, aerr
 			}
+			replayedCmds += uint64(len(cmds))
 		}
 	}
 	targetNode.closeMu.RUnlock()
@@ -657,7 +664,7 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 	ps.manifest = man
 	ps.manifestTag = etag
 	d.activeMounts.Add(1)
-	return targetNode, nil
+	return targetNode, replayedCmds, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -802,7 +809,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	ps.ioMu.Lock()
-	node, err := d.ensureMountedLocked(ctx, ps, 0)
+	node, _, err := d.ensureMountedLocked(ctx, ps, 0)
 	if err != nil {
 		ps.ioMu.Unlock()
 		return clusterbench.SnapshotRejoinResult{}, err
@@ -849,17 +856,12 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	ps.ioMu.Lock()
-	_, mountErr := d.ensureMountedLocked(ctx, ps, laggingNodeID)
-	finalSeq := ps.nextSeq
+	_, replayEntries, mountErr := d.ensureMountedLocked(ctx, ps, laggingNodeID)
 	ps.ioMu.Unlock()
 	if mountErr != nil {
 		return clusterbench.SnapshotRejoinResult{}, mountErr
 	}
 
-	replayEntries := uint64(0)
-	if finalSeq > snapSeq+1 {
-		replayEntries = finalSeq - snapSeq - 1
-	}
 	return clusterbench.SnapshotRejoinResult{
 		Partition:     partition,
 		LaggingNodeID: laggingNodeID,

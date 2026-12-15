@@ -180,7 +180,7 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 
 	// Start N WAL-only Safekeeper log nodes (ZERO TreeDB instances on log nodes).
 	for id := 1; id <= cfg.Nodes; id++ {
-		n, err := d.startLogNode(id, false, initialLeader == id)
+		n, err := d.startLogNode(ctx, id, false)
 		if err != nil {
 			_ = d.Close()
 			return err
@@ -188,6 +188,31 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 		d.mu.Lock()
 		d.logNodes[id] = n
 		d.mu.Unlock()
+	}
+
+	// Wait for every log node to persist & apply bootstrap ConfChanges so
+	// hasUnappliedConfChanges is false across the quorum before campaigning.
+	d.mu.RLock()
+	startedNodes := make([]*skNode, 0, len(d.logNodes))
+	for id := 1; id <= cfg.Nodes; id++ {
+		if n := d.logNodes[id]; n != nil {
+			startedNodes = append(startedNodes, n)
+		}
+	}
+	initNode := d.logNodes[initialLeader]
+	d.mu.RUnlock()
+
+	for _, n := range startedNodes {
+		if err := n.waitBootDone(ctx); err != nil {
+			_ = d.Close()
+			return err
+		}
+	}
+	if initNode != nil {
+		initNode.campaignBootstrapped()
+	}
+	for _, n := range startedNodes {
+		n.startTicking()
 	}
 
 	// Start the single Active TreeDB Owner initially colocated with initialLeader.
@@ -577,7 +602,7 @@ func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
 	if existing != nil {
 		return nil
 	}
-	n, err := d.startLogNode(nodeID, true, false)
+	n, err := d.startLogNode(ctx, nodeID, true)
 	if err != nil {
 		return err
 	}
@@ -1216,6 +1241,7 @@ type skWorker struct {
 	allGroups    map[uint64]*skGroup
 	activeGroups map[uint64]*skGroup
 	inbox        chan skCmd
+	bootDone     chan struct{}
 	tickPending  atomic.Bool
 }
 
@@ -1229,6 +1255,7 @@ type skGroup struct {
 	leaderCommittedTerm uint64
 	lastSnapMeta        *shared.PartitionSnapshotMeta
 	walErr              error
+	bootstrapped        bool
 	active              bool
 	idleTicks           int
 	pendingProps        map[uint64]*skPropWaiter
@@ -1276,6 +1303,7 @@ const (
 	skCmdReadTail
 	skCmdCompact
 	skCmdCommitIdx
+	skCmdCampaignAll
 )
 
 type skCmd struct {
@@ -1294,7 +1322,10 @@ type skCmd struct {
 	idxCh             chan uint64
 }
 
-func (d *Driver) startLogNode(nodeID int, isRestart bool, campaignInit bool) (*skNode, error) {
+func (d *Driver) startLogNode(ctx context.Context, nodeID int, startTick bool) (*skNode, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	walDir := filepath.Join(d.cfg.DataDir, fmt.Sprintf("sk-node-%d", nodeID), "wal")
 	wal, recovered, err := shared.OpenGroupWAL(walDir, d.cfg.FSync)
 	if err != nil {
@@ -1314,12 +1345,12 @@ func (d *Driver) startLogNode(nodeID int, isRestart bool, campaignInit bool) (*s
 		numWorkers = 1
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	nodeCtx, cancel := context.WithCancel(context.Background())
 	n := &skNode{
 		id:      nodeID,
 		drv:     d,
 		wal:     wal,
-		ctx:     ctx,
+		ctx:     nodeCtx,
 		cancel:  cancel,
 		workers: make([]*skWorker, numWorkers),
 	}
@@ -1331,11 +1362,12 @@ func (d *Driver) startLogNode(nodeID int, isRestart bool, campaignInit bool) (*s
 			allGroups:    make(map[uint64]*skGroup),
 			activeGroups: make(map[uint64]*skGroup),
 			inbox:        make(chan skCmd, 2048),
+			bootDone:     make(chan struct{}),
 		}
 	}
 
 	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
-		g, err := n.initGroup(p, recByGroup[p], isRestart, campaignInit)
+		g, err := n.initGroup(p, recByGroup[p])
 		if err != nil {
 			cancel()
 			_ = wal.Close()
@@ -1358,12 +1390,45 @@ func (d *Driver) startLogNode(nodeID int, isRestart bool, campaignInit bool) (*s
 		n.wg.Add(1)
 		go w.run()
 	}
-	n.wg.Add(1)
-	go n.tickLoop()
+	if startTick {
+		if err := n.waitBootDone(ctx); err != nil {
+			n.stop()
+			return nil, err
+		}
+		n.startTicking()
+	}
 	return n, nil
 }
 
-func (n *skNode) initGroup(partition uint64, walRecs []shared.WALRecord, isRestart bool, campaignInit bool) (*skGroup, error) {
+func (n *skNode) waitBootDone(ctx context.Context) error {
+	for _, w := range n.workers {
+		select {
+		case <-w.bootDone:
+		case <-n.ctx.Done():
+			return errNodeStopped
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (n *skNode) startTicking() {
+	n.wg.Add(1)
+	go n.tickLoop()
+}
+
+func (n *skNode) campaignBootstrapped() {
+	for _, w := range n.workers {
+		select {
+		case w.inbox <- skCmd{kind: skCmdCampaignAll}:
+		case <-n.ctx.Done():
+			return
+		}
+	}
+}
+
+func (n *skNode) initGroup(partition uint64, walRecs []shared.WALRecord) (*skGroup, error) {
 	storage := raft.NewMemoryStorage()
 	var (
 		lastHS       *raftpb.HardState
@@ -1474,9 +1539,6 @@ func (n *skNode) initGroup(partition uint64, walRecs []shared.WALRecord, isResta
 		if err := rn.Bootstrap(n.drv.peers); err != nil {
 			return nil, err
 		}
-		if campaignInit {
-			_ = rn.Campaign()
-		}
 	}
 
 	g := &skGroup{
@@ -1486,6 +1548,7 @@ func (n *skNode) initGroup(partition uint64, walRecs []shared.WALRecord, isResta
 		appliedIndex: snapIndex,
 		commitIndex:  snapIndex,
 		lastSnapMeta: lastSnapMeta,
+		bootstrapped: needBootstrap,
 		active:       true,
 		pendingProps: make(map[uint64]*skPropWaiter),
 		pendingReads: make(map[uint64]*skReadWaiter),
@@ -1503,7 +1566,7 @@ func (n *skNode) initGroup(partition uint64, walRecs []shared.WALRecord, isResta
 		g.confState = &raftpb.ConfState{Voters: voters}
 	}
 
-	if isRestart && rn.HasReady() {
+	if !needBootstrap && rn.HasReady() {
 		rd := rn.Ready()
 		if len(rd.CommittedEntries) > 0 {
 			applySKCommitted(g, rd.CommittedEntries)
@@ -1713,6 +1776,7 @@ func (w *skWorker) run() {
 		dirty[part] = g
 	}
 	w.flushDirty(dirty)
+	close(w.bootDone)
 
 	for {
 		select {
@@ -1985,6 +2049,19 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 		} else {
 			cmd.idxCh <- 0
 		}
+
+	case skCmdCampaignAll:
+		for part, g := range w.allGroups {
+			if !g.bootstrapped || g.walErr != nil {
+				continue
+			}
+			st := g.rn.BasicStatus()
+			if st.Lead == 0 && st.RaftState != raft.StateLeader {
+				w.wakeGroup(g)
+				_ = g.rn.Campaign()
+				dirty[part] = g
+			}
+		}
 	}
 }
 
@@ -1993,8 +2070,9 @@ func (w *skWorker) haltGroup(g *skGroup, err error) {
 		g.walErr = err
 	}
 	w.node.leaderCache.Store(g.partition, cachedSKLeader{})
+	ambErr := fmt.Errorf("%w: %v", clusterbench.ErrAmbiguousWrite, g.walErr)
 	for id, pw := range g.pendingProps {
-		pw.ch <- skPropReply{err: g.walErr}
+		pw.ch <- skPropReply{err: ambErr}
 		delete(g.pendingProps, id)
 	}
 	for id, rw := range g.pendingReads {

@@ -630,3 +630,33 @@ func TestEtcdMultiRaft_EntryChunkingSplitsWithinLimit(t *testing.T) {
 		t.Fatal("expected error when single entry exceeds maxPayloadBytes")
 	}
 }
+
+func TestEtcdMultiRaft_InitialLeaderPlacesAllPartitionsOnNode1(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const parts = 8
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: parts,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	for p := uint64(1); p <= parts; p++ {
+		if err := drv.Put(ctx, p, []byte("k"), []byte("v")); err != nil {
+			t.Fatalf("Put p%d: %v", p, err)
+		}
+	}
+	for p := uint64(1); p <= parts; p++ {
+		lid, ok := drv.LeaderNode(p)
+		if !ok || lid != 1 {
+			t.Fatalf("partition %d leader=%d (ok=%v), want node 1 (initial_leader=1)", p, lid, ok)
+		}
+	}
+}
