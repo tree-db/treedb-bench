@@ -172,33 +172,56 @@
 
 (defn validate-http-bridge-capabilities!
   "Queries GET /v1/health on base-url and fails fast if the wrapped driver lacks
-  capabilities required by workload-kw or any requested fault."
-  [base-url workload-kw faults timeout-ms]
-  (let [{:keys [status body raw]} (get-json base-url "/v1/health" (max timeout-ms 5000))]
-    (when-not (and (= 200 status) (true? (:ok body)))
-      (throw (ex-info (str "Preflight GET /v1/health failed on " base-url
-                           " (status=" status "): " (or (:error body) raw))
-                      {:bridge-url base-url :status status :body body})))
-    (let [caps (:capabilities body)
-          driver (:driver body)]
-      (when (and (= workload-kw :register) (not (true? (:cas caps))))
-        (throw (ex-info (str "Driver " (pr-str driver) " lacks required :cas capability for register workload")
-                        {:driver driver :capabilities caps :workload workload-kw})))
-      (when (and (= workload-kw :append) (not (true? (:append_txn caps))))
-        (throw (ex-info (str "Driver " (pr-str driver) " lacks required :append_txn capability for append workload")
-                        {:driver driver :capabilities caps :workload workload-kw})))
-      (doseq [fault faults]
-        (when-let [req-cap (get http-bridge-fault-capabilities fault)]
-          (when-not (true? (get caps req-cap))
-            (let [hint (when (= fault :s3-fault)
-                         "; use a foreground object-store driver such as --driver s3cas to exercise --nemesis s3-fault")]
-              (throw (ex-info (str "Driver " (pr-str driver) " does not support requested http-bridge nemesis fault "
-                                   (name fault) " (capability " (name req-cap) "=false)" (or hint ""))
-                              {:driver driver
-                               :fault fault
-                               :required-capability req-cap
-                               :capabilities caps}))))))
-      body)))
+  capabilities required by workload-kw, requested partition bounds, or any
+  requested fault."
+  ([base-url workload-kw faults timeout-ms]
+   (validate-http-bridge-capabilities! base-url workload-kw faults timeout-ms {}))
+  ([base-url workload-kw faults timeout-ms opts]
+   (let [{:keys [status body raw]} (get-json base-url "/v1/health" (max timeout-ms 5000))]
+     (when-not (and (= 200 status) (true? (:ok body)))
+       (throw (ex-info (str "Preflight GET /v1/health failed on " base-url
+                            " (status=" status "): " (or (:error body) raw))
+                       {:bridge-url base-url :status status :body body})))
+     (let [caps (:capabilities body)
+           driver (:driver body)
+           bridge-parts (:partitions body)]
+       (when (and (integer? bridge-parts) (pos? bridge-parts))
+         (when (= workload-kw :register)
+           (let [req-parts (long (or (:partitions opts) 1))]
+             (when (> req-parts bridge-parts)
+               (throw (ex-info (str "Requested --partitions (" req-parts
+                                    ") exceeds bridge /v1/health partitions (" bridge-parts ")")
+                               {:driver driver
+                                :workload workload-kw
+                                :requested-partitions req-parts
+                                :bridge-partitions bridge-parts})))))
+         (when (= workload-kw :append)
+           (let [req-part (long (or (:partition opts) 1))]
+             (when (> req-part bridge-parts)
+               (throw (ex-info (str "Requested --partition (" req-part
+                                    ") exceeds bridge /v1/health partitions (" bridge-parts ")")
+                               {:driver driver
+                                :workload workload-kw
+                                :requested-partition req-part
+                                :bridge-partitions bridge-parts}))))))
+       (when (and (= workload-kw :register) (not (true? (:cas caps))))
+         (throw (ex-info (str "Driver " (pr-str driver) " lacks required :cas capability for register workload")
+                         {:driver driver :capabilities caps :workload workload-kw})))
+       (when (and (= workload-kw :append) (not (true? (:append_txn caps))))
+         (throw (ex-info (str "Driver " (pr-str driver) " lacks required :append_txn capability for append workload")
+                         {:driver driver :capabilities caps :workload workload-kw})))
+       (doseq [fault faults]
+         (when-let [req-cap (get http-bridge-fault-capabilities fault)]
+           (when-not (true? (get caps req-cap))
+             (let [hint (when (= fault :s3-fault)
+                          "; use a foreground object-store driver such as --driver s3cas to exercise --nemesis s3-fault")]
+               (throw (ex-info (str "Driver " (pr-str driver) " does not support requested http-bridge nemesis fault "
+                                    (name fault) " (capability " (name req-cap) "=false)" (or hint ""))
+                               {:driver driver
+                                :fault fault
+                                :required-capability req-cap
+                                :capabilities caps}))))))
+       body))))
 
 (defn- resolve-http-bridge-all-faults
   "Resolves `--nemesis all` for http-bridge mode using /v1/health capabilities
@@ -212,7 +235,8 @@
       (cond-> []
         (and (true? (:link_matrix caps)) (>= nodes 3)) (conj :partition-majorities-ring)
         (and (true? (:link_matrix caps)) (>= nodes 2)) (conj :partition-halves)
-        true                                           (conj :partition-one :kill-node)
+        (>= nodes 2)                                   (conj :partition-one)
+        true                                           (conj :kill-node)
         (true? (:leader_aware caps))                   (conj :kill-leader)
         (true? (:pause_node caps))                     (conj :pause-node)
         (true? (:s3_fault_foreground caps))            (conj :s3-fault))
@@ -331,6 +355,13 @@
       :append {:type "append" :key wire-k :value (long v)}
       (throw (ex-info (str "Unsupported Elle micro-op: " (pr-str f)) {:mop [f k v]})))))
 
+(defn- valid-int64?
+  "Returns true iff x is an integer within signed 64-bit Long bounds so calling
+  (long x) cannot throw IllegalArgumentException on out-of-range JSON BigInt."
+  [x]
+  (and (integer? x)
+       (<= Long/MIN_VALUE x Long/MAX_VALUE)))
+
 (defn- decode-append-response
   "Strictly validates a /v1/txn/append HTTP 200 JSON body against orig-txn and
   reconstructs Elle micro-ops while preserving original integer key types and
@@ -354,7 +385,7 @@
                      (if (and (= "r" (:type rop))
                               (contains? rop :result)
                               (or (nil? res)
-                                  (and (vector? res) (every? integer? res))))
+                                  (and (vector? res) (every? valid-int64? res))))
                        (conj acc [:r k (when (seq res) (mapv long res))])
                        (reduced nil)))
 
@@ -362,7 +393,7 @@
                    (let [rv (:value rop)]
                      (if (and (= "append" (:type rop))
                               (contains? rop :value)
-                              (integer? rv)
+                              (valid-int64? rv)
                               (= (long rv) (long v)))
                        (conj acc [:append k (long rv)])
                        (reduced nil)))
@@ -585,7 +616,17 @@
                                       :error (str "restart-cmd failed: " (.getMessage e))})))))
 
             (assoc op :value {:ok false :error (str "unsupported OS kill nemesis op: " (pr-str (:f op)))}))))
-      (teardown! [_ _test] nil))))
+      (teardown! [_ test]
+        (let [targets (vec (sort @killed-atom))]
+          (when (and (seq targets) (not (str/blank? restart-cmd)))
+            (try
+              (c/on-nodes test targets
+                          (fn [_ _]
+                            (c/su (c/exec :sh :-c restart-cmd))))
+              (reset! killed-atom #{})
+              (catch Throwable e
+                (warn e "os-kill-process-nemesis teardown restart-cmd failed for targets" targets))))
+          nil)))))
 
 (defn build-os-container-nemesis
   "Composes all requested Phase 1 OS-level nemeses via jepsen.nemesis/compose so
@@ -931,14 +972,17 @@
 (defn- register-workload [opts]
   (let [concurrency (max 1 (long (or (:concurrency opts) 4)))
         grp-size (group-size-for-concurrency concurrency)
-        ops-per-key (max 12 (* grp-size 12))]
+        ops-per-key (max 12 (* grp-size 12))
+        mk-gen (fn []
+                 (independent/concurrent-generator
+                  grp-size
+                  (range)
+                  (fn [k]
+                    (->> (register-op-gen k)
+                         (gen/limit ops-per-key)))))]
     {:client (->RegisterClient nil nil nil nil)
-     :generator (independent/concurrent-generator
-                 grp-size
-                 (range)
-                 (fn [k]
-                   (->> (register-op-gen k)
-                        (gen/limit ops-per-key))))
+     :generator (mk-gen)
+     :final-generator (mk-gen)
      :checker (independent/checker
                (checker/compose
                 {:linearizable (checker/linearizable
@@ -948,13 +992,22 @@
 
 (defn- append-workload [opts]
   (let [model-kw (keyword (or (:consistency-model opts) "strict-serializable"))
-        w (append/test {:key-count (or (:key-count opts) 4)
+        kc (max 1 (long (or (:key-count opts) 4)))
+        post-val (atom 1000000)
+        w (append/test {:key-count kc
                         :min-txn-length 1
                         :max-txn-length (or (:max-txn-length opts) 4)
                         :max-writes-per-key (or (:max-writes-per-key opts) 32)
                         :consistency-models [model-kw]})]
     {:client (->AppendClient nil nil nil nil)
      :generator (:generator w)
+     :final-generator (fn [_ _]
+                        (let [k1 (rand-int kc)
+                              k2 (rand-int kc)
+                              v (swap! post-val inc)]
+                          {:type :invoke
+                           :f :txn
+                           :value [[:r k1 nil] [:append k2 v]]}))
      :checker (:checker w)}))
 
 ;; ---------------------------------------------------------------------------
@@ -1001,7 +1054,7 @@
                  (resolve-http-bridge-all-faults (:bridge-url opts) timeout-ms)
                  (parse-faults nem-mode (:nemesis opts)))
         _ (when (and (= nem-mode :http-bridge) (not (:skip-preflight opts)))
-            (validate-http-bridge-capabilities! (:bridge-url opts) workload-kw faults timeout-ms))
+            (validate-http-bridge-capabilities! (:bridge-url opts) workload-kw faults timeout-ms opts))
         key-prefix (if (str/blank? (:key-prefix opts))
                      (generate-run-namespace)
                      (str/trim (:key-prefix opts)))
@@ -1026,7 +1079,12 @@
                              (contains? fset :partition-halves))
                          (< ncount 2))
                 (throw (ex-info (str "OS-container partition fault requires at least 2 nodes (got " ncount ")")
-                                {:nemesis-mode nem-mode :faults faults :nodes nodes})))))
+                                {:nemesis-mode nem-mode :faults faults :nodes nodes})))
+              (when (and (or (contains? fset :kill-node)
+                             (contains? fset :kill-leader))
+                         (str/blank? (:restart-cmd opts)))
+                (throw (ex-info "OS-container kill faults (:kill-node / :kill-leader) require a non-blank --restart-cmd"
+                                {:nemesis-mode nem-mode :faults faults})))))
         nem-impl (if (empty? faults)
                    nemesis/noop
                    (case nem-mode
@@ -1045,11 +1103,16 @@
                       (gen/stagger (/ 1 rate))
                       (gen/nemesis nem-gen)
                       (gen/time-limit time-limit))
+        post-heal-gen (->> (or (:final-generator workload) (:generator workload))
+                           (gen/stagger (/ 1 rate))
+                           (gen/time-limit 2))
         full-gen (if (seq stop-ops)
                    (gen/phases main-gen
                                (gen/log "Healing nemesis and letting cluster recover")
                                (gen/nemesis stop-ops)
-                               (gen/sleep 1))
+                               (gen/sleep 1)
+                               (gen/log "Running post-heal verification workload")
+                               (gen/clients post-heal-gen))
                    main-gen)
         test-name (str "treedb-" (name workload-kw) "-" (name nem-mode)
                        "-" (if (seq faults)

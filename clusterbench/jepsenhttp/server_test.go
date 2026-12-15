@@ -938,3 +938,200 @@ func TestServer_ConcurrentNemesisOpsSerializedBookkeeping(t *testing.T) {
 		t.Fatalf("final heal status=%d body=%s", resp.StatusCode, raw)
 	}
 }
+
+type pauseableMockDriver struct {
+	*minimalMockDriver
+	pmu         sync.Mutex
+	pausedState map[int]bool
+	resumeCount map[int]int
+}
+
+func newPauseableMockDriver() *pauseableMockDriver {
+	return &pauseableMockDriver{
+		minimalMockDriver: newMinimalMockDriver(),
+		pausedState:       make(map[int]bool),
+		resumeCount:       make(map[int]int),
+	}
+}
+
+func (p *pauseableMockDriver) PauseNode(nodeID int) error {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	p.pausedState[nodeID] = true
+	return nil
+}
+
+func (p *pauseableMockDriver) ResumeNode(nodeID int) error {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	p.pausedState[nodeID] = false
+	p.resumeCount[nodeID]++
+	return nil
+}
+
+func (p *pauseableMockDriver) isPaused(nodeID int) bool {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	return p.pausedState[nodeID]
+}
+
+func (p *pauseableMockDriver) resumes(nodeID int) int {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	return p.resumeCount[nodeID]
+}
+
+func TestServer_TimedFaultGenerationPreventsUndoingNewerInjection(t *testing.T) {
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{})
+	if err != nil {
+		t.Fatalf("NewS3Sim: %v", err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	mock := newPauseableMockDriver()
+	srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     mock,
+		DriverName: "s3cas",
+		S3Sim:      s3,
+		Nodes:      3,
+		Partitions: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Timed pause-node superseded by resume-node + new untimed pause-node must NOT undo the newer pause.
+	type callRes struct {
+		status int
+		body   jepsenhttp.NemesisResponse
+		raw    []byte
+		err    error
+	}
+	pauseDone := make(chan callRes, 1)
+	go func() {
+		cli := &http.Client{Timeout: 5 * time.Second}
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/admin/nemesis",
+			strings.NewReader(`{"action":"pause-node","node":1,"duration_ms":180}`))
+		if err != nil {
+			pauseDone <- callRes{err: err}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cli.Do(req)
+		if err != nil {
+			pauseDone <- callRes{err: err}
+			return
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var nr jepsenhttp.NemesisResponse
+		_ = json.Unmarshal(raw, &nr)
+		pauseDone <- callRes{status: resp.StatusCode, body: nr, raw: raw}
+	}()
+
+	// Wait until initial pause has taken effect.
+	deadline := time.Now().Add(2 * time.Second)
+	for !mock.isPaused(1) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !mock.isPaused(1) {
+		t.Fatal("expected node 1 to be paused by initial timed pause-node")
+	}
+
+	// Explicitly resume and immediately inject a newer untimed pause on node 1.
+	resp, raw := doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis", `{"action":"resume-node","node":1}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resume-node status=%d body=%s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis", `{"action":"pause-node","node":1}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second pause-node status=%d body=%s", resp.StatusCode, raw)
+	}
+
+	// Wait for the original 180ms timer to expire.
+	pr := <-pauseDone
+	if pr.err != nil {
+		t.Fatalf("initial timed pause-node error: %v", pr.err)
+	}
+	if pr.status != http.StatusOK {
+		t.Fatalf("initial timed pause-node status=%d raw=%s", pr.status, pr.raw)
+	}
+	if pr.body.Healed {
+		t.Fatalf("superseded timed pause-node must report healed=false, got %+v", pr.body)
+	}
+	if !mock.isPaused(1) {
+		t.Fatal("expired timed pause-node illegally resumed node 1 after newer pause-node")
+	}
+	if got := mock.resumes(1); got != 1 {
+		t.Fatalf("expected exactly 1 resume call on node 1, got %d", got)
+	}
+
+	// 2. Timed s3-fault superseded by a newer untimed s3-fault must NOT clear faults or double-report stats.
+	s3Done := make(chan callRes, 1)
+	go func() {
+		cli := &http.Client{Timeout: 5 * time.Second}
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/admin/nemesis",
+			strings.NewReader(`{"action":"s3-fault","duration_ms":180,"s3_fault":{"fail_all_503":true}}`))
+		if err != nil {
+			s3Done <- callRes{err: err}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cli.Do(req)
+		if err != nil {
+			s3Done <- callRes{err: err}
+			return
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var nr jepsenhttp.NemesisResponse
+		_ = json.Unmarshal(raw, &nr)
+		s3Done <- callRes{status: resp.StatusCode, body: nr, raw: raw}
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis",
+		`{"action":"s3-fault","s3_fault":{"fail_all_503":true}}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second s3-fault status=%d body=%s", resp.StatusCode, raw)
+	}
+
+	sr := <-s3Done
+	if sr.err != nil {
+		t.Fatalf("initial timed s3-fault error: %v", sr.err)
+	}
+	if sr.status != http.StatusOK {
+		t.Fatalf("initial timed s3-fault status=%d raw=%s", sr.status, sr.raw)
+	}
+	if sr.body.Healed || sr.body.S3RequestsDuringFault != nil || sr.body.S3FaultsInjected != nil {
+		t.Fatalf("superseded timed s3-fault must not clear or report stats, got %+v", sr.body)
+	}
+
+	// Verify S3 fault from second untimed injection is STILL active after first timer expired.
+	s3cli := clusterbench.NewS3Client(s3.URL())
+	if _, err := s3cli.Put(context.Background(), "gen-check", []byte("v")); err == nil {
+		t.Fatal("expected S3 fail_all_503 fault to remain active after superseded timed s3-fault expired")
+	}
+
+	// Heal clears both paused node 1 and active S3 fault and reports the single S3 fault window once.
+	resp, raw = doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis", `{"action":"heal"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("final heal status=%d body=%s", resp.StatusCode, raw)
+	}
+	var healResp jepsenhttp.NemesisResponse
+	if err := json.Unmarshal(raw, &healResp); err != nil {
+		t.Fatalf("unmarshal healResp: %v", err)
+	}
+	if healResp.S3RequestsDuringFault == nil || *healResp.S3RequestsDuringFault < 1 ||
+		healResp.S3FaultsInjected == nil || *healResp.S3FaultsInjected < 1 {
+		t.Fatalf("expected heal to report active S3 fault window counters, got %+v raw=%s", healResp, raw)
+	}
+	if mock.isPaused(1) {
+		t.Fatal("expected final heal to resume node 1")
+	}
+	if _, err := s3cli.Put(context.Background(), "gen-check-ok", []byte("v")); err != nil {
+		t.Fatalf("expected S3 put to succeed after heal: %v", err)
+	}
+}
