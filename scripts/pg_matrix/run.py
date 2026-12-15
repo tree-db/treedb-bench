@@ -1,0 +1,434 @@
+"""Run fresh, matched TreeDB and PostgreSQL cells on a leased Linux host."""
+import argparse
+import contextlib
+import ctypes
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import secrets
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import shutil
+import itertools
+import time
+from typing import NamedTuple
+
+ARMS = ("postgres", "postgres-fdw", "pgwire-row", "pgwire-document", "nativewire", "embedded-sql")
+SUITES = {"ycsb": tuple("ABCDEF"), "pgbench": ("select-only", "tpcb-like"),
+          "sql": ("point", "range8", "range128", "secondary", "secondary_keyonly", "update", "mixed_rw", "COPY")}
+
+
+class Cell(NamedTuple):
+    suite: str
+    workload: str
+    records: int
+    clients: int
+    rep: int
+    arm: str
+
+
+def plan(preset, suites, arms):
+    smoke = preset == "smoke"
+    for rows in ([1000] if smoke else [64000, 1000000, 10000000]):
+        for clients in ([1, 4] if smoke else [1, 4, 8, 16, 32, 64, 128]):
+            for suite in suites:
+                for workload in SUITES[suite]:
+                    for i in range(1 if smoke else 3):
+                        shift = i % len(arms)
+                        for arm in arms[shift:] + arms[:shift]:
+                            yield Cell(suite, workload, rows, clients, i + 1, arm)
+
+
+def validate(r):
+    if (r["status"] != "passed" or r["profile"] != "durable" or r["errors"] != 0
+            or r["verified"] is not True or r["completed"] <= 0 or r["completed"] != r["planned"]
+            or not math.isfinite(r["qps"]) or r["qps"] <= 0):
+        raise ValueError("unqualified cell")
+    if r["suite"] == "ycsb" and (not r["trace"] or not r["warmup_trace"] or not r["checksum"]):
+        raise ValueError("missing YCSB trace or readback")
+
+
+def comparable(rows, arms):
+    if not arms or len(rows) != len(arms) or {r["arm"] for r in rows} != set(arms):
+        return False
+    try:
+        for r in rows:
+            validate(r)
+    except (ValueError, KeyError, TypeError):
+        return False
+    fields = ("engine_sha", "suite", "workload", "records", "clients", "rep", "seed", "planned",
+              "profile", "trace", "warmup_trace", "checksum")
+    return all(len({r.get(key) for r in rows}) == 1 for key in fields)
+
+
+def unsupported(c):
+    if c.suite == "ycsb":
+        return None
+    if c.arm == "nativewire":
+        return "document protocol has no SQL execution"
+    if c.arm == "embedded-sql":
+        return "in-process SQL has no libpq endpoint; see standalone FDW replay for embedded subset"
+    if c.suite == "pgbench" and c.arm == "postgres-fdw":
+        return "treedb_ipc exposes the fixed three-column store, not pgbench's four-table schema"
+    if c.workload == "mixed_rw" and c.clients == 1:
+        return "mixed requires a writer and at least one reader"
+    if c.workload == "COPY" and c.clients != 1:
+        return "binary COPY loader is single stream"
+    return None
+
+
+def command(argv, **kwargs):
+    return subprocess.check_output(argv, text=True, timeout=30, **kwargs).strip()
+
+
+def harness(args):
+    folder = args.fdw / "harness"
+    sys.path.insert(0, str(folder))
+    spec = importlib.util.spec_from_file_location("fdw_replay", folder / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def manifest(args, f):
+    def revision(repo, filename):
+        sha = command(["git", "-C", repo, "rev-parse", "HEAD"])
+        if (sha != (args.bin / filename).read_text().strip()
+                or command(["git", "-C", repo, "status", "--porcelain"])):
+            raise ValueError("dirty or mismatched checkout " + str(repo))
+        return sha
+    if not re.fullmatch("[0-9a-f]{40}", args.sha) or (args.bin / "engine.sha").read_text().strip() != args.sha:
+        raise ValueError("engine revision mismatch")
+    command(["sha256sum", "-c", "binaries.sha256"], cwd=args.bin)
+    binaries = {k: args.bin / k for k in ("pg_ycsb", "treedb-native-server", "owner", "treedb-pgwire", "native-sql-bench")}
+    return dict(engine_sha=args.sha, benchmark=revision(Path(__file__).parent, "bench.sha"),
+                integrations=revision(args.fdw, "fdw.sha"), binaries=f.build_metadata(binaries, args.sha),
+                postgres=command([args.pg_bindir / "postgres", "--version"]),
+                pgbench=command([args.pg_bindir / "pgbench", "--version"]),
+                cpu=command(["lscpu"]), kernel=platform.release(), host=platform.node(),
+                ram=Path("/proc/meminfo").read_text().splitlines()[0], seed=args.seed,
+                settings=dict(preset=args.preset, payload_bytes=128, scan_length=8, load_batch=2000,
+                              pgwire_bench_tuning=True, ops=args.ops, timeout=args.timeout))
+
+
+@contextlib.contextmanager
+def endpoint(args, f, c, area, out):
+    with contextlib.ExitStack() as stack:
+        if c.arm == "embedded-sql":
+            yield None, ["-dir", str(area / "db")], {}
+            return
+        if c.arm == "nativewire":
+            proc = subprocess.Popen([args.bin / "treedb-native-server", "-dir", area / "db",
+                                     "-addr", "127.0.0.1:0", "-profile", "command_wal_durable"],
+                                    stdout=subprocess.PIPE, stderr=stack.enter_context((out / "native.log").open("wb")))
+            stack.callback(f.stop_child, proc, False)
+            if not select.select([proc.stdout], [], [], 30)[0]:
+                raise TimeoutError("native startup")
+            addr = proc.stdout.readline().decode().strip().split()[-1]
+            if not re.fullmatch(r"127\.0\.0\.1:\d+", addr):
+                raise RuntimeError("unexpected native server address")
+            yield None, ["-native-addr", addr], {}
+            return
+        flags = []
+        if c.arm.startswith("pgwire"):
+            mode = c.arm.split("-")[1]
+            durability = "durable" if mode == "document" else "command-wal-durable"
+            srv = f.PGWireServer(area, out, args.bin / "treedb-pgwire", durability, mode)
+            stack.callback(srv.stop)
+            srv.start()
+            cluster = f.PGWireCluster(srv.port)
+            flags = ["-server-durability", durability]
+        else:
+            if c.arm == "postgres-fdw":
+                os.environ["FDWIPC_SECRET"] = secrets.token_hex(32)
+                owner = f.Owner(area, "unix", out, args.bin / "owner")
+                stack.callback(owner.logs.close)
+                stack.callback(owner.stop)
+                owner.start()
+                flags = ["-precreated", "-server-durability", "command-wal-durable"]
+            cluster = stack.enter_context(f.Cluster(argparse.Namespace(
+                pg_bindir=args.pg_bindir, pg_sharedir=args.pg_sharedir, work_dir=area, output=out, max_connections=max(100, c.clients + 12)), "matrix"))
+            with cluster.connection() as conn:
+                if int(conn.scalar("SHOW server_version_num")) // 10000 != 17:
+                    raise ValueError("requires PG17")
+                if c.arm == "postgres-fdw":
+                    conn.query("CREATE EXTENSION treedb_ipc")
+                    conn.query("CREATE SERVER svc FOREIGN DATA WRAPPER treedb_ipc")
+                    table = "ycsb" if c.suite == "ycsb" else "ipc_t"
+                    conn.query(f"CREATE FOREIGN TABLE {table} (id bigint NOT NULL, bucket bigint NOT NULL, "
+                               "payload bytea NOT NULL) SERVER svc OPTIONS (store 'bench')")
+        dsn = f"host=127.0.0.1 port={cluster.port} user=treedb_harness dbname=postgres sslmode=disable"
+        if cluster.password:
+            dsn += " password=" + cluster.password
+        yield cluster, flags, {"PG_YCSB_DSN": dsn, "PGPASSWORD": cluster.password}
+
+
+def ycsb(args, c, flags, env, out):
+    cmd = [args.bin / "pg_ycsb", "-engine-sha", args.sha, "-arm", c.arm, "-workload", c.workload,
+           "-records", str(c.records), "-clients", str(c.clients), "-ops", str(args.ops),
+           "-warmup-ops", str(max(c.clients, args.ops // 10)), "-seed", str(args.seed),
+           "-payload-bytes", "128", "-scan-length", "8", "-load-batch", "2000",
+           "-timeout", str(args.timeout) + "s", *flags]
+    with (out / "client.log").open("wb") as log:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=log, env={**os.environ, **env}, timeout=args.timeout+10)
+    (out / "client.json").write_bytes(proc.stdout)
+    r = json.loads(proc.stdout)
+    if (r["engine_sha"], r["arm"], r["workload"]) != (args.sha, c.arm, c.workload):
+        raise ValueError("client provenance mismatch")
+    if proc.returncode == 2 and r["status"] == "unsupported" and not r.get("cleanup_error"):
+        return dict(status="unsupported", reason=r["reason"], raw=r)
+    cfg = r["config"]
+    if (cfg["records"], cfg["clients"], cfg["seed"], cfg["ops"], cfg["payload_bytes"], cfg["scan_length"],
+            cfg["load_batch"], cfg["warmup_ops"]) != (c.records, c.clients, args.seed, args.ops, 128, 8, 2000,
+                                                        max(c.clients, args.ops // 10)):
+        raise ValueError("workload config mismatch")
+    m, v = r["measurement"], r["verification"]
+    ok = (proc.returncode == 0 and r["status"] == "passed" and not r.get("cleanup_error")
+          and m["planned"] == args.ops and r["warmup"]["planned"] == cfg["warmup_ops"]
+          and r["load"]["acknowledged_rows"] == c.records and r["warmup"]["completed"] == r["warmup"]["planned"]
+          and v["passed"] and v["checked_rows"] == v["expected_rows"] == v["actual_rows"]
+          and v.get("expected_checksum") == v.get("actual_checksum"))
+    return dict(status="passed" if ok else "failed", raw=r, profile=r["durability"], verified=ok,
+                planned=args.ops, completed=m["completed"], qps=m["ops_per_second"], trace=m["trace_checksum"],
+                warmup_trace=r["warmup"]["trace_checksum"],
+                checksum=v.get("actual_checksum"), errors=sum(r[k]["errors"] for k in ("load", "warmup", "measurement")))
+
+
+def direct(args, f, cluster, c, out):
+    table = {"postgres": "heap_t", "postgres-fdw": "ipc_t"}.get(c.arm, "pgwire_t")
+    state = {}
+    n = max(1, args.ops // c.clients)
+    with (out / "replay.jsonl").open("w") as log, contextlib.redirect_stdout(log):
+        with cluster.connection() as conn:
+            if table != "ipc_t":
+                if c.arm == "pgwire-document":
+                    conn.query(f"CREATE TABLE {table} (id bigint NOT NULL, bucket bigint NOT NULL, payload bytea NOT NULL) ENGINE = document")
+                    conn.query(f"CREATE UNIQUE INDEX idx_id ON {table} (id)")
+                else:
+                    conn.query(f"CREATE TABLE {table} (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
+                conn.query(f"CREATE INDEX idx_bucket ON {table} (bucket, id)")
+            t0 = time.monotonic()
+            f.seed(conn, table, c.records)
+            load_seconds = time.monotonic() - t0
+        if c.workload == "COPY":
+            return dict(status="passed", qps=c.records/load_seconds, unit="rows/s", completed=c.records,
+                        planned=c.records, verified=True, errors=0, load_seconds=load_seconds)
+        if c.workload == "mixed_rw":
+            r = f.mixed_cell(cluster, table, c.records, n, c.rep, write_state=state, clients=c.clients)
+            qps = r["read_qps"] + r["write_qps"]
+        else:
+            r = f.cell(cluster, table, c.workload, c.clients, c.records, n, c.rep, write_state=state)
+            qps = r["qps"]
+        if c.workload in ("update", "mixed_rw") and not (r.get("verified_updates") and r.get("update_digest")):
+            raise ValueError("missing write evidence")
+        return dict(status="passed", raw=r, qps=qps, errors=0, verified=True, trace=r.get("update_digest"),
+                    completed=r["n"], planned=c.clients*n, load_seconds=load_seconds)
+
+
+def pgbench(args, cluster, c, env, out):
+    scale = max(1, c.records // 100000)
+    cmd = [args.pg_bindir / "pgbench", "-h", "127.0.0.1", "-p", str(cluster.port), "-U", "treedb_harness", "-n"]
+    def invoke(params, name):
+        with (out / name).open("w") as log:
+            proc = subprocess.run([*cmd, *params, "postgres"], cwd=out, stdout=log, stderr=subprocess.STDOUT,
+                                  timeout=args.timeout, env={**os.environ, **env, "PGSSLMODE": "disable", "LC_ALL": "C"})
+        if proc.returncode:
+            raise RuntimeError("pgbench failed during " + name)
+        return (out / name).read_text()
+    invoke(["-i", "-s", str(scale), "-I", "dtgp"], "init.log")
+    with cluster.connection() as conn:
+        records = int(conn.scalar("SELECT count(*) FROM pgbench_accounts"))
+    if records != scale*100000:
+        raise ValueError("wrong account count")
+    n = max(1, args.ops // c.clients)
+    text = invoke(["-s", str(scale), "-c", str(c.clients), "-j", str(min(c.clients, 8)), "-t", str(n),
+                   "-M", "prepared", "-b", c.workload, "--random-seed=" + str(args.seed), "-l"], "pgbench.log")
+    qps = float(re.search(r"^tps = ([0-9.]+)", text, re.M)[1])
+    errors = int(re.search(r"number of failed transactions: (\d+)", text)[1])
+    times = sorted(int(row.split()[2]) for f in out.glob("pgbench_log.*") for row in f.read_text().splitlines())
+    if len(times) != c.clients*n or errors:
+        raise ValueError("incomplete pgbench transaction logs")
+    with cluster.connection() as conn:
+        if c.workload == "tpcb-like":
+            history = int(conn.scalar("SELECT count(*) FROM pgbench_history"))
+            if history != len(times):
+                raise ValueError("history readback failed")
+            totals = [int(conn.scalar(f"SELECT sum({col}) FROM pgbench_{table}")) for col, table in
+                      [("abalance", "accounts"), ("bbalance", "branches"), ("tbalance", "tellers"), ("delta", "history")]]
+            if len(set(totals)) != 1:
+                raise ValueError("account totals disagree")
+    return dict(status="passed", account_rows=records, scale=scale, qps=qps, verified=True,
+                planned=c.clients*n, completed=len(times), errors=errors,
+                latency_us={str(p): times[math.ceil(len(times)*p/100)-1] for p in (50, 95, 99)})
+
+
+def usage():
+    return sum(x.ru_utime + x.ru_stime for x in (resource.getrusage(resource.RUSAGE_SELF),
+                                                  resource.getrusage(resource.RUSAGE_CHILDREN)))
+
+
+def run_cell(args, f, c, out):
+    r = dict(**c._asdict(), engine_sha=args.sha, profile="durable", seed=args.seed if c.suite != "sql" else None)
+    reason = unsupported(c)
+    if reason:
+        return dict(r, status="unsupported", reason=reason)
+    out.mkdir()
+    # Adopt postmasters detached by pg_ctl to include their CPU and RSS in wait accounting.
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise RuntimeError("requires Linux child subreaper support")
+    start = time.monotonic()
+    cpu = usage()
+    area = Path(tempfile.mkdtemp(prefix="pg-matrix-", dir=args.work_dir))
+    try:
+        signal.alarm(args.timeout)
+        with endpoint(args, f, c, area, out) as (cluster, flags, env):
+            if c.suite == "ycsb":
+                r.update(ycsb(args, c, flags, env, out))
+            elif c.suite == "pgbench":
+                r.update(pgbench(args, cluster, c, env, out))
+            else:
+                r.update(direct(args, f, cluster, c, out))
+            if r["status"] == "passed":
+                validate(r)
+            time.sleep(0.25)
+            r["disk_bytes_after_cell"] = f.dir_bytes(area)
+        signal.alarm(0)
+        with contextlib.suppress(ChildProcessError):
+            while True:
+                if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                    raise RuntimeError("unreaped service after cleanup")
+        shutil.rmtree(area)
+    except Exception as exc:
+        signal.alarm(0)
+        r.update(status="failed", exception=type(exc).__name__, preserved_area=str(area))
+        # Exception messages and environment values can include the PG password.
+        if isinstance(exc, (ValueError, RuntimeError, TimeoutError)) and not re.search(
+                "postgres:|postgresql:|password|secret|dsn", str(exc), re.I):
+            r.update(reason=str(exc)[:400])
+    finally:
+        signal.alarm(0)
+    r.update(wall_seconds=time.monotonic()-start, process_cpu_seconds=usage()-cpu,
+             max_child_rss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    return r
+
+
+def isolated(args, f, c, out):
+    if unsupported(c):
+        return run_cell(args, f, c, out)
+    with tempfile.TemporaryFile() as result:
+        pid = os.fork()
+        if not pid:
+            try:
+                os.setsid()
+                row = run_cell(args, f, c, out)
+                result.write(json.dumps(row, allow_nan=False).encode())
+                result.flush()
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+        try:
+            signal.alarm(args.timeout + 150)
+            _, status = os.waitpid(pid, 0)
+        except BaseException:
+            signal.alarm(0)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+            try:
+                signal.alarm(100)
+                os.waitpid(pid, 0)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            raise
+        finally:
+            signal.alarm(0)
+        if status:
+            raise RuntimeError(f"cell {c} exited with status {status}, check private logs")
+        result.seek(0)
+        return json.load(result)
+
+
+def groups(records):
+    def key(r):
+        return tuple(r[k] for k in Cell._fields[:-1])
+    for k, entries in itertools.groupby(records, key):
+        rows = list(entries)
+        required = [arm for arm in ARMS if not unsupported(Cell(*k, arm))]
+        yield dict(zip(Cell._fields[:-1], k), required=required,
+                   comparable=comparable([r for r in rows if r["arm"] in required], required))
+
+
+def expired(*_):
+    raise TimeoutError("cell deadline")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preset", choices=("smoke", "full"), default="smoke")
+    parser.add_argument("--suite", choices=SUITES, action="append")
+    parser.add_argument("--arm", choices=ARMS, action="append")
+    parser.add_argument("--workload", action="append", choices=sum(SUITES.values(), ()))
+    parser.add_argument("--clients", type=int, action="append")
+    parser.add_argument("--records", type=int, action="append")
+    parser.add_argument("--rep", type=int, action="append")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--ops", type=int)
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--sha")
+    for name in ("fdw", "bin", "prefix", "out", "work-dir"):
+        parser.add_argument("--"+name, type=Path)
+    args = parser.parse_args()
+    if args.ops is None:
+        args.ops = 200 if args.preset == "smoke" else 100000
+    if args.timeout <= 0 or args.ops <= 0 or args.seed < 0 or not __debug__:
+        parser.error("positive timeout, ops, nonnegative seed and Python assertions required")
+    cells = [c for c in plan(args.preset, args.suite or SUITES, args.arm or ARMS)
+             if all(not getattr(args,k) or getattr(c,k) in getattr(args,k)
+                    for k in ("workload","records","clients","rep"))]
+    if not cells or len(set(cells)) != len(cells):
+        parser.error("empty or duplicated selection")
+    if args.plan:
+        for c in cells:
+            print(json.dumps(dict(**c._asdict(), unsupported=unsupported(c))))
+        return 0
+    if not all([args.fdw, args.bin, args.prefix, args.sha, args.out]):
+        parser.error("provide --fdw --bin --prefix --sha --out")
+    args.pg_bindir = args.prefix.resolve() / "usr/lib/postgresql/17/bin"
+    args.pg_sharedir = args.prefix.resolve() / "usr/share/postgresql/17"
+    if args.work_dir:
+        args.work_dir = args.work_dir.resolve(strict=True)
+    args.bin, args.out = args.bin.resolve(), args.out.resolve()
+    args.out.mkdir(mode=0o700)
+    sys.dont_write_bytecode = True
+    f = harness(args)
+    metadata = manifest(args, f)
+    metadata["cells"] = [c._asdict() for c in cells]
+    (args.out / "manifest.json").write_text(json.dumps(metadata, indent=2))
+    signal.signal(signal.SIGALRM, expired)
+    signal.signal(signal.SIGTERM, f.terminate_run)
+    failed = False
+    summary = []
+    with (args.out / "results.jsonl").open("x") as results:
+        for index, c in enumerate(cells):
+            record = isolated(args, f, c, args.out / str(index))
+            print(json.dumps(record, allow_nan=False), file=results, flush=True)
+            print(index, c, record["status"], record.get("qps"), flush=True)
+            summary.append({k: v for k, v in record.items() if k != "raw"})
+            failed |= record["status"] == "failed"
+    groups_out = list(groups(summary))
+    (args.out / "coverage.json").write_text(json.dumps(groups_out, indent=2))
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
