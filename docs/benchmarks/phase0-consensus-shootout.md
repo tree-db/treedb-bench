@@ -55,18 +55,18 @@ Every driver's exact on-disk and in-memory multiplexing topology is held explici
 
 ## 2. Claim Limits (Verbatim)
 
-> Measurements run on single-host local NVMe using simulated `FaultyNetwork` RTT (`1.5ms`) and loopback `S3Sim` (per-cell configured latencies: `2ms/1ms` in `B1`, `4ms/2ms` in `B2`, `4ms/2ms` & `40ms/20ms` in `B3`, and `3ms/1ms` in `B4`/`B5`/`B6`), NOT live multi-AZ EC2 TCP or production AWS S3 / R2 endpoints. Results rank relative architectural trade-offs and validate linearizability under fault injection; real multi-host WAN + live S3/R2 validation is a Phase 1 gate.
+> Measurements run on single-host local NVMe using simulated `FaultyNetwork` (`1.5ms` cross-AZ RTT in `B2` only; `0ms` injected Raft link delay in `B1`, `B4`, `B5`, and `B6` per `cmd/treedb_cluster_bench/main.go:33`) and loopback `S3Sim` (per-cell configured latencies: `2ms/1ms` in `B1`, `4ms/2ms` in `B2`, `4ms/2ms` & `40ms/20ms` in `B3`, and `3ms/1ms` in `B4`/`B5`/`B6`), NOT live multi-AZ EC2 TCP or production AWS S3 / R2 endpoints. Results rank relative architectural trade-offs and validate linearizability under fault injection; real multi-host WAN + live S3/R2 validation is a Phase 1 gate.
 
-### Per-Cell `S3Sim` Latency Profile Disclosure (`clusterbench/cells.go` @ `997e880b`)
+### Per-Cell Simulated Network (`FaultyNetwork`) & `S3Sim` Latency Disclosure (`clusterbench/cells.go` @ `997e880b`)
 
-| Cell | `S3Sim` PUT Latency | `S3Sim` GET Latency | Harness Source | Impact Notes |
+| Cell | `FaultyNetwork` Raft RTT | `S3Sim` PUT / GET Latency | Harness Source | Impact Notes |
 |---|---:|---:|---|---|
-| `B1` (`idle-density`) | `2 ms` | `1 ms` | `clusterbench/cells.go:342` | Governs `s3cas` active-slice write pacing (`~1,000 writes/s` at 2,000 partitions). |
-| `B2` (`oltp-3az`) | `4 ms` | `2 ms` | `clusterbench/cells.go:565` | Simulates S3 Express One Zone; governs `s3cas` write/read latency vs 3-AZ Raft `1.5ms` RTT + NVMe `fsync`. |
-| `B3` (`serverless-cas`) | `4 ms` / `40 ms` | `2 ms` / `20 ms` | `clusterbench/cells.go:818` | Explicit dual-tier sweep (`s3-express-4ms` and `s3-standard-40ms`). |
-| `B4` (`mass-failover`) | `3 ms` | `1 ms` | `clusterbench/cells.go:1010` | Faster than `B2`/`B3` Express (`4ms/2ms`) and Standard (`40ms/20ms`); directly lowers `s3cas` `766.4 ms` RTO99. |
-| `B5` (`snapshot-catchup`) | `3 ms` | `1 ms` | `clusterbench/cells.go:1345` | Common `objstore` snapshot transfer latency shared by all 3 drivers in `B5`. |
-| `B6` (`jepsen-nemesis`) | `3 ms` | `1 ms` | `clusterbench/cells.go:1544` | Governs `s3cas` commit/read latency and `s3-fault` recovery during nemesis steps. |
+| `B1` (`idle-density`) | `0 ms` (default) | `2 ms` / `1 ms` | `main.go:33`, `cells.go:342` | Zero injected Raft link delay; `S3Sim` `2ms/1ms` governs `s3cas` active-slice pacing (`~1,000 writes/s` at 2,000 partitions). |
+| `B2` (`oltp-3az`) | `1.5 ms` (`±200µs` jitter) | `4 ms` / `2 ms` | `cells.go:556-565` | Simulated 3-AZ Raft RTT + NVMe `fsync` vs simulated S3 Express One Zone (`4ms/2ms`). |
+| `B3` (`serverless-cas`) | N/A (`s3cas` only) | `4/2 ms` & `40/20 ms` | `cells.go:818` | Explicit dual-tier sweep (`s3-express-4ms` and `s3-standard-40ms`). |
+| `B4` (`mass-failover`) | `0 ms` (default) | `3 ms` / `1 ms` | `main.go:33`, `cells.go:1010` | Raft failover ran with `0ms` injected link delay; `s3cas` `766.4 ms` RTO99 used `3ms/1ms` `S3Sim`. |
+| `B5` (`snapshot-catchup`) | `0 ms` (default) | `3 ms` / `1 ms` | `main.go:33`, `cells.go:1345` | Zero injected Raft link delay; common `3ms/1ms` `S3Sim` snapshot transfer shared by all 3 drivers. |
+| `B6` (`jepsen-nemesis`) | `0 ms` (default) | `3 ms` / `1 ms` | `main.go:33`, `cells.go:1544` | Zero injected Raft link delay (nemesis injects partitions/pauses/kills); `S3Sim` `3ms/1ms` + `s3-fault`. |
 
 Additional host-specific interpretation notes observed directly in the bare-metal data:
 
@@ -273,7 +273,7 @@ Additional host-specific interpretation notes observed directly in the bare-meta
 - **Permanent Original Archive (GitHub Release Asset — All 18 EDN Histories + 42 Raw JSON Scorecards):** To preserve byte-exact independent verification without bloating git history with ~50 MiB of raw event logs, the original **18 Jepsen EDN histories** (`9` from `B4`, `9` from `B6`; **472,741 total events**, **49.42 MiB** uncompressed), all **42 raw stage JSON scorecards**, and `preflight_receipts.txt` are published permanently at GitHub Release **[`phase0-consensus-shootout-2026-12-15`](https://github.com/tree-db/treedb-bench/releases/tag/phase0-consensus-shootout-2026-12-15)**:
   - **Direct Download (`6.4 MiB` `.tar.gz`):** [`phase0-consensus-shootout-edn-and-scorecards.tar.gz`](https://github.com/tree-db/treedb-bench/releases/download/phase0-consensus-shootout-2026-12-15/phase0-consensus-shootout-edn-and-scorecards.tar.gz)
   - **Archive SHA-256:** `54c1f226a3be46ad07f632f9850bf17142c83a5a0a5739055a407abf6ea4b0de`
-  - **Verification vs. Rerun Distinction:** Download the release archive above to verify every published EDN SHA-256 digest below and cross-check the exact recorded histories with Track `0A-3`'s offline Knossos verifier (`make jepsen-verify-edn`). By contrast, the commands in Section 11 rerun the same seeded workload to produce **new, independently verifiable histories** — because `runB4MassFailover` (`clusterbench/cells.go:1048`) and `runB6JepsenNemesis` (`clusterbench/cells.go:1609`) run concurrent wall-clock workloads and serialize `time.Now().UnixNano()` (`clusterbench/jepsen_edn.go:35`), fresh reruns naturally have different timestamps, interleavings, operation counts, and SHA-256 digests than the archived run.
+  - **Verification vs. Rerun Distinction:** Download the release archive above and run `shasum -a 256` to verify every published EDN SHA-256 digest below. Independent offline Knossos verification against the extracted `.edn` files is delivered by companion Track `0A-3` (`tree-db/treedb-bench#17` / PR `#22`, pending merge to `main`, which adds the `jepsen-verify-edn` Makefile target and Clojure Knossos verifier; until Track `0A-3` merges, the recorded histories can be inspected directly as standard Jepsen EDN or checked via Porcupine by rerunning the benchmark harness). By contrast, the commands in Section 11 rerun the same seeded workload to produce **new, independently verifiable histories** — because `runB4MassFailover` (`clusterbench/cells.go:1048`) and `runB6JepsenNemesis` (`clusterbench/cells.go:1609`) run concurrent wall-clock workloads and serialize `time.Now().UnixNano()` (`clusterbench/jepsen_edn.go:35`), fresh reruns naturally have different timestamps, interleavings, operation counts, and SHA-256 digests than the archived run.
 
 | Archived EDN File (in Release Tarball) | Size (MiB) | Total EDN Events | `:invoke` | `:ok` | `:fail` | Client `:info` | `:nemesis` Events | SHA-256 (prefix) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
