@@ -52,8 +52,10 @@ const (
 	wireCollectionRefTagName   byte = 1
 	wireCollectionRefTagHandle byte = 2
 
-	wireMaxFrameBodyLen = 64 << 20
-	maxSamplesPerWorker = 8192
+	wireMaxFrameBodyLen     = 64 << 20
+	maxSamplesPerWorker     = 8192
+	concurrentWaveWriteMinB = 32 << 10
+	maxSymlinkHops          = 40
 )
 
 type datasetSpec struct {
@@ -482,28 +484,56 @@ func (pc *pipeConn) runWave(now time.Time, depth int, batchSize int, baseSeq uin
 		})
 		pc.reqBuf = append(pc.reqBuf, pc.body...)
 	}
-	if err := writeAll(pc.conn, pc.reqBuf); err != nil {
+	var writeErrCh chan error
+	if len(pc.reqBuf) > concurrentWaveWriteMinB {
+		writeErrCh = make(chan error, 1)
+		buf := pc.reqBuf
+		go func() {
+			writeErrCh <- writeAll(pc.conn, buf)
+		}()
+	} else if err := writeAll(pc.conn, pc.reqBuf); err != nil {
 		return err
 	}
+	var readErr error
 	for d := 0; d < depth; d++ {
 		hdr, respBody, err := readFrameInto(pc.reader, &pc.hdrBuf, pc.resp)
 		if err != nil {
-			return err
+			readErr = err
+			break
 		}
 		if hdr.Type == wireFrameError {
-			return fmt.Errorf("server returned error frame for req %d", hdr.RequestID)
+			readErr = fmt.Errorf("server returned error frame for req %d", hdr.RequestID)
+			break
 		}
 		if hdr.Type != wireFrameResponse {
-			return fmt.Errorf("unexpected response frame type %d", hdr.Type)
+			readErr = fmt.Errorf("unexpected response frame type %d", hdr.Type)
+			break
 		}
 		wantReqID := firstReqID + uint64(d)
 		if hdr.RequestID != wantReqID {
-			return fmt.Errorf("response req_id=%d want %d", hdr.RequestID, wantReqID)
+			readErr = fmt.Errorf("response req_id=%d want %d", hdr.RequestID, wantReqID)
+			break
 		}
 		if err := verifyGetManyResponse(respBody, batchSize); err != nil {
-			return err
+			readErr = err
+			break
 		}
 		pc.resp = respBody[:0]
+	}
+	if writeErrCh != nil {
+		if readErr != nil {
+			_ = pc.conn.SetWriteDeadline(time.Now())
+			pc.nextDeadlineRefresh = time.Time{}
+		}
+		writeErr := <-writeErrCh
+		if readErr != nil {
+			return readErr
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+	} else if readErr != nil {
+		return readErr
 	}
 	return nil
 }
@@ -919,18 +949,60 @@ func parseDatasets(raw string, padBytes int) ([]datasetSpec, error) {
 	return out, nil
 }
 
-func canonicalOutputPath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		abs = filepath.Clean(p)
+func splitRawPathComponents(p string) []string {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || r == os.PathSeparator
+	})
+	return parts
+}
+
+// canonicalizeOutputPath resolves symlinks component-by-component left-to-right
+// before collapsing "..", including dangling final symlinks, so paths like
+// "link/../report.json" and dangling symlinks compare accurately.
+func canonicalizeOutputPath(p string) (string, error) {
+	raw := p
+	if !filepath.IsAbs(raw) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		raw = wd + string(os.PathSeparator) + raw
 	}
-	if realPath, err := filepath.EvalSymlinks(abs); err == nil {
-		return realPath
+	cur := filepath.VolumeName(raw) + string(os.PathSeparator)
+	queue := splitRawPathComponents(raw)
+	hops := 0
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, comp)
+		if fi, err := os.Lstat(next); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("too many symlinks resolving %q", p)
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			targetParts := splitRawPathComponents(target)
+			if filepath.IsAbs(target) {
+				cur = filepath.VolumeName(target) + string(os.PathSeparator)
+			}
+			queue = append(targetParts, queue...)
+			continue
+		}
+		cur = next
 	}
-	if parentReal, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		return filepath.Join(parentReal, filepath.Base(abs))
-	}
-	return abs
+	return filepath.Clean(cur), nil
 }
 
 func sameOutputPath(a, b string) bool {
@@ -942,7 +1014,12 @@ func sameOutputPath(a, b string) bool {
 			return true
 		}
 	}
-	return canonicalOutputPath(a) == canonicalOutputPath(b)
+	canonA, errA := canonicalizeOutputPath(a)
+	canonB, errB := canonicalizeOutputPath(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return canonA == canonB
 }
 
 func writeOutputFile(path string, data []byte) error {

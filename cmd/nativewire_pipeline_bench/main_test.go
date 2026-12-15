@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -102,5 +105,79 @@ func TestWeightedLatencyPercentilesUnbiasedAcrossWorkers(t *testing.T) {
 	})
 	if p50 != 10.0 || p95 != 10.0 || p99 != 10.0 {
 		t.Fatalf("weighted percentiles = (p50=%.1f, p95=%.1f, p99=%.1f) µs, want (10.0, 10.0, 10.0)", p50, p95, p99)
+	}
+}
+
+func TestLargeWaveDrainsConcurrentlyWithoutDeadlock(t *testing.T) {
+	// depth=32 * batch=128 produces >64 KiB request waves (> concurrentWaveWriteMinB),
+	// exercising concurrent request writing and response draining on 1 connection.
+	cfg := benchConfig{
+		Datasets: []datasetSpec{
+			{Name: "large_wave_256", Docs: 256, PadBytes: 994},
+		},
+		Depths:    []int{32},
+		Conns:     []int{1},
+		BatchSize: 128,
+		Warmup:    0,
+		Duration:  100 * time.Millisecond,
+	}
+	rep, err := runBenchmark(cfg)
+	if err != nil {
+		t.Fatalf("runBenchmark large wave: %v", err)
+	}
+	if len(rep.Rows) != 1 || rep.Rows[0].Errors != 0 || rep.Rows[0].Requests == 0 {
+		t.Fatalf("unexpected large wave result: %+v", rep.Rows)
+	}
+}
+
+func TestSameOutputPathSymlinksAndRelative(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require elevated privileges on windows")
+	}
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	nestedDir := filepath.Join(root, "real", "nested")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("mkdir work: %v", err)
+	}
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+
+	// (a) Dangling symlink report.md -> report.json must be detected as same output path.
+	reportJSON := filepath.Join(workDir, "report.json")
+	danglingLink := filepath.Join(workDir, "report.md")
+	if err := os.Symlink("report.json", danglingLink); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+	if !sameOutputPath(reportJSON, danglingLink) {
+		t.Fatalf("expected dangling symlink %q -> %q to match", danglingLink, reportJSON)
+	}
+
+	// (b) work/link/../report.json resolves to real/report.json, NOT work/report.json.
+	dirLink := filepath.Join(workDir, "link")
+	if err := os.Symlink(nestedDir, dirLink); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	viaLinkParent := filepath.Join(workDir, "link") + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "report.json"
+	if sameOutputPath(viaLinkParent, reportJSON) {
+		t.Fatalf("expected %q (real/report.json) != %q (work/report.json)", viaLinkParent, reportJSON)
+	}
+	realReportJSON := filepath.Join(root, "real", "report.json")
+	if !sameOutputPath(viaLinkParent, realReportJSON) {
+		t.Fatalf("expected %q == %q", viaLinkParent, realReportJSON)
+	}
+
+	// (c) Relative vs absolute spelling of the same file.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if !sameOutputPath("report.json", reportJSON) {
+		t.Fatalf("expected relative report.json == %q", reportJSON)
 	}
 }
