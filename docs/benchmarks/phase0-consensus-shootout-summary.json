@@ -36,7 +36,10 @@
         "get_ms": 1
       }
     },
-    "edn_archive_note": "18 full Jepsen EDN histories (472,741 events, 49.42 MiB) are omitted from git to avoid repo bloat; exact SHA-256 digests are recorded under EDN and histories are deterministically reproducible via Section 11 commands."
+    "edn_archive_note": "All 18 original Jepsen EDN histories (472,741 events, 49.42 MiB uncompressed) plus all 42 raw JSON scorecards are published out-of-band as a permanent GitHub Release asset (phase0-consensus-shootout-2026-12-15) to avoid git bloat while enabling byte-exact SHA-256 and independent Knossos verification. Section 11 commands rerun the seeded workload to generate fresh, independently verifiable histories (whose UnixNano timestamps, interleavings, and SHA-256 digests naturally differ from the archived run).",
+    "edn_archive_release_url": "https://github.com/tree-db/treedb-bench/releases/tag/phase0-consensus-shootout-2026-12-15",
+    "edn_archive_asset_url": "https://github.com/tree-db/treedb-bench/releases/download/phase0-consensus-shootout-2026-12-15/phase0-consensus-shootout-edn-and-scorecards.tar.gz",
+    "edn_archive_sha256": "54c1f226a3be46ad07f632f9850bf17142c83a5a0a5739055a407abf6ea4b0de"
   },
   "cells": {
     "B1": {
@@ -353,7 +356,6 @@
             "open_fds": 52,
             "goroutines": 146,
             "storage_layout": "shared-prefixed-treedb-per-node",
-            "write_window_avg_cpu_cores": 0.13292046248021389,
             "cpu_sec_per_10k_writes": 3.6511289141182934,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           },
@@ -387,7 +389,6 @@
             "open_fds": 52,
             "goroutines": 146,
             "storage_layout": "shared-prefixed-treedb-per-node",
-            "write_window_avg_cpu_cores": 0.13306531385277345,
             "cpu_sec_per_10k_writes": 3.650661179698217,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           },
@@ -421,7 +422,6 @@
             "open_fds": 52,
             "goroutines": 146,
             "storage_layout": "shared-prefixed-treedb-per-node",
-            "write_window_avg_cpu_cores": 0.12589983187247894,
             "cpu_sec_per_10k_writes": 3.7530604133545316,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           }
@@ -557,26 +557,6 @@
             "min": 6568,
             "max": 7105
           },
-          "cpu_cores": {
-            "vals": [
-              0.1210244710403784,
-              0.12164255406702576,
-              0.11432653164342337
-            ],
-            "median": 0.1210244710403784,
-            "min": 0.11432653164342337,
-            "max": 0.12164255406702576
-          },
-          "cpu_cores_per_10k_ops": {
-            "vals": [
-              3.3243635877145246,
-              3.337276537920078,
-              3.408061581382062
-            ],
-            "median": 3.337276537920078,
-            "min": 3.3243635877145246,
-            "max": 3.408061581382062
-          },
           "rss_mib": {
             "vals": [
               605.76171875,
@@ -586,6 +566,16 @@
             "median": 597.2421875,
             "min": 548.45703125,
             "max": 605.76171875
+          },
+          "process_cpu_sec": {
+            "median": 3.987763,
+            "min": 3.77708,
+            "max": 3.991998
+          },
+          "cpu_sec_per_10k_writes": {
+            "median": 3.6511289141182934,
+            "min": 3.650661179698217,
+            "max": 3.7530604133545316
           }
         }
       },
@@ -621,7 +611,6 @@
             "open_fds": 30,
             "goroutines": 94,
             "storage_layout": "disaggregated-1-owner-treedb+wal-only-safekeepers",
-            "write_window_avg_cpu_cores": 0.10262558715401383,
             "cpu_sec_per_10k_writes": 3.0580601907032183,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           },
@@ -655,7 +644,6 @@
             "open_fds": 30,
             "goroutines": 94,
             "storage_layout": "disaggregated-1-owner-treedb+wal-only-safekeepers",
-            "write_window_avg_cpu_cores": 0.10168334618394424,
             "cpu_sec_per_10k_writes": 2.976462093862816,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           },
@@ -689,7 +677,6 @@
             "open_fds": 30,
             "goroutines": 94,
             "storage_layout": "disaggregated-1-owner-treedb+wal-only-safekeepers",
-            "write_window_avg_cpu_cores": 0.10252704460531711,
             "cpu_sec_per_10k_writes": 3.041473351132206,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           }
@@ -825,26 +812,6 @@
             "min": 6945,
             "max": 7000
           },
-          "cpu_cores": {
-            "vals": [
-              0.09540638127464351,
-              0.09444075337247233,
-              0.09520511733665549
-            ],
-            "median": 0.09520511733665549,
-            "min": 0.09444075337247233,
-            "max": 0.09540638127464351
-          },
-          "cpu_cores_per_10k_ops": {
-            "vals": [
-              2.842940679863669,
-              2.7644578299036766,
-              2.824267766476081
-            ],
-            "median": 2.824267766476081,
-            "min": 2.7644578299036766,
-            "max": 2.842940679863669
-          },
           "rss_mib": {
             "vals": [
               321.52734375,
@@ -854,6 +821,16 @@
             "median": 330.25,
             "min": 321.52734375,
             "max": 338.48828125
+          },
+          "process_cpu_sec": {
+            "median": 3.075842,
+            "min": 3.050576,
+            "max": 3.078855
+          },
+          "cpu_sec_per_10k_writes": {
+            "median": 3.041473351132206,
+            "min": 2.976462093862816,
+            "max": 3.0580601907032183
           }
         }
       },
@@ -889,7 +866,6 @@
             "open_fds": 94,
             "goroutines": 196,
             "storage_layout": "s3-cas-wal+local-treedb-nvme-cache",
-            "write_window_avg_cpu_cores": 0.3144787208203219,
             "cpu_sec_per_10k_writes": 0.9698891812985732,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           },
@@ -923,7 +899,6 @@
             "open_fds": 96,
             "goroutines": 209,
             "storage_layout": "s3-cas-wal+local-treedb-nvme-cache",
-            "write_window_avg_cpu_cores": 0.29699169938538894,
             "cpu_sec_per_10k_writes": 0.9182682001813834,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           },
@@ -957,7 +932,6 @@
             "open_fds": 96,
             "goroutines": 222,
             "storage_layout": "s3-cas-wal+local-treedb-nvme-cache",
-            "write_window_avg_cpu_cores": 0.3178892378780192,
             "cpu_sec_per_10k_writes": 0.9799996917322591,
             "cpu_accounting_scope": "cumulative_process_cpu_through_write_window_end"
           }
@@ -1093,26 +1067,6 @@
             "min": 0,
             "max": 0
           },
-          "cpu_cores": {
-            "vals": [
-              0.2944273601397081,
-              0.2780902870143856,
-              0.29763394983337377
-            ],
-            "median": 0.2944273601397081,
-            "min": 0.2780902870143856,
-            "max": 0.29763394983337377
-          },
-          "cpu_cores_per_10k_ops": {
-            "vals": [
-              0.9080484381674843,
-              0.859826950965577,
-              0.9175560048298496
-            ],
-            "median": 0.9080484381674843,
-            "min": 0.859826950965577,
-            "max": 0.9175560048298496
-          },
           "rss_mib": {
             "vals": [
               876.0546875,
@@ -1122,6 +1076,16 @@
             "median": 874.89453125,
             "min": 871.47265625,
             "max": 876.0546875
+          },
+          "process_cpu_sec": {
+            "median": 9.434694,
+            "min": 8.91014,
+            "max": 9.537161
+          },
+          "cpu_sec_per_10k_writes": {
+            "median": 0.9698891812985732,
+            "min": 0.9182682001813834,
+            "max": 0.9799996917322591
           }
         }
       }
