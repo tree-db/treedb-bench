@@ -172,3 +172,53 @@ func TestS3CAS_KillRestartWithoutInterveningOpsRehydrates(t *testing.T) {
 		t.Fatalf("ReadLinearizable after Kill+Restart with zero intervening ops: got=%q found=%v err=%v", string(got), found, err)
 	}
 }
+
+func TestS3CAS_TelemetryReportsClientWireBytesAndS3CountsExternalObjStore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+		PutLatency: time.Millisecond,
+		GetLatency: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		ObjStoreURL: s3.URL(), // External suite-owned object store (ownS3 == nil).
+		Extra:       map[string]string{"batch_window": "1ms"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	payload := bytes.Repeat([]byte("W"), 4096)
+	for i := 0; i < 4; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("k%d", i)), payload); err != nil {
+			t.Fatalf("Put %d: %v", i, err)
+		}
+	}
+	if _, found, err := drv.Get(ctx, 1, []byte("k0"), clusterbench.ReadLinearizable); err != nil || !found {
+		t.Fatalf("Get k0: found=%v err=%v", found, err)
+	}
+
+	tel, err := drv.Telemetry(ctx)
+	if err != nil {
+		t.Fatalf("Telemetry: %v", err)
+	}
+	if tel.WireBytesSent < int64(4*len(payload)) {
+		t.Fatalf("expected WireBytesSent >= %d for external ObjStoreURL, got %d", 4*len(payload), tel.WireBytesSent)
+	}
+	if tel.S3PutCount == 0 {
+		t.Fatalf("expected S3PutCount > 0 for external ObjStoreURL, got %d", tel.S3PutCount)
+	}
+	if tel.S3BytesWritten != tel.WireBytesSent {
+		t.Fatalf("expected S3BytesWritten (%d) == WireBytesSent (%d)", tel.S3BytesWritten, tel.WireBytesSent)
+	}
+}

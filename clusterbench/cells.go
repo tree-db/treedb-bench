@@ -405,6 +405,22 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 		tick := time.NewTicker(100 * time.Millisecond)
 		deadline := time.NewTimer(measureWindow)
 		opSeq := 0
+		activeAttempted := 0
+		activeSucceeded := 0
+		doActiveWrite := func() {
+			part := uint64((opSeq % activeCount) + 1)
+			opSeq++
+			activeAttempted++
+			wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			perr := drv.Put(wctx, part, []byte(fmt.Sprintf("k%d", opSeq%8)), []byte("active-payload"))
+			cancel()
+			if perr == nil {
+				activeSucceeded++
+			}
+		}
+		if ctx.Err() == nil && activeCount > 0 {
+			doActiveWrite()
+		}
 	measureLoop:
 		for {
 			select {
@@ -413,11 +429,7 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 			case <-deadline.C:
 				break measureLoop
 			case <-tick.C:
-				part := uint64((opSeq % activeCount) + 1)
-				opSeq++
-				wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				_ = drv.Put(wctx, part, []byte(fmt.Sprintf("k%d", opSeq%8)), []byte("active-payload"))
-				cancel()
+				doActiveWrite()
 			}
 		}
 		tick.Stop()
@@ -450,6 +462,8 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 		out.Points = append(out.Points, B1Point{
 			Partitions:                parts,
 			ActivePartitions:          activeCount,
+			ActiveWritesAttempted:     activeAttempted,
+			ActiveWritesSucceeded:     activeSucceeded,
 			RSSMiB:                    float64(t1.RSSBytes) / (1024 * 1024),
 			HeapMiB:                   float64(t1.HeapAllocBytes) / (1024 * 1024),
 			Goroutines:                t1.Goroutines,
@@ -461,6 +475,9 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 			StorageLayout:             t1.StorageLayout,
 			DiskMiB:                   float64(t1.DiskBytes) / (1024 * 1024),
 		})
+		if activeCount > 0 && activeSucceeded == 0 {
+			return out, lastTel, fmt.Errorf("B1 partitions=%d active slice (%d partitions) succeeded 0/%d measured writes", parts, activeCount, activeAttempted)
+		}
 	}
 
 	return out, lastTel, nil

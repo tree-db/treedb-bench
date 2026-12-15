@@ -159,18 +159,22 @@ func RunNemesisSchedule(
 			for id := range pausedNodes {
 				if err := pd.ResumeNode(id); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("resume node %d (%s): %v", id, reason, err))
+				} else {
+					delete(pausedNodes, id)
 				}
 			}
+		} else {
+			clear(pausedNodes)
 		}
-		clear(pausedNodes)
 		for id := range killedNodes {
 			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if err := drv.RestartNode(rctx, id); err != nil {
 				summary.Errors = append(summary.Errors, fmt.Sprintf("restart node %d (%s): %v", id, reason, err))
+			} else {
+				delete(killedNodes, id)
 			}
 			cancel()
 		}
-		clear(killedNodes)
 		record(NemesisHeal, "stop", reason)
 	}
 	defer healEverything("final-cleanup")
@@ -280,9 +284,10 @@ func RunNemesisSchedule(
 				rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				if err := drv.RestartNode(rctx, target); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("restart(%d): %v", target, err))
+				} else {
+					delete(killedNodes, target)
 				}
 				cancel()
-				delete(killedNodes, target)
 			}
 			record(act, "stop", detail)
 
@@ -300,9 +305,10 @@ func RunNemesisSchedule(
 				rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				if err := drv.RestartNode(rctx, target); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("restart(%d): %v", target, err))
+				} else {
+					delete(killedNodes, target)
 				}
 				cancel()
-				delete(killedNodes, target)
 			}
 			record(act, "stop", detail)
 
@@ -328,9 +334,10 @@ func RunNemesisSchedule(
 					rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					if err := drv.RestartNode(rctx, id); err != nil {
 						summary.Errors = append(summary.Errors, fmt.Sprintf("restart(%d): %v", id, err))
+					} else {
+						delete(killedNodes, id)
 					}
 					cancel()
-					delete(killedNodes, id)
 				}
 			}
 			record(act, "stop", detail)
@@ -354,8 +361,9 @@ func RunNemesisSchedule(
 			if pd, ok := drv.(PauseableDriver); ok && pausedNodes[target] {
 				if err := pd.ResumeNode(target); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("resume(%d): %v", target, err))
+				} else {
+					delete(pausedNodes, target)
 				}
-				delete(pausedNodes, target)
 			} else {
 				if err := drv.HealNetwork(); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", act, err))

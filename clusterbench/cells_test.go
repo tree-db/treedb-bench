@@ -623,3 +623,80 @@ func (m *mockB3ZeroTimedWritesDriver) Put(ctx context.Context, partition uint64,
 	}
 	return m.mockCellDriver.Put(ctx, partition, key, val)
 }
+
+type mockB1FailActiveWritesDriver struct {
+	*mockCellDriver
+}
+
+func (m *mockB1FailActiveWritesDriver) Put(ctx context.Context, partition uint64, key, val []byte) error {
+	if string(val) == "active-payload" {
+		return errors.New("simulated active-window write failure")
+	}
+	return m.mockCellDriver.Put(ctx, partition, key, val)
+}
+
+func TestB1_FailsWhenMeasuredActiveWritesAllFail(t *testing.T) {
+	const drvName = "mock-b1-fail-active"
+	RegisterDriver(drvName, func() ClusterDriver {
+		return &mockB1FailActiveWritesDriver{mockCellDriver: newMockCellDriver(drvName, nil)}
+	})
+	t.Cleanup(func() {
+		registryMu.Lock()
+		delete(registry, drvName)
+		registryMu.Unlock()
+	})
+
+	rep, err := RunSuite(context.Background(), SuiteConfig{
+		Drivers:            []string{drvName},
+		Cells:              []string{"B1"},
+		Scale:              ScaleSmoke,
+		PartitionsOverride: 1,
+		DurationOverride:   25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if rep.Passed || len(rep.Results) != 1 || rep.Results[0].Passed {
+		t.Fatalf("expected B1 to FAIL when active measured writes all fail, got %+v", rep)
+	}
+	if !strings.Contains(rep.Results[0].Error, "succeeded 0/") {
+		t.Fatalf("expected active write failure diagnostic, got %q", rep.Results[0].Error)
+	}
+	if rep.Results[0].B1 == nil || len(rep.Results[0].B1.Points) != 1 ||
+		rep.Results[0].B1.Points[0].ActiveWritesAttempted == 0 ||
+		rep.Results[0].B1.Points[0].ActiveWritesSucceeded != 0 {
+		t.Fatalf("expected B1Point to record attempted>0 and succeeded=0, got %+v", rep.Results[0].B1)
+	}
+}
+
+type mockRetryRestartDriver struct {
+	*mockCellDriver
+	restartCalls atomic.Int32
+}
+
+func (m *mockRetryRestartDriver) RestartNode(_ context.Context, _ int) error {
+	if m.restartCalls.Add(1) == 1 {
+		return errors.New("transient first restart failure")
+	}
+	return nil
+}
+
+func TestRunNemesisSchedule_RetriesFailedRestartDuringFinalCleanup(t *testing.T) {
+	drv := &mockRetryRestartDriver{mockCellDriver: newMockCellDriver("mock-retry-restart", nil)}
+	hist := NewHistoryRecorder(64)
+	summary := RunNemesisSchedule(context.Background(), drv, nil, hist, NemesisConfig{
+		Seed:           42,
+		Nodes:          3,
+		Partitions:     1,
+		Steps:          1,
+		FaultDuration:  5 * time.Millisecond,
+		RecoveryWindow: 5 * time.Millisecond,
+		Actions:        []NemesisAction{NemesisKillNode},
+	})
+	if got := drv.restartCalls.Load(); got != 2 {
+		t.Fatalf("expected failed RestartNode to stay tracked and be retried during final-cleanup (2 calls), got %d (summary=%+v)", got, summary)
+	}
+	if len(summary.Errors) != 1 || !strings.Contains(summary.Errors[0], "transient first restart failure") {
+		t.Fatalf("expected exactly the initial transient restart error, got %v", summary.Errors)
+	}
+}

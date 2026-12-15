@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"unicode/utf8"
 
 	treedb "treedb.dev"
 
@@ -467,14 +468,18 @@ func ApplyCommandWithMeta(db *treedb.DB, cmd Command, metaKey, metaVal []byte) (
 	}
 }
 
-// ValidateTxnAppendOps validates every micro-operation kind in ops upfront at
-// public driver admission so malformed ops are rejected before consensus.
+// ValidateTxnAppendOps validates every micro-operation kind and UTF-8 key in
+// ops upfront at public driver admission so malformed ops are rejected before
+// consensus and JSON WAL encoding can never alter keys via U+FFFD replacement.
 func ValidateTxnAppendOps(ops []clusterbench.TxnAppendOp) error {
 	for i, op := range ops {
 		switch op.Kind {
 		case clusterbench.TxnOpRead, clusterbench.TxnOpAppend:
 		default:
 			return fmt.Errorf("shared: unknown TxnAppendOpKind %d at index %d", op.Kind, i)
+		}
+		if !utf8.ValidString(op.Key) {
+			return fmt.Errorf("shared: TxnAppendOp key at index %d is not valid UTF-8", i)
 		}
 	}
 	return nil

@@ -935,6 +935,7 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 	d.mu.RLock()
 	dataDir := d.cfg.DataDir
 	ownS3 := d.ownS3
+	s3cli := d.s3cli
 	totalParts := d.cfg.Partitions
 	d.mu.RUnlock()
 
@@ -957,6 +958,18 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 		t.S3Conflict412Count = s.Conflict412Count
 		t.S3BytesWritten = s.BytesWritten
 		t.S3BytesRead = s.BytesRead
+		t.WireBytesSent = s.BytesWritten
+		t.WireBytesRecv = s.BytesRead
+	} else if s3cli != nil {
+		s := s3cli.Stats()
+		t.S3PutCount = s.PutCount
+		t.S3GetCount = s.GetCount
+		t.S3RangeCount = s.RangeCount
+		t.S3Conflict412Count = s.Conflict412Count
+		t.S3BytesWritten = s.BytesSent
+		t.S3BytesRead = s.BytesRecv
+		t.WireBytesSent = s.BytesSent
+		t.WireBytesRecv = s.BytesRecv
 	}
 	return t, nil
 }
