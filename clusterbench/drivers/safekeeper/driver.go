@@ -48,14 +48,20 @@ var (
 )
 
 const (
-	raftTickInterval          = 10 * time.Millisecond
-	electionTick              = 10
-	heartbeatTick             = 2
-	followerQuiesceTicks      = 15
-	leaderQuiesceTicks        = 30
-	maxWorkersPerNode         = 16
-	tailReadPageBytes         = 16 << 20
-	maxSKProposalPayloadBytes = shared.MaxWALRecordPayloadBytes - (1 << 20)
+	raftTickInterval     = 10 * time.Millisecond
+	electionTick         = 20
+	heartbeatTick        = 4
+	followerQuiesceTicks = 25
+	leaderQuiesceTicks   = 40
+	maxWorkersPerNode    = 16
+	tailReadPageBytes    = 16 << 20
+	// Cap individual Raft proposals safely below FaultyNetwork's 64 MiB frame
+	// limit (and shared.MaxWALRecordPayloadBytes) so a single replicated
+	// MsgApp + WAL entry can never exceed transport or WAL framing limits.
+	maxSKProposalPayloadBytes = 32 << 20
+	// Split coalesced outbound peer message batches below FaultyNetwork's
+	// 64 MiB transport frame ceiling with 1 MiB framing headroom.
+	maxPeerBatchFrameBytes = clusterbench.MaxTransportFrameBytes - (1 << 20)
 )
 
 // Driver implements clusterbench.ClusterDriver, CASDriver, and AppendTxnDriver
@@ -239,14 +245,22 @@ func (d *Driver) promoteOwnerLocked(nodeID int) error {
 		d.owner = nil
 		old.close()
 	}
-	ownerDir := filepath.Join(d.cfg.DataDir, fmt.Sprintf("owner-node-%d-%d", nodeID, d.reqSeq.Add(1)))
+	if err := os.MkdirAll(d.cfg.DataDir, 0o755); err != nil {
+		return err
+	}
+	ownerDir, err := os.MkdirTemp(d.cfg.DataDir, fmt.Sprintf("owner-n%d-*", nodeID))
+	if err != nil {
+		return fmt.Errorf("safekeeper: create owner dir: %w", err)
+	}
 	dbDir := filepath.Join(ownerDir, "treedb")
 	snapDir := filepath.Join(ownerDir, "snapwork")
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		_ = os.RemoveAll(ownerDir)
 		return err
 	}
 	db, err := shared.OpenTreeDB(dbDir, false)
 	if err != nil {
+		_ = os.RemoveAll(ownerDir)
 		return fmt.Errorf("safekeeper: open owner treedb: %w", err)
 	}
 	parts := make([]*ownerPartState, d.cfg.Partitions)
@@ -316,30 +330,50 @@ func (d *Driver) ensureLiveOwner() (*ownerInstance, error) {
 func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance, partition, targetLSN uint64) error {
 	ps := owner.part(partition)
 	curLSN := ps.appliedLSN
-	if targetLSN <= curLSN {
+	dirtyHydrating := ps.hydrating.Load()
+	if targetLSN <= curLSN && !dirtyHydrating {
 		return nil
 	}
 
-	snapMeta, firstIdx, frames, err := d.fetchCommittedTail(ctx, partition, curLSN, targetLSN, false)
+	fetchFromLSN := curLSN
+	if dirtyHydrating {
+		fetchFromLSN = 0
+	}
+	snapMeta, firstIdx, frames, err := d.fetchCommittedTail(ctx, partition, fetchFromLSN, targetLSN, false)
 	if err != nil {
 		return err
 	}
 
-	// If Safekeeper compacted past curLSN, hydrate base state from immutable
+	// If Safekeeper compacted past curLSN (or a prior snapshot restore failed
+	// mid-way leaving partial/cleared keys), hydrate base state from immutable
 	// S3Sim objstore snapshot first! Mark partition hydrating BEFORE clearing
 	// keys so concurrent ReadEventual callers never observe partial/empty state,
-	// and clear ONLY after full restore succeeds (keeping retries able to repair).
-	if snapMeta != nil && snapMeta.AppliedIndex > curLSN && snapMeta.Prefix != "" {
-		if ps.snapPrefix != snapMeta.Prefix || ps.hydrating.Load() {
+	// and clear ONLY after full restore (or verified full tail rebuild) succeeds.
+	if snapMeta != nil && snapMeta.Prefix != "" && (dirtyHydrating || snapMeta.AppliedIndex > curLSN) {
+		if ps.snapPrefix != snapMeta.Prefix || dirtyHydrating {
 			ps.hydrating.Store(true)
 			if _, err := shared.RestorePartitionSnapshot(ctx, owner.db, partition, d.objStoreURL, snapMeta.Prefix, owner.snapWorkDir); err != nil {
 				return fmt.Errorf("safekeeper: hydrate snapshot %q: %w", snapMeta.Prefix, err)
 			}
 			ps.snapPrefix = snapMeta.Prefix
 			ps.hydrating.Store(false)
+			dirtyHydrating = false
 		}
 		curLSN = snapMeta.AppliedIndex
 		ps.appliedLSN = curLSN
+	} else if dirtyHydrating {
+		// Previous snapshot hydration failed mid-way and no snapshot metadata is
+		// available now: we can only recover cleanly by clearing the partition
+		// and rebuilding from a complete log starting at index 1.
+		if firstIdx > 1 {
+			return fmt.Errorf("safekeeper: partition %d incomplete hydration cannot rebuild without snapshot (firstIdx=%d)", partition, firstIdx)
+		}
+		if err := shared.ClearPartitionRange(owner.db, partition); err != nil {
+			return fmt.Errorf("safekeeper: clear partial owner partition %d: %w", partition, err)
+		}
+		curLSN = 0
+		ps.appliedLSN = 0
+		ps.snapPrefix = ""
 	}
 	if firstIdx > curLSN+1 {
 		return fmt.Errorf("safekeeper: compaction gap on partition %d: owner appliedLSN=%d < first retained index %d-1", partition, curLSN, firstIdx)
@@ -384,6 +418,9 @@ func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance
 	}
 	if curLSN < targetLSN {
 		ps.appliedLSN = targetLSN
+	}
+	if dirtyHydrating {
+		ps.hydrating.Store(false)
 	}
 	return nil
 }
@@ -1242,6 +1279,7 @@ type skWorker struct {
 	activeGroups map[uint64]*skGroup
 	inbox        chan skCmd
 	bootDone     chan struct{}
+	bootErr      error
 	tickPending  atomic.Bool
 }
 
@@ -1379,8 +1417,12 @@ func (d *Driver) startLogNode(ctx context.Context, nodeID int, startTick bool) (
 		n.activeGroups.Add(1)
 	}
 
+	wasKilled := d.net.IsNodeKilled(nodeID)
 	d.net.ReviveNode(nodeID)
 	if _, err := d.net.RegisterNode(nodeID, n.onWireBatch); err != nil {
+		if wasKilled {
+			d.net.SeverNode(nodeID)
+		}
 		cancel()
 		_ = wal.Close()
 		return nil, err
@@ -1392,6 +1434,10 @@ func (d *Driver) startLogNode(ctx context.Context, nodeID int, startTick bool) (
 	}
 	if startTick {
 		if err := n.waitBootDone(ctx); err != nil {
+			d.net.UnregisterNode(nodeID)
+			if wasKilled {
+				d.net.SeverNode(nodeID)
+			}
 			n.stop()
 			return nil, err
 		}
@@ -1404,6 +1450,9 @@ func (n *skNode) waitBootDone(ctx context.Context) error {
 	for _, w := range n.workers {
 		select {
 		case <-w.bootDone:
+			if w.bootErr != nil {
+				return w.bootErr
+			}
 		case <-n.ctx.Done():
 			return errNodeStopped
 		case <-ctx.Done():
@@ -1776,6 +1825,12 @@ func (w *skWorker) run() {
 		dirty[part] = g
 	}
 	w.flushDirty(dirty)
+	for _, g := range w.allGroups {
+		if g.walErr != nil {
+			w.bootErr = g.walErr
+			break
+		}
+	}
 	close(w.bootDone)
 
 	for {
@@ -1895,9 +1950,9 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 	case skCmdStep:
 		if g, ok := w.allGroups[cmd.partition]; ok && g.walErr == nil {
 			mt := cmd.msg.GetType()
-			isBackground := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp ||
+			isPureHeartbeat := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp ||
 				(mt == raftpb.MsgApp && len(cmd.msg.GetEntries()) == 0) || mt == raftpb.MsgAppResp
-			if !g.active || !isBackground {
+			if !isPureHeartbeat || cmd.msg.GetCommit() > g.commitIndex {
 				w.wakeGroup(g)
 			}
 			_ = g.rn.Step(cmd.msg)
@@ -2247,22 +2302,47 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 	}
 
 	for dst, msgs := range peerBatches {
+		for _, frame := range encodePeerBatchFrames(msgs, maxPeerBatchFrameBytes) {
+			_ = w.node.drv.net.Send(w.node.id, dst, frame)
+		}
+	}
+}
+
+func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if maxFrameBytes <= 16 {
+		maxFrameBytes = maxPeerBatchFrameBytes
+	}
+	var frames [][]byte
+	start := 0
+	for start < len(msgs) {
 		total := 4
-		for _, m := range msgs {
-			total += 12 + len(m.raw)
+		end := start
+		for end < len(msgs) {
+			itemBytes := 12 + len(msgs[end].raw)
+			if end > start && total+itemBytes > maxFrameBytes {
+				break
+			}
+			total += itemBytes
+			end++
 		}
 		buf := make([]byte, total)
-		binary.BigEndian.PutUint32(buf[0:4], uint32(len(msgs)))
+		binary.BigEndian.PutUint32(buf[0:4], uint32(end-start))
 		off := 4
-		for _, m := range msgs {
+		for i := start; i < end; i++ {
+			m := msgs[i]
 			binary.BigEndian.PutUint64(buf[off:off+8], m.part)
 			binary.BigEndian.PutUint32(buf[off+8:off+12], uint32(len(m.raw)))
 			off += 12
 			copy(buf[off:off+len(m.raw)], m.raw)
 			off += len(m.raw)
 		}
-		_ = w.node.drv.net.Send(w.node.id, dst, buf)
+		frames = append(frames, buf)
+		start = end
 	}
+	return frames
 }
 
 func (w *skWorker) updateLeaderCache(g *skGroup) bool {

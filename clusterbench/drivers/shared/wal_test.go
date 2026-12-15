@@ -299,3 +299,61 @@ func TestGroupWAL_AppendEncodesBeforeEnqueueNoRaceOnCancel(t *testing.T) {
 		t.Fatalf("unexpected recovered records after caller mutated slice: %+v", recs)
 	}
 }
+
+func TestGroupWAL_WriteErrorLatchesAndBlocksSubsequentAppends(t *testing.T) {
+	dir := t.TempDir()
+	wal, _, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL: %v", err)
+	}
+	if err := wal.Append(context.Background(), []WALRecord{
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("committed-before-io-err")},
+	}); err != nil {
+		t.Fatalf("Append 1: %v", err)
+	}
+
+	// Simulate a partial/torn write followed by an OS write error.
+	simErr := errors.New("simulated ENOSPC after partial write")
+	wal.mu.Lock()
+	realWrite := wal.file.Write
+	wal.writeFn = func(p []byte) (int, error) {
+		// Write only 6 bytes (torn frame prefix) then return I/O error!
+		n, _ := realWrite(p[:6])
+		return n, simErr
+	}
+	wal.mu.Unlock()
+
+	err = wal.Append(context.Background(), []WALRecord{
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("partial-failed-record")},
+	})
+	if !errors.Is(err, simErr) {
+		t.Fatalf("expected simulated write error %v, got %v", simErr, err)
+	}
+
+	// Restore underlying writeFn to healthy file.Write: the latched writeErr
+	// MUST STILL reject any subsequent Append so no frame lands behind the torn write!
+	wal.mu.Lock()
+	wal.writeFn = realWrite
+	wal.mu.Unlock()
+
+	err = wal.Append(context.Background(), []WALRecord{
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("must-not-append-after-partial")},
+	})
+	if !errors.Is(err, simErr) {
+		t.Fatalf("expected latched write error %v on subsequent Append, got %v", simErr, err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen: the 6-byte torn tail truncates cleanly and record #1 recovers intact
+	// (would have failed with interior corruption if record #3 had landed after it!).
+	wal2, recs, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL after latched write error: %v", err)
+	}
+	defer func() { _ = wal2.Close() }()
+	if len(recs) != 1 || string(recs[0].Payload) != "committed-before-io-err" {
+		t.Fatalf("unexpected recovered records: %+v", recs)
+	}
+}

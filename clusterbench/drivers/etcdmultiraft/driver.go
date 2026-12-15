@@ -7,6 +7,7 @@
 package etcdmultiraft
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -44,14 +45,18 @@ var (
 
 const (
 	raftTickInterval     = 10 * time.Millisecond
-	electionTick         = 10 // 100ms base election timeout
-	heartbeatTick        = 2  // 20ms heartbeat interval
-	followerQuiesceTicks = 15 // 150ms idle -> followers quiesce first while leader still heartbeats
-	leaderQuiesceTicks   = 30 // 300ms idle -> leader quiesces after followers have quiesced
+	electionTick         = 20 // 200ms base election timeout (above real fsync p99)
+	heartbeatTick        = 4  // 40ms heartbeat interval
+	followerQuiesceTicks = 25 // 250ms idle -> followers quiesce first while leader still heartbeats
+	leaderQuiesceTicks   = 40 // 400ms idle -> leader quiesces after followers have quiesced
 	maxWorkersPerNode    = 16
-	// Reserve 1 MiB for protobuf + entry-batch framing so no admitted proposal
-	// can ever exceed shared.MaxWALRecordPayloadBytes on flush.
-	maxRaftProposalPayloadBytes = shared.MaxWALRecordPayloadBytes - (1 << 20)
+	// Cap individual Raft proposals safely below FaultyNetwork's 64 MiB frame
+	// limit (and shared.MaxWALRecordPayloadBytes) so a single replicated
+	// MsgApp + WAL entry can never exceed transport or WAL framing limits.
+	maxRaftProposalPayloadBytes = 32 << 20
+	// Split coalesced outbound peer message batches below FaultyNetwork's
+	// 64 MiB transport frame ceiling with 1 MiB framing headroom.
+	maxPeerBatchFrameBytes = clusterbench.MaxTransportFrameBytes - (1 << 20)
 )
 
 // Driver implements clusterbench.ClusterDriver using go.etcd.io/raft/v3 RawNode.
@@ -262,8 +267,12 @@ func (d *Driver) startNode(ctx context.Context, nodeID int, startTick bool) (*ra
 	}
 
 	// Register TCP receiver on FaultyNetwork before starting workers.
+	wasKilled := d.net.IsNodeKilled(nodeID)
 	d.net.ReviveNode(nodeID)
 	if _, err := d.net.RegisterNode(nodeID, n.onWireBatch); err != nil {
+		if wasKilled {
+			d.net.SeverNode(nodeID)
+		}
 		cancel()
 		_ = wal.Close()
 		_ = db.Close()
@@ -276,6 +285,10 @@ func (d *Driver) startNode(ctx context.Context, nodeID int, startTick bool) (*ra
 	}
 	if startTick {
 		if err := n.waitBootDone(ctx); err != nil {
+			d.net.UnregisterNode(nodeID)
+			if wasKilled {
+				d.net.SeverNode(nodeID)
+			}
 			n.stop()
 			return nil, err
 		}
@@ -289,6 +302,9 @@ func (n *raftNode) waitBootDone(ctx context.Context) error {
 	for _, w := range n.workers {
 		select {
 		case <-w.bootDone:
+			if w.bootErr != nil {
+				return w.bootErr
+			}
 		case <-n.ctx.Done():
 			return errNodeStopped
 		case <-ctx.Done():
@@ -325,11 +341,27 @@ func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []sh
 		lastSnapMeta *shared.PartitionSnapshotMeta
 	)
 
-	// Read persisted appliedIndex from TreeDB so restart replay never
-	// double-applies non-idempotent mutations (such as TxnAppend) over existing
-	// TreeDB state.
+	// Read persisted appliedIndex and restoring_snap intent marker from TreeDB.
+	// If restoring_snap is present, a prior crash interrupted snapshot
+	// restoration after clearing partition keys: ignore the stale applied_idx,
+	// clear any partial partition data, and force full snapshot restore or full
+	// WAL replay from index 1 (failing closed if neither is possible).
+	appliedKey := shared.MetaKey("applied_idx", partition)
+	restoringKey := shared.MetaKey("restoring_snap", partition)
+	_, restoringDirty, err := shared.TreeDBGet(n.db, restoringKey)
+	if err != nil {
+		return nil, fmt.Errorf("read restoring_snap marker for partition %d: %w", partition, err)
+	}
 	var persistedApplied uint64
-	if rawIdx, found, err := shared.TreeDBGet(n.db, shared.MetaKey("applied_idx", partition)); err != nil {
+	if restoringDirty {
+		n.setPartitionRestoring(partition, true)
+		if err := shared.ClearPartitionRange(n.db, partition); err != nil {
+			return nil, fmt.Errorf("clear interrupted snapshot partition %d: %w", partition, err)
+		}
+		if err := n.db.Delete(appliedKey); err != nil {
+			return nil, fmt.Errorf("clear stale applied_idx for partition %d: %w", partition, err)
+		}
+	} else if rawIdx, found, err := shared.TreeDBGet(n.db, appliedKey); err != nil {
 		return nil, fmt.Errorf("read persisted applied_idx for partition %d: %w", partition, err)
 	} else if found {
 		if idx, ok := shared.DecodeUint64(rawIdx); ok {
@@ -421,25 +453,47 @@ func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []sh
 	}
 
 	// If a persisted snapshot covers entries beyond TreeDB's persisted
-	// applied_idx, restore it before replaying the Raft WAL tail on both Start
-	// and RestartNode; fail closed if restoration fails rather than starting
-	// with stale/missing state.
-	if lastSnapMeta != nil && snapIndex > persistedApplied {
+	// applied_idx (or if a prior restore was interrupted mid-flight), restore it
+	// before replaying the Raft WAL tail on both Start and RestartNode; fail
+	// closed if restoration fails rather than starting with stale/missing state.
+	if lastSnapMeta != nil && (restoringDirty || snapIndex > persistedApplied) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		n.setPartitionRestoring(partition, true)
+		if err := n.db.Set(restoringKey, shared.EncodeUint64(snapIndex)); err != nil {
+			return nil, fmt.Errorf("persist restoring_snap marker for partition %d: %w", partition, err)
+		}
 		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		_, restErr := shared.RestorePartitionSnapshot(rctx, n.db, partition, n.drv.objStoreURL, lastSnapMeta.Prefix, n.snapWorkDir)
 		cancel()
 		if restErr != nil {
 			return nil, fmt.Errorf("restore persisted snapshot %q: %w", lastSnapMeta.Prefix, restErr)
 		}
-		if err := n.db.Set(shared.MetaKey("applied_idx", partition), shared.EncodeUint64(snapIndex)); err != nil {
-			return nil, fmt.Errorf("persist restored snapshot applied_idx %d: %w", snapIndex, err)
+		b := n.db.NewBatch()
+		if err := b.Set(appliedKey, shared.EncodeUint64(snapIndex)); err != nil {
+			_ = b.Close()
+			return nil, fmt.Errorf("batch set restored snapshot applied_idx %d: %w", snapIndex, err)
+		}
+		if err := b.Delete(restoringKey); err != nil {
+			_ = b.Close()
+			return nil, fmt.Errorf("batch delete restoring_snap marker for partition %d: %w", partition, err)
+		}
+		werr := b.Write()
+		_ = b.Close()
+		if werr != nil {
+			return nil, fmt.Errorf("persist restored snapshot applied_idx %d: %w", snapIndex, werr)
 		}
 		n.setPartitionRestoring(partition, false)
+		restoringDirty = false
 		persistedApplied = snapIndex
+	} else if restoringDirty {
+		// No persisted snapshot in WAL: we can only recover cleanly if the WAL
+		// retains the complete log from index 1 (snapIndex == 0 && firstIdx == 1).
+		firstIdx, _ := storage.FirstIndex()
+		if snapIndex > 0 || firstIdx > 1 {
+			return nil, fmt.Errorf("partition %d interrupted mid-snapshot restore with no recoverable snapshot (snapIndex=%d firstIdx=%d)", partition, snapIndex, firstIdx)
+		}
 	}
 
 	lastIdx, _ := storage.LastIndex()
@@ -490,17 +544,29 @@ func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []sh
 	}
 
 	// When reopening an existing WAL (via RestartNode or Start against an
-	// existing DataDir), drain the initial Ready synchronously so all previously
-	// committed ConfChange and KV entries from (snapIndex .. hs.Commit] are
-	// applied to local TreeDB before workers begin serving traffic.
-	if !needBootstrap && rn.HasReady() {
+	// existing DataDir), drain all initial committed Ready batches synchronously
+	// so all previously committed ConfChange and KV entries from
+	// (snapIndex .. hs.Commit] are applied to local TreeDB before workers begin
+	// serving traffic.
+	for !needBootstrap && rn.HasReady() {
 		rd := rn.Ready()
-		if len(rd.CommittedEntries) > 0 {
-			if err := n.applyEntriesToGroup(g, rd.CommittedEntries); err != nil {
-				return nil, fmt.Errorf("recovery replay: %w", err)
-			}
+		if len(rd.CommittedEntries) == 0 {
+			rn.Advance(rd)
+			break
+		}
+		if err := n.applyEntriesToGroup(g, rd.CommittedEntries); err != nil {
+			return nil, fmt.Errorf("recovery replay: %w", err)
 		}
 		rn.Advance(rd)
+	}
+	if restoringDirty {
+		if lastHS != nil && g.appliedIndex < lastHS.GetCommit() {
+			return nil, fmt.Errorf("partition %d recovery replay stopped at %d before commit %d", partition, g.appliedIndex, lastHS.GetCommit())
+		}
+		if err := n.db.Delete(restoringKey); err != nil {
+			return nil, fmt.Errorf("clear restoring_snap marker after WAL replay for partition %d: %w", partition, err)
+		}
+		n.setPartitionRestoring(partition, false)
 	}
 
 	return g, nil
@@ -790,6 +856,33 @@ func (d *Driver) LeaderNode(partition uint64) (int, bool) {
 	return 0, false
 }
 
+// GetFromNode implements clusterbench.ReplicaVerifyDriver by reading directly
+// from nodeID's local TreeDB for partition.
+func (d *Driver) GetFromNode(ctx context.Context, nodeID int, partition uint64, key []byte) ([]byte, bool, error) {
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	d.mu.RLock()
+	if !d.started || d.closed {
+		d.mu.RUnlock()
+		return nil, false, clusterbench.ErrNotStarted
+	}
+	if !d.validPartition(partition) {
+		d.mu.RUnlock()
+		return nil, false, clusterbench.ErrInvalidPartition
+	}
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		d.mu.RUnlock()
+		return nil, false, clusterbench.ErrInvalidNode
+	}
+	n := d.nodes[nodeID]
+	d.mu.RUnlock()
+	if n == nil {
+		return nil, false, errNodeStopped
+	}
+	return n.readLocal(partition, key)
+}
+
 // TriggerSnapshotAndRejoin publishes an immutable treedb.dev/objstore snapshot
 // of partition to S3Sim, compacts the leader's Raft log to force MsgSnap
 // delivery, heals network connectivity, and waits until laggingNodeID installs
@@ -813,8 +906,9 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		return clusterbench.SnapshotRejoinResult{}, errors.New("etcdmultiraft: no leader for snapshot")
 	}
 
-	// Capture leader's current appliedIndex and publish immutable objstore snapshot.
-	snapMeta, err := leader.createAndCompactSnapshot(ctx, partition)
+	// Capture leader's current appliedIndex, sample partition keys at the exact
+	// snapshot state, and publish immutable objstore snapshot.
+	snapMeta, snapSample, err := leader.createAndCompactSnapshotWithSample(ctx, partition)
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
@@ -838,6 +932,9 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 			}
 			idx := lagNode.groupAppliedIndex(ctx, partition)
 			if idx >= snapMeta.AppliedIndex {
+				if verr := d.verifyLaggingReplicaKeys(ctx, lagNode, partition, snapSample); verr != nil {
+					return clusterbench.SnapshotRejoinResult{}, verr
+				}
 				wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv()
 				return clusterbench.SnapshotRejoinResult{
 					Partition:     partition,
@@ -856,6 +953,87 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		d.wakePartition(partition)
 	}
 	return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("etcdmultiraft: lagging node %d did not reach index %d", laggingNodeID, snapMeta.AppliedIndex)
+}
+
+type sampledKV struct {
+	key []byte
+	val []byte
+}
+
+func samplePartitionKeys(db *treedb.DB, partition uint64, maxKeys int) ([]sampledKV, error) {
+	if maxKeys <= 0 {
+		return nil, nil
+	}
+	start, end := shared.PartitionRange(partition)
+	it, err := db.Iterator(start, end)
+	if err != nil {
+		return nil, fmt.Errorf("etcdmultiraft: sample partition %d keys: %w", partition, err)
+	}
+	defer func() { _ = it.Close() }()
+
+	out := make([]sampledKV, 0, maxKeys)
+	for it.Valid() && len(out) < maxKeys {
+		rawKey := it.KeyCopy(nil)
+		if len(rawKey) < 9 {
+			it.Next()
+			continue
+		}
+		userKey := append([]byte(nil), rawKey[9:]...)
+		val := it.ValueCopy(nil)
+		out = append(out, sampledKV{key: userKey, val: val})
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return nil, fmt.Errorf("etcdmultiraft: sample partition %d iterate: %w", partition, err)
+	}
+	return out, nil
+}
+
+func (d *Driver) verifyLaggingReplicaKeys(ctx context.Context, lagNode *raftNode, partition uint64, sample []sampledKV) error {
+	for _, kv := range sample {
+		got, found, err := lagNode.readLocal(partition, kv.key)
+		if err != nil {
+			return fmt.Errorf("etcdmultiraft: verify lagging node %d key %q: %w", lagNode.id, string(kv.key), err)
+		}
+		if found && bytes.Equal(got, kv.val) {
+			continue
+		}
+		// If a concurrent foreground write updated or deleted kv.key after the
+		// snapshot was captured, confirm lagNode matches the current linearizable
+		// cluster value (retrying briefly for tail replication).
+		matched := false
+		var wantVal []byte
+		var wantFound bool
+		for attempt := 0; attempt < 20; attempt++ {
+			curVal, curFound, gerr := d.Get(ctx, partition, kv.key, clusterbench.ReadLinearizable)
+			if gerr != nil {
+				return fmt.Errorf("etcdmultiraft: verify lagging node %d key %q linearizable lookup: %w", lagNode.id, string(kv.key), gerr)
+			}
+			wantVal, wantFound = curVal, curFound
+			got, found, err = lagNode.readLocal(partition, kv.key)
+			if err != nil {
+				return fmt.Errorf("etcdmultiraft: verify lagging node %d key %q: %w", lagNode.id, string(kv.key), err)
+			}
+			if found == wantFound && (!wantFound || bytes.Equal(got, wantVal)) {
+				matched = true
+				break
+			}
+			// If the cluster still has the original snapshot value (no concurrent
+			// overwrite) and lagNode already reached snapAppliedIndex, fail fast
+			// after a brief retry window rather than masking missing restored data.
+			if attempt >= 5 && wantFound && bytes.Equal(wantVal, kv.val) {
+				break
+			}
+			if serr := clusterbench.SleepContext(ctx, 20*time.Millisecond); serr != nil {
+				return serr
+			}
+		}
+		if !matched {
+			return fmt.Errorf("etcdmultiraft: lagging node %d missing or mismatched restored key %q (lagFound=%v lagLen=%d wantFound=%v wantLen=%d)",
+				lagNode.id, string(kv.key), found, len(got), wantFound, len(wantVal))
+		}
+	}
+	return nil
 }
 
 func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, error) {
@@ -1032,6 +1210,7 @@ type raftWorker struct {
 	activeGroups map[uint64]*raftGroup
 	inbox        chan workerCmd
 	bootDone     chan struct{}
+	bootErr      error
 	tickPending  atomic.Bool
 }
 
@@ -1110,8 +1289,9 @@ type workerCmd struct {
 }
 
 type snapReply struct {
-	meta shared.PartitionSnapshotMeta
-	err  error
+	meta   shared.PartitionSnapshotMeta
+	sample []sampledKV
+	err    error
 }
 
 func (n *raftNode) workerFor(partition uint64) *raftWorker {
@@ -1275,22 +1455,27 @@ func (n *raftNode) linearizableRead(ctx context.Context, partition uint64, key [
 }
 
 func (n *raftNode) createAndCompactSnapshot(ctx context.Context, partition uint64) (shared.PartitionSnapshotMeta, error) {
+	meta, _, err := n.createAndCompactSnapshotWithSample(ctx, partition)
+	return meta, err
+}
+
+func (n *raftNode) createAndCompactSnapshotWithSample(ctx context.Context, partition uint64) (shared.PartitionSnapshotMeta, []sampledKV, error) {
 	ch := make(chan snapReply, 1)
 	w := n.workerFor(partition)
 	select {
 	case w.inbox <- workerCmd{kind: cmdSnapshot, partition: partition, snapCh: ch}:
 	case <-n.ctx.Done():
-		return shared.PartitionSnapshotMeta{}, errNodeStopped
+		return shared.PartitionSnapshotMeta{}, nil, errNodeStopped
 	case <-ctx.Done():
-		return shared.PartitionSnapshotMeta{}, ctx.Err()
+		return shared.PartitionSnapshotMeta{}, nil, ctx.Err()
 	}
 	select {
 	case rep := <-ch:
-		return rep.meta, rep.err
+		return rep.meta, rep.sample, rep.err
 	case <-n.ctx.Done():
-		return shared.PartitionSnapshotMeta{}, errNodeStopped
+		return shared.PartitionSnapshotMeta{}, nil, errNodeStopped
 	case <-ctx.Done():
-		return shared.PartitionSnapshotMeta{}, ctx.Err()
+		return shared.PartitionSnapshotMeta{}, nil, ctx.Err()
 	}
 }
 
@@ -1397,6 +1582,16 @@ func (w *raftWorker) run() {
 		dirty[part] = g
 	}
 	w.flushDirty(dirty)
+	for _, g := range w.allGroups {
+		if g.applyErr != nil {
+			w.bootErr = g.applyErr
+			break
+		}
+		if g.lastSnapErr != nil {
+			w.bootErr = g.lastSnapErr
+			break
+		}
+	}
 	close(w.bootDone)
 
 	for {
@@ -1524,9 +1719,13 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 	case cmdStep:
 		if g, ok := w.allGroups[cmd.partition]; ok {
 			mt := cmd.msg.GetType()
-			isBackground := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp ||
+			// Do not wake an already-quiescent group on pure keepalive
+			// heartbeats/empty appends that do not advance commitIndex; still
+			// step & flush so CheckQuorum heartbeat responses succeed while
+			// followers stay quiescent until the leader quiesces cleanly.
+			isPureHeartbeat := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp ||
 				(mt == raftpb.MsgApp && len(cmd.msg.GetEntries()) == 0) || mt == raftpb.MsgAppResp
-			if !g.active || !isBackground {
+			if !isPureHeartbeat || cmd.msg.GetCommit() > g.commitIndex {
 				w.wakeGroup(g)
 			}
 			_ = g.rn.Step(cmd.msg)
@@ -1610,6 +1809,11 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 			return
 		}
 		w.wakeGroup(g)
+		sample, serr := samplePartitionKeys(w.node.db, g.partition, 64)
+		if serr != nil {
+			cmd.snapCh <- snapReply{err: serr}
+			return
+		}
 		prefix := fmt.Sprintf("etcdmultiraft/p%d/snap-%d", g.partition, g.appliedIndex)
 		snapID := fmt.Sprintf("p%d-idx%d", g.partition, g.appliedIndex)
 		meta, err := shared.PublishPartitionSnapshot(
@@ -1645,7 +1849,7 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 			}
 		}
 		dirty[cmd.partition] = g
-		cmd.snapCh <- snapReply{meta: meta}
+		cmd.snapCh <- snapReply{meta: meta, sample: sample}
 
 	case cmdAppliedIdx:
 		if g, ok := w.allGroups[cmd.partition]; ok {
@@ -1977,24 +2181,50 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 		}
 	}
 
-	// 3. Transmit coalesced peer batches over FaultyNetwork (1 TCP frame per peer!).
+	// 3. Transmit coalesced peer batches over FaultyNetwork, splitting batches
+	//    into multiple frames whenever encoding would exceed maxPeerBatchFrameBytes.
 	for dst, msgs := range peerBatches {
+		for _, frame := range encodePeerBatchFrames(msgs, maxPeerBatchFrameBytes) {
+			_ = w.node.drv.net.Send(w.node.id, dst, frame)
+		}
+	}
+}
+
+func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if maxFrameBytes <= 16 {
+		maxFrameBytes = maxPeerBatchFrameBytes
+	}
+	var frames [][]byte
+	start := 0
+	for start < len(msgs) {
 		total := 4
-		for _, m := range msgs {
-			total += 12 + len(m.raw)
+		end := start
+		for end < len(msgs) {
+			itemBytes := 12 + len(msgs[end].raw)
+			if end > start && total+itemBytes > maxFrameBytes {
+				break
+			}
+			total += itemBytes
+			end++
 		}
 		buf := make([]byte, total)
-		binary.BigEndian.PutUint32(buf[0:4], uint32(len(msgs)))
+		binary.BigEndian.PutUint32(buf[0:4], uint32(end-start))
 		off := 4
-		for _, m := range msgs {
+		for i := start; i < end; i++ {
+			m := msgs[i]
 			binary.BigEndian.PutUint64(buf[off:off+8], m.part)
 			binary.BigEndian.PutUint32(buf[off+8:off+12], uint32(len(m.raw)))
 			off += 12
 			copy(buf[off:off+len(m.raw)], m.raw)
 			off += len(m.raw)
 		}
-		_ = w.node.drv.net.Send(w.node.id, dst, buf)
+		frames = append(frames, buf)
+		start = end
 	}
+	return frames
 }
 
 func (w *raftWorker) updateLeaderCache(g *raftGroup) bool {
@@ -2041,18 +2271,37 @@ func (w *raftWorker) restoreReadySnapshot(g *raftGroup, snap *raftpb.Snapshot) e
 	if meta.Prefix == "" {
 		return fmt.Errorf("etcdmultiraft: partition %d snapshot metadata has empty prefix", g.partition)
 	}
-	// Mark partition restoring BEFORE clearing existing keys so concurrent
-	// ReadEventual reads never observe empty or partially restored state, and
-	// clear the flag ONLY after full restore + applied_idx persistence succeed.
+	// Mark partition restoring both in-memory AND durably in TreeDB BEFORE
+	// clearing existing keys so:
+	//  - concurrent ReadEventual reads never observe empty/partial state, and
+	//  - a crash/kill mid-restore is detected on restart and never leaves stale
+	//    applied_idx masking wiped keys!
+	// Clear the marker atomically inside the SAME batch that writes applied_idx
+	// after full restore succeeds.
+	restoringKey := shared.MetaKey("restoring_snap", g.partition)
 	w.node.setPartitionRestoring(g.partition, true)
+	if err := w.node.db.Set(restoringKey, shared.EncodeUint64(snapIdx)); err != nil {
+		return fmt.Errorf("etcdmultiraft: partition %d persist restoring_snap marker: %w", g.partition, err)
+	}
 	if _, err := shared.RestorePartitionSnapshot(
 		w.node.ctx, w.node.db, g.partition,
 		w.node.drv.objStoreURL, meta.Prefix, w.node.snapWorkDir,
 	); err != nil {
 		return fmt.Errorf("etcdmultiraft: partition %d restore snapshot %q: %w", g.partition, meta.Prefix, err)
 	}
-	if err := w.node.db.Set(shared.MetaKey("applied_idx", g.partition), shared.EncodeUint64(snapIdx)); err != nil {
-		return fmt.Errorf("etcdmultiraft: partition %d persist snapshot applied_idx %d: %w", g.partition, snapIdx, err)
+	b := w.node.db.NewBatch()
+	if err := b.Set(shared.MetaKey("applied_idx", g.partition), shared.EncodeUint64(snapIdx)); err != nil {
+		_ = b.Close()
+		return fmt.Errorf("etcdmultiraft: partition %d batch set snapshot applied_idx %d: %w", g.partition, snapIdx, err)
+	}
+	if err := b.Delete(restoringKey); err != nil {
+		_ = b.Close()
+		return fmt.Errorf("etcdmultiraft: partition %d batch delete restoring_snap marker: %w", g.partition, err)
+	}
+	werr := b.Write()
+	_ = b.Close()
+	if werr != nil {
+		return fmt.Errorf("etcdmultiraft: partition %d persist snapshot applied_idx %d: %w", g.partition, snapIdx, werr)
 	}
 	w.node.setPartitionRestoring(g.partition, false)
 	return nil
@@ -2102,9 +2351,10 @@ func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) er
 		err := b.Write()
 		_ = b.Close()
 		if err != nil {
+			ambErr := fmt.Errorf("%w: %v", clusterbench.ErrAmbiguousWrite, err)
 			for _, item := range simpleBuf {
 				if pw, ok := g.pendingProps[item.propID]; ok {
-					pw.ch <- propReply{err: err}
+					pw.ch <- propReply{err: ambErr}
 					delete(g.pendingProps, item.propID)
 				}
 			}
@@ -2202,7 +2452,11 @@ func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) er
 				}
 				res, aerr := shared.ApplyCommandWithMeta(n.db, cmd, metaKey, shared.EncodeUint64(idx))
 				if pw, ok := g.pendingProps[propID]; ok {
-					pw.ch <- propReply{res: res, err: aerr}
+					replyErr := aerr
+					if aerr != nil {
+						replyErr = fmt.Errorf("%w: %v", clusterbench.ErrAmbiguousWrite, aerr)
+					}
+					pw.ch <- propReply{res: res, err: replyErr}
 					delete(g.pendingProps, propID)
 				}
 				if aerr != nil {

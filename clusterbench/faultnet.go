@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// MaxTransportFrameBytes is the maximum single framed payload size accepted
+// by FaultyNetwork connections (64 MiB).
+const MaxTransportFrameBytes = 64 << 20
+
 // FaultyNetwork is a reusable, rootless, multiplexed TCP fault-injection
 // network layer supporting:
 //   - per-link pipelined propagation delay (LinkDelay/2) and jitter
@@ -253,7 +257,7 @@ func (n *FaultyNetwork) serveConn(fn *faultNode, conn net.Conn) {
 		}
 		fromNode := int(int32(binary.BigEndian.Uint32(hdr[0:4])))
 		size := binary.BigEndian.Uint32(hdr[4:8])
-		if size > 64<<20 {
+		if size > MaxTransportFrameBytes {
 			return
 		}
 		payload := make([]byte, size)
@@ -340,6 +344,9 @@ func (n *FaultyNetwork) IsNodePartitioned(nodeID int) bool {
 // TCP connection, applying simulated pipelined one-way propagation delay +
 // jitter and enforcing partition/kill/pause faults.
 func (n *FaultyNetwork) Send(fromNode, toNode int, payload []byte) error {
+	if len(payload) > MaxTransportFrameBytes {
+		return fmt.Errorf("faultnet: frame size %d exceeds max transport frame %d bytes", len(payload), MaxTransportFrameBytes)
+	}
 	if !n.CanDeliver(fromNode, toNode) {
 		n.droppedFrames.Add(1)
 		return nil

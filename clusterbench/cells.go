@@ -606,7 +606,8 @@ func runB2OLTP3AZ(ctx context.Context, drvName string, cfg SuiteConfig, cellDir 
 		linReadErrors     int
 		linReadMismatches int
 		evReadErrors      int
-		evReadMismatches  int
+		evReadMissing     int
+		evReadCorrupt     int
 	)
 	for i := 0; i < readSamples; i++ {
 		if ctx.Err() != nil {
@@ -633,8 +634,10 @@ func runB2OLTP3AZ(ctx context.Context, drvName string, cfg SuiteConfig, cellDir 
 		ecancel()
 		if eerr != nil {
 			evReadErrors++
-		} else if !efound || !bytes.Equal(egot, payload) {
-			evReadMismatches++
+		} else if !efound {
+			evReadMissing++
+		} else if !bytes.Equal(egot, payload) {
+			evReadCorrupt++
 		} else {
 			evLats = append(evLats, elat)
 		}
@@ -677,7 +680,7 @@ func runB2OLTP3AZ(ctx context.Context, drvName string, cfg SuiteConfig, cellDir 
 		LinearizableReadErrors:     linReadErrors,
 		LinearizableReadMismatches: linReadMismatches,
 		EventualReadErrors:         evReadErrors,
-		EventualReadMismatches:     evReadMismatches,
+		EventualReadMismatches:     evReadMissing + evReadCorrupt,
 		WireBytesSent:              wireSent,
 		WireBytesRecv:              wireRecv,
 		WireBytesPerLogicalMB:      wirePerLogicalMB,
@@ -687,11 +690,14 @@ func runB2OLTP3AZ(ctx context.Context, drvName string, cfg SuiteConfig, cellDir 
 	if linReadMismatches > 0 {
 		return b2Res, t1, fmt.Errorf("B2 linearizable read payload mismatch/missing on %d/%d samples", linReadMismatches, readSamples)
 	}
+	if evReadCorrupt > 0 {
+		return b2Res, t1, fmt.Errorf("B2 eventual read corrupt payload mismatch on %d/%d samples", evReadCorrupt, readSamples)
+	}
 	if len(linLats) == 0 {
 		return b2Res, t1, fmt.Errorf("B2 collected 0 valid linearizable read samples (%d errors, %d mismatches)", linReadErrors, linReadMismatches)
 	}
 	if len(evLats) == 0 {
-		return b2Res, t1, fmt.Errorf("B2 collected 0 valid eventual read samples (%d errors, %d mismatches)", evReadErrors, evReadMismatches)
+		return b2Res, t1, fmt.Errorf("B2 collected 0 valid eventual read samples (%d errors, %d missing, %d corrupt)", evReadErrors, evReadMissing, evReadCorrupt)
 	}
 	return b2Res, t1, nil
 }
@@ -1385,16 +1391,28 @@ func runB5SnapshotCatchup(ctx context.Context, drvName string, cfg SuiteConfig, 
 		return nil, ClusterTelemetry{}, fmt.Errorf("B5 TriggerSnapshotAndRejoin: %w", err)
 	}
 
-	// Verify burst keys remain readable and intact after snapshot & catch-up.
+	// Verify burst keys remain readable and intact after snapshot & catch-up,
+	// checking BOTH linearizable reads AND direct reads on the recovered lagging
+	// replica itself when supported by the driver.
+	rv, hasReplicaVerify := drv.(ReplicaVerifyDriver)
 	verified := 0
 	for i := 0; i < burstKeys; i++ {
 		k := []byte(fmt.Sprintf("burst-%05d", i))
 		gctx, gcancel := context.WithTimeout(ctx, 3*time.Second)
 		got, found, gerr := drv.Get(gctx, 1, k, ReadLinearizable)
 		gcancel()
-		if gerr == nil && found && bytes.Equal(got, valPayload) {
-			verified++
+		if gerr != nil || !found || !bytes.Equal(got, valPayload) {
+			continue
 		}
+		if hasReplicaVerify {
+			rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+			rgot, rfound, rerr := rv.GetFromNode(rctx, laggingNode, 1, k)
+			rcancel()
+			if rerr != nil || !rfound || !bytes.Equal(rgot, valPayload) {
+				continue
+			}
+		}
+		verified++
 	}
 
 	tel, _ := drv.Telemetry(ctx)

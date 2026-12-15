@@ -3,6 +3,7 @@ package etcdmultiraft
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
@@ -658,5 +659,303 @@ func TestEtcdMultiRaft_InitialLeaderPlacesAllPartitionsOnNode1(t *testing.T) {
 		if !ok || lid != 1 {
 			t.Fatalf("partition %d leader=%d (ok=%v), want node 1 (initial_leader=1)", p, lid, ok)
 		}
+	}
+}
+
+func TestEtcdMultiRaft_RestartAfterMidRestoreCrashRecoversCleanly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{PutLatency: time.Millisecond, GetLatency: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	// Inject 503 on HTTP Range GETs so RestorePartitionSnapshot wipes local keys
+	// via clearRange after persisting restoring_snap, then fails mid-restore.
+	var failRangeGets atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.Header.Get("Range") != "" && failRangeGets.Load() {
+			http.Error(w, "injected range 503", http.StatusServiceUnavailable)
+			return
+		}
+		targetURL := s3.URL() + r.URL.RequestURI()
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for k, vals := range r.Header {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		FSync:       true,
+		ObjStoreURL: proxy.URL,
+		Extra:       map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	largeVal := bytes.Repeat([]byte("R"), 4096)
+	if err := drv.Put(ctx, 1, []byte("seed"), largeVal); err != nil {
+		t.Fatalf("Put seed: %v", err)
+	}
+	leaderID, ok := drv.LeaderNode(1)
+	if !ok {
+		t.Fatal("expected leader")
+	}
+	lagNodeID := 1
+	if leaderID == 1 {
+		lagNodeID = 3
+	}
+	drv.mu.RLock()
+	lag := drv.nodes[lagNodeID]
+	drv.mu.RUnlock()
+
+	seedDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(seedDeadline) {
+		if val, found, rerr := lag.readLocal(1, []byte("seed")); rerr == nil && found && bytes.Equal(val, largeVal) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if val, found, rerr := lag.readLocal(1, []byte("seed")); rerr != nil || !found || !bytes.Equal(val, largeVal) {
+		t.Fatalf("follower node %d did not replicate seed key before partition: found=%v err=%v", lagNodeID, found, rerr)
+	}
+
+	if err := drv.PartitionNode(lagNodeID); err != nil {
+		t.Fatalf("PartitionNode: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("k%02d", i)), largeVal); err != nil {
+			t.Fatalf("burst Put %d: %v", i, err)
+		}
+	}
+	leader := drv.pickLeaderNode(1)
+	if leader == nil {
+		t.Fatal("expected active leader")
+	}
+	snapMeta, err := leader.createAndCompactSnapshot(ctx, 1)
+	if err != nil {
+		t.Fatalf("createAndCompactSnapshot: %v", err)
+	}
+
+	failRangeGets.Store(true)
+	_ = drv.HealNetwork()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if lag.groupSnapshotError(ctx, 1) != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lag.groupSnapshotError(ctx, 1) == nil {
+		t.Fatal("expected mid-restore snapshot error")
+	}
+
+	// Verify seed was wiped AND restoring_snap marker is durably stored in TreeDB.
+	lag.dbMu.RLock()
+	_, seedFound, seedErr := shared.TreeDBGet(lag.db, shared.PartitionKey(1, []byte("seed")))
+	_, markerFound, markerErr := shared.TreeDBGet(lag.db, shared.MetaKey("restoring_snap", 1))
+	lag.dbMu.RUnlock()
+	if seedErr != nil || seedFound {
+		t.Fatalf("expected seed wiped mid-restore: found=%v err=%v", seedFound, seedErr)
+	}
+	if markerErr != nil || !markerFound {
+		t.Fatalf("expected durable restoring_snap marker in TreeDB: found=%v err=%v", markerFound, markerErr)
+	}
+
+	// Partition lagNode BEFORE crash/restart so we can verify RestartNode itself
+	// recovers "seed" solely from durable restoring_snap + WAL replay without
+	// trusting the stale pre-clear applied_idx!
+	if err := drv.PartitionNode(lagNodeID); err != nil {
+		t.Fatalf("PartitionNode before kill: %v", err)
+	}
+	if err := drv.KillNode(ctx, lagNodeID); err != nil {
+		t.Fatalf("KillNode(%d): %v", lagNodeID, err)
+	}
+	if err := drv.RestartNode(ctx, lagNodeID); err != nil {
+		t.Fatalf("RestartNode(%d): %v", lagNodeID, err)
+	}
+
+	val, found, rerr := drv.GetFromNode(ctx, lagNodeID, 1, []byte("seed"))
+	if rerr != nil || !found || !bytes.Equal(val, largeVal) {
+		t.Fatalf("RestartNode failed to recover wiped seed via restoring_snap + WAL replay: found=%v len=%d err=%v", found, len(val), rerr)
+	}
+
+	// Clear S3 fault and heal -> lagging replica installs the full snapshot and catches up!
+	failRangeGets.Store(false)
+	_ = drv.HealNetwork()
+	drv.mu.RLock()
+	restartedLag := drv.nodes[lagNodeID]
+	drv.mu.RUnlock()
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if restartedLag.groupAppliedIndex(ctx, 1) >= snapMeta.AppliedIndex && restartedLag.groupSnapshotError(ctx, 1) == nil {
+			break
+		}
+		drv.wakePartition(1)
+		time.Sleep(25 * time.Millisecond)
+	}
+	if restartedLag.groupAppliedIndex(ctx, 1) < snapMeta.AppliedIndex || restartedLag.groupSnapshotError(ctx, 1) != nil {
+		t.Fatalf("restarted follower failed to catch up after heal: idx=%d snap=%d err=%v",
+			restartedLag.groupAppliedIndex(ctx, 1), snapMeta.AppliedIndex, restartedLag.groupSnapshotError(ctx, 1))
+	}
+	for i := 0; i < 10; i++ {
+		k := []byte(fmt.Sprintf("k%02d", i))
+		got, ok, gerr := drv.GetFromNode(ctx, lagNodeID, 1, k)
+		if gerr != nil || !ok || !bytes.Equal(got, largeVal) {
+			t.Fatalf("lagging node missing %q after snapshot catchup: found=%v len=%d err=%v", string(k), ok, len(got), gerr)
+		}
+	}
+}
+
+func TestEtcdMultiRaft_PeerBatchFramesSplitWithinLimit(t *testing.T) {
+	msgs := make([]peerWireMsg, 7)
+	for i := range msgs {
+		msgs[i] = peerWireMsg{
+			part: uint64(i + 1),
+			raw:  bytes.Repeat([]byte{byte('a' + i)}, 30),
+		}
+	}
+	// Each message takes 12+30=42 bytes; with 4-byte count header, max 100 bytes
+	// holds at most 2 messages (4 + 84 = 88 <= 100), splitting 7 msgs into 4 frames.
+	frames := encodePeerBatchFrames(msgs, 100)
+	if len(frames) != 4 {
+		t.Fatalf("expected 4 split frames, got %d", len(frames))
+	}
+	var decoded []peerWireMsg
+	for fi, frame := range frames {
+		if len(frame) > 100 {
+			t.Fatalf("frame[%d] exceeded limit: len=%d > 100", fi, len(frame))
+		}
+		count := int(binary.BigEndian.Uint32(frame[0:4]))
+		off := 4
+		for i := 0; i < count; i++ {
+			part := binary.BigEndian.Uint64(frame[off : off+8])
+			mlen := int(binary.BigEndian.Uint32(frame[off+8 : off+12]))
+			off += 12
+			decoded = append(decoded, peerWireMsg{
+				part: part,
+				raw:  append([]byte(nil), frame[off:off+mlen]...),
+			})
+			off += mlen
+		}
+		if off != len(frame) {
+			t.Fatalf("frame[%d] trailing bytes: off=%d len=%d", fi, off, len(frame))
+		}
+	}
+	if len(decoded) != len(msgs) {
+		t.Fatalf("decoded %d msgs, want %d", len(decoded), len(msgs))
+	}
+	for i := range msgs {
+		if decoded[i].part != msgs[i].part || !bytes.Equal(decoded[i].raw, msgs[i].raw) {
+			t.Fatalf("decoded[%d] mismatch", i)
+		}
+	}
+	if maxRaftProposalPayloadBytes >= clusterbench.MaxTransportFrameBytes {
+		t.Fatalf("maxRaftProposalPayloadBytes=%d must stay below MaxTransportFrameBytes=%d",
+			maxRaftProposalPayloadBytes, clusterbench.MaxTransportFrameBytes)
+	}
+	if maxPeerBatchFrameBytes >= clusterbench.MaxTransportFrameBytes {
+		t.Fatalf("maxPeerBatchFrameBytes=%d must stay below MaxTransportFrameBytes=%d",
+			maxPeerBatchFrameBytes, clusterbench.MaxTransportFrameBytes)
+	}
+}
+
+func TestEtcdMultiRaft_VerifyLaggingReplicaDetectsMissingKey(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	for i := 0; i < 8; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("k%d", i)), []byte(fmt.Sprintf("val-%d", i))); err != nil {
+			t.Fatalf("Put k%d: %v", i, err)
+		}
+	}
+	leader := drv.pickLeaderNode(1)
+	if leader == nil {
+		t.Fatal("expected leader")
+	}
+	lagID := 3
+	if leader.id == 3 {
+		lagID = 2
+	}
+	drv.mu.RLock()
+	lag := drv.nodes[lagID]
+	drv.mu.RUnlock()
+
+	leaderIdx := leader.groupAppliedIndex(ctx, 1)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if lag.groupAppliedIndex(ctx, 1) >= leaderIdx {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lag.groupAppliedIndex(ctx, 1) < leaderIdx {
+		t.Fatalf("follower did not reach leader appliedIndex %d", leaderIdx)
+	}
+
+	sample, err := samplePartitionKeys(leader.db, 1, 64)
+	if err != nil {
+		t.Fatalf("samplePartitionKeys: %v", err)
+	}
+	if len(sample) != 8 {
+		t.Fatalf("expected 8 sampled keys, got %d", len(sample))
+	}
+	if err := drv.verifyLaggingReplicaKeys(ctx, lag, 1, sample); err != nil {
+		t.Fatalf("expected healthy lagging replica verification to pass, got: %v", err)
+	}
+
+	// Negative control: delete k3 directly from lagNode's local TreeDB while
+	// keeping lagNode.appliedIndex == leaderIdx unchanged!
+	lag.dbMu.RLock()
+	delErr := lag.db.Delete(shared.PartitionKey(1, []byte("k3")))
+	lag.dbMu.RUnlock()
+	if delErr != nil {
+		t.Fatalf("direct delete k3 on lagNode: %v", delErr)
+	}
+	if _, found, err := drv.GetFromNode(ctx, lagID, 1, []byte("k3")); err != nil || found {
+		t.Fatalf("expected GetFromNode to see deleted k3 as missing: found=%v err=%v", found, err)
+	}
+	verr := drv.verifyLaggingReplicaKeys(ctx, lag, 1, sample)
+	if verr == nil || !strings.Contains(verr.Error(), `"k3"`) {
+		t.Fatalf("expected verifyLaggingReplicaKeys to catch missing k3 even when appliedIndex matches, got: %v", verr)
 	}
 }

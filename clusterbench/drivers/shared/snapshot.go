@@ -226,6 +226,12 @@ func RestorePartitionSnapshot(
 	return restored, nil
 }
 
+// ClearPartitionRange deletes all user data keys belonging to partition in db.
+func ClearPartitionRange(db *treedb.DB, partition uint64) error {
+	start, end := PartitionRange(partition)
+	return clearRange(db, start, end)
+}
+
 func clearRange(db *treedb.DB, start, end []byte) error {
 	it, err := db.Iterator(start, end)
 	if err != nil {

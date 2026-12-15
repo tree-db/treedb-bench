@@ -12,6 +12,7 @@ import (
 
 type ednEvent struct {
 	timeNS   int64
+	tieRank  int
 	seq      int
 	evType   string // ":invoke", ":ok", ":fail", ":info"
 	process  string // integer string or ":nemesis"
@@ -98,6 +99,12 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 		nextProcID = 0
 	}
 
+	type procTimeKey struct {
+		proc   string
+		timeNS int64
+	}
+	priorCompletes := make(map[procTimeKey]int)
+
 	events := make([]ednEvent, 0, len(sortedOps)*2+len(nemesis))
 	seq := 0
 	for _, op := range sortedOps {
@@ -118,8 +125,10 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 		proc := fmt.Sprintf("%d", procID)
 		fName := ednOpFunction(op.Kind)
 
+		invokeRank := 2 * priorCompletes[procTimeKey{proc: proc, timeNS: op.StartNS}]
 		events = append(events, ednEvent{
 			timeNS:   op.StartNS,
+			tieRank:  invokeRank,
 			seq:      seq,
 			evType:   ":invoke",
 			process:  proc,
@@ -132,9 +141,15 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 		if endNS < op.StartNS {
 			endNS = op.StartNS
 		}
+		endKey := procTimeKey{proc: proc, timeNS: endNS}
+		completeCount := priorCompletes[endKey]
+		completeRank := 2*completeCount + 1
+		priorCompletes[endKey] = completeCount + 1
+
 		evType := ednOutcomeType(op)
 		events = append(events, ednEvent{
 			timeNS:   endNS,
+			tieRank:  completeRank,
 			seq:      seq,
 			evType:   evType,
 			process:  proc,
@@ -157,6 +172,7 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 		}
 		events = append(events, ednEvent{
 			timeNS:   nev.TimeNS,
+			tieRank:  0,
 			seq:      seq,
 			evType:   ":info",
 			process:  ":nemesis",
@@ -166,14 +182,19 @@ func buildEDNEvents(ops []OpRecord, nemesis []NemesisEvent) []ednEvent {
 		seq++
 	}
 
-	// Sort strictly by (timeNS, seq). Because sortedOps places sequential ops
-	// from the same process in chronological/recorded order with
-	// invoke(A).seq < complete(A).seq < invoke(B).seq < complete(B).seq, equal
-	// timestamps always preserve invoke-before-complete for zero-duration ops
-	// AND complete(A)-before-invoke(B) for adjacent same-process ops (A.EndNS == B.StartNS).
+	// Sort strictly by (timeNS, tieRank, seq):
+	//  - Cross-client timestamp ties place another client's :invoke (rank 0)
+	//    BEFORE a completing client's :ok/:fail/:info (rank 1), preserving
+	//    true concurrency overlap at boundary timestamps (e.g. [10,20] vs [20,30]).
+	//  - Same-process sequential ties increment priorCompletes so complete(A)
+	//    (rank 2c+1) ALWAYS precedes invoke(B) (rank 2(c+1)) AND invoke(Z)
+	//    (rank 2c) precedes complete(Z) (rank 2c+1) for zero-duration ops!
 	sort.Slice(events, func(i, j int) bool {
 		if events[i].timeNS != events[j].timeNS {
 			return events[i].timeNS < events[j].timeNS
+		}
+		if events[i].tieRank != events[j].tieRank {
+			return events[i].tieRank < events[j].tieRank
 		}
 		return events[i].seq < events[j].seq
 	})

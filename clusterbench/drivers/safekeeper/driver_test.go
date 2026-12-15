@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -408,6 +409,15 @@ func TestSafekeeper_LocalSnapshotPreservesCommittedSuffixOnRestart(t *testing.T)
 
 	// 3. Compact log at older snapLSN on the leader (appends WALRecordLocalSnapshot
 	//    AFTER the post-0..post-3 WALRecordEntries in the leader's WAL!).
+	owner.closeMu.RLock()
+	ps.mu.Lock()
+	postLSN := ps.appliedLSN
+	ps.mu.Unlock()
+	owner.closeMu.RUnlock()
+	if postLSN <= snapLSN {
+		t.Fatalf("expected postLSN (%d) > snapLSN (%d)", postLSN, snapLSN)
+	}
+
 	leader := drv.pickLogLeader(1)
 	if leader == nil {
 		t.Fatal("expected log leader")
@@ -418,9 +428,58 @@ func TestSafekeeper_LocalSnapshotPreservesCommittedSuffixOnRestart(t *testing.T)
 		t.Fatalf("compactLog(%d): %v", snapLSN, err)
 	}
 
-	// 4. Restart every Safekeeper node (and force standby owner promotion) so
-	//    WALRecordLocalSnapshot replay is exercised and must preserve post-0..post-3!
+	// 4. Partition leaderID BEFORE restarting it so peers CANNOT repair its log,
+	//    then inspect restarted leaderID's own storage compaction boundary and
+	//    preserved post-snapshot suffix directly!
+	if err := drv.PartitionNode(leaderID); err != nil {
+		t.Fatalf("PartitionNode(%d): %v", leaderID, err)
+	}
+	if err := drv.KillNode(ctx, leaderID); err != nil {
+		t.Fatalf("KillNode(%d): %v", leaderID, err)
+	}
+	if err := drv.RestartNode(ctx, leaderID); err != nil {
+		t.Fatalf("RestartNode(%d): %v", leaderID, err)
+	}
+	drv.mu.RLock()
+	restartedLeader := drv.logNodes[leaderID]
+	drv.mu.RUnlock()
+	if restartedLeader == nil {
+		t.Fatalf("expected restarted log node %d", leaderID)
+	}
+	gotSnap, firstIdx, frames, err := restartedLeader.readTail(ctx, 1, snapLSN, postLSN, true)
+	if err != nil {
+		t.Fatalf("isolated restarted leader readTail(%d..%d): %v", snapLSN, postLSN, err)
+	}
+	if gotSnap == nil || gotSnap.AppliedIndex != snapLSN {
+		t.Fatalf("restarted leader snapshot boundary = %+v, want AppliedIndex=%d", gotSnap, snapLSN)
+	}
+	if firstIdx != snapLSN+1 {
+		t.Fatalf("restarted leader firstIdx = %d, want %d (WALRecordLocalSnapshot compaction boundary)", firstIdx, snapLSN+1)
+	}
+	seenPost := make(map[string]string)
+	for _, fr := range frames {
+		if len(fr.cmdBytes) == 0 {
+			continue
+		}
+		cmd, derr := shared.DecodeCommand(fr.cmdBytes)
+		if derr == nil && cmd.Op == shared.CmdPut {
+			seenPost[string(cmd.Key)] = string(cmd.Val)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		k := fmt.Sprintf("post-%d", i)
+		if seenPost[k] != "after-snap" {
+			t.Fatalf("isolated restarted leader missing suffix key %q after WALRecordLocalSnapshot replay (seen=%v)", k, seenPost)
+		}
+	}
+
+	// 5. Heal and restart remaining Safekeeper nodes so full cluster + standby
+	//    owner verify pre-0..pre-3 and post-0..post-3 linearizably!
+	_ = drv.HealNetwork()
 	for id := 1; id <= 3; id++ {
+		if id == leaderID {
+			continue
+		}
 		if err := drv.KillNode(ctx, id); err != nil {
 			t.Fatalf("KillNode(%d): %v", id, err)
 		}
@@ -647,5 +706,115 @@ func TestSafekeeper_InitialLeaderPlacesAllPartitionsOnNode1(t *testing.T) {
 		if !ok || lid != 1 {
 			t.Fatalf("partition %d leader=%d (ok=%v), want node 1 (initial_leader=1)", p, lid, ok)
 		}
+	}
+}
+
+func TestSafekeeper_ReopenSameDataDirDoesNotDuplicateTxnAppend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	dataDir := t.TempDir()
+	cfg := clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    dataDir,
+		FSync:      true,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}
+
+	drv1 := New()
+	if err := drv1.Start(ctx, cfg); err != nil {
+		t.Fatalf("drv1.Start: %v", err)
+	}
+	res, err := drv1.TxnAppend(ctx, 1, []clusterbench.TxnAppendOp{
+		{Kind: clusterbench.TxnOpAppend, Key: "acct", Value: 10},
+		{Kind: clusterbench.TxnOpAppend, Key: "acct", Value: 20},
+		{Kind: clusterbench.TxnOpRead, Key: "acct"},
+	})
+	if err != nil {
+		_ = drv1.Close()
+		t.Fatalf("drv1.TxnAppend: %v", err)
+	}
+	if !reflect.DeepEqual(res[2].Result, []int64{10, 20}) {
+		_ = drv1.Close()
+		t.Fatalf("drv1 initial list = %v, want [10 20]", res[2].Result)
+	}
+	if err := drv1.Close(); err != nil {
+		t.Fatalf("drv1.Close: %v", err)
+	}
+
+	// Reopen a brand-new Driver instance against the EXACT same DataDir.
+	// The freshly promoted owner MUST open a brand-new empty TreeDB directory
+	// so replaying the Safekeeper WAL does NOT duplicate [10, 20]!
+	drv2 := New()
+	if err := drv2.Start(ctx, cfg); err != nil {
+		t.Fatalf("drv2.Start: %v", err)
+	}
+	defer func() { _ = drv2.Close() }()
+
+	res2, err := drv2.TxnAppend(ctx, 1, []clusterbench.TxnAppendOp{
+		{Kind: clusterbench.TxnOpRead, Key: "acct"},
+		{Kind: clusterbench.TxnOpAppend, Key: "acct", Value: 30},
+		{Kind: clusterbench.TxnOpRead, Key: "acct"},
+	})
+	if err != nil {
+		t.Fatalf("drv2.TxnAppend: %v", err)
+	}
+	if !reflect.DeepEqual(res2[0].Result, []int64{10, 20}) {
+		t.Fatalf("reopened list before append = %v, want [10 20] (duplicated replay!)", res2[0].Result)
+	}
+	if !reflect.DeepEqual(res2[2].Result, []int64{10, 20, 30}) {
+		t.Fatalf("reopened list after append = %v, want [10 20 30]", res2[2].Result)
+	}
+}
+
+func TestSafekeeper_PeerBatchFramesSplitWithinLimit(t *testing.T) {
+	msgs := make([]peerWireMsg, 7)
+	for i := range msgs {
+		msgs[i] = peerWireMsg{
+			part: uint64(i + 1),
+			raw:  bytes.Repeat([]byte{byte('x' + i%3)}, 30),
+		}
+	}
+	frames := encodePeerBatchFrames(msgs, 100)
+	if len(frames) != 4 {
+		t.Fatalf("expected 4 split frames, got %d", len(frames))
+	}
+	var decoded []peerWireMsg
+	for fi, frame := range frames {
+		if len(frame) > 100 {
+			t.Fatalf("frame[%d] exceeded limit: len=%d > 100", fi, len(frame))
+		}
+		count := int(binary.BigEndian.Uint32(frame[0:4]))
+		off := 4
+		for i := 0; i < count; i++ {
+			part := binary.BigEndian.Uint64(frame[off : off+8])
+			mlen := int(binary.BigEndian.Uint32(frame[off+8 : off+12]))
+			off += 12
+			decoded = append(decoded, peerWireMsg{
+				part: part,
+				raw:  append([]byte(nil), frame[off:off+mlen]...),
+			})
+			off += mlen
+		}
+		if off != len(frame) {
+			t.Fatalf("frame[%d] trailing bytes: off=%d len=%d", fi, off, len(frame))
+		}
+	}
+	if len(decoded) != len(msgs) {
+		t.Fatalf("decoded %d msgs, want %d", len(decoded), len(msgs))
+	}
+	for i := range msgs {
+		if decoded[i].part != msgs[i].part || !bytes.Equal(decoded[i].raw, msgs[i].raw) {
+			t.Fatalf("decoded[%d] mismatch", i)
+		}
+	}
+	if maxSKProposalPayloadBytes >= clusterbench.MaxTransportFrameBytes {
+		t.Fatalf("maxSKProposalPayloadBytes=%d must stay below MaxTransportFrameBytes=%d",
+			maxSKProposalPayloadBytes, clusterbench.MaxTransportFrameBytes)
+	}
+	if maxPeerBatchFrameBytes >= clusterbench.MaxTransportFrameBytes {
+		t.Fatalf("maxPeerBatchFrameBytes=%d must stay below MaxTransportFrameBytes=%d",
+			maxPeerBatchFrameBytes, clusterbench.MaxTransportFrameBytes)
 	}
 }

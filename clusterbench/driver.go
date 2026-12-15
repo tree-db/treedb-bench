@@ -148,6 +148,14 @@ type AppendTxnDriver interface {
 	TxnAppend(ctx context.Context, partition uint64, ops []TxnAppendOp) ([]TxnAppendOp, error)
 }
 
+// ReplicaVerifyDriver is an optional ClusterDriver extension allowing tests and
+// B5 snapshot-catchup verification to inspect state directly on a specific
+// replica's local storage (e.g. confirming the lagging replica itself restored
+// every burst key rather than relying solely on leader reads).
+type ReplicaVerifyDriver interface {
+	GetFromNode(ctx context.Context, nodeID int, partition uint64, key []byte) (val []byte, found bool, err error)
+}
+
 // Common sentinel errors returned by drivers.
 var (
 	ErrNotStarted        = errors.New("clusterbench: driver not started")

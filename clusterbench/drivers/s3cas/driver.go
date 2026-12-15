@@ -215,14 +215,22 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 }
 
 func (d *Driver) openNode(nodeID int) (*s3Node, error) {
-	nodeDir := filepath.Join(d.cfg.DataDir, fmt.Sprintf("s3cas-node-%d-%d", nodeID, d.reqSeq.Add(1)))
+	if err := os.MkdirAll(d.cfg.DataDir, 0o755); err != nil {
+		return nil, err
+	}
+	nodeDir, err := os.MkdirTemp(d.cfg.DataDir, fmt.Sprintf("s3cas-n%d-*", nodeID))
+	if err != nil {
+		return nil, fmt.Errorf("s3cas: create node %d dir: %w", nodeID, err)
+	}
 	dbDir := filepath.Join(nodeDir, "treedb")
 	snapDir := filepath.Join(nodeDir, "snapwork")
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		_ = os.RemoveAll(nodeDir)
 		return nil, err
 	}
 	db, err := shared.OpenTreeDB(dbDir, false)
 	if err != nil {
+		_ = os.RemoveAll(nodeDir)
 		return nil, fmt.Errorf("s3cas: open node %d treedb: %w", nodeID, err)
 	}
 	return &s3Node{
@@ -276,7 +284,11 @@ func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterb
 	if err := shared.ValidateTxnAppendOps(ops); err != nil {
 		return nil, err
 	}
-	opsCopy := append([]clusterbench.TxnAppendOp(nil), ops...)
+	opsCopy := make([]clusterbench.TxnAppendOp, len(ops))
+	for i, op := range ops {
+		op.Result = nil
+		opsCopy[i] = op
+	}
 	res, err := d.submitWrite(ctx, shared.Command{
 		Op:        shared.CmdTxnAppend,
 		Partition: partition,
@@ -381,7 +393,7 @@ func (d *Driver) flushBatch(ps *partState, batch []*writeWaiter) {
 	ps.ioMu.Lock()
 	defer ps.ioMu.Unlock()
 
-	node, _, err := d.ensureMountedLocked(ctx, ps, 0)
+	node, _, err := d.ensureMountedLocked(ctx, ps, 0, false)
 	if err != nil {
 		for _, w := range batch {
 			w.done <- writeReply{err: err}
@@ -462,7 +474,7 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 	ps.ioMu.Lock()
 	defer ps.ioMu.Unlock()
 
-	node, _, err := d.ensureMountedLocked(ctx, ps, 0)
+	node, _, err := d.ensureMountedLocked(ctx, ps, 0, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -477,7 +489,7 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 			// nextSeq already exists -> we were fenced! Cold-mount fresh state.
 			ps.mounted = false
 			d.activeMounts.Add(-1)
-			node, _, err = d.ensureMountedLocked(ctx, ps, 0)
+			node, _, err = d.ensureMountedLocked(ctx, ps, 0, false)
 			if err != nil {
 				return nil, false, err
 			}
@@ -501,7 +513,7 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 // fence on a healthy node (or preferredNodeID if > 0), returning the mounted
 // node and the exact number of WAL data commands replayed during cold-mount
 // hydration (excluding fencing records). Caller holds ps.ioMu.
-func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferredNodeID int) (*s3Node, uint64, error) {
+func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferredNodeID int, strictPreferred bool) (*s3Node, uint64, error) {
 	if ps.mounted {
 		node := d.healthyNode(ps.ownerNodeID)
 		if node != nil && node.gen == ps.ownerGen && (preferredNodeID == 0 || preferredNodeID == ps.ownerNodeID) {
@@ -512,7 +524,18 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 		d.activeMounts.Add(-1)
 	}
 
-	targetNode := d.pickMountNode(ps.partition, preferredNodeID)
+	var targetNode *s3Node
+	if strictPreferred {
+		if preferredNodeID < 1 || preferredNodeID > d.cfg.Nodes {
+			return nil, 0, clusterbench.ErrInvalidNode
+		}
+		targetNode = d.healthyNode(preferredNodeID)
+		if targetNode == nil {
+			return nil, 0, fmt.Errorf("s3cas: target node %d unavailable for mount", preferredNodeID)
+		}
+	} else {
+		targetNode = d.pickMountNode(ps.partition, preferredNodeID)
+	}
 	if targetNode == nil {
 		return nil, 0, errors.New("s3cas: no healthy node available to mount partition")
 	}
@@ -797,6 +820,38 @@ func (d *Driver) LeaderNode(partition uint64) (int, bool) {
 	return 1, true
 }
 
+// GetFromNode implements clusterbench.ReplicaVerifyDriver by reading directly
+// from nodeID's local TreeDB cache for partition.
+func (d *Driver) GetFromNode(ctx context.Context, nodeID int, partition uint64, key []byte) ([]byte, bool, error) {
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	d.mu.RLock()
+	if !d.started || d.closed {
+		d.mu.RUnlock()
+		return nil, false, clusterbench.ErrNotStarted
+	}
+	if _, ok := d.parts[partition]; !ok {
+		d.mu.RUnlock()
+		return nil, false, clusterbench.ErrInvalidPartition
+	}
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		d.mu.RUnlock()
+		return nil, false, clusterbench.ErrInvalidNode
+	}
+	node := d.nodes[nodeID]
+	d.mu.RUnlock()
+	if node == nil {
+		return nil, false, errors.New("s3cas: node stopped")
+	}
+	node.closeMu.RLock()
+	defer node.closeMu.RUnlock()
+	if node.closed {
+		return nil, false, errors.New("s3cas: node closed")
+	}
+	return shared.TreeDBGet(node.db, shared.PartitionKey(partition, key))
+}
+
 // TriggerSnapshotAndRejoin publishes an immutable treedb.dev/objstore snapshot
 // of partition into S3Sim, atomically compacts manifest.json via If-Match CAS,
 // heals/restarts laggingNodeID, and cold-mounts partition on laggingNodeID from
@@ -809,7 +864,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	ps.ioMu.Lock()
-	node, _, err := d.ensureMountedLocked(ctx, ps, 0)
+	node, _, err := d.ensureMountedLocked(ctx, ps, 0, false)
 	if err != nil {
 		ps.ioMu.Unlock()
 		return clusterbench.SnapshotRejoinResult{}, err
@@ -856,7 +911,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	ps.ioMu.Lock()
-	_, replayEntries, mountErr := d.ensureMountedLocked(ctx, ps, laggingNodeID)
+	_, replayEntries, mountErr := d.ensureMountedLocked(ctx, ps, laggingNodeID, true)
 	ps.ioMu.Unlock()
 	if mountErr != nil {
 		return clusterbench.SnapshotRejoinResult{}, mountErr

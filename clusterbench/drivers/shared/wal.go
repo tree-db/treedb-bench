@@ -44,13 +44,16 @@ type GroupWAL struct {
 	fsync           bool
 	maxPayloadBytes int
 
-	mu     sync.Mutex
-	file   *os.File
-	closed bool
-	queue  []*walBatchReq
-	notify chan struct{}
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	mu       sync.Mutex
+	file     *os.File
+	writeFn  func([]byte) (int, error)
+	syncFn   func() error
+	closed   bool
+	writeErr error
+	queue    []*walBatchReq
+	notify   chan struct{}
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
 
 	fsyncCount   atomic.Int64
 	bytesWritten atomic.Int64
@@ -100,6 +103,8 @@ func openGroupWAL(dir string, fsync bool, replayFn func(*os.File) ([]WALRecord, 
 		fsync:           fsync,
 		maxPayloadBytes: MaxWALRecordPayloadBytes,
 		file:            f,
+		writeFn:         f.Write,
+		syncFn:          f.Sync,
 		notify:          make(chan struct{}, 1),
 		stopCh:          make(chan struct{}),
 	}
@@ -220,6 +225,11 @@ func (w *GroupWAL) Append(ctx context.Context, records []WALRecord) error {
 		w.mu.Unlock()
 		return errors.New("shared wal: closed")
 	}
+	if w.writeErr != nil {
+		err := w.writeErr
+		w.mu.Unlock()
+		return err
+	}
 	w.queue = append(w.queue, req)
 	w.mu.Unlock()
 
@@ -259,8 +269,17 @@ func (w *GroupWAL) flushPending(buf *[]byte, abortErr error) {
 		}
 		batch := w.queue
 		w.queue = nil
+		latchedErr := w.writeErr
+		writeFn := w.writeFn
+		syncFn := w.syncFn
 		w.mu.Unlock()
 
+		if latchedErr != nil {
+			for _, req := range batch {
+				req.done <- latchedErr
+			}
+			return
+		}
 		if abortErr != nil {
 			for _, req := range batch {
 				req.done <- abortErr
@@ -276,12 +295,12 @@ func (w *GroupWAL) flushPending(buf *[]byte, abortErr error) {
 
 		var err error
 		if len(*buf) > 0 {
-			if _, werr := w.file.Write(*buf); werr != nil {
+			if _, werr := writeFn(*buf); werr != nil {
 				err = werr
 			} else {
 				w.bytesWritten.Add(int64(len(*buf)))
 				if w.fsync {
-					if serr := w.file.Sync(); serr != nil {
+					if serr := syncFn(); serr != nil {
 						err = serr
 					} else {
 						w.fsyncCount.Add(1)
@@ -290,8 +309,27 @@ func (w *GroupWAL) flushPending(buf *[]byte, abortErr error) {
 			}
 			w.batches.Add(1)
 		}
+		if err != nil {
+			// Latch the WAL I/O failure so no subsequent Append can ever land
+			// behind a torn/partial write on disk!
+			w.mu.Lock()
+			if w.writeErr == nil {
+				w.writeErr = err
+			}
+			latched := w.writeErr
+			extra := w.queue
+			w.queue = nil
+			w.mu.Unlock()
+			for _, req := range batch {
+				req.done <- latched
+			}
+			for _, req := range extra {
+				req.done <- latched
+			}
+			return
+		}
 		for _, req := range batch {
-			req.done <- err
+			req.done <- nil
 		}
 	}
 }

@@ -160,3 +160,19 @@ func TestFaultyNetwork_PipelinedDelayThroughput(t *testing.T) {
 		t.Fatalf("expected pipelined delivery << 200ms, took %s", elapsed)
 	}
 }
+
+func TestFaultyNetwork_RejectsOversizedFrame(t *testing.T) {
+	fn := NewFaultyNetwork(0, 0)
+	defer func() { _ = fn.Close() }()
+
+	if _, err := fn.RegisterNode(1, func(int, []byte) {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fn.RegisterNode(2, func(int, []byte) {}); err != nil {
+		t.Fatal(err)
+	}
+	oversized := make([]byte, MaxTransportFrameBytes+1)
+	if err := fn.Send(1, 2, oversized); err == nil {
+		t.Fatalf("expected Send to reject frame larger than MaxTransportFrameBytes (%d)", MaxTransportFrameBytes)
+	}
+}
