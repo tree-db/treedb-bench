@@ -968,7 +968,17 @@ func canonicalizeOutputPath(p string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		raw = wd + string(os.PathSeparator) + raw
+		if vol := filepath.VolumeName(raw); vol != "" {
+			if strings.EqualFold(vol, filepath.VolumeName(wd)) {
+				raw = wd + string(os.PathSeparator) + raw[len(vol):]
+			} else {
+				raw = vol + string(os.PathSeparator) + raw[len(vol):]
+			}
+		} else if os.PathSeparator == '\\' && len(raw) > 0 && (raw[0] == '\\' || raw[0] == '/') {
+			raw = filepath.VolumeName(wd) + raw
+		} else {
+			raw = wd + string(os.PathSeparator) + raw
+		}
 	}
 	cur := filepath.VolumeName(raw) + string(os.PathSeparator)
 	queue := splitRawPathComponents(raw)
@@ -1020,6 +1030,32 @@ func sameOutputPath(a, b string) bool {
 		return filepath.Clean(a) == filepath.Clean(b)
 	}
 	return canonA == canonB
+}
+
+func writeBenchmarkOutputs(jsonPath, mdPath string, jsonBytes, mdBytes []byte) error {
+	if sameOutputPath(jsonPath, mdPath) {
+		return fmt.Errorf("-json-out and -md-out must not target the same path (%q vs %q)", jsonPath, mdPath)
+	}
+	if jsonPath != "" {
+		if err := writeOutputFile(jsonPath, jsonBytes); err != nil {
+			return fmt.Errorf("write json-out: %w", err)
+		}
+	}
+	if mdPath != "" {
+		if jsonPath != "" {
+			// Re-check at the OS inode level after creating jsonPath to catch
+			// case-insensitive filesystem aliases (e.g. macOS APFS) and links.
+			if fiJSON, errJ := os.Stat(jsonPath); errJ == nil {
+				if fiMD, errM := os.Stat(mdPath); errM == nil && os.SameFile(fiJSON, fiMD) {
+					return fmt.Errorf("-json-out and -md-out resolve to the same file (%q vs %q)", jsonPath, mdPath)
+				}
+			}
+		}
+		if err := writeOutputFile(mdPath, mdBytes); err != nil {
+			return fmt.Errorf("write md-out: %w", err)
+		}
+	}
+	return nil
 }
 
 func writeOutputFile(path string, data []byte) error {
@@ -1089,22 +1125,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	var rawJSON []byte
 	if cfg.JSONOut != "" {
-		raw, err := json.MarshalIndent(rep, "", "  ")
+		var err error
+		rawJSON, err = json.MarshalIndent(rep, "", "  ")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "marshal json: %v\n", err)
 			os.Exit(1)
 		}
-		raw = append(raw, '\n')
-		if err := writeOutputFile(cfg.JSONOut, raw); err != nil {
-			fmt.Fprintf(os.Stderr, "write json-out: %v\n", err)
-			os.Exit(1)
-		}
+		rawJSON = append(rawJSON, '\n')
 	}
-	if cfg.MarkdownOut != "" {
-		if err := writeOutputFile(cfg.MarkdownOut, []byte(md)); err != nil {
-			fmt.Fprintf(os.Stderr, "write md-out: %v\n", err)
-			os.Exit(1)
-		}
+	if err := writeBenchmarkOutputs(cfg.JSONOut, cfg.MarkdownOut, rawJSON, []byte(md)); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
 	}
 }

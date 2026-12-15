@@ -181,3 +181,43 @@ func TestSameOutputPathSymlinksAndRelative(t *testing.T) {
 		t.Fatalf("expected relative report.json == %q", reportJSON)
 	}
 }
+
+func TestWriteBenchmarkOutputsProtectsSameFile(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "report.json")
+	mdPath := filepath.Join(dir, "report.md")
+	jsonData := []byte("{\"ok\":true}\n")
+	mdData := []byte("# report\n")
+
+	if err := writeBenchmarkOutputs(jsonPath, mdPath, jsonData, mdData); err != nil {
+		t.Fatalf("distinct outputs failed: %v", err)
+	}
+	if got, err := os.ReadFile(jsonPath); err != nil || string(got) != string(jsonData) {
+		t.Fatalf("json content=%q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(mdPath); err != nil || string(got) != string(mdData) {
+		t.Fatalf("md content=%q err=%v", got, err)
+	}
+
+	if err := writeBenchmarkOutputs(jsonPath, jsonPath, jsonData, mdData); err == nil {
+		t.Fatal("expected identical paths to fail")
+	}
+
+	// Verify post-write os.SameFile check catches case-insensitive aliases without overwriting JSON.
+	caseDir := t.TempDir()
+	lower := filepath.Join(caseDir, "out.json")
+	upper := filepath.Join(caseDir, "OUT.JSON")
+	err := writeBenchmarkOutputs(lower, upper, jsonData, mdData)
+	fiLower, errL := os.Stat(lower)
+	fiUpper, errU := os.Stat(upper)
+	if errL == nil && errU == nil && os.SameFile(fiLower, fiUpper) {
+		if err == nil {
+			t.Fatal("expected case-insensitive alias to be rejected")
+		}
+		if got, rerr := os.ReadFile(lower); rerr != nil || string(got) != string(jsonData) {
+			t.Fatalf("json file was overwritten on case-insensitive alias: got=%q err=%v", got, rerr)
+		}
+	} else if err != nil {
+		t.Fatalf("case-sensitive distinct files failed unexpectedly: %v", err)
+	}
+}
