@@ -295,6 +295,25 @@ func verifyGetManyResponse(body []byte, wantCount int) error {
 			if int(count) != wantCount {
 				return fmt.Errorf("documents count=%d want %d", count, wantCount)
 			}
+			pos := cn
+			var payloadTotal uint64
+			for i := 0; i < wantCount; i++ {
+				itemLen, ln := binary.Uvarint(payload[pos:])
+				if ln <= 0 {
+					return fmt.Errorf("malformed document length at index %d", i)
+				}
+				pos += ln
+				if itemLen == 0 {
+					return fmt.Errorf("empty document payload at index %d", i)
+				}
+				if itemLen > uint64(len(payload)-pos)-payloadTotal {
+					return fmt.Errorf("truncated documents payload at index %d", i)
+				}
+				payloadTotal += itemLen
+			}
+			if uint64(len(payload)-pos) != payloadTotal {
+				return fmt.Errorf("documents payload len=%d want %d", len(payload)-pos, payloadTotal)
+			}
 			sawDocs = true
 		case wireSectionPresenceBitmap:
 			wantBytes := (wantCount + 7) / 8
@@ -743,6 +762,9 @@ func runCase(
 	}
 	p50, p95, p99 := latencyPercentilesUs(allSamples)
 	reqs := totalReqs.Load()
+	if reqs == 0 {
+		return benchResultRow{}, errors.New("measurement phase completed 0 requests")
+	}
 	docs := reqs * uint64(batchSize)
 	secs := elapsed.Seconds()
 	reqPerSec := float64(reqs) / secs
@@ -883,7 +905,7 @@ func main() {
 	depthsFlag := flag.String("depths", "1,8,16,32", "Comma-separated client pipeline depths")
 	connsFlag := flag.String("conns", "1,16", "Comma-separated TCP connection counts")
 	batchSizeFlag := flag.Int("batch-size", 1, "Document IDs per CommandGetMany request (default 1 matches PR #198)")
-	docPadFlag := flag.Int("doc-pad-bytes", 960, "Padding bytes per document (~1 KiB total JSON doc at 960)")
+	docPadFlag := flag.Int("doc-pad-bytes", 994, "Padding bytes per document (1,024 B total JSON doc at 994)")
 	durationFlag := flag.Duration("duration", 3*time.Second, "Measurement duration per (dataset, conns, depth) case")
 	warmupFlag := flag.Duration("warmup", 500*time.Millisecond, "Warmup duration per case")
 	jsonOutFlag := flag.String("json-out", "", "Optional path to write structured JSON report")
@@ -906,6 +928,11 @@ func main() {
 		os.Exit(2)
 	}
 
+	if *jsonOutFlag != "" && *mdOutFlag != "" && filepath.Clean(*jsonOutFlag) == filepath.Clean(*mdOutFlag) {
+		fmt.Fprintf(os.Stderr, "invalid output flags: -json-out and -md-out must not target the same path (%q)\n", *jsonOutFlag)
+		os.Exit(2)
+	}
+
 	cfg := benchConfig{
 		Datasets:    datasets,
 		Depths:      depths,
@@ -923,7 +950,10 @@ func main() {
 	}
 
 	md := renderMarkdown(rep)
-	fmt.Print(md)
+	if _, err := fmt.Print(md); err != nil {
+		fmt.Fprintf(os.Stderr, "write stdout: %v\n", err)
+		os.Exit(1)
+	}
 
 	if cfg.JSONOut != "" {
 		raw, err := json.MarshalIndent(rep, "", "  ")
