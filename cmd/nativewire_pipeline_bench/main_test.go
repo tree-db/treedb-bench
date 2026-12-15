@@ -60,3 +60,29 @@ func TestNativewirePipelineBenchSmoke(t *testing.T) {
 		t.Fatalf("markdown missing expected table/dataset:\n%s", md)
 	}
 }
+
+func TestReservoirSamplingRetainsEarlySamples(t *testing.T) {
+	const (
+		maxSamples = maxSamplesPerWorker
+		totalObs   = 200_000
+	)
+	samples := make([]int64, 0, maxSamples)
+	rng := uint64(0x9e3779b97f4a7c15)
+	for i := uint64(1); i <= totalObs; i++ {
+		samples = recordReservoirSample(samples, i, maxSamples, &rng, int64(i))
+	}
+	if len(samples) != maxSamples {
+		t.Fatalf("len(samples)=%d want %d", len(samples), maxSamples)
+	}
+	var earlyQuarter int
+	for _, v := range samples {
+		if v <= totalObs/4 {
+			earlyQuarter++
+		}
+	}
+	// Expected ~25% (~2048); allow wide deterministic sanity band [15%, 35%].
+	if earlyQuarter < maxSamples*15/100 || earlyQuarter > maxSamples*35/100 {
+		t.Fatalf("earlyQuarter=%d/%d (%.1f%%), want uniform ~25%%",
+			earlyQuarter, maxSamples, 100.0*float64(earlyQuarter)/float64(maxSamples))
+	}
+}

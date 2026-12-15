@@ -106,15 +106,15 @@ type benchReport struct {
 }
 
 type pipeConn struct {
-	conn            net.Conn
-	reader          *bufio.Reader
-	handle          uint64
-	reqBuf          []byte
-	body            []byte
-	resp            []byte
-	hdrBuf          [wireFrameHeaderLenV1]byte
-	reqID           uint64
-	deadlineRefresh int
+	conn                net.Conn
+	reader              *bufio.Reader
+	handle              uint64
+	reqBuf              []byte
+	body                []byte
+	resp                []byte
+	hdrBuf              [wireFrameHeaderLenV1]byte
+	reqID               uint64
+	nextDeadlineRefresh time.Time
 }
 
 type wireHeader struct {
@@ -326,17 +326,19 @@ func dialPipeConn(addr, collectionName string) (*pipeConn, error) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	if err := c.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+	now := time.Now()
+	if err := c.SetDeadline(now.Add(15 * time.Second)); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("set handshake deadline: %w", err)
 	}
 	pc := &pipeConn{
-		conn:   c,
-		reader: bufio.NewReaderSize(c, 64<<10),
-		reqBuf: make([]byte, 0, 16<<10),
-		body:   make([]byte, 0, 512),
-		resp:   make([]byte, 0, 64<<10),
-		reqID:  1,
+		conn:                c,
+		reader:              bufio.NewReaderSize(c, 64<<10),
+		reqBuf:              make([]byte, 0, 16<<10),
+		body:                make([]byte, 0, 512),
+		resp:                make([]byte, 0, 64<<10),
+		reqID:               1,
+		nextDeadlineRefresh: now.Add(5 * time.Second),
 	}
 
 	helloFrame := appendWireHeader(nil, wireHeader{
@@ -422,14 +424,16 @@ func extractCollectionHandle(body []byte) (uint64, error) {
 	return 0, errors.New("missing collection_handle section")
 }
 
-func (pc *pipeConn) runWave(depth int, batchSize int, baseSeq uint64, allIDs [][]byte, reqIDs [][]byte) error {
-	if pc.deadlineRefresh == 0 {
-		if err := pc.conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+func (pc *pipeConn) runWave(now time.Time, depth int, batchSize int, baseSeq uint64, allIDs [][]byte, reqIDs [][]byte) error {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !now.Before(pc.nextDeadlineRefresh) {
+		if err := pc.conn.SetDeadline(now.Add(15 * time.Second)); err != nil {
 			return err
 		}
-		pc.deadlineRefresh = 256
+		pc.nextDeadlineRefresh = now.Add(5 * time.Second)
 	}
-	pc.deadlineRefresh--
 
 	pc.reqBuf = pc.reqBuf[:0]
 	firstReqID := pc.reqID + 1
@@ -644,7 +648,8 @@ func runCase(
 	if warmup > 0 {
 		warmDeadline := time.Now().Add(warmup)
 		var wg sync.WaitGroup
-		var firstErr atomic.Value
+		var firstErrOnce sync.Once
+		var firstErr error
 		for i := 0; i < numConns; i++ {
 			wg.Add(1)
 			go func(workerID int) {
@@ -652,9 +657,13 @@ func runCase(
 				pc := clients[workerID]
 				reqIDs := make([][]byte, batchSize)
 				seq := uint64(workerID+1) * 1000003
-				for time.Now().Before(warmDeadline) {
-					if err := pc.runWave(depth, batchSize, seq, allIDs, reqIDs); err != nil {
-						firstErr.CompareAndSwap(nil, err)
+				for {
+					now := time.Now()
+					if !now.Before(warmDeadline) {
+						return
+					}
+					if err := pc.runWave(now, depth, batchSize, seq, allIDs, reqIDs); err != nil {
+						firstErrOnce.Do(func() { firstErr = err })
 						return
 					}
 					seq += uint64(depth * batchSize)
@@ -662,23 +671,29 @@ func runCase(
 			}(i)
 		}
 		wg.Wait()
-		if v := firstErr.Load(); v != nil {
-			return benchResultRow{}, fmt.Errorf("warmup: %w", v.(error))
+		if firstErr != nil {
+			return benchResultRow{}, fmt.Errorf("warmup: %w", firstErr)
 		}
 	} else {
 		// Always execute at least 1 priming wave per connection.
 		reqIDs := make([][]byte, batchSize)
 		for i := 0; i < numConns; i++ {
-			if err := clients[i].runWave(depth, batchSize, uint64(i+1), allIDs, reqIDs); err != nil {
+			if err := clients[i].runWave(time.Now(), depth, batchSize, uint64(i+1), allIDs, reqIDs); err != nil {
 				return benchResultRow{}, fmt.Errorf("priming wave: %w", err)
 			}
 		}
 	}
 
+	// Ensure each connection refreshes its deadline at measurement start.
+	for _, pc := range clients {
+		pc.nextDeadlineRefresh = time.Time{}
+	}
+
 	// Timed measurement phase.
 	var totalReqs atomic.Uint64
 	var totalErrs atomic.Uint64
-	var firstErr atomic.Value
+	var firstErrOnce sync.Once
+	var firstErr error
 	workerSamples := make([][]int64, numConns)
 	start := time.Now()
 	deadline := start.Add(duration)
@@ -692,26 +707,24 @@ func runCase(
 			reqIDs := make([][]byte, batchSize)
 			samples := make([]int64, 0, min(maxSamplesPerWorker, 1024))
 			seq := uint64(workerID+1) * 2654435761
+			rng := uint64(workerID+1) * 0x9e3779b97f4a7c15
 			var waves uint64
-			for time.Now().Before(deadline) {
+			for {
 				t0 := time.Now()
-				if err := pc.runWave(depth, batchSize, seq, allIDs, reqIDs); err != nil {
+				if !t0.Before(deadline) {
+					break
+				}
+				if err := pc.runWave(t0, depth, batchSize, seq, allIDs, reqIDs); err != nil {
 					totalErrs.Add(1)
-					firstErr.CompareAndSwap(nil, err)
+					firstErrOnce.Do(func() { firstErr = err })
 					return
 				}
 				dt := time.Since(t0).Nanoseconds()
 				if dt <= 0 {
 					dt = 1
 				}
-				if len(samples) < maxSamplesPerWorker {
-					samples = append(samples, dt)
-				} else {
-					// Deterministic reservoir replacement so memory is bounded.
-					slot := int((waves * 11400714819323198485) % uint64(maxSamplesPerWorker))
-					samples[slot] = dt
-				}
 				waves++
+				samples = recordReservoirSample(samples, waves, maxSamplesPerWorker, &rng, dt)
 				totalReqs.Add(uint64(depth))
 				seq += uint64(depth * batchSize)
 			}
@@ -720,8 +733,8 @@ func runCase(
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
-	if v := firstErr.Load(); v != nil {
-		return benchResultRow{}, v.(error)
+	if firstErr != nil {
+		return benchResultRow{}, firstErr
 	}
 
 	allSamples := make([]int64, 0, numConns*1024)
@@ -753,6 +766,27 @@ func runCase(
 		WaveP95Us:   p95,
 		WaveP99Us:   p99,
 	}, nil
+}
+
+func splitMix64(state *uint64) uint64 {
+	*state += 0x9e3779b97f4a7c15
+	z := *state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+// recordReservoirSample implements Algorithm R reservoir sampling for the
+// 1-indexed seen-th observation using a deterministic SplitMix64 PRNG so
+// bounded memory retains a uniform sample across the entire measurement window.
+func recordReservoirSample(samples []int64, seen uint64, maxSamples int, rng *uint64, val int64) []int64 {
+	if len(samples) < maxSamples {
+		return append(samples, val)
+	}
+	if j := splitMix64(rng) % seen; j < uint64(maxSamples) {
+		samples[j] = val
+	}
+	return samples
 }
 
 func latencyPercentilesUs(samples []int64) (p50, p95, p99 float64) {
