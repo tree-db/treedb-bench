@@ -1,0 +1,15 @@
+{
+  "versions": {
+    "psycopg": "3.2.13",
+    "reference": 170005,
+    "candidate": 170005
+  },
+  "results": [],
+  "candidate_id": "pg17",
+  "injected": false,
+  "counts": {
+    "match": 41
+  },
+  "total": 41,
+  "passed": true
+}

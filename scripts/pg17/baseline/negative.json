@@ -1,0 +1,76 @@
+{
+  "versions": {
+    "psycopg": "3.2.13",
+    "reference": 170005,
+    "candidate": 170005
+  },
+  "results": [
+    {
+      "group": "crud",
+      "name": "order",
+      "sql": "SELECT name FROM people ORDER BY id DESC",
+      "status": "mismatch",
+      "diff": [
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              ""
+            ]
+          ],
+          [
+            null
+          ],
+          [
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "injected"
+            ]
+          ],
+          [
+            null
+          ],
+          [
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      }
+    }
+  ],
+  "candidate_id": "pg17",
+  "injected": true,
+  "counts": {
+    "match": 40,
+    "mismatch": 1
+  },
+  "total": 41,
+  "passed": false
+}
