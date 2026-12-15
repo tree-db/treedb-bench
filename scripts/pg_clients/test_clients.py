@@ -1,0 +1,22 @@
+import unittest
+from unittest.mock import patch
+import run
+
+
+class ClientTests(unittest.TestCase):
+    def test_reject_missing_and_false_pass(self):
+        for line in ("", "PASS", '{"status":"passed"}', '{"status":"passed","stage":"readback","value":"wrong"}'):
+            self.assertEqual(run.parse(line, 0)["status"], "setup")
+        line = '{"status":"passed","stage":"readback","value":"committed"}'
+        self.assertEqual(run.parse(line, 1)["status"], "setup")
+        self.assertEqual(run.parse(line, 0)["status"], "passed")
+
+    def test_control_blocks_candidate(self):
+        with patch.object(run, "probe", return_value={"status": "failed"}) as probe:
+            out = run.pair("pgx", "ref", "target")
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(out["candidate"]["status"], "blocked")
+
+    def test_dsn_not_logged(self):
+        msg = '{"status":"failed","stage":"insert","detail":"postgres://user:secret@example"}'
+        self.assertNotIn("secret", str(run.parse(msg, 1)))
