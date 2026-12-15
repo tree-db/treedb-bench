@@ -86,3 +86,21 @@ func TestReservoirSamplingRetainsEarlySamples(t *testing.T) {
 			earlyQuarter, maxSamples, 100.0*float64(earlyQuarter)/float64(maxSamples))
 	}
 }
+
+func TestWeightedLatencyPercentilesUnbiasedAcrossWorkers(t *testing.T) {
+	fastSamples := make([]int64, maxSamplesPerWorker)
+	for i := range fastSamples {
+		fastSamples[i] = 10_000 // 10 µs
+	}
+	slowSamples := make([]int64, 1_000)
+	for i := range slowSamples {
+		slowSamples[i] = 5_000_000 // 5,000 µs
+	}
+	p50, p95, p99 := weightedLatencyPercentilesUs([]workerLatencyReservoir{
+		{samples: fastSamples, waves: 99_000},
+		{samples: slowSamples, waves: 1_000},
+	})
+	if p50 != 10.0 || p95 != 10.0 || p99 != 10.0 {
+		t.Fatalf("weighted percentiles = (p50=%.1f, p95=%.1f, p99=%.1f) µs, want (10.0, 10.0, 10.0)", p50, p95, p99)
+	}
+}

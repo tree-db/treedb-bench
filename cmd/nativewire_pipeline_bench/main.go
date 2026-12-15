@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -306,7 +305,8 @@ func verifyGetManyResponse(body []byte, wantCount int) error {
 				if itemLen == 0 {
 					return fmt.Errorf("empty document payload at index %d", i)
 				}
-				if itemLen > uint64(len(payload)-pos)-payloadTotal {
+				remaining := uint64(len(payload) - pos)
+				if payloadTotal > remaining || itemLen > remaining-payloadTotal {
 					return fmt.Errorf("truncated documents payload at index %d", i)
 				}
 				payloadTotal += itemLen
@@ -713,7 +713,7 @@ func runCase(
 	var totalErrs atomic.Uint64
 	var firstErrOnce sync.Once
 	var firstErr error
-	workerSamples := make([][]int64, numConns)
+	workerReservoirs := make([]workerLatencyReservoir, numConns)
 	start := time.Now()
 	deadline := start.Add(duration)
 
@@ -747,7 +747,10 @@ func runCase(
 				totalReqs.Add(uint64(depth))
 				seq += uint64(depth * batchSize)
 			}
-			workerSamples[workerID] = samples
+			workerReservoirs[workerID] = workerLatencyReservoir{
+				samples: samples,
+				waves:   waves,
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -756,11 +759,7 @@ func runCase(
 		return benchResultRow{}, firstErr
 	}
 
-	allSamples := make([]int64, 0, numConns*1024)
-	for _, s := range workerSamples {
-		allSamples = append(allSamples, s...)
-	}
-	p50, p95, p99 := latencyPercentilesUs(allSamples)
+	p50, p95, p99 := weightedLatencyPercentilesUs(workerReservoirs)
 	reqs := totalReqs.Load()
 	if reqs == 0 {
 		return benchResultRow{}, errors.New("measurement phase completed 0 requests")
@@ -811,20 +810,52 @@ func recordReservoirSample(samples []int64, seen uint64, maxSamples int, rng *ui
 	return samples
 }
 
-func latencyPercentilesUs(samples []int64) (p50, p95, p99 float64) {
-	if len(samples) == 0 {
+type workerLatencyReservoir struct {
+	samples []int64
+	waves   uint64
+}
+
+type weightedLatencySample struct {
+	durNs  int64
+	weight float64
+}
+
+// weightedLatencyPercentilesUs merges per-worker reservoirs by weighting each
+// retained sample by worker.waves / len(worker.samples), avoiding slow-worker
+// bias when workers complete different numbers of waves.
+func weightedLatencyPercentilesUs(reservoirs []workerLatencyReservoir) (p50, p95, p99 float64) {
+	totalSamples := 0
+	for _, r := range reservoirs {
+		if r.waves > 0 && len(r.samples) > 0 {
+			totalSamples += len(r.samples)
+		}
+	}
+	if totalSamples == 0 {
 		return 0, 0, 0
 	}
-	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	weighted := make([]weightedLatencySample, 0, totalSamples)
+	var totalWeight float64
+	for _, r := range reservoirs {
+		if r.waves == 0 || len(r.samples) == 0 {
+			continue
+		}
+		w := float64(r.waves) / float64(len(r.samples))
+		totalWeight += float64(r.waves)
+		for _, s := range r.samples {
+			weighted = append(weighted, weightedLatencySample{durNs: s, weight: w})
+		}
+	}
+	sort.Slice(weighted, func(i, j int) bool { return weighted[i].durNs < weighted[j].durNs })
 	pct := func(q float64) float64 {
-		idx := int(math.Ceil(q*float64(len(samples)))) - 1
-		if idx < 0 {
-			idx = 0
+		target := q * totalWeight
+		var acc float64
+		for _, ws := range weighted {
+			acc += ws.weight
+			if acc >= target {
+				return float64(ws.durNs) / 1000.0
+			}
 		}
-		if idx >= len(samples) {
-			idx = len(samples) - 1
-		}
-		return float64(samples[idx]) / 1000.0
+		return float64(weighted[len(weighted)-1].durNs) / 1000.0
 	}
 	return pct(0.50), pct(0.95), pct(0.99)
 }
@@ -888,6 +919,32 @@ func parseDatasets(raw string, padBytes int) ([]datasetSpec, error) {
 	return out, nil
 }
 
+func canonicalOutputPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if realPath, err := filepath.EvalSymlinks(abs); err == nil {
+		return realPath
+	}
+	if parentReal, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(parentReal, filepath.Base(abs))
+	}
+	return abs
+}
+
+func sameOutputPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if fiA, errA := os.Stat(a); errA == nil {
+		if fiB, errB := os.Stat(b); errB == nil && os.SameFile(fiA, fiB) {
+			return true
+		}
+	}
+	return canonicalOutputPath(a) == canonicalOutputPath(b)
+}
+
 func writeOutputFile(path string, data []byte) error {
 	if path == "" {
 		return nil
@@ -928,8 +985,8 @@ func main() {
 		os.Exit(2)
 	}
 
-	if *jsonOutFlag != "" && *mdOutFlag != "" && filepath.Clean(*jsonOutFlag) == filepath.Clean(*mdOutFlag) {
-		fmt.Fprintf(os.Stderr, "invalid output flags: -json-out and -md-out must not target the same path (%q)\n", *jsonOutFlag)
+	if sameOutputPath(*jsonOutFlag, *mdOutFlag) {
+		fmt.Fprintf(os.Stderr, "invalid output flags: -json-out and -md-out must not target the same path (%q vs %q)\n", *jsonOutFlag, *mdOutFlag)
 		os.Exit(2)
 	}
 
