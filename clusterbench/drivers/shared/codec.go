@@ -280,17 +280,33 @@ func OpenTreeDB(dir string, durable bool) (*treedb.DB, error) {
 	return treedb.Open(opts)
 }
 
-// TreeDBGet looks up key in db and distinguishes missing keys from present
-// empty values accurately.
+// TreeDBGet looks up key in db against a single point-in-time snapshot and
+// distinguishes missing keys from present empty values accurately without
+// racing against concurrent insertions.
 func TreeDBGet(db *treedb.DB, key []byte) ([]byte, bool, error) {
-	val, err := db.Get(key)
+	if db == nil {
+		return nil, false, fmt.Errorf("%w: %w", clusterbench.ErrClosed, treedb.ErrClosed)
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		return nil, false, fmt.Errorf("%w: %w", clusterbench.ErrClosed, treedb.ErrClosed)
+	}
+	defer func() { _ = snap.Close() }()
+
+	val, err := snap.Get(key)
 	if err != nil {
+		if errors.Is(err, treedb.ErrKeyNotFound) {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	if val != nil {
 		return val, true, nil
 	}
-	has, err := db.Has(key)
+	// Defensive fallback in case a snapshot implementation returns (nil, nil)
+	// for either a missing key or a present empty value: query existence against
+	// the exact same snapshot so concurrent writes cannot interleave.
+	has, err := snap.Has(key)
 	if err != nil {
 		return nil, false, err
 	}
