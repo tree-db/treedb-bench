@@ -945,6 +945,22 @@
                 (assoc :s3-requests-during-fault s3-total-reqs
                        :s3-faults-injected s3-total-injected)))))))))
 
+(defn protocol-checker
+  "Fails verification if any client operation observed a malformed HTTP 200
+  response (:error :malformed-response), preserving :info semantics for
+  potentially committed mutations while ensuring protocol defects cannot
+  silently produce a passing verification run."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [bad (->> history
+                     (filter #(= :malformed-response (:error %)))
+                     (mapv (fn [op]
+                             (select-keys op [:index :process :type :f :error :malformed-body]))))]
+        {:valid? (empty? bad)
+         :malformed-response-count (count bad)
+         :samples (vec (take 5 bad))}))))
+
 ;; ---------------------------------------------------------------------------
 ;; Workloads
 ;; ---------------------------------------------------------------------------
@@ -1138,6 +1154,7 @@
             :checker (checker/compose
                       {:workload (:checker workload)
                        :nemesis (nemesis-checker nem-mode faults)
+                       :protocol (protocol-checker)
                        :stats (checker/stats)
                        :exceptions (checker/unhandled-exceptions)})})))
 
