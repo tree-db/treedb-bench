@@ -59,10 +59,13 @@ type Server struct {
 	closed  bool
 	httpSrv *http.Server
 
-	nemMu       sync.Mutex
-	rng         *rand.Rand
-	killedNodes map[int]bool
-	pausedNodes map[int]bool
+	nemMu         sync.Mutex
+	rng           *rand.Rand
+	killedNodes   map[int]bool
+	pausedNodes   map[int]bool
+	s3FaultActive bool
+	s3FaultStart  clusterbench.S3SimStats
+	s3FaultCfg    clusterbench.S3FaultConfig
 }
 
 // NewServer constructs a Server wrapping cfg.Driver. The caller retains
@@ -146,13 +149,23 @@ func (s *Server) Capabilities() Capabilities {
 	_, hasPause := s.drv.(clusterbench.PauseableDriver)
 	_, hasS3Drv := s.drv.(clusterbench.S3FaultDriver)
 	_, hasLeader := s.drv.(clusterbench.LeaderAwareDriver)
+	hasS3Fault := hasS3Drv || s.s3sim != nil
+	s3Foreground := false
+	if hasS3Fault {
+		if strings.EqualFold(s.driverName, "s3cas") {
+			s3Foreground = true
+		} else if fg, ok := s.drv.(interface{ ForegroundObjectStore() bool }); ok && fg.ForegroundObjectStore() {
+			s3Foreground = true
+		}
+	}
 	return Capabilities{
-		CAS:         hasCAS,
-		AppendTxn:   hasTxn,
-		LinkMatrix:  hasLM,
-		PauseNode:   hasPause,
-		S3Fault:     hasS3Drv || s.s3sim != nil,
-		LeaderAware: hasLeader,
+		CAS:               hasCAS,
+		AppendTxn:         hasTxn,
+		LinkMatrix:        hasLM,
+		PauseNode:         hasPause,
+		S3Fault:           hasS3Fault,
+		S3FaultForeground: s3Foreground,
+		LeaderAware:       hasLeader,
 	}
 }
 
@@ -848,7 +861,9 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			fcfg.Error412Rate = req.S3Fault.Error412Rate
 			fcfg.FailAll503 = req.S3Fault.FailAll503
 		}
+		var startStats clusterbench.S3SimStats
 		if s.s3sim != nil {
+			startStats = s.s3sim.Stats()
 			s.s3sim.SetFaultInjection(fcfg)
 		}
 		if hasS3Drv {
@@ -861,6 +876,7 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		healed := false
+		var s3ReqsPtr, s3InjPtr *int64
 		if dur > 0 {
 			sleepErr := clusterbench.SleepContext(ctx, dur)
 			if s.s3sim != nil {
@@ -873,10 +889,21 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			healed = true
+			if s.s3sim != nil {
+				reqs, inj := computeS3FaultDelta(startStats, s.s3sim.Stats(), fcfg)
+				s3ReqsPtr = &reqs
+				s3InjPtr = &inj
+			}
 			if sleepErr != nil {
 				s.writeDriverError(w, sleepErr, false)
 				return
 			}
+		} else {
+			s.nemMu.Lock()
+			s.s3FaultActive = true
+			s.s3FaultStart = startStats
+			s.s3FaultCfg = fcfg
+			s.nemMu.Unlock()
 		}
 		writeJSON(w, http.StatusOK, NemesisResponse{
 			OK:             true,
@@ -884,22 +911,30 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			ExecutedAction: action,
 			Detail: fmt.Sprintf("503_rate=%.2f 412_rate=%.2f fail_all_503=%v extra_put=%s extra_get=%s",
 				fcfg.Error503Rate, fcfg.Error412Rate, fcfg.FailAll503, fcfg.ExtraPutLatency, fcfg.ExtraGetLatency),
-			Healed: healed,
+			Healed:                healed,
+			S3RequestsDuringFault: s3ReqsPtr,
+			S3FaultsInjected:      s3InjPtr,
 		})
 
 	case "heal":
-		healedNodes, err := s.healAll(ctx)
+		healedNodes, s3ReqsPtr, s3InjPtr, err := s.healAll(ctx)
 		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
 		}
+		detail := "network healed, S3 faults cleared, paused/killed nodes restored"
+		if s3ReqsPtr != nil && s3InjPtr != nil {
+			detail = fmt.Sprintf("%s (s3_requests_during_fault=%d s3_faults_injected=%d)", detail, *s3ReqsPtr, *s3InjPtr)
+		}
 		writeJSON(w, http.StatusOK, NemesisResponse{
-			OK:             true,
-			Action:         action,
-			ExecutedAction: action,
-			TargetNodes:    healedNodes,
-			Detail:         "network healed, S3 faults cleared, paused/killed nodes restored",
-			Healed:         true,
+			OK:                    true,
+			Action:                action,
+			ExecutedAction:        action,
+			TargetNodes:           healedNodes,
+			Detail:                detail,
+			Healed:                true,
+			S3RequestsDuringFault: s3ReqsPtr,
+			S3FaultsInjected:      s3InjPtr,
 		})
 
 	default:
@@ -959,11 +994,34 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 // Internal Helpers
 // -----------------------------------------------------------------------------
 
-func (s *Server) healAll(ctx context.Context) ([]int, error) {
+func computeS3FaultDelta(start, end clusterbench.S3SimStats, cfg clusterbench.S3FaultConfig) (reqs, injected int64) {
+	reqs = (end.PutCount - start.PutCount) +
+		(end.GetCount - start.GetCount) +
+		(end.RangeCount - start.RangeCount) +
+		(end.ListCount - start.ListCount) +
+		(end.DeleteCount - start.DeleteCount) +
+		(end.Conflict412Count - start.Conflict412Count) +
+		(end.Fault503Count - start.Fault503Count)
+	injected = end.Fault503Count - start.Fault503Count
+	if cfg.Error412Rate > 0 {
+		injected += end.Conflict412Count - start.Conflict412Count
+	}
+	return reqs, injected
+}
+
+func (s *Server) healAll(ctx context.Context) ([]int, *int64, *int64, error) {
 	var errs []string
 	if err := s.drv.HealNetwork(); err != nil {
 		errs = append(errs, fmt.Sprintf("heal network: %v", err))
 	}
+
+	s.nemMu.Lock()
+	wasS3Fault := s.s3FaultActive
+	s3Start := s.s3FaultStart
+	s3Cfg := s.s3FaultCfg
+	s.s3FaultActive = false
+	s.nemMu.Unlock()
+
 	if s.s3sim != nil {
 		s.s3sim.ClearFaults()
 	}
@@ -971,6 +1029,13 @@ func (s *Server) healAll(ctx context.Context) ([]int, error) {
 		if err := s3d.ClearS3Fault(); err != nil {
 			errs = append(errs, fmt.Sprintf("clear s3 fault: %v", err))
 		}
+	}
+
+	var s3ReqsPtr, s3InjPtr *int64
+	if wasS3Fault && s.s3sim != nil {
+		reqs, inj := computeS3FaultDelta(s3Start, s.s3sim.Stats(), s3Cfg)
+		s3ReqsPtr = &reqs
+		s3InjPtr = &inj
 	}
 
 	restoredSet := make(map[int]struct{})
@@ -1006,9 +1071,9 @@ func (s *Server) healAll(ctx context.Context) ([]int, error) {
 	}
 	sort.Ints(restored)
 	if len(errs) > 0 {
-		return restored, errors.New(strings.Join(errs, "; "))
+		return restored, s3ReqsPtr, s3InjPtr, errors.New(strings.Join(errs, "; "))
 	}
-	return restored, nil
+	return restored, s3ReqsPtr, s3InjPtr, nil
 }
 
 func (s *Server) pickLeaderOrRandom(ctx context.Context, partition uint64, seed int64, retry bool) (int, bool) {

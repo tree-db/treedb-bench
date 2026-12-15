@@ -12,9 +12,10 @@
 #
 # Phase 1 (`--profile os-container`):
 #   Spins up 3 Debian SSH-enabled container nodes (`n1`, `n2`, `n3`) with
-#   NET_ADMIN + SYS_TIME capabilities for real iptables/tc partitions,
-#   SIGKILL/SIGSTOP, and clock-skew nemeses against standalone `treedb-cluster`
-#   binaries mounted under /opt/treedb.
+#   NET_ADMIN capability for real iptables/tc partitions and SIGKILL/SIGSTOP
+#   nemeses against standalone `treedb-cluster` binaries mounted under /opt/treedb.
+#   (SYS_TIME is intentionally omitted because Linux containers share the host
+#   realtime clock; use isolated VMs or libfaketime for `--nemesis clock`.)
 
 services:
   treedb-bridge:
@@ -38,7 +39,7 @@ services:
       timeout: 3s
       retries: 30
     ports:
-      - "18080:18080"
+      - "127.0.0.1:18080:18080"
 
   jepsen-control:
     build:
@@ -75,7 +76,6 @@ services:
     hostname: n1
     cap_add:
       - NET_ADMIN
-      - SYS_TIME
     volumes:
       - ${TREEDB_CLUSTER_BIN_DIR:-../../bin}:/opt/treedb:ro
 
@@ -88,7 +88,6 @@ services:
     hostname: n2
     cap_add:
       - NET_ADMIN
-      - SYS_TIME
     volumes:
       - ${TREEDB_CLUSTER_BIN_DIR:-../../bin}:/opt/treedb:ro
 
@@ -101,7 +100,6 @@ services:
     hostname: n3
     cap_add:
       - NET_ADMIN
-      - SYS_TIME
     volumes:
       - ${TREEDB_CLUSTER_BIN_DIR:-../../bin}:/opt/treedb:ro
 

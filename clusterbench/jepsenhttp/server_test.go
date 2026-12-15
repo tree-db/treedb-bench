@@ -770,3 +770,109 @@ func TestServer_PartitionMajoritiesRingRejectsFewerThanThreeNodes(t *testing.T) 
 		t.Fatalf("nodes=3 expected 1 SetMajoritiesRing call, got %d", mock3.ringCalls.Load())
 	}
 }
+
+func TestServer_S3FaultReportsObservedRequestsAndInjectedFaults(t *testing.T) {
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+		PutLatency: 0,
+		GetLatency: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Sim: %v", err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	// 1. Non-s3cas driver reports s3_fault=true but s3_fault_foreground=false,
+	//    and heal after an unexercised s3-fault explicitly reports 0/0.
+	mock := newMinimalMockDriver()
+	srvNoFG, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     mock,
+		DriverName: "etcd-multiraft",
+		S3Sim:      s3,
+		Nodes:      3,
+		Partitions: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer(etcd-multiraft): %v", err)
+	}
+	tsNoFG := httptest.NewServer(srvNoFG.Handler())
+	defer tsNoFG.Close()
+
+	resp, raw := doJSON(t, http.MethodGet, tsNoFG.URL+"/v1/health", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health status=%d body=%s", resp.StatusCode, raw)
+	}
+	var hNoFG jepsenhttp.HealthResponse
+	if err := json.Unmarshal(raw, &hNoFG); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
+	}
+	if !hNoFG.Capabilities.S3Fault || hNoFG.Capabilities.S3FaultForeground {
+		t.Fatalf("expected s3_fault=true s3_fault_foreground=false for etcd-multiraft, got %+v", hNoFG.Capabilities)
+	}
+
+	resp, raw = doJSON(t, http.MethodPost, tsNoFG.URL+"/v1/admin/nemesis",
+		`{"action":"s3-fault","s3_fault":{"fail_all_503":true}}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("s3-fault start status=%d body=%s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, http.MethodPost, tsNoFG.URL+"/v1/admin/nemesis", `{"action":"heal"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("heal status=%d body=%s", resp.StatusCode, raw)
+	}
+	var healZero jepsenhttp.NemesisResponse
+	if err := json.Unmarshal(raw, &healZero); err != nil {
+		t.Fatalf("unmarshal healZero: %v", err)
+	}
+	if healZero.S3RequestsDuringFault == nil || healZero.S3FaultsInjected == nil ||
+		*healZero.S3RequestsDuringFault != 0 || *healZero.S3FaultsInjected != 0 {
+		t.Fatalf("expected explicit 0/0 s3 fault counters when no S3 traffic occurred, got %+v raw=%s", healZero, raw)
+	}
+
+	// 2. s3cas driver advertises s3_fault_foreground=true and heal reports
+	//    non-zero s3_requests_during_fault and s3_faults_injected when S3 traffic hits the fault.
+	srvFG, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     mock,
+		DriverName: "s3cas",
+		S3Sim:      s3,
+		Nodes:      3,
+		Partitions: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer(s3cas): %v", err)
+	}
+	tsFG := httptest.NewServer(srvFG.Handler())
+	defer tsFG.Close()
+
+	resp, raw = doJSON(t, http.MethodGet, tsFG.URL+"/v1/health", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("s3cas health status=%d body=%s", resp.StatusCode, raw)
+	}
+	var hFG jepsenhttp.HealthResponse
+	if err := json.Unmarshal(raw, &hFG); err != nil {
+		t.Fatalf("unmarshal s3cas health: %v", err)
+	}
+	if !hFG.Capabilities.S3Fault || !hFG.Capabilities.S3FaultForeground {
+		t.Fatalf("expected s3_fault=true s3_fault_foreground=true for s3cas, got %+v", hFG.Capabilities)
+	}
+
+	resp, raw = doJSON(t, http.MethodPost, tsFG.URL+"/v1/admin/nemesis",
+		`{"action":"s3-fault","s3_fault":{"fail_all_503":true}}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("s3cas s3-fault start status=%d body=%s", resp.StatusCode, raw)
+	}
+	s3cli := clusterbench.NewS3Client(s3.URL())
+	for i := 0; i < 3; i++ {
+		_, _ = s3cli.Put(context.Background(), "probe-key", []byte("val"))
+	}
+	resp, raw = doJSON(t, http.MethodPost, tsFG.URL+"/v1/admin/nemesis", `{"action":"heal"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("s3cas heal status=%d body=%s", resp.StatusCode, raw)
+	}
+	var healHit jepsenhttp.NemesisResponse
+	if err := json.Unmarshal(raw, &healHit); err != nil {
+		t.Fatalf("unmarshal healHit: %v", err)
+	}
+	if healHit.S3RequestsDuringFault == nil || healHit.S3FaultsInjected == nil ||
+		*healHit.S3RequestsDuringFault != 3 || *healHit.S3FaultsInjected != 3 {
+		t.Fatalf("expected 3/3 s3 fault counters during fail_all_503 window, got %+v raw=%s", healHit, raw)
+	}
+}

@@ -21,12 +21,13 @@ type ErrorResponse struct {
 // Capabilities advertises which optional clusterbench interfaces the wrapped
 // ClusterDriver (and optional S3Sim) supports.
 type Capabilities struct {
-	CAS         bool `json:"cas"`
-	AppendTxn   bool `json:"append_txn"`
-	LinkMatrix  bool `json:"link_matrix"`
-	PauseNode   bool `json:"pause_node"`
-	S3Fault     bool `json:"s3_fault"`
-	LeaderAware bool `json:"leader_aware"`
+	CAS               bool `json:"cas"`
+	AppendTxn         bool `json:"append_txn"`
+	LinkMatrix        bool `json:"link_matrix"`
+	PauseNode         bool `json:"pause_node"`
+	S3Fault           bool `json:"s3_fault"`
+	S3FaultForeground bool `json:"s3_fault_foreground"`
+	LeaderAware       bool `json:"leader_aware"`
 }
 
 // HealthResponse is returned by GET /v1/health.
@@ -141,12 +142,14 @@ type NemesisRequest struct {
 
 // NemesisResponse is returned by POST /v1/admin/nemesis on HTTP 200.
 type NemesisResponse struct {
-	OK             bool   `json:"ok"`
-	Action         string `json:"action"`
-	ExecutedAction string `json:"executed_action"`
-	TargetNodes    []int  `json:"target_nodes,omitempty"`
-	Detail         string `json:"detail,omitempty"`
-	Healed         bool   `json:"healed,omitempty"`
+	OK                    bool   `json:"ok"`
+	Action                string `json:"action"`
+	ExecutedAction        string `json:"executed_action"`
+	TargetNodes           []int  `json:"target_nodes,omitempty"`
+	Detail                string `json:"detail,omitempty"`
+	Healed                bool   `json:"healed,omitempty"`
+	S3RequestsDuringFault *int64 `json:"s3_requests_during_fault,omitempty"`
+	S3FaultsInjected      *int64 `json:"s3_faults_injected,omitempty"`
 }
 
 // SnapshotRequest is the JSON request body for POST /v1/admin/snapshot.

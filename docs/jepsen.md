@@ -44,7 +44,7 @@ The `/v1/*` contract is reusable verbatim by Phase 1 standalone `treedb-cluster`
    - Indeterminate mutation errors (`503`, `504`, `500`, socket timeouts, connection resets) map to **`:info`** so Jepsen permanently retires the process ID and Knossos/Elle treat the mutation as possibly committed.
    - Side-effect-free read failures map to `:fail`.
 2. **Strict lost-write detection (`:absent` sentinel):** Official `knossos.model/cas-register` treats `nil` on `:read` as a wildcard (for invocation templates). Both `jepsen/src/jepsen/verify_edn.clj` and `jepsen/src/jepsen/treedb.clj` initialize `(knossos.model/cas-register :absent)` and encode missing/deleted keys on `:ok` reads and `:cas` expectations as `:absent`. As a result, a lost committed write (write `"v1"` `:ok` followed by not-found read `nil` `:ok`) is strictly rejected with `valid? false` rather than matching the wildcard!
-3. **Fail-closed nemesis verification (`nemesis-checker` + `/v1/health` preflight):** In `http-bridge` mode, `treedb-test` validates requested fault names and queries `GET /v1/health` upfront so unsupported combinations (e.g., `clock` in `http-bridge` mode or `partition-majorities-ring` against a driver with `link_matrix: false`) fail immediately. Additionally, `nemesis-checker` inside `checker/compose` fails the run (`:valid? false`) if any nemesis invocation returned an error/non-200 status, if zero faults succeeded, or if final recovery/heal failed.
+3. **Fail-closed nemesis verification (`nemesis-checker` + `/v1/health` preflight):** In `http-bridge` mode, `treedb-test` validates requested fault names and queries `GET /v1/health` upfront so unsupported combinations (e.g., `clock` in `http-bridge` mode, `partition-majorities-ring` against a driver with `link_matrix: false`, or `s3-fault` against a driver with `s3_fault_foreground: false`) fail immediately. Additionally, `nemesis-checker` inside `checker/compose` fails the run (`:valid? false`) if any nemesis invocation returned an error/non-200 status/exception, if any requested fault failed to execute (including `:kill-node-fallback`), if `:s3-fault` observed zero `s3_requests_during_fault` or zero `s3_faults_injected`, or if final recovery/heal failed.
 4. **Per-run key namespace isolation:** Every `treedb-test` invocation generates a unique `:key-prefix` (overridable via `--key-prefix`) applied to all wire keys sent to `/v1/kv/*` and `/v1/txn/append`, while keeping clean logical keys in Knossos/Elle histories so successive tests against a persistent bridge/cluster never collide on prior state.
 
 ---
@@ -105,9 +105,17 @@ make jepsen-docker-smoke
 # Customize driver, nemesis catalog, duration, or concurrency:
 make jepsen-docker-smoke \
   JEPSEN_DRIVER=safekeeper \
-  JEPSEN_NEMESIS=partition-majorities-ring,kill-leader,pause-node,s3-fault \
+  JEPSEN_NEMESIS=partition-majorities-ring,kill-leader,pause-node \
   JEPSEN_TIME_LIMIT=30 \
   JEPSEN_CONCURRENCY=6
+
+# Exercise foreground object-store S3 fault injection against s3cas:
+make jepsen-docker-smoke \
+  JEPSEN_DRIVER=s3cas \
+  JEPSEN_WORKLOADS=register \
+  JEPSEN_NEMESIS=kill-leader,pause-node,s3-fault \
+  JEPSEN_TIME_LIMIT=18 \
+  JEPSEN_CONCURRENCY=4
 ```
 
 Standard Jepsen artifacts (`history.edn`, `history.txt`, `results.edn`, `jepsen.log`, `timeline.html`) are written under `jepsen/store/` (gitignored).
@@ -126,11 +134,11 @@ docker compose -f jepsen/docker/docker-compose.yml up --abort-on-container-exit 
 When Phase 1 standalone `treedb-cluster` daemons implement the `/v1/kv/{read,write,delete,cas}`, `/v1/txn/append`, `/v1/health`, and `/v1/admin/snapshot` endpoints:
 
 1. Build Linux `treedb-cluster` binaries into `bin/` (or set `TREEDB_CLUSTER_BIN_DIR`).
-2. Start the Phase 1 OS-level container topology (`n1`, `n2`, `n3` with `NET_ADMIN` + `SYS_TIME`, `iptables`, `tc`, and SSH):
+2. Start the Phase 1 OS-level container topology (`n1`, `n2`, `n3` with `NET_ADMIN`, `iptables`, `tc`, and SSH; `SYS_TIME` is intentionally omitted because Linux containers share the host realtime clock):
    ```sh
    docker compose -f jepsen/docker/docker-compose.yml --profile os-container up -d n1 n2 n3
    ```
-3. Run the **exact same** `jepsen.treedb` Clojure suite in `os-container` mode targeting per-node HTTP endpoints (`--node-port 18080`) with real OS-level nemeses (`iptables` `partition-majorities-ring` / `partition-halves`, `SIGSTOP`/`SIGCONT` `hammer-time`, `SIGKILL`, or `clock` skew):
+3. Run the **exact same** `jepsen.treedb` Clojure suite in `os-container` mode targeting per-node HTTP endpoints (`--node-port 18080`) with real OS-level nemeses (`iptables` `partition-majorities-ring` / `partition-halves`, `SIGSTOP`/`SIGCONT` `hammer-time`, or `SIGKILL`; `--nemesis clock` requires isolated VMs or `libfaketime` rather than shared-host Docker):
    ```sh
    lein run test \
      --nodes n1,n2,n3 \

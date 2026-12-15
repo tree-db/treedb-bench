@@ -198,7 +198,7 @@ run_workload() {
       -v "$M2_VOLUME:/root/.m2" \
       -w /jepsen \
       "$DOCKER_IMAGE" \
-      -c 'set -e; rc=0; lein run "$@" || rc=$?; chown -R "'"$host_uid:$host_gid"'" /jepsen/store >/dev/null 2>&1 || true; exit $rc' \
+      -c 'set -e; marker=/tmp/.jepsen_start; touch "$marker"; rc=0; lein run "$@" || rc=$?; find /jepsen/store -mindepth 1 \( -newer "$marker" -o -cnewer "$marker" \) -exec chown -h "'"$host_uid:$host_gid"'" {} + >/dev/null 2>&1 || true; exit $rc' \
       -- "${args[@]}"
   else
     (

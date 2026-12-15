@@ -76,7 +76,7 @@
   {:partition-majorities-ring :link_matrix
    :partition-halves          :link_matrix
    :pause-node                :pause_node
-   :s3-fault                  :s3_fault
+   :s3-fault                  :s3_fault_foreground
    :kill-leader               :leader_aware})
 
 ;; ---------------------------------------------------------------------------
@@ -190,13 +190,34 @@
       (doseq [fault faults]
         (when-let [req-cap (get http-bridge-fault-capabilities fault)]
           (when-not (true? (get caps req-cap))
-            (throw (ex-info (str "Driver " (pr-str driver) " does not support requested http-bridge nemesis fault "
-                                 (name fault) " (capability " (name req-cap) "=false)")
-                            {:driver driver
-                             :fault fault
-                             :required-capability req-cap
-                             :capabilities caps})))))
+            (let [hint (when (= fault :s3-fault)
+                         "; use a foreground object-store driver such as --driver s3cas to exercise --nemesis s3-fault")]
+              (throw (ex-info (str "Driver " (pr-str driver) " does not support requested http-bridge nemesis fault "
+                                   (name fault) " (capability " (name req-cap) "=false)" (or hint ""))
+                              {:driver driver
+                               :fault fault
+                               :required-capability req-cap
+                               :capabilities caps}))))))
       body)))
+
+(defn- resolve-http-bridge-all-faults
+  "Resolves `--nemesis all` for http-bridge mode using /v1/health capabilities
+  so foreground-S3 drivers (s3cas) include :s3-fault while Raft/Safekeeper
+  drivers exclude :s3-fault and include link-matrix partitions."
+  [base-url timeout-ms]
+  (let [{:keys [status body]} (get-json base-url "/v1/health" (max timeout-ms 5000))
+        caps (:capabilities body)
+        nodes (long (or (:nodes body) 0))]
+    (if (and (= 200 status) (map? caps))
+      (cond-> []
+        (and (true? (:link_matrix caps)) (>= nodes 3)) (conj :partition-majorities-ring)
+        (and (true? (:link_matrix caps)) (>= nodes 2)) (conj :partition-halves)
+        true                                           (conj :partition-one)
+        (true? (:leader_aware caps))                   (conj :kill-leader)
+        (true? (:pause_node caps))                     (conj :pause-node)
+        (true? (:s3_fault_foreground caps))            (conj :s3-fault))
+      [:partition-majorities-ring :partition-one :partition-halves
+       :kill-leader :pause-node])))
 
 ;; ---------------------------------------------------------------------------
 ;; Register Client (Knossos linearizability on /v1/kv/{read,write,cas})
@@ -240,8 +261,12 @@
                             :timeout_ms timeout-ms}
                            timeout-ms)]
             (if (= 200 status)
-              (let [observed (if (:found body) (:value body) absent-sentinel)]
-                (assoc op :type :ok :value (independent/tuple k observed)))
+              (if (and (map? body)
+                       (boolean? (:found body))
+                       (or (false? (:found body)) (string? (:value body))))
+                (let [observed (if (:found body) (:value body) absent-sentinel)]
+                  (assoc op :type :ok :value (independent/tuple k observed)))
+                (assoc op :type :info :error :malformed-response :malformed-body body))
               (classify-http-error op status body raw false)))
           (catch Throwable e
             (classify-exception op e false)))
@@ -256,7 +281,9 @@
                             :timeout_ms timeout-ms}
                            timeout-ms)]
             (if (= 200 status)
-              (assoc op :type :ok)
+              (if (and (map? body) (true? (:ok body)))
+                (assoc op :type :ok)
+                (assoc op :type :info :error :malformed-response :malformed-body body))
               (classify-http-error op status body raw true)))
           (catch Throwable e
             (classify-exception op e true)))
@@ -274,9 +301,11 @@
             (let [{:keys [status body raw]}
                   (post-json base-url "/v1/kv/cas" payload timeout-ms)]
               (if (= 200 status)
-                (if (:swapped body)
-                  (assoc op :type :ok)
-                  (assoc op :type :fail :error :cas-mismatch))
+                (if (and (map? body) (boolean? (:swapped body)))
+                  (if (:swapped body)
+                    (assoc op :type :ok)
+                    (assoc op :type :fail :error :cas-mismatch))
+                  (assoc op :type :info :error :malformed-response :malformed-body body))
                 (classify-http-error op status body raw true)))
             (catch Throwable e
               (classify-exception op e true))))
@@ -348,9 +377,11 @@
           (let [{:keys [status body raw]}
                 (post-json base-url "/v1/txn/append" payload timeout-ms)]
             (if (= 200 status)
-              (assoc op
-                     :type :ok
-                     :value (json-mops->elle key-prefix txn (:ops body)))
+              (if (and (map? body) (sequential? (:ops body)))
+                (assoc op
+                       :type :ok
+                       :value (json-mops->elle key-prefix txn (:ops body)))
+                (assoc op :type :info :error :malformed-response :malformed-body body))
               (classify-http-error op status body raw (not read-only?))))
           (catch Throwable e
             (classify-exception op e (not read-only?)))))
@@ -591,7 +622,7 @@
                  (= s "all")
                  (case nem-mode
                    :http-bridge  [:partition-majorities-ring :partition-one :partition-halves
-                                  :kill-leader :pause-node :s3-fault]
+                                  :kill-leader :pause-node]
                    :os-container [:partition-majorities-ring :partition-halves :partition-one
                                   :pause-node :kill-leader :clock]
                    [])
@@ -797,6 +828,26 @@
                                        (if (= nem-mode :http-bridge)
                                          (true? (:ok (:value last-heal)))
                                          true)))
+                  s3-requested? (and (= nem-mode :http-bridge)
+                                     (contains? (set requested) :s3-fault))
+                  s3-windows (when s3-requested?
+                               (filterv (fn [op]
+                                          (let [v (:value op)]
+                                            (and (map? v)
+                                                 (number? (:s3_requests_during_fault v))
+                                                 (number? (:s3_faults_injected v)))))
+                                        completions))
+                  s3-total-reqs (when s3-requested?
+                                  (reduce + 0 (map #(long (:s3_requests_during_fault (:value %))) s3-windows)))
+                  s3-total-injected (when s3-requested?
+                                      (reduce + 0 (map #(long (:s3_faults_injected (:value %))) s3-windows)))
+                  s3-exercised? (boolean
+                                 (and s3-requested?
+                                      (some (fn [op]
+                                              (let [v (:value op)]
+                                                (and (pos? (long (:s3_requests_during_fault v)))
+                                                     (pos? (long (:s3_faults_injected v))))))
+                                            s3-windows)))
                   errors (cond-> []
                            (seq error-events)
                            (conj {:reason :nemesis-action-failed
@@ -813,19 +864,28 @@
                                   :missing-faults missing-faults
                                   :observed-faults (vec (sort observed-faults))})
 
+                           (and s3-requested? (not s3-exercised?))
+                           (conj {:reason :s3-fault-unexercised
+                                  :s3-windows (count s3-windows)
+                                  :s3-requests-during-fault s3-total-reqs
+                                  :s3-faults-injected s3-total-injected})
+
                            (not final-heal-ok?)
                            (conj {:reason :final-heal-failed
                                   :last-heal last-heal}))]
-              {:valid? (empty? errors)
-               :mode nem-mode
-               :faults-requested requested
-               :observed-faults (vec (sort observed-faults))
-               :missing-faults missing-faults
-               :nemesis-events (count nem-events)
-               :successful-faults (count ok-faults)
-               :successful-heals (count ok-heals)
-               :final-heal-ok? final-heal-ok?
-               :errors errors})))))))
+              (cond-> {:valid? (empty? errors)
+                       :mode nem-mode
+                       :faults-requested requested
+                       :observed-faults (vec (sort observed-faults))
+                       :missing-faults missing-faults
+                       :nemesis-events (count nem-events)
+                       :successful-faults (count ok-faults)
+                       :successful-heals (count ok-heals)
+                       :final-heal-ok? final-heal-ok?
+                       :errors errors}
+                s3-requested?
+                (assoc :s3-requests-during-fault s3-total-reqs
+                       :s3-faults-injected s3-total-injected)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Workloads
@@ -916,8 +976,13 @@
   (configure-store-dir! (:store-dir opts))
   (let [workload-kw (keyword (str/lower-case (or (:workload opts) "register")))
         nem-mode (keyword (str/lower-case (or (:nemesis-mode opts) "http-bridge")))
-        faults (parse-faults nem-mode (:nemesis opts))
         timeout-ms (or (:request-timeout-ms opts) 3000)
+        raw-nem (str/lower-case (str/trim (or (:nemesis opts) "partition-majorities-ring")))
+        faults (if (and (= nem-mode :http-bridge)
+                        (= raw-nem "all")
+                        (not (:skip-preflight opts)))
+                 (resolve-http-bridge-all-faults (:bridge-url opts) timeout-ms)
+                 (parse-faults nem-mode (:nemesis opts)))
         _ (when (and (= nem-mode :http-bridge) (not (:skip-preflight opts)))
             (validate-http-bridge-capabilities! (:bridge-url opts) workload-kw faults timeout-ms))
         key-prefix (if (str/blank? (:key-prefix opts))
