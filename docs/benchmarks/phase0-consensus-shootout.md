@@ -145,11 +145,11 @@ Additional host-specific interpretation notes observed directly in the bare-meta
 
 ## 6. Cell `B3` — Serverless Object-Store CAS Tiers (`serverless-cas`)
 
-- **Protocol:** `s3cas` only (`N/A` for `etcd-multiraft` and `safekeeper`). `3` independent repetitions × `20s` per simulated S3 latency profile (`s3-express-4ms`: `4ms` PUT / `2ms` GET; `s3-standard-40ms`: `40ms` PUT / `20ms` GET), `32` concurrent writers, `1 KiB` values, `batch_window=5ms`, followed by an `8`-racer `If-None-Match: *` CAS contention race and `KillNode(1)` cold-mount partition handoff.
+- **Protocol:** `s3cas` only (`N/A` for `etcd-multiraft` and `safekeeper`). `3` independent repetitions × `20s` per simulated S3 latency profile (`s3-express-4ms`: `4ms` PUT / `2ms` GET; `s3-standard-40ms`: `40ms` PUT / `20ms` GET), `32` concurrent writers, `1 KiB` values, `batch_window=5ms`, followed by an `8`-racer `S3Client.PutIfNoneMatch` (`If-None-Match: *`) simulator CAS primitive contention check on `b3-cas-race/<tier>/epoch-lock.json` (`clusterbench/cells.go:902-925`) and a `KillNode(1)` cold-mount partition handoff.
 
 ### `B3` Aggregated Summary (Median and Min–Max across 3 Repetitions)
 
-| Driver | S3 Tier | Put / Get Lat (ms) | Write ops/s | Write p50 (ms) | Write p95 (ms) | Write p99 (ms) | CAS Contention (Win / 412 / 412 Rate) | Cold-Mount Handoff (ms) | Total S3 PUTs |
+| Driver | S3 Tier | Put / Get Lat (ms) | Write ops/s | Write p50 (ms) | Write p95 (ms) | Write p99 (ms) | S3Sim CAS Primitive Race (Win / 412 / Rate) | Cold-Mount Handoff (ms) | Total S3 PUTs |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `s3cas` | `s3-express-4ms` | 4.0 / 2.0 | **3,177.6 (3,156.7–3,183.9)** | 10.10 (10.04–10.13) | 10.79 (10.78–10.84) | 11.01 (11.00–11.03) | 1 / 7 (87.5%) | **4,527.4 (4,463.9–4,534.8)** | 1,994 (1,981–1,998) |
 | `s3cas` | `s3-standard-40ms` | 40.0 / 20.0 | **681.6 (681.6–681.6)** | 46.63 (46.62–46.63) | 47.22 (47.21–47.26) | 47.44 (47.41–47.44) | 1 / 7 (87.5%) | **9,261.6 (9,242.7–9,294.6)** | 434 (434–434) |
@@ -170,7 +170,7 @@ Additional host-specific interpretation notes observed directly in the bare-meta
 **Key `B3` Takeaways:**
 
 - **Predictable Micro-Batch Latency:** `s3-express-4ms` holds **`3,177.6 ops/s`** (`10.10 ms` p50, `11.01 ms` p99); `s3-standard-40ms` holds **`681.6 ops/s`** (`46.63 ms` p50, `47.44 ms` p99, near-zero variance across 3 reps: `681.6–681.6 ops/s`).
-- **Exact Single-Winner Fencing:** Every race across both tiers produced **exactly `1` winner and `7` HTTP 412 conflicts (`87.5%` rejection rate)** with zero split-brain.
+- **S3Sim Conditional-Create Primitive Check:** Every 8-racer `S3Client.PutIfNoneMatch` race against `b3-cas-race/<tier>/epoch-lock.json` (`clusterbench/cells.go:902-925`) produced **exactly `1` winner and `7` HTTP 412 conflicts (`87.5%` rejection rate)**, validating `S3Sim`'s conditional-create CAS primitive (this sub-check races standalone `S3Client` calls rather than competing `s3cas` driver owners; driver-level failover linearizability is checked in `B4`/`B6`, and competing-owner stale-writer fencing is explicitly verified in Track `0B`/`0C` unit and `sim/` tests).
 - **Cold-Mount WAL Replay Scaling:** Because `B3` kills node 1 immediately after `20s` of uncompacted writes (`~1,994` WAL segments on Express, `434` on Standard), cold-mount handoff scales linearly with uncompacted WAL length × S3 GET latency (**`4,527.4 ms`** on `4ms/2ms` Express; **`9,261.6 ms`** on `40ms/20ms` Standard). Production `s3cas` therefore requires bounded WAL compaction checkpoints (and/or parallel range/segment prefetch) to keep cold-mount RTO sub-second.
 
 ## 7. Cell `B4` — Mass Leader Failover & Linearizability (`mass-failover`)
