@@ -700,3 +700,36 @@ func TestRunNemesisSchedule_RetriesFailedRestartDuringFinalCleanup(t *testing.T)
 		t.Fatalf("expected exactly the initial transient restart error, got %v", summary.Errors)
 	}
 }
+
+func TestRunNemesisSchedule_HonestFallbackActionsForMajoritiesRingAndKillLeader(t *testing.T) {
+	// mockCellDriver implements neither LinkMatrixDriver nor LeaderAwareDriver,
+	// so partition-majorities-ring MUST record partition-node-fallback and
+	// kill-leader MUST record kill-node-fallback in BOTH SucceededActions & EDN!
+	drv := newMockCellDriver("mock-honest-fallbacks", nil)
+	hist := NewHistoryRecorder(64)
+	summary := RunNemesisSchedule(context.Background(), drv, nil, hist, NemesisConfig{
+		Seed:           42,
+		Nodes:          3,
+		Partitions:     1,
+		Steps:          2,
+		FaultDuration:  5 * time.Millisecond,
+		RecoveryWindow: 5 * time.Millisecond,
+		Actions:        []NemesisAction{NemesisPartitionMajoritiesRing, NemesisKillLeader},
+	})
+	if len(summary.Errors) != 0 || summary.StepsSucceeded != 2 {
+		t.Fatalf("expected 2/2 succeeded fallback steps with 0 errors, got %+v", summary)
+	}
+	if len(summary.SucceededActions) != 2 ||
+		summary.SucceededActions[0] != NemesisPartitionNodeFallback ||
+		summary.SucceededActions[1] != NemesisKillNodeFallback {
+		t.Fatalf("expected honest fallback SucceededActions [%s %s], got %v",
+			NemesisPartitionNodeFallback, NemesisKillNodeFallback, summary.SucceededActions)
+	}
+	edn := FormatJepsenEDN(hist.Snapshot(), hist.SnapshotNemesis())
+	if !strings.Contains(edn, ":f :partition-node-fallback") || !strings.Contains(edn, ":f :kill-node-fallback") {
+		t.Fatalf("expected fallback actions in EDN history:\n%s", edn)
+	}
+	if strings.Contains(edn, ":f :partition-majorities-ring") || strings.Contains(edn, ":f :kill-leader") {
+		t.Fatalf("EDN history falsely reported unsupported actions:\n%s", edn)
+	}
+}

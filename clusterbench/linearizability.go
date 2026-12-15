@@ -284,6 +284,9 @@ func kvPorcupineModel() porcupine.Model {
 					if !matches {
 						return false, st
 					}
+					if !out.found || out.val != in.val {
+						return false, st
+					}
 					return true, kvState{found: true, val: in.val}
 				}
 				if matches {

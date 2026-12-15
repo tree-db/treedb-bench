@@ -186,6 +186,28 @@ func TestVerifyLinearizability_CASMismatchWrongActualValueFails(t *testing.T) {
 	}
 }
 
+func TestVerifyLinearizability_CASSuccessWrongReturnValuesFail(t *testing.T) {
+	// Buggy driver returns swapped=true with OutFound=false.
+	wrongFoundOps := []OpRecord{
+		{ClientID: 1, Partition: 1, Key: "c", Kind: OpPut, InVal: "v1", StartNS: 10, EndNS: 20, Outcome: OutcomeOK},
+		{ClientID: 2, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: true, ExpectedVal: "v1", InVal: "v2", CASOK: true, OutFound: false, OutVal: "v2", StartNS: 30, EndNS: 40, Outcome: OutcomeOK},
+	}
+	res := VerifyLinearizabilityWithOptions(wrongFoundOps, VerifyOptions{AutoDumpVizDir: t.TempDir()})
+	if res.Passed || res.PorcupineStatus != "illegal" {
+		t.Fatalf("expected Porcupine Illegal when successful CAS returns OutFound=false, got %+v", res)
+	}
+
+	// Buggy driver returns swapped=true with wrong ActualValue ("stale" instead of "v2").
+	wrongValOps := []OpRecord{
+		{ClientID: 1, Partition: 1, Key: "c", Kind: OpPut, InVal: "v1", StartNS: 10, EndNS: 20, Outcome: OutcomeOK},
+		{ClientID: 2, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: true, ExpectedVal: "v1", InVal: "v2", CASOK: true, OutFound: true, OutVal: "stale", StartNS: 30, EndNS: 40, Outcome: OutcomeOK},
+	}
+	res2 := VerifyLinearizabilityWithOptions(wrongValOps, VerifyOptions{AutoDumpVizDir: t.TempDir()})
+	if res2.Passed || res2.PorcupineStatus != "illegal" {
+		t.Fatalf("expected Porcupine Illegal when successful CAS returns wrong OutVal, got %+v", res2)
+	}
+}
+
 func TestVerifyLinearizability_ReportsExplicitVizWriteError(t *testing.T) {
 	ops := []OpRecord{
 		{ClientID: 1, Partition: 1, Key: "k", Kind: OpPut, InVal: "v1", StartNS: 10, EndNS: 20, Outcome: OutcomeOK},

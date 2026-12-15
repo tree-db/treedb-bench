@@ -46,6 +46,23 @@ func PublishPartitionSnapshot(
 	snapID string,
 	workRoot string,
 ) (PartitionSnapshotMeta, error) {
+	return PublishPartitionSnapshotWithClient(ctx, srcDB, partition, appliedIndex, objStoreURL, prefix, snapID, workRoot, nil)
+}
+
+// PublishPartitionSnapshotWithClient behaves like PublishPartitionSnapshot but
+// uses httpClient (when non-nil) for objstore HTTP requests so callers can
+// collect exact client-side S3 API and payload byte telemetry.
+func PublishPartitionSnapshotWithClient(
+	ctx context.Context,
+	srcDB *treedb.DB,
+	partition uint64,
+	appliedIndex uint64,
+	objStoreURL string,
+	prefix string,
+	snapID string,
+	workRoot string,
+	httpClient *http.Client,
+) (PartitionSnapshotMeta, error) {
 	if objStoreURL == "" {
 		return PartitionSnapshotMeta{}, fmt.Errorf("shared snapshot: empty objStoreURL")
 	}
@@ -120,7 +137,10 @@ func PublishPartitionSnapshot(
 		return PartitionSnapshotMeta{}, fmt.Errorf("shared snapshot: checkpoint staging treedb: %w", err)
 	}
 
-	backend := objstore.NewHTTPBackend(objStoreURL, newObjStoreHTTPClient(), nil)
+	if httpClient == nil {
+		httpClient = newObjStoreHTTPClient()
+	}
+	backend := objstore.NewHTTPBackend(objStoreURL, httpClient, nil)
 	manifest, err := objstore.PublishSnapshot(ctx, partDB, tmpDir, backend, prefix, objstore.PublishOptions{
 		SnapshotID: snapID,
 	})
@@ -161,6 +181,21 @@ func RestorePartitionSnapshot(
 	prefix string,
 	workRoot string,
 ) (int, error) {
+	return RestorePartitionSnapshotWithClient(ctx, dstDB, partition, objStoreURL, prefix, workRoot, nil)
+}
+
+// RestorePartitionSnapshotWithClient behaves like RestorePartitionSnapshot but
+// uses httpClient (when non-nil) for objstore HTTP requests so callers can
+// collect exact client-side S3 API and payload byte telemetry.
+func RestorePartitionSnapshotWithClient(
+	ctx context.Context,
+	dstDB *treedb.DB,
+	partition uint64,
+	objStoreURL string,
+	prefix string,
+	workRoot string,
+	httpClient *http.Client,
+) (int, error) {
 	if objStoreURL == "" {
 		return 0, fmt.Errorf("shared snapshot: empty objStoreURL")
 	}
@@ -171,7 +206,10 @@ func RestorePartitionSnapshot(
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	localIdxDir := filepath.Join(tmpDir, "remote-mount")
-	backend := objstore.NewHTTPBackend(objStoreURL, newObjStoreHTTPClient(), nil)
+	if httpClient == nil {
+		httpClient = newObjStoreHTTPClient()
+	}
+	backend := objstore.NewHTTPBackend(objStoreURL, httpClient, nil)
 	rh, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, backend, prefix, objstore.OpenOptions{
 		DisableDataCache: true,
 	})

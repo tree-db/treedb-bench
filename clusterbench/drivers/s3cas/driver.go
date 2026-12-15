@@ -644,7 +644,7 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 		return nil, 0, err
 	}
 	if man.SnapshotPrefix != "" {
-		if _, err := shared.RestorePartitionSnapshot(ctx, targetNode.db, ps.partition, d.objStoreURL, man.SnapshotPrefix, targetNode.snapWorkDir); err != nil {
+		if _, err := shared.RestorePartitionSnapshotWithClient(ctx, targetNode.db, ps.partition, d.objStoreURL, man.SnapshotPrefix, targetNode.snapWorkDir, d.s3cli.HTTP); err != nil {
 			targetNode.closeMu.RUnlock()
 			return nil, 0, fmt.Errorf("s3cas: restore snapshot %q: %w", man.SnapshotPrefix, err)
 		}
@@ -882,7 +882,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		ps.ioMu.Unlock()
 		return clusterbench.SnapshotRejoinResult{}, errors.New("s3cas: owner node closed")
 	}
-	meta, err := shared.PublishPartitionSnapshot(ctx, node.db, partition, snapSeq, d.objStoreURL, prefix, snapID, node.snapWorkDir)
+	meta, err := shared.PublishPartitionSnapshotWithClient(ctx, node.db, partition, snapSeq, d.objStoreURL, prefix, snapID, node.snapWorkDir, d.s3cli.HTTP)
 	node.closeMu.RUnlock()
 	if err != nil {
 		ps.ioMu.Unlock()

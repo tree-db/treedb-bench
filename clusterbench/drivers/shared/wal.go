@@ -60,8 +60,18 @@ type GroupWAL struct {
 	batches      atomic.Int64
 }
 
+var walCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+
 const (
-	walFrameHeaderSize = 4 + 4 + 8 + 1 // totalLen + crc32 + groupID + recType
+	// WAL frame wire format:
+	//   [0:4]   payloadLen (uint32 BE)
+	//   [4:12]  groupID    (uint64 BE)
+	//   [12]    recType    (uint8)
+	//   [13:17] hdrCRC32C  (CRC32C over bytes [0:13] - independently verifies length & metadata!)
+	//   [17 : 17+payloadLen] payload
+	//   [17+payloadLen : 21+payloadLen] payloadCRC32C (CRC32C over hdr[0:13] || payload)
+	walFrameHeaderSize  = 4 + 8 + 1 + 4 // payloadLen + groupID + recType + hdrCRC32C
+	walFrameTrailerSize = 4             // payloadCRC32C
 	// MaxWALRecordPayloadBytes is the maximum payload size accepted by both
 	// GroupWAL.Append and WAL crash recovery replay (128 MiB, inclusive).
 	MaxWALRecordPayloadBytes = 128 << 20
@@ -147,34 +157,38 @@ func replayWALReaderWithLimit(r io.Reader, maxPayloadBytes int) ([]WALRecord, in
 		}
 
 		payloadLen := binary.BigEndian.Uint32(hdr[0:4])
-		wantCRC := binary.BigEndian.Uint32(hdr[4:8])
-		groupID := binary.BigEndian.Uint64(hdr[8:16])
-		recType := WALRecordType(hdr[16])
+		groupID := binary.BigEndian.Uint64(hdr[4:12])
+		recType := WALRecordType(hdr[12])
+		wantHdrCRC := binary.BigEndian.Uint32(hdr[13:17])
 		if int64(payloadLen) > int64(maxPayloadBytes) {
 			return nil, offset, fmt.Errorf("shared wal: corrupt frame length %d at offset %d (max %d)", payloadLen, offset, maxPayloadBytes)
 		}
-		payload := make([]byte, payloadLen)
-		if payloadLen > 0 {
-			if _, err := io.ReadFull(r, payload); err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					// Torn tail payload from crash: stop at last valid offset.
-					break
-				}
-				return nil, offset, fmt.Errorf("shared wal: read payload at %d: %w", offset, err)
-			}
+		if gotHdrCRC := crc32.Checksum(hdr[0:13], walCRC32CTable); gotHdrCRC != wantHdrCRC {
+			return nil, offset, fmt.Errorf("shared wal: header crc mismatch at offset %d (got 0x%08x want 0x%08x)", offset, gotHdrCRC, wantHdrCRC)
 		}
-		h := crc32.NewIEEE()
-		_, _ = h.Write(hdr[8:17])
+		bodyAndCRC := make([]byte, int(payloadLen)+walFrameTrailerSize)
+		if _, err := io.ReadFull(r, bodyAndCRC); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				// Header CRC was valid, so a short read here is a genuine torn
+				// tail payload/trailer from a crash: stop at last valid offset.
+				break
+			}
+			return nil, offset, fmt.Errorf("shared wal: read payload at %d: %w", offset, err)
+		}
+		payload := bodyAndCRC[:payloadLen]
+		wantPayloadCRC := binary.BigEndian.Uint32(bodyAndCRC[payloadLen:])
+		h := crc32.New(walCRC32CTable)
+		_, _ = h.Write(hdr[0:13])
 		_, _ = h.Write(payload)
-		if gotCRC := h.Sum32(); gotCRC != wantCRC {
-			return nil, offset, fmt.Errorf("shared wal: crc mismatch at offset %d (got 0x%08x want 0x%08x)", offset, gotCRC, wantCRC)
+		if gotCRC := h.Sum32(); gotCRC != wantPayloadCRC {
+			return nil, offset, fmt.Errorf("shared wal: crc mismatch at offset %d (got 0x%08x want 0x%08x)", offset, gotCRC, wantPayloadCRC)
 		}
 		records = append(records, WALRecord{
 			GroupID: groupID,
 			Type:    recType,
 			Payload: payload,
 		})
-		offset += int64(walFrameHeaderSize) + int64(payloadLen)
+		offset += int64(walFrameHeaderSize) + int64(payloadLen) + int64(walFrameTrailerSize)
 	}
 	return records, offset, nil
 }
@@ -195,7 +209,7 @@ func (w *GroupWAL) Append(ctx context.Context, records []WALRecord) error {
 		if len(rec.Payload) > limit {
 			return fmt.Errorf("shared wal: record %d payload length %d exceeds max %d bytes", i, len(rec.Payload), limit)
 		}
-		total += walFrameHeaderSize + len(rec.Payload)
+		total += walFrameHeaderSize + len(rec.Payload) + walFrameTrailerSize
 	}
 
 	// Synchronously encode immutable framed bytes BEFORE enqueueing so caller
@@ -204,14 +218,18 @@ func (w *GroupWAL) Append(ctx context.Context, records []WALRecord) error {
 	framed := make([]byte, total)
 	off := 0
 	for _, rec := range records {
-		need := walFrameHeaderSize + len(rec.Payload)
+		need := walFrameHeaderSize + len(rec.Payload) + walFrameTrailerSize
 		frame := framed[off : off+need]
 		binary.BigEndian.PutUint32(frame[0:4], uint32(len(rec.Payload)))
-		binary.BigEndian.PutUint64(frame[8:16], rec.GroupID)
-		frame[16] = byte(rec.Type)
-		copy(frame[17:], rec.Payload)
-		crc := crc32.ChecksumIEEE(frame[8:])
-		binary.BigEndian.PutUint32(frame[4:8], crc)
+		binary.BigEndian.PutUint64(frame[4:12], rec.GroupID)
+		frame[12] = byte(rec.Type)
+		hdrCRC := crc32.Checksum(frame[0:13], walCRC32CTable)
+		binary.BigEndian.PutUint32(frame[13:17], hdrCRC)
+		copy(frame[17:17+len(rec.Payload)], rec.Payload)
+		h := crc32.New(walCRC32CTable)
+		_, _ = h.Write(frame[0:13])
+		_, _ = h.Write(frame[17 : 17+len(rec.Payload)])
+		binary.BigEndian.PutUint32(frame[17+len(rec.Payload):], h.Sum32())
 		off += need
 	}
 

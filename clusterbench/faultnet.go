@@ -344,12 +344,20 @@ func (n *FaultyNetwork) IsNodePartitioned(nodeID int) bool {
 // TCP connection, applying simulated pipelined one-way propagation delay +
 // jitter and enforcing partition/kill/pause faults.
 func (n *FaultyNetwork) Send(fromNode, toNode int, payload []byte) error {
+	_, err := n.SendChecked(fromNode, toNode, payload)
+	return err
+}
+
+// SendChecked behaves like Send and also reports whether the frame was accepted
+// into the outbound link queue (accepted=true) or dropped due to a partition,
+// node kill/pause, or congested link queue (accepted=false, err=nil).
+func (n *FaultyNetwork) SendChecked(fromNode, toNode int, payload []byte) (bool, error) {
 	if len(payload) > MaxTransportFrameBytes {
-		return fmt.Errorf("faultnet: frame size %d exceeds max transport frame %d bytes", len(payload), MaxTransportFrameBytes)
+		return false, fmt.Errorf("faultnet: frame size %d exceeds max transport frame %d bytes", len(payload), MaxTransportFrameBytes)
 	}
 	if !n.CanDeliver(fromNode, toNode) {
 		n.droppedFrames.Add(1)
-		return nil
+		return false, nil
 	}
 
 	cp := make([]byte, len(payload))
@@ -357,7 +365,7 @@ func (n *FaultyNetwork) Send(fromNode, toNode int, payload []byte) error {
 
 	link, err := n.getOrCreateLink(fromNode, toNode)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	delay := n.sampleOneWayDelay()
@@ -368,14 +376,14 @@ func (n *FaultyNetwork) Send(fromNode, toNode int, payload []byte) error {
 
 	select {
 	case link.ch <- frame:
-		return nil
+		return true, nil
 	case <-link.stopCh:
-		return nil
+		return false, nil
 	default:
 		// Outbound buffer full: drop like congested UDP/TCP queue rather than
 		// deadlocking Raft worker loops.
 		n.droppedFrames.Add(1)
-		return nil
+		return false, nil
 	}
 }
 

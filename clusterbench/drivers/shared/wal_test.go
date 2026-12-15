@@ -127,7 +127,7 @@ func TestGroupWAL_NonEOFPayloadReadErrorPreservesWAL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	firstFrameLen := walFrameHeaderSize + len("first-record-payload")
+	firstFrameLen := walFrameHeaderSize + len("first-record-payload") + walFrameTrailerSize
 	// Fail mid-way through the second frame's payload with a non-EOF I/O error.
 	failAt := firstFrameLen + walFrameHeaderSize + 5
 	eio := errors.New("simulated EIO")
@@ -233,7 +233,7 @@ func TestGroupWAL_InteriorCorruptionReturnsErrorWithoutTruncating(t *testing.T) 
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	rec1Len := walFrameHeaderSize + len("rec-1-valid")
+	rec1Len := walFrameHeaderSize + len("rec-1-valid") + walFrameTrailerSize
 
 	// 1. Corrupt a payload byte in record #2 (CRC mismatch) followed by valid record #3.
 	crcCorrupt := append([]byte(nil), origBytes...)
@@ -263,6 +263,23 @@ func TestGroupWAL_InteriorCorruptionReturnsErrorWithoutTruncating(t *testing.T) 
 	afterLen, err := os.ReadFile(walPath)
 	if err != nil || !bytes.Equal(afterLen, lenCorrupt) {
 		t.Fatalf("WAL file was truncated/modified on corrupt frame length: err=%v len=%d want=%d", err, len(afterLen), len(lenCorrupt))
+	}
+
+	// 3. Corrupt record #2's length header to exceed remaining file size while
+	//    staying < MaxWALRecordPayloadBytes: header CRC32C MUST catch it
+	//    immediately and fail closed WITHOUT triggering torn-tail truncation!
+	lenPastEOF := append([]byte(nil), origBytes...)
+	binary.BigEndian.PutUint32(lenPastEOF[rec1Len:rec1Len+4], uint32(len(origBytes)+1024))
+	if err := os.WriteFile(walPath, lenPastEOF, 0o644); err != nil {
+		t.Fatalf("WriteFile lenPastEOF: %v", err)
+	}
+	_, _, err = OpenGroupWAL(dir, false)
+	if err == nil || !strings.Contains(err.Error(), "header crc mismatch") {
+		t.Fatalf("expected header crc mismatch on interior length corruption past EOF, got: %v", err)
+	}
+	afterPastEOF, err := os.ReadFile(walPath)
+	if err != nil || !bytes.Equal(afterPastEOF, lenPastEOF) {
+		t.Fatalf("WAL file was truncated/modified on interior length corruption: err=%v len=%d want=%d", err, len(afterPastEOF), len(lenPastEOF))
 	}
 }
 

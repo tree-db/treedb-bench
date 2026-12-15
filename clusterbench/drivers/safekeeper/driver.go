@@ -74,14 +74,16 @@ type Driver struct {
 	ownDataDir  string
 	net         *clusterbench.FaultyNetwork
 	ownS3       *clusterbench.S3Sim
+	s3Client    *clusterbench.S3Client
 	objStoreURL string
 	logNodes    map[int]*skNode
 	peers       []raft.Peer
 	rejoinSem   []chan struct{}
 	reqSeq      atomic.Uint64
 
-	ownerMu sync.Mutex
-	owner   *ownerInstance
+	ownerMu     sync.Mutex
+	ownerClosed bool
+	owner       *ownerInstance
 }
 
 type ownerPartState struct {
@@ -164,6 +166,7 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	d.cfg = cfg
 	d.ownDataDir = ownDataDir
 	d.objStoreURL = objURL
+	d.s3Client = clusterbench.NewS3Client(objURL)
 	d.net = clusterbench.NewFaultyNetwork(cfg.LinkDelay, cfg.LinkJitter)
 	d.logNodes = make(map[int]*skNode, cfg.Nodes)
 	d.peers = make([]raft.Peer, cfg.Nodes)
@@ -240,6 +243,9 @@ func (d *Driver) promoteOwner(nodeID int) error {
 }
 
 func (d *Driver) promoteOwnerLocked(nodeID int) error {
+	if d.ownerClosed {
+		return clusterbench.ErrClosed
+	}
 	if d.owner != nil {
 		old := d.owner
 		d.owner = nil
@@ -279,31 +285,98 @@ func (d *Driver) promoteOwnerLocked(nodeID int) error {
 	return nil
 }
 
-// ensureLiveOwner returns the current Active Owner, promoting a healthy
-// Standby Owner automatically if the previous owner node crashed, was paused,
-// or was partitioned away from the Safekeeper quorum.
+func (d *Driver) canBidirectionalReach(a, b int) bool {
+	if d.net == nil {
+		return false
+	}
+	return d.net.CanDeliver(a, b) && d.net.CanDeliver(b, a)
+}
+
+// ensureLiveOwner returns the current Active Owner (checking general quorum
+// connectivity). Prefer ensureLiveOwnerForPartition when a target partition is
+// known so asymmetric partitions prefer an owner that reaches the active leader.
 func (d *Driver) ensureLiveOwner() (*ownerInstance, error) {
+	return d.ensureLiveOwnerForPartition(0)
+}
+
+// ensureLiveOwnerForPartition returns the current Active Owner, promoting a
+// healthy Standby Owner automatically if the previous owner node crashed, was
+// paused, or lost bidirectional connectivity to the Safekeeper quorum / active
+// partition leader. Fails closed with ErrClosed after Close().
+func (d *Driver) ensureLiveOwnerForPartition(partition uint64) (*ownerInstance, error) {
 	d.ownerMu.Lock()
 	defer d.ownerMu.Unlock()
+
+	if d.ownerClosed {
+		return nil, clusterbench.ErrClosed
+	}
+	if d.net == nil {
+		return nil, clusterbench.ErrNotStarted
+	}
+
+	var leaderID int
+	if partition > 0 {
+		if leader := d.pickLogLeader(partition); leader != nil {
+			leaderID = leader.id
+		}
+	}
+	majority := d.cfg.Nodes/2 + 1
+	reachesQuorum := func(nodeID int) bool {
+		if d.net.IsNodeKilled(nodeID) || d.net.IsNodePaused(nodeID) {
+			return false
+		}
+		reachable := 0
+		for id := 1; id <= d.cfg.Nodes; id++ {
+			if d.canBidirectionalReach(nodeID, id) {
+				reachable++
+			}
+		}
+		return reachable >= majority
+	}
+	reachesLeader := func(nodeID int) bool {
+		if leaderID == 0 {
+			return true
+		}
+		return d.canBidirectionalReach(nodeID, leaderID)
+	}
 
 	if d.owner != nil &&
 		!d.net.IsNodeKilled(d.owner.nodeID) &&
 		!d.net.IsNodePaused(d.owner.nodeID) &&
-		!d.net.IsNodePartitioned(d.owner.nodeID) {
+		reachesLeader(d.owner.nodeID) &&
+		(!d.net.IsNodePartitioned(d.owner.nodeID) || reachesQuorum(d.owner.nodeID)) {
 		return d.owner, nil
 	}
 
-	// Pick a healthy standby node to host the promoted TreeDB owner.
+	// Pick the best healthy standby node to host the promoted TreeDB owner:
+	// 1) unpartitioned node reaching leader + majority
+	// 2) any live node reaching leader + majority (e.g. majorities-ring pivot)
+	// 3) any live node reaching leader or majority
+	// 4) any non-killed, non-paused node
 	target := 0
 	for id := 1; id <= d.cfg.Nodes; id++ {
-		if d.net.IsNodeKilled(id) || d.net.IsNodePaused(id) || d.net.IsNodePartitioned(id) {
-			continue
+		if !d.net.IsNodePartitioned(id) && reachesLeader(id) && reachesQuorum(id) {
+			target = id
+			break
 		}
-		target = id
-		break
 	}
 	if target == 0 {
-		// Fall back to any non-killed, non-paused node (e.g. during majorities-ring).
+		for id := 1; id <= d.cfg.Nodes; id++ {
+			if reachesLeader(id) && reachesQuorum(id) {
+				target = id
+				break
+			}
+		}
+	}
+	if target == 0 {
+		for id := 1; id <= d.cfg.Nodes; id++ {
+			if !d.net.IsNodeKilled(id) && !d.net.IsNodePaused(id) && (reachesLeader(id) || reachesQuorum(id)) {
+				target = id
+				break
+			}
+		}
+	}
+	if target == 0 {
 		for id := 1; id <= d.cfg.Nodes; id++ {
 			if !d.net.IsNodeKilled(id) && !d.net.IsNodePaused(id) {
 				target = id
@@ -339,7 +412,7 @@ func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance
 	if dirtyHydrating {
 		fetchFromLSN = 0
 	}
-	snapMeta, firstIdx, frames, err := d.fetchCommittedTail(ctx, partition, fetchFromLSN, targetLSN, false)
+	snapMeta, firstIdx, frames, err := d.fetchCommittedTail(ctx, owner.nodeID, partition, fetchFromLSN, targetLSN, false)
 	if err != nil {
 		return err
 	}
@@ -352,7 +425,7 @@ func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance
 	if snapMeta != nil && snapMeta.Prefix != "" && (dirtyHydrating || snapMeta.AppliedIndex > curLSN) {
 		if ps.snapPrefix != snapMeta.Prefix || dirtyHydrating {
 			ps.hydrating.Store(true)
-			if _, err := shared.RestorePartitionSnapshot(ctx, owner.db, partition, d.objStoreURL, snapMeta.Prefix, owner.snapWorkDir); err != nil {
+			if _, err := shared.RestorePartitionSnapshotWithClient(ctx, owner.db, partition, d.objStoreURL, snapMeta.Prefix, owner.snapWorkDir, d.s3Client.HTTP); err != nil {
 				return fmt.Errorf("safekeeper: hydrate snapshot %q: %w", snapMeta.Prefix, err)
 			}
 			ps.snapPrefix = snapMeta.Prefix
@@ -502,7 +575,7 @@ func (d *Driver) executeMutation(ctx context.Context, cmd shared.Command) (share
 	}
 
 	// 2. Apply exact committed log prefix through lsn on the Active TreeDB Owner.
-	owner, err := d.ensureLiveOwner()
+	owner, err := d.ensureLiveOwnerForPartition(cmd.Partition)
 	if err != nil {
 		// Frame IS committed in Safekeeper quorum, so return ambiguous rather
 		// than claiming failure.
@@ -537,7 +610,7 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 	if !d.validPartition(partition) {
 		return nil, false, clusterbench.ErrInvalidPartition
 	}
-	owner, err := d.ensureLiveOwner()
+	owner, err := d.ensureLiveOwnerForPartition(partition)
 	if err != nil {
 		return nil, false, err
 	}
@@ -566,7 +639,7 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 		return nil, false, err
 	}
 
-	owner, err = d.ensureLiveOwner()
+	owner, err = d.ensureLiveOwnerForPartition(partition)
 	if err != nil {
 		return nil, false, err
 	}
@@ -767,7 +840,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
 
-	owner, err := d.ensureLiveOwner()
+	owner, err := d.ensureLiveOwnerForPartition(partition)
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
@@ -786,7 +859,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	snapLSN := ps.appliedLSN
 	prefix := fmt.Sprintf("safekeeper/p%d/snap-%d", partition, snapLSN)
 	snapID := fmt.Sprintf("sk-p%d-lsn%d", partition, snapLSN)
-	meta, err := shared.PublishPartitionSnapshot(ctx, owner.db, partition, snapLSN, d.objStoreURL, prefix, snapID, owner.snapWorkDir)
+	meta, err := shared.PublishPartitionSnapshotWithClient(ctx, owner.db, partition, snapLSN, d.objStoreURL, prefix, snapID, owner.snapWorkDir, d.s3Client.HTTP)
 	ps.mu.Unlock()
 	owner.closeMu.RUnlock()
 	if err != nil {
@@ -849,7 +922,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: open standby treedb: %w", err)
 	}
-	restoredKeys, err := shared.RestorePartitionSnapshot(ctx, stDB, partition, d.objStoreURL, meta.Prefix, standbyDir)
+	restoredKeys, err := shared.RestorePartitionSnapshotWithClient(ctx, stDB, partition, d.objStoreURL, meta.Prefix, standbyDir, d.s3Client.HTTP)
 	if err != nil {
 		_ = stDB.Close()
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: restore standby snapshot %q: %w", meta.Prefix, err)
@@ -871,7 +944,7 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 		appliedLSN = snapLSN
 	)
 	if tailLSN > snapLSN {
-		_, firstIdx, frames, err := d.fetchCommittedTail(ctx, partition, snapLSN, tailLSN, true)
+		_, firstIdx, frames, err := d.fetchCommittedTail(ctx, laggingNodeID, partition, snapLSN, tailLSN, true)
 		if err != nil {
 			_ = stDB.Close()
 			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: fetch standby WAL tail (%d..%d]: %w", snapLSN, tailLSN, err)
@@ -969,6 +1042,7 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 	}
 	dataDir := d.cfg.DataDir
 	ownS3 := d.ownS3
+	s3Client := d.s3Client
 	d.mu.RUnlock()
 
 	t.DiskBytes = clusterbench.DirSizeBytes(dataDir)
@@ -981,6 +1055,14 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 		t.S3Conflict412Count = s.Conflict412Count
 		t.S3BytesWritten = s.BytesWritten
 		t.S3BytesRead = s.BytesRead
+	} else if s3Client != nil {
+		s := s3Client.Stats()
+		t.S3PutCount = s.PutCount
+		t.S3GetCount = s.GetCount
+		t.S3RangeCount = s.RangeCount
+		t.S3Conflict412Count = s.Conflict412Count
+		t.S3BytesWritten = s.BytesSent
+		t.S3BytesRead = s.BytesRecv
 	}
 	return t, nil
 }
@@ -1004,6 +1086,7 @@ func (d *Driver) Close() error {
 	d.mu.Unlock()
 
 	d.ownerMu.Lock()
+	d.ownerClosed = true
 	oldOwner := d.owner
 	d.owner = nil
 	d.ownerMu.Unlock()
@@ -1168,15 +1251,18 @@ func (t *standbyVerifyTracker) Observe(cmd shared.Command, res shared.CommandRes
 	}
 }
 
-func (d *Driver) fetchCommittedTail(ctx context.Context, partition, afterLSN, upToLSN uint64, requireContiguous bool) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
+func (d *Driver) fetchCommittedTail(ctx context.Context, ownerNodeID int, partition, afterLSN, upToLSN uint64, requireContiguous bool) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
 	var lastErr error
-	// Try leader first, then any live Safekeeper node that has commitIndex >= upToLSN.
+	// Try leader first (if bidirectionally reachable from ownerNodeID), then
+	// any live, bidirectionally reachable Safekeeper node with commitIndex >= upToLSN.
 	if leader := d.pickLogLeader(partition); leader != nil {
-		meta, firstIdx, frames, err := leader.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
-		if err == nil {
-			return meta, firstIdx, frames, nil
+		if ownerNodeID <= 0 || d.canBidirectionalReach(ownerNodeID, leader.id) {
+			meta, firstIdx, frames, err := leader.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
+			if err == nil {
+				return meta, firstIdx, frames, nil
+			}
+			lastErr = err
 		}
-		lastErr = err
 	}
 	d.mu.RLock()
 	nodes := make([]*skNode, 0, len(d.logNodes))
@@ -1188,6 +1274,9 @@ func (d *Driver) fetchCommittedTail(ctx context.Context, partition, afterLSN, up
 		if d.net.IsNodeKilled(n.id) || d.net.IsNodePaused(n.id) {
 			continue
 		}
+		if ownerNodeID > 0 && !d.canBidirectionalReach(ownerNodeID, n.id) {
+			continue
+		}
 		meta, firstIdx, frames, err := n.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
 		if err == nil {
 			return meta, firstIdx, frames, nil
@@ -1195,9 +1284,9 @@ func (d *Driver) fetchCommittedTail(ctx context.Context, partition, afterLSN, up
 		lastErr = err
 	}
 	if lastErr != nil {
-		return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d: %w", afterLSN, upToLSN, partition, lastErr)
+		return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d from owner %d: %w", afterLSN, upToLSN, partition, ownerNodeID, lastErr)
 	}
-	return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d", afterLSN, upToLSN, partition)
+	return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d from owner %d (no reachable log node)", afterLSN, upToLSN, partition, ownerNodeID)
 }
 
 func (d *Driver) pickLogLeader(partition uint64) *skNode {
@@ -2137,8 +2226,14 @@ func (w *skWorker) haltGroup(g *skGroup, err error) {
 }
 
 type peerWireMsg struct {
-	part uint64
-	raw  []byte
+	part      uint64
+	raw       []byte
+	snapGroup *skGroup
+}
+
+type encodedPeerFrame struct {
+	payload    []byte
+	snapGroups []*skGroup
 }
 
 func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
@@ -2261,10 +2356,13 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 			}
 			if raw, err := proto.Marshal(m); err == nil {
 				dst := int(to)
-				peerBatches[dst] = append(peerBatches[dst], peerWireMsg{part: g.partition, raw: raw})
+				var sg *skGroup
 				if m.GetType() == raftpb.MsgSnap {
-					g.rn.ReportSnapshot(to, raft.SnapshotFinish)
+					sg = g
 				}
+				peerBatches[dst] = append(peerBatches[dst], peerWireMsg{part: g.partition, raw: raw, snapGroup: sg})
+			} else if m.GetType() == raftpb.MsgSnap {
+				g.rn.ReportSnapshot(to, raft.SnapshotFailure)
 			}
 		}
 
@@ -2303,19 +2401,28 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 
 	for dst, msgs := range peerBatches {
 		for _, frame := range encodePeerBatchFrames(msgs, maxPeerBatchFrameBytes) {
-			_ = w.node.drv.net.Send(w.node.id, dst, frame)
+			accepted, err := w.node.drv.net.SendChecked(w.node.id, dst, frame.payload)
+			if len(frame.snapGroups) > 0 {
+				status := raft.SnapshotFinish
+				if err != nil || !accepted {
+					status = raft.SnapshotFailure
+				}
+				for _, sg := range frame.snapGroups {
+					sg.rn.ReportSnapshot(uint64(dst), status)
+				}
+			}
 		}
 	}
 }
 
-func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
+func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) []encodedPeerFrame {
 	if len(msgs) == 0 {
 		return nil
 	}
 	if maxFrameBytes <= 16 {
 		maxFrameBytes = maxPeerBatchFrameBytes
 	}
-	var frames [][]byte
+	var frames []encodedPeerFrame
 	start := 0
 	for start < len(msgs) {
 		total := 4
@@ -2331,6 +2438,7 @@ func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
 		buf := make([]byte, total)
 		binary.BigEndian.PutUint32(buf[0:4], uint32(end-start))
 		off := 4
+		var snapGroups []*skGroup
 		for i := start; i < end; i++ {
 			m := msgs[i]
 			binary.BigEndian.PutUint64(buf[off:off+8], m.part)
@@ -2338,8 +2446,11 @@ func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
 			off += 12
 			copy(buf[off:off+len(m.raw)], m.raw)
 			off += len(m.raw)
+			if m.snapGroup != nil {
+				snapGroups = append(snapGroups, m.snapGroup)
+			}
 		}
-		frames = append(frames, buf)
+		frames = append(frames, encodedPeerFrame{payload: buf, snapGroups: snapGroups})
 		start = end
 	}
 	return frames

@@ -104,6 +104,14 @@ func TestSafekeeper_CRUDStandbyTakeoverCASAndSnapshot(t *testing.T) {
 	if snapRes.SnapshotBytes <= 0 {
 		t.Fatalf("expected SnapshotBytes > 0, got %+v", snapRes)
 	}
+	// Verify suite-owned external ObjStoreURL telemetry reports non-zero S3 ops & bytes!
+	snapTel, err := drv.Telemetry(ctx)
+	if err != nil {
+		t.Fatalf("Telemetry after snapshot: %v", err)
+	}
+	if snapTel.S3PutCount == 0 || snapTel.S3GetCount == 0 || snapTel.S3BytesWritten == 0 || snapTel.S3BytesRead == 0 {
+		t.Fatalf("expected non-zero S3 telemetry after snapshot publish/restore against external ObjStoreURL, got %+v", snapTel)
+	}
 }
 
 func TestSafekeeper_TriggerSnapshotAndRejoinPropagatesStandbyFailure(t *testing.T) {
@@ -782,23 +790,24 @@ func TestSafekeeper_PeerBatchFramesSplitWithinLimit(t *testing.T) {
 	}
 	var decoded []peerWireMsg
 	for fi, frame := range frames {
-		if len(frame) > 100 {
-			t.Fatalf("frame[%d] exceeded limit: len=%d > 100", fi, len(frame))
+		raw := frame.payload
+		if len(raw) > 100 {
+			t.Fatalf("frame[%d] exceeded limit: len=%d > 100", fi, len(raw))
 		}
-		count := int(binary.BigEndian.Uint32(frame[0:4]))
+		count := int(binary.BigEndian.Uint32(raw[0:4]))
 		off := 4
 		for i := 0; i < count; i++ {
-			part := binary.BigEndian.Uint64(frame[off : off+8])
-			mlen := int(binary.BigEndian.Uint32(frame[off+8 : off+12]))
+			part := binary.BigEndian.Uint64(raw[off : off+8])
+			mlen := int(binary.BigEndian.Uint32(raw[off+8 : off+12]))
 			off += 12
 			decoded = append(decoded, peerWireMsg{
 				part: part,
-				raw:  append([]byte(nil), frame[off:off+mlen]...),
+				raw:  append([]byte(nil), raw[off:off+mlen]...),
 			})
 			off += mlen
 		}
-		if off != len(frame) {
-			t.Fatalf("frame[%d] trailing bytes: off=%d len=%d", fi, off, len(frame))
+		if off != len(raw) {
+			t.Fatalf("frame[%d] trailing bytes: off=%d len=%d", fi, off, len(raw))
 		}
 	}
 	if len(decoded) != len(msgs) {
@@ -816,5 +825,99 @@ func TestSafekeeper_PeerBatchFramesSplitWithinLimit(t *testing.T) {
 	if maxPeerBatchFrameBytes >= clusterbench.MaxTransportFrameBytes {
 		t.Fatalf("maxPeerBatchFrameBytes=%d must stay below MaxTransportFrameBytes=%d",
 			maxPeerBatchFrameBytes, clusterbench.MaxTransportFrameBytes)
+	}
+}
+
+func TestSafekeeper_GetEventualAfterCloseDoesNotPromoteOwner(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := drv.Put(ctx, 1, []byte("k"), []byte("v")); err != nil {
+		_ = drv.Close()
+		t.Fatalf("Put: %v", err)
+	}
+	if err := drv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if _, _, err := drv.Get(ctx, 1, []byte("k"), clusterbench.ReadEventual); !errors.Is(err, clusterbench.ErrClosed) {
+		t.Fatalf("expected ErrClosed on ReadEventual after Close(), got: %v", err)
+	}
+	drv.ownerMu.Lock()
+	ownerAfter := drv.owner
+	drv.ownerMu.Unlock()
+	if ownerAfter != nil {
+		t.Fatalf("Get(..., ReadEventual) after Close() promoted a new owner instance: %+v", ownerAfter)
+	}
+}
+
+func TestSafekeeper_OwnerPartitionEnforcesBidirectionalTailConnectivity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	if err := drv.Put(ctx, 1, []byte("before-part"), []byte("v1")); err != nil {
+		t.Fatalf("Put before-part: %v", err)
+	}
+
+	// Isolate node 1 symmetrically, wait for the surviving {2, 3} majority to
+	// elect a new Safekeeper leader, and write new data on the majority.
+	if err := drv.PartitionNode(1); err != nil {
+		t.Fatalf("PartitionNode(1): %v", err)
+	}
+	leadDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(leadDeadline) {
+		if lid, ok := drv.LeaderNode(1); ok && lid != 1 {
+			break
+		}
+		drv.wakePartition(1)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lid, ok := drv.LeaderNode(1); !ok || lid == 1 {
+		t.Fatalf("expected surviving majority {2,3} to elect new leader after PartitionNode(1), got leader=%d ok=%v", lid, ok)
+	}
+	if err := drv.Put(ctx, 1, []byte("after-part"), []byte("v2")); err != nil {
+		t.Fatalf("Put after-part on surviving majority: %v", err)
+	}
+	committedLSN, err := drv.safekeeperReadIndex(ctx, 1)
+	if err != nil {
+		t.Fatalf("safekeeperReadIndex: %v", err)
+	}
+
+	// Isolated node 1 MUST NOT be allowed to read WAL tail from nodes 2/3 across
+	// the partition!
+	if _, _, _, err := drv.fetchCommittedTail(ctx, 1, 1, 0, committedLSN, false); err == nil {
+		t.Fatalf("expected isolated owner node 1 fetchCommittedTail through LSN %d to fail across partition", committedLSN)
+	}
+
+	// ensureLiveOwnerForPartition MUST choose an owner on {2, 3} that can
+	// bidirectionally reach the active leader & quorum.
+	owner, err := drv.ensureLiveOwnerForPartition(1)
+	if err != nil {
+		t.Fatalf("ensureLiveOwnerForPartition: %v", err)
+	}
+	if owner.nodeID == 1 {
+		t.Fatalf("expected ensureLiveOwnerForPartition to move off isolated node 1, got node %d", owner.nodeID)
 	}
 }

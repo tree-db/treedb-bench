@@ -43,8 +43,10 @@ const (
 	NemesisPartitionOne            NemesisAction = "partition-one"
 	NemesisPartitionHalves         NemesisAction = "partition-halves"
 	NemesisPartitionMajoritiesRing NemesisAction = "partition-majorities-ring"
+	NemesisPartitionNodeFallback   NemesisAction = "partition-node-fallback"
 	NemesisKillLeader              NemesisAction = "kill-leader"
 	NemesisKillNode                NemesisAction = "kill-node"
+	NemesisKillNodeFallback        NemesisAction = "kill-node-fallback"
 	NemesisKillMajority            NemesisAction = "kill-majority"
 	NemesisPauseNode               NemesisAction = "pause-node"
 	NemesisS3Fault                 NemesisAction = "s3-fault"
@@ -179,14 +181,34 @@ func RunNemesisSchedule(
 	}
 	defer healEverything("final-cleanup")
 
-	pickTargetLeader := func() int {
+	pickTargetLeaderWithFound := func(waitCtx context.Context, retry bool) (int, bool) {
 		part := uint64(rng.Intn(cfg.Partitions) + 1)
 		if ld, ok := drv.(LeaderAwareDriver); ok {
-			if id, found := ld.LeaderNode(part); found && id >= 1 && id <= cfg.Nodes {
-				return id
+			attempts := 1
+			if retry {
+				attempts = 10 // up to ~200ms to ride out brief elections
+			}
+			for attempt := 0; attempt < attempts; attempt++ {
+				if id, found := ld.LeaderNode(part); found && id >= 1 && id <= cfg.Nodes {
+					return id, true
+				}
+				for p := uint64(1); p <= uint64(cfg.Partitions); p++ {
+					if id, found := ld.LeaderNode(p); found && id >= 1 && id <= cfg.Nodes {
+						return id, true
+					}
+				}
+				if attempt+1 < attempts {
+					if err := SleepContext(waitCtx, 20*time.Millisecond); err != nil {
+						break
+					}
+				}
 			}
 		}
-		return 1 + rng.Intn(cfg.Nodes)
+		return 1 + rng.Intn(cfg.Nodes), false
+	}
+	pickTargetLeader := func() int {
+		id, _ := pickTargetLeaderWithFound(ctx, false)
+		return id
 	}
 
 	for step := 0; step < steps; step++ {
@@ -200,6 +222,7 @@ func RunNemesisSchedule(
 		} else {
 			act = actions[rng.Intn(len(actions))]
 		}
+		executedAct := act
 		summary.StepsAttempted++
 		summary.AttemptedActions = append(summary.AttemptedActions, act)
 		errCountBefore := len(summary.Errors)
@@ -253,29 +276,41 @@ func RunNemesisSchedule(
 			record(act, "stop", detail)
 
 		case NemesisPartitionMajoritiesRing:
-			detail := fmt.Sprintf("nodes=%d", cfg.Nodes)
-			record(act, "start", detail)
 			if lm, ok := drv.(LinkMatrixDriver); ok {
+				detail := fmt.Sprintf("nodes=%d", cfg.Nodes)
+				record(act, "start", detail)
 				if err := lm.SetMajoritiesRing(); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", act, err))
 				}
-			} else {
-				if err := drv.PartitionNode(1); err != nil {
-					summary.Errors = append(summary.Errors, fmt.Sprintf("%s(fallback): %v", act, err))
+				_ = SleepContext(ctx, cfg.FaultDuration)
+				if err := drv.HealNetwork(); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", act, err))
 				}
+				record(act, "stop", detail)
+			} else {
+				executedAct = NemesisPartitionNodeFallback
+				detail := "node=1 (no LinkMatrixDriver)"
+				record(executedAct, "start", detail)
+				if err := drv.PartitionNode(1); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", executedAct, err))
+				}
+				_ = SleepContext(ctx, cfg.FaultDuration)
+				if err := drv.HealNetwork(); err != nil {
+					summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", executedAct, err))
+				}
+				record(executedAct, "stop", detail)
 			}
-			_ = SleepContext(ctx, cfg.FaultDuration)
-			if err := drv.HealNetwork(); err != nil {
-				summary.Errors = append(summary.Errors, fmt.Sprintf("%s heal: %v", act, err))
-			}
-			record(act, "stop", detail)
 
 		case NemesisKillLeader:
-			target := pickTargetLeader()
+			target, foundLeader := pickTargetLeaderWithFound(ctx, true)
 			detail := fmt.Sprintf("node=%d", target)
-			record(act, "start", detail)
+			if !foundLeader {
+				executedAct = NemesisKillNodeFallback
+				detail = fmt.Sprintf("node=%d (no leader detected)", target)
+			}
+			record(executedAct, "start", detail)
 			if err := drv.KillNode(ctx, target); err != nil {
-				summary.Errors = append(summary.Errors, fmt.Sprintf("%s(%d): %v", act, target, err))
+				summary.Errors = append(summary.Errors, fmt.Sprintf("%s(%d): %v", executedAct, target, err))
 			} else {
 				killedNodes[target] = true
 			}
@@ -289,7 +324,7 @@ func RunNemesisSchedule(
 				}
 				cancel()
 			}
-			record(act, "stop", detail)
+			record(executedAct, "stop", detail)
 
 		case NemesisKillNode:
 			target := 1 + rng.Intn(cfg.Nodes)
@@ -413,7 +448,7 @@ func RunNemesisSchedule(
 
 		if len(summary.Errors) == errCountBefore {
 			summary.StepsSucceeded++
-			summary.SucceededActions = append(summary.SucceededActions, act)
+			summary.SucceededActions = append(summary.SucceededActions, executedAct)
 		}
 
 		if err := SleepContext(ctx, cfg.RecoveryWindow); err != nil {

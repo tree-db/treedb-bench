@@ -128,6 +128,14 @@ func TestEtcdMultiRaft_CRUDQuiescenceFailoverAndSnapshot(t *testing.T) {
 	if snapRes.SnapshotBytes <= 0 {
 		t.Fatalf("expected SnapshotBytes > 0, got %+v", snapRes)
 	}
+	// Verify suite-owned external ObjStoreURL telemetry reports non-zero S3 ops & bytes!
+	snapTel, err := drv.Telemetry(ctx)
+	if err != nil {
+		t.Fatalf("Telemetry after snapshot: %v", err)
+	}
+	if snapTel.S3PutCount == 0 || snapTel.S3GetCount == 0 || snapTel.S3BytesWritten == 0 || snapTel.S3BytesRead == 0 {
+		t.Fatalf("expected non-zero S3 telemetry after snapshot publish/restore against external ObjStoreURL, got %+v", snapTel)
+	}
 }
 
 func TestEtcdMultiRaft_RestartDoesNotDuplicateTxnAppend(t *testing.T) {
@@ -850,23 +858,24 @@ func TestEtcdMultiRaft_PeerBatchFramesSplitWithinLimit(t *testing.T) {
 	}
 	var decoded []peerWireMsg
 	for fi, frame := range frames {
-		if len(frame) > 100 {
-			t.Fatalf("frame[%d] exceeded limit: len=%d > 100", fi, len(frame))
+		raw := frame.payload
+		if len(raw) > 100 {
+			t.Fatalf("frame[%d] exceeded limit: len=%d > 100", fi, len(raw))
 		}
-		count := int(binary.BigEndian.Uint32(frame[0:4]))
+		count := int(binary.BigEndian.Uint32(raw[0:4]))
 		off := 4
 		for i := 0; i < count; i++ {
-			part := binary.BigEndian.Uint64(frame[off : off+8])
-			mlen := int(binary.BigEndian.Uint32(frame[off+8 : off+12]))
+			part := binary.BigEndian.Uint64(raw[off : off+8])
+			mlen := int(binary.BigEndian.Uint32(raw[off+8 : off+12]))
 			off += 12
 			decoded = append(decoded, peerWireMsg{
 				part: part,
-				raw:  append([]byte(nil), frame[off:off+mlen]...),
+				raw:  append([]byte(nil), raw[off:off+mlen]...),
 			})
 			off += mlen
 		}
-		if off != len(frame) {
-			t.Fatalf("frame[%d] trailing bytes: off=%d len=%d", fi, off, len(frame))
+		if off != len(raw) {
+			t.Fatalf("frame[%d] trailing bytes: off=%d len=%d", fi, off, len(raw))
 		}
 	}
 	if len(decoded) != len(msgs) {
@@ -957,5 +966,91 @@ func TestEtcdMultiRaft_VerifyLaggingReplicaDetectsMissingKey(t *testing.T) {
 	verr := drv.verifyLaggingReplicaKeys(ctx, lag, 1, sample)
 	if verr == nil || !strings.Contains(verr.Error(), `"k3"`) {
 		t.Fatalf("expected verifyLaggingReplicaKeys to catch missing k3 even when appliedIndex matches, got: %v", verr)
+	}
+}
+
+func TestEtcdMultiRaft_DroppedSnapshotUnderPartitionRetriesAfterHeal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{PutLatency: time.Millisecond, GetLatency: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		FSync:       false,
+		ObjStoreURL: s3.URL(),
+		Extra:       map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	if err := drv.Put(ctx, 1, []byte("seed"), []byte("v0")); err != nil {
+		t.Fatalf("Put seed: %v", err)
+	}
+	leader := drv.pickLeaderNode(1)
+	if leader == nil {
+		t.Fatal("expected active leader")
+	}
+	lagID := 3
+	if leader.id == 3 {
+		lagID = 2
+	}
+
+	// Partition follower lagID, write burst keys, and compact the leader's log
+	// while lagID is STILL partitioned so the initial MsgSnap is dropped by
+	// FaultyNetwork.SendChecked (triggering ReportSnapshot(SnapshotFailure)).
+	if err := drv.PartitionNode(lagID); err != nil {
+		t.Fatalf("PartitionNode(%d): %v", lagID, err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("drop-%02d", i)), []byte("payload")); err != nil {
+			t.Fatalf("Put drop-%02d: %v", i, err)
+		}
+	}
+	snapMeta, err := leader.createAndCompactSnapshot(ctx, 1)
+	if err != nil {
+		t.Fatalf("createAndCompactSnapshot: %v", err)
+	}
+	// Trigger additional writes & ticks while lagID is partitioned so Raft
+	// attempts (and drops) MsgSnap at least once before network heal.
+	if err := drv.Put(ctx, 1, []byte("while-partitioned"), []byte("yes")); err != nil {
+		t.Fatalf("Put while-partitioned: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	// Heal network WITHOUT restarting lagID -> Raft MUST retry MsgSnap cleanly
+	// and catch lagID up to snapMeta.AppliedIndex with all burst keys intact!
+	if err := drv.HealNetwork(); err != nil {
+		t.Fatalf("HealNetwork: %v", err)
+	}
+	drv.mu.RLock()
+	lag := drv.nodes[lagID]
+	drv.mu.RUnlock()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if lag.groupAppliedIndex(ctx, 1) >= snapMeta.AppliedIndex && lag.groupSnapshotError(ctx, 1) == nil {
+			break
+		}
+		drv.wakePartition(1)
+		time.Sleep(25 * time.Millisecond)
+	}
+	if lag.groupAppliedIndex(ctx, 1) < snapMeta.AppliedIndex {
+		t.Fatalf("lagging node %d did not catch up after dropped MsgSnap + heal: idx=%d snap=%d err=%v",
+			lagID, lag.groupAppliedIndex(ctx, 1), snapMeta.AppliedIndex, lag.groupSnapshotError(ctx, 1))
+	}
+	for i := 0; i < 12; i++ {
+		k := []byte(fmt.Sprintf("drop-%02d", i))
+		got, ok, gerr := drv.GetFromNode(ctx, lagID, 1, k)
+		if gerr != nil || !ok || string(got) != "payload" {
+			t.Fatalf("lagging node %d missing %q after retried snapshot: found=%v val=%q err=%v", lagID, string(k), ok, string(got), gerr)
+		}
 	}
 }

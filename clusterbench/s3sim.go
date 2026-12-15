@@ -563,19 +563,103 @@ func (c *S3Client) Stats() S3ClientStats {
 	}
 }
 
-// NewS3Client creates a pooled HTTP client targeting baseURL.
+type countingReadCloser struct {
+	rc      io.ReadCloser
+	counter *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.counter.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+type s3CountingTransport struct {
+	base             http.RoundTripper
+	putCount         *atomic.Int64
+	getCount         *atomic.Int64
+	rangeCount       *atomic.Int64
+	headCount        *atomic.Int64
+	listCount        *atomic.Int64
+	deleteCount      *atomic.Int64
+	conflict412Count *atomic.Int64
+	bytesSent        *atomic.Int64
+	bytesRecv        *atomic.Int64
+}
+
+func (t *s3CountingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch req.Method {
+	case http.MethodPut:
+		t.putCount.Add(1)
+		if req.ContentLength >= 0 {
+			t.bytesSent.Add(req.ContentLength)
+		} else if req.Body != nil {
+			reqCopy := req.Clone(req.Context())
+			reqCopy.Body = &countingReadCloser{rc: req.Body, counter: t.bytesSent}
+			req = reqCopy
+		}
+	case http.MethodGet:
+		if req.URL != nil && req.URL.Query().Get("list-type") == "2" {
+			t.listCount.Add(1)
+		} else {
+			t.getCount.Add(1)
+			if req.Header.Get("Range") != "" {
+				t.rangeCount.Add(1)
+			}
+		}
+	case http.MethodHead:
+		t.headCount.Add(1)
+	case http.MethodDelete:
+		t.deleteCount.Add(1)
+	}
+
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.Method == http.MethodPut && resp.StatusCode == http.StatusPreconditionFailed {
+		t.conflict412Count.Add(1)
+	}
+	if resp.Body != nil && req.Method != http.MethodHead {
+		resp.Body = &countingReadCloser{rc: resp.Body, counter: t.bytesRecv}
+	}
+	return resp, nil
+}
+
+// NewS3Client creates a pooled, instrumented HTTP client targeting baseURL.
+// Passing c.HTTP to external HTTP object-store clients (such as
+// treedb.dev/objstore.NewHTTPBackend) automatically records all PUT/GET/Range/
+// HEAD/List/Delete counts and payload bytes in c.Stats().
 func NewS3Client(baseURL string) *S3Client {
-	tr := &http.Transport{
+	c := &S3Client{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+	}
+	baseTr := &http.Transport{
 		MaxIdleConns:        256,
 		MaxIdleConnsPerHost: 256,
 		IdleConnTimeout:     60 * time.Second,
 	}
-	return &S3Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		HTTP: &http.Client{
-			Transport: tr,
+	c.HTTP = &http.Client{
+		Transport: &s3CountingTransport{
+			base:             baseTr,
+			putCount:         &c.putCount,
+			getCount:         &c.getCount,
+			rangeCount:       &c.rangeCount,
+			headCount:        &c.headCount,
+			listCount:        &c.listCount,
+			deleteCount:      &c.deleteCount,
+			conflict412Count: &c.conflict412Count,
+			bytesSent:        &c.bytesSent,
+			bytesRecv:        &c.bytesRecv,
 		},
 	}
+	return c
 }
 
 func (c *S3Client) keyURL(key string) string {
@@ -616,8 +700,6 @@ func (c *S3Client) putCond(ctx context.Context, key string, data []byte, ifNoneM
 	if ifMatch != "" {
 		req.Header.Set("If-Match", ifMatch)
 	}
-	c.putCount.Add(1)
-	c.bytesSent.Add(int64(len(data)))
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return "", err
@@ -627,7 +709,6 @@ func (c *S3Client) putCond(ctx context.Context, key string, data []byte, ifNoneM
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode == http.StatusPreconditionFailed {
-		c.conflict412Count.Add(1)
 		return "", ErrPreconditionFail
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -642,7 +723,6 @@ func (c *S3Client) Get(ctx context.Context, key string) ([]byte, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	c.getCount.Add(1)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, "", err
@@ -660,7 +740,6 @@ func (c *S3Client) Get(ctx context.Context, key string) ([]byte, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	c.bytesRecv.Add(int64(len(body)))
 	return body, resp.Header.Get("ETag"), nil
 }
 
@@ -674,8 +753,6 @@ func (c *S3Client) GetRange(ctx context.Context, key string, offset, length int6
 		return nil, "", err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
-	c.getCount.Add(1)
-	c.rangeCount.Add(1)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, "", err
@@ -693,7 +770,6 @@ func (c *S3Client) GetRange(ctx context.Context, key string, offset, length int6
 	if err != nil {
 		return nil, "", err
 	}
-	c.bytesRecv.Add(int64(len(body)))
 	return body, resp.Header.Get("ETag"), nil
 }
 
@@ -703,7 +779,6 @@ func (c *S3Client) Head(ctx context.Context, key string) (int64, string, error) 
 	if err != nil {
 		return 0, "", err
 	}
-	c.headCount.Add(1)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return 0, "", err
@@ -727,7 +802,6 @@ func (c *S3Client) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	c.deleteCount.Add(1)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
@@ -759,7 +833,6 @@ func (c *S3Client) List(ctx context.Context, prefix string) ([]S3ObjectInfo, err
 		if err != nil {
 			return nil, err
 		}
-		c.listCount.Add(1)
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
 			return nil, err
@@ -769,7 +842,6 @@ func (c *S3Client) List(ctx context.Context, prefix string) ([]S3ObjectInfo, err
 		if readErr != nil {
 			return nil, readErr
 		}
-		c.bytesRecv.Add(int64(len(body)))
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("s3client: ListObjectsV2 status %d", resp.StatusCode)
 		}

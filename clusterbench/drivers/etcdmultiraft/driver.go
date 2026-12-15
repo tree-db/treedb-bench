@@ -68,6 +68,7 @@ type Driver struct {
 	ownDataDir  string
 	net         *clusterbench.FaultyNetwork
 	ownS3       *clusterbench.S3Sim
+	s3Client    *clusterbench.S3Client
 	objStoreURL string
 	nodes       map[int]*raftNode
 	peers       []raft.Peer
@@ -122,6 +123,7 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	d.cfg = cfg
 	d.ownDataDir = ownDataDir
 	d.objStoreURL = objURL
+	d.s3Client = clusterbench.NewS3Client(objURL)
 	d.net = clusterbench.NewFaultyNetwork(cfg.LinkDelay, cfg.LinkJitter)
 	d.nodes = make(map[int]*raftNode, cfg.Nodes)
 	d.peers = make([]raft.Peer, cfg.Nodes)
@@ -465,7 +467,7 @@ func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []sh
 			return nil, fmt.Errorf("persist restoring_snap marker for partition %d: %w", partition, err)
 		}
 		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, restErr := shared.RestorePartitionSnapshot(rctx, n.db, partition, n.drv.objStoreURL, lastSnapMeta.Prefix, n.snapWorkDir)
+		_, restErr := shared.RestorePartitionSnapshotWithClient(rctx, n.db, partition, n.drv.objStoreURL, lastSnapMeta.Prefix, n.snapWorkDir, n.drv.s3Client.HTTP)
 		cancel()
 		if restErr != nil {
 			return nil, fmt.Errorf("restore persisted snapshot %q: %w", lastSnapMeta.Prefix, restErr)
@@ -1052,6 +1054,7 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 	}
 	dataDir := d.cfg.DataDir
 	ownS3 := d.ownS3
+	s3Client := d.s3Client
 	d.mu.RUnlock()
 
 	t.DiskBytes = clusterbench.DirSizeBytes(dataDir)
@@ -1064,6 +1067,14 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 		t.S3Conflict412Count = s.Conflict412Count
 		t.S3BytesWritten = s.BytesWritten
 		t.S3BytesRead = s.BytesRead
+	} else if s3Client != nil {
+		s := s3Client.Stats()
+		t.S3PutCount = s.PutCount
+		t.S3GetCount = s.GetCount
+		t.S3RangeCount = s.RangeCount
+		t.S3Conflict412Count = s.Conflict412Count
+		t.S3BytesWritten = s.BytesSent
+		t.S3BytesRead = s.BytesRecv
 	}
 	return t, nil
 }
@@ -1816,9 +1827,10 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 		}
 		prefix := fmt.Sprintf("etcdmultiraft/p%d/snap-%d", g.partition, g.appliedIndex)
 		snapID := fmt.Sprintf("p%d-idx%d", g.partition, g.appliedIndex)
-		meta, err := shared.PublishPartitionSnapshot(
+		meta, err := shared.PublishPartitionSnapshotWithClient(
 			w.node.ctx, w.node.db, g.partition, g.appliedIndex,
 			w.node.drv.objStoreURL, prefix, snapID, w.node.snapWorkDir,
+			w.node.drv.s3Client.HTTP,
 		)
 		if err != nil {
 			cmd.snapCh <- snapReply{err: err}
@@ -1888,8 +1900,14 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 }
 
 type peerWireMsg struct {
-	part uint64
-	raw  []byte
+	part      uint64
+	raw       []byte
+	snapGroup *raftGroup
+}
+
+type encodedPeerFrame struct {
+	payload    []byte
+	snapGroups []*raftGroup
 }
 
 func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
@@ -2138,7 +2156,9 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 			}
 		}
 
-		// Coalesce outbound messages per destination node ID.
+		// Coalesce outbound messages per destination node ID. ReportSnapshot is
+		// deferred until SendChecked reports whether the transport accepted the
+		// frame containing MsgSnap (SnapshotFinish vs SnapshotFailure).
 		for _, m := range rd.Messages {
 			to := m.GetTo()
 			if to == 0 || int(to) == w.node.id {
@@ -2146,10 +2166,13 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 			}
 			if raw, err := proto.Marshal(m); err == nil {
 				dst := int(to)
-				peerBatches[dst] = append(peerBatches[dst], peerWireMsg{part: g.partition, raw: raw})
+				var sg *raftGroup
 				if m.GetType() == raftpb.MsgSnap {
-					g.rn.ReportSnapshot(to, raft.SnapshotFinish)
+					sg = g
 				}
+				peerBatches[dst] = append(peerBatches[dst], peerWireMsg{part: g.partition, raw: raw, snapGroup: sg})
+			} else if m.GetType() == raftpb.MsgSnap {
+				g.rn.ReportSnapshot(to, raft.SnapshotFailure)
 			}
 		}
 
@@ -2185,19 +2208,28 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 	//    into multiple frames whenever encoding would exceed maxPeerBatchFrameBytes.
 	for dst, msgs := range peerBatches {
 		for _, frame := range encodePeerBatchFrames(msgs, maxPeerBatchFrameBytes) {
-			_ = w.node.drv.net.Send(w.node.id, dst, frame)
+			accepted, err := w.node.drv.net.SendChecked(w.node.id, dst, frame.payload)
+			if len(frame.snapGroups) > 0 {
+				status := raft.SnapshotFinish
+				if err != nil || !accepted {
+					status = raft.SnapshotFailure
+				}
+				for _, sg := range frame.snapGroups {
+					sg.rn.ReportSnapshot(uint64(dst), status)
+				}
+			}
 		}
 	}
 }
 
-func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
+func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) []encodedPeerFrame {
 	if len(msgs) == 0 {
 		return nil
 	}
 	if maxFrameBytes <= 16 {
 		maxFrameBytes = maxPeerBatchFrameBytes
 	}
-	var frames [][]byte
+	var frames []encodedPeerFrame
 	start := 0
 	for start < len(msgs) {
 		total := 4
@@ -2213,6 +2245,7 @@ func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
 		buf := make([]byte, total)
 		binary.BigEndian.PutUint32(buf[0:4], uint32(end-start))
 		off := 4
+		var snapGroups []*raftGroup
 		for i := start; i < end; i++ {
 			m := msgs[i]
 			binary.BigEndian.PutUint64(buf[off:off+8], m.part)
@@ -2220,8 +2253,11 @@ func encodePeerBatchFrames(msgs []peerWireMsg, maxFrameBytes int) [][]byte {
 			off += 12
 			copy(buf[off:off+len(m.raw)], m.raw)
 			off += len(m.raw)
+			if m.snapGroup != nil {
+				snapGroups = append(snapGroups, m.snapGroup)
+			}
 		}
-		frames = append(frames, buf)
+		frames = append(frames, encodedPeerFrame{payload: buf, snapGroups: snapGroups})
 		start = end
 	}
 	return frames
@@ -2283,9 +2319,10 @@ func (w *raftWorker) restoreReadySnapshot(g *raftGroup, snap *raftpb.Snapshot) e
 	if err := w.node.db.Set(restoringKey, shared.EncodeUint64(snapIdx)); err != nil {
 		return fmt.Errorf("etcdmultiraft: partition %d persist restoring_snap marker: %w", g.partition, err)
 	}
-	if _, err := shared.RestorePartitionSnapshot(
+	if _, err := shared.RestorePartitionSnapshotWithClient(
 		w.node.ctx, w.node.db, g.partition,
 		w.node.drv.objStoreURL, meta.Prefix, w.node.snapWorkDir,
+		w.node.drv.s3Client.HTTP,
 	); err != nil {
 		return fmt.Errorf("etcdmultiraft: partition %d restore snapshot %q: %w", g.partition, meta.Prefix, err)
 	}
