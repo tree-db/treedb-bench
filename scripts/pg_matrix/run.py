@@ -52,22 +52,26 @@ def validate(r):
             or r["verified"] is not True or r["completed"] <= 0 or r["completed"] != r["planned"]
             or not math.isfinite(r["qps"]) or r["qps"] <= 0):
         raise ValueError("unqualified cell")
+    if r["suite"] == "sql" and r["workload"] in ("update", "mixed_rw") and not r.get("trace"):
+        raise ValueError("missing SQL write digest")
     if r["suite"] == "ycsb" and (not r["trace"] or not r["warmup_trace"] or not r["checksum"]):
         raise ValueError("missing YCSB trace or readback")
 
 
 def comparable(rows, arms):
-    if not arms or len(rows) != len(arms) or {r["arm"] for r in rows} != set(arms):
-        return False
     try:
+        if not arms or len(rows) != len(arms) or {r["arm"] for r in rows} != set(arms):
+            return False
+        fields = ("engine_sha", "suite", "workload", "records", "clients", "rep", "seed", "planned", "profile")
         for r in rows:
             validate(r)
+            if not r["engine_sha"] or r["workload"] not in SUITES[r["suite"]]:
+                return False
+        return (all(len({r[key] for r in rows}) == 1 for key in fields)
+                and all(len({r.get(key) for r in rows}) == 1 for key in
+                        ("trace", "warmup_trace", "checksum", "account_rows", "scale", "unit")))
     except (ValueError, KeyError, TypeError):
         return False
-    fields = ("engine_sha", "suite", "workload", "records", "clients", "rep", "seed", "planned",
-              "profile", "trace", "warmup_trace", "checksum")
-    return all(len({r.get(key) for r in rows}) == 1 for key in fields)
-
 
 def unsupported(c):
     if c.suite == "ycsb":
@@ -116,7 +120,7 @@ def manifest(args, f):
                 cpu=command(["lscpu"]), kernel=platform.release(), host=platform.node(),
                 ram=Path("/proc/meminfo").read_text().splitlines()[0], seed=args.seed,
                 settings=dict(preset=args.preset, payload_bytes=128, scan_length=8, load_batch=2000,
-                              pgwire_bench_tuning=True, ops=args.ops, timeout=args.timeout))
+                              pgwire_bench_tuning=True, fdw_owner_max_connections=140, ops=args.ops, timeout=args.timeout))
 
 
 @contextlib.contextmanager
@@ -149,7 +153,7 @@ def endpoint(args, f, c, area, out):
         else:
             if c.arm == "postgres-fdw":
                 os.environ["FDWIPC_SECRET"] = secrets.token_hex(32)
-                owner = f.Owner(area, "unix", out, args.bin / "owner")
+                owner = f.Owner(area, "unix", out, args.bin / "owner", max_connections=140)
                 stack.callback(owner.logs.close)
                 stack.callback(owner.stop)
                 owner.start()
@@ -194,6 +198,8 @@ def ycsb(args, c, flags, env, out):
     ok = (proc.returncode == 0 and r["status"] == "passed" and not r.get("cleanup_error")
           and m["planned"] == args.ops and r["warmup"]["planned"] == cfg["warmup_ops"]
           and r["load"]["acknowledged_rows"] == c.records and r["warmup"]["completed"] == r["warmup"]["planned"]
+          and r["load"]["attempted_rows"] == c.records and v["actual_rows"] >= c.records
+          and all(r[k]["timeouts"] == 0 and r[k]["attempted"] == r[k]["completed"] for k in ("warmup", "measurement"))
           and v["passed"] and v["checked_rows"] == v["expected_rows"] == v["actual_rows"]
           and v.get("expected_checksum") == v.get("actual_checksum"))
     return dict(status="passed" if ok else "failed", raw=r, profile=r["durability"], verified=ok,

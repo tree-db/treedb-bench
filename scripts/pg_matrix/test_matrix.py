@@ -30,3 +30,17 @@ class Matrix(unittest.TestCase):
         self.assertEqual(len(cells), 3*7*3*6*6)
         self.assertEqual(len(set(cells)), len(cells))
         self.assertNotEqual(cells[0].arm, cells[6].arm)
+
+    def test_missing_provenance(self):
+        for field in ("engine_sha", "clients", "arm", "workload", "seed", "records"):
+            with self.subTest(field=field):
+                rows = [dict(self.record, arm=a) for a in ARMS]
+                for row in rows:
+                    del row[field]
+                self.assertFalse(comparable(rows, ARMS))
+
+    def test_reject_write_without_readback(self):
+        for suite, workload in (("sql", "update"), ("sql","mixed_rw")):
+            row = dict(self.record, suite=suite, workload=workload, trace=None)
+            with self.assertRaises(ValueError):
+                validate(row)
