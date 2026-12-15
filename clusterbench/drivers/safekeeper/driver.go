@@ -11,6 +11,7 @@
 package safekeeper
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -52,6 +53,7 @@ const (
 	followerQuiesceTicks = 15
 	leaderQuiesceTicks   = 30
 	maxWorkersPerNode    = 16
+	tailReadPageBytes    = 16 << 20
 )
 
 // Driver implements clusterbench.ClusterDriver, CASDriver, and AppendTxnDriver
@@ -67,6 +69,7 @@ type Driver struct {
 	objStoreURL string
 	logNodes    map[int]*skNode
 	peers       []raft.Peer
+	rejoinMu    []sync.Mutex
 	reqSeq      atomic.Uint64
 
 	ownerMu sync.Mutex
@@ -158,6 +161,7 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	for i := 0; i < cfg.Nodes; i++ {
 		d.peers[i] = raft.Peer{ID: uint64(i + 1)}
 	}
+	d.rejoinMu = make([]sync.Mutex, cfg.Partitions)
 	d.started = true
 	d.mu.Unlock()
 
@@ -285,7 +289,7 @@ func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance
 		return nil
 	}
 
-	snapMeta, frames, err := d.fetchCommittedTail(ctx, partition, curLSN, targetLSN)
+	snapMeta, firstIdx, frames, err := d.fetchCommittedTail(ctx, partition, curLSN, targetLSN, false)
 	if err != nil {
 		return err
 	}
@@ -301,6 +305,9 @@ func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance
 		}
 		curLSN = snapMeta.AppliedIndex
 		ps.appliedLSN = curLSN
+	}
+	if firstIdx > curLSN+1 {
+		return fmt.Errorf("safekeeper: compaction gap on partition %d: owner appliedLSN=%d < first retained index %d-1", partition, curLSN, firstIdx)
 	}
 
 	for _, fr := range frames {
@@ -647,6 +654,15 @@ func (d *Driver) LeaderNode(partition uint64) (int, bool) {
 // appliedLSN, heals laggingNodeID so Safekeeper catches up via snapshot, and
 // verifies standby hydration from S3Sim + WAL tail replay.
 func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64, laggingNodeID int) (clusterbench.SnapshotRejoinResult, error) {
+	if partition == 0 || int(partition) > d.cfg.Partitions {
+		return clusterbench.SnapshotRejoinResult{}, clusterbench.ErrInvalidPartition
+	}
+	// Serialize snapshot/compaction/standby-rejoin per partition so concurrent
+	// compactions cannot advance Raft's FirstIndex past snapLSN while standby
+	// tail replay is in flight.
+	d.rejoinMu[int(partition-1)].Lock()
+	defer d.rejoinMu[int(partition-1)].Unlock()
+
 	start := time.Now()
 	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv()
 
@@ -754,17 +770,19 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	var (
-		verifyKey  []byte
-		verifyVal  []byte
-		hasVerify  bool
+		tracker    standbyVerifyTracker
 		replayed   uint64
 		appliedLSN = snapLSN
 	)
 	if tailLSN > snapLSN {
-		_, frames, err := d.fetchCommittedTail(ctx, partition, snapLSN, tailLSN)
+		_, firstIdx, frames, err := d.fetchCommittedTail(ctx, partition, snapLSN, tailLSN, true)
 		if err != nil {
 			_ = stDB.Close()
 			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: fetch standby WAL tail (%d..%d]: %w", snapLSN, tailLSN, err)
+		}
+		if firstIdx > snapLSN+1 {
+			_ = stDB.Close()
+			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: standby WAL tail gap on partition %d: first retained index %d > snapLSN+1 (%d)", partition, firstIdx, snapLSN+1)
 		}
 		for _, fr := range frames {
 			if fr.lsn <= appliedLSN {
@@ -779,18 +797,13 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 					_ = stDB.Close()
 					return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: decode standby WAL tail frame lsn=%d: %w", fr.lsn, derr)
 				}
-				if _, aerr := shared.ApplyCommandWithResult(stDB, cmd); aerr != nil {
+				res, aerr := shared.ApplyCommandWithResult(stDB, cmd)
+				if aerr != nil {
 					_ = stDB.Close()
 					return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: apply standby WAL tail frame lsn=%d: %w", fr.lsn, aerr)
 				}
 				replayed++
-				if cmd.Op == shared.CmdPut {
-					verifyKey = append([]byte(nil), cmd.Key...)
-					verifyVal = append([]byte(nil), cmd.Val...)
-					hasVerify = true
-				} else if cmd.Op == shared.CmdDelete && hasVerify && string(cmd.Key) == string(verifyKey) {
-					hasVerify = false
-				}
+				tracker.Observe(cmd, res)
 			}
 			appliedLSN = fr.lsn
 		}
@@ -800,11 +813,11 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	// Verify reconstructed standby TreeDB contains the expected applied state.
-	if hasVerify {
-		got, found, gerr := shared.TreeDBGet(stDB, shared.PartitionKey(partition, verifyKey))
-		if gerr != nil || !found || string(got) != string(verifyVal) {
+	if tracker.has {
+		got, found, gerr := shared.TreeDBGet(stDB, shared.PartitionKey(partition, tracker.key))
+		if gerr != nil || !found || !bytes.Equal(got, tracker.val) {
 			_ = stDB.Close()
-			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: standby verification mismatch for key %q: found=%v err=%v", string(verifyKey), found, gerr)
+			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: standby verification mismatch for key %q: found=%v err=%v", string(tracker.key), found, gerr)
 		}
 	}
 	if err := stDB.Close(); err != nil {
@@ -967,12 +980,66 @@ type logFrame struct {
 	cmdBytes []byte
 }
 
-func (d *Driver) fetchCommittedTail(ctx context.Context, partition, afterLSN, upToLSN uint64) (*shared.PartitionSnapshotMeta, []logFrame, error) {
+type standbyVerifyTracker struct {
+	key []byte
+	val []byte
+	has bool
+}
+
+func (t *standbyVerifyTracker) Observe(cmd shared.Command, res shared.CommandResult) {
+	switch cmd.Op {
+	case shared.CmdPut:
+		v := cmd.Val
+		if v == nil {
+			v = []byte{}
+		}
+		t.key = append([]byte(nil), cmd.Key...)
+		t.val = append([]byte(nil), v...)
+		t.has = true
+	case shared.CmdDelete:
+		if t.has && bytes.Equal(cmd.Key, t.key) {
+			t.has = false
+			t.key = nil
+			t.val = nil
+		}
+	case shared.CmdCAS:
+		if res.CASSwapped {
+			if !t.has || bytes.Equal(cmd.Key, t.key) {
+				v := res.ActualVal
+				if v == nil {
+					v = []byte{}
+				}
+				t.key = append([]byte(nil), cmd.Key...)
+				t.val = append([]byte(nil), v...)
+				t.has = true
+			}
+		}
+	case shared.CmdTxnAppend:
+		if t.has {
+			var appended []int64
+			for _, op := range cmd.TxnOps {
+				if op.Kind == clusterbench.TxnOpAppend && op.Key == string(t.key) {
+					appended = append(appended, op.Value)
+				}
+			}
+			if len(appended) > 0 {
+				cur := shared.DecodeInt64List(t.val)
+				cur = append(cur, appended...)
+				t.val = shared.EncodeInt64List(cur)
+			}
+		}
+	}
+}
+
+func (d *Driver) fetchCommittedTail(ctx context.Context, partition, afterLSN, upToLSN uint64, requireContiguous bool) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
+	var lastErr error
 	// Try leader first, then any live Safekeeper node that has commitIndex >= upToLSN.
 	if leader := d.pickLogLeader(partition); leader != nil {
-		if meta, frames, err := leader.readTail(ctx, partition, afterLSN, upToLSN); err == nil {
-			return meta, frames, nil
+		meta, firstIdx, frames, err := leader.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
+		if err == nil {
+			return meta, firstIdx, frames, nil
 		}
+		lastErr = err
 	}
 	d.mu.RLock()
 	nodes := make([]*skNode, 0, len(d.logNodes))
@@ -984,11 +1051,16 @@ func (d *Driver) fetchCommittedTail(ctx context.Context, partition, afterLSN, up
 		if d.net.IsNodeKilled(n.id) || d.net.IsNodePaused(n.id) {
 			continue
 		}
-		if meta, frames, err := n.readTail(ctx, partition, afterLSN, upToLSN); err == nil {
-			return meta, frames, nil
+		meta, firstIdx, frames, err := n.readTail(ctx, partition, afterLSN, upToLSN, requireContiguous)
+		if err == nil {
+			return meta, firstIdx, frames, nil
 		}
+		lastErr = err
 	}
-	return nil, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d", afterLSN, upToLSN, partition)
+	if lastErr != nil {
+		return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d: %w", afterLSN, upToLSN, partition, lastErr)
+	}
+	return nil, 0, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d", afterLSN, upToLSN, partition)
 }
 
 func (d *Driver) pickLogLeader(partition uint64) *skNode {
@@ -1111,6 +1183,7 @@ type skReadWaiter struct {
 
 type skTailReply struct {
 	snapMeta *shared.PartitionSnapshotMeta
+	firstIdx uint64
 	frames   []logFrame
 	err      error
 }
@@ -1129,18 +1202,19 @@ const (
 )
 
 type skCmd struct {
-	kind      skCmdKind
-	partition uint64
-	msg       *raftpb.Message
-	propID    uint64
-	payload   []byte
-	afterLSN  uint64
-	upToLSN   uint64
-	propCh    chan skPropReply
-	readCh    chan skReadReply
-	tailCh    chan skTailReply
-	errCh     chan error
-	idxCh     chan uint64
+	kind              skCmdKind
+	partition         uint64
+	msg               *raftpb.Message
+	propID            uint64
+	payload           []byte
+	afterLSN          uint64
+	upToLSN           uint64
+	requireContiguous bool
+	propCh            chan skPropReply
+	readCh            chan skReadReply
+	tailCh            chan skTailReply
+	errCh             chan error
+	idxCh             chan uint64
 }
 
 func (d *Driver) startLogNode(nodeID int, isRestart bool, campaignInit bool) (*skNode, error) {
@@ -1439,23 +1513,23 @@ func (n *skNode) readIndex(ctx context.Context, partition uint64) (uint64, error
 	}
 }
 
-func (n *skNode) readTail(ctx context.Context, partition, afterLSN, upToLSN uint64) (*shared.PartitionSnapshotMeta, []logFrame, error) {
+func (n *skNode) readTail(ctx context.Context, partition, afterLSN, upToLSN uint64, requireContiguous bool) (*shared.PartitionSnapshotMeta, uint64, []logFrame, error) {
 	ch := make(chan skTailReply, 1)
 	w := n.workerFor(partition)
 	select {
-	case w.inbox <- skCmd{kind: skCmdReadTail, partition: partition, afterLSN: afterLSN, upToLSN: upToLSN, tailCh: ch}:
+	case w.inbox <- skCmd{kind: skCmdReadTail, partition: partition, afterLSN: afterLSN, upToLSN: upToLSN, requireContiguous: requireContiguous, tailCh: ch}:
 	case <-n.ctx.Done():
-		return nil, nil, errNodeStopped
+		return nil, 0, nil, errNodeStopped
 	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+		return nil, 0, nil, ctx.Err()
 	}
 	select {
 	case rep := <-ch:
-		return rep.snapMeta, rep.frames, rep.err
+		return rep.snapMeta, rep.firstIdx, rep.frames, rep.err
 	case <-n.ctx.Done():
-		return nil, nil, errNodeStopped
+		return nil, 0, nil, errNodeStopped
 	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+		return nil, 0, nil, ctx.Err()
 	}
 }
 
@@ -1705,28 +1779,31 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 			cp := *g.lastSnapMeta
 			snapMetaCopy = &cp
 		}
-		firstIdx, _ := g.storage.FirstIndex()
+		firstIdx, err := g.storage.FirstIndex()
+		if err != nil {
+			cmd.tailCh <- skTailReply{err: err}
+			return
+		}
 		lo := cmd.afterLSN + 1
 		if lo < firstIdx {
+			if cmd.requireContiguous {
+				cmd.tailCh <- skTailReply{
+					firstIdx: firstIdx,
+					err:      fmt.Errorf("safekeeper: log compacted past LSN %d (first retained index %d > %d)", cmd.afterLSN, firstIdx, cmd.afterLSN+1),
+				}
+				return
+			}
 			lo = firstIdx
 		}
 		var frames []logFrame
 		if lo <= cmd.upToLSN {
-			entries, err := g.storage.Entries(lo, cmd.upToLSN+1, 1<<30)
+			frames, err = readStorageTailEntries(g.storage, lo, cmd.upToLSN, tailReadPageBytes)
 			if err != nil {
-				cmd.tailCh <- skTailReply{err: err}
+				cmd.tailCh <- skTailReply{firstIdx: firstIdx, err: err}
 				return
 			}
-			for _, e := range entries {
-				data := e.GetData()
-				if e.GetType() == raftpb.EntryNormal && len(data) >= 8 {
-					propID := binary.BigEndian.Uint64(data[0:8])
-					cb := append([]byte(nil), data[8:]...)
-					frames = append(frames, logFrame{lsn: e.GetIndex(), propID: propID, cmdBytes: cb})
-				}
-			}
 		}
-		cmd.tailCh <- skTailReply{snapMeta: snapMetaCopy, frames: frames}
+		cmd.tailCh <- skTailReply{snapMeta: snapMetaCopy, firstIdx: firstIdx, frames: frames}
 
 	case skCmdCompact:
 		g, ok := w.allGroups[cmd.partition]
@@ -1993,6 +2070,60 @@ func encodeEntries(entries []*raftpb.Entry) []byte {
 		off += len(b)
 	}
 	return buf
+}
+
+func readStorageTailEntries(storage *raft.MemoryStorage, lo, upToLSN, maxPageBytes uint64) ([]logFrame, error) {
+	if maxPageBytes == 0 {
+		maxPageBytes = tailReadPageBytes
+	}
+	firstAvail, err := storage.FirstIndex()
+	if err != nil {
+		return nil, err
+	}
+	if lo < firstAvail {
+		return nil, fmt.Errorf("safekeeper: requested tail lo=%d < storage FirstIndex=%d: %w", lo, firstAvail, raft.ErrCompacted)
+	}
+	lastAvail, err := storage.LastIndex()
+	if err != nil {
+		return nil, err
+	}
+	if upToLSN > lastAvail {
+		return nil, fmt.Errorf("safekeeper: requested tail upToLSN=%d > storage LastIndex=%d: %w", upToLSN, lastAvail, raft.ErrUnavailable)
+	}
+	var frames []logFrame
+	cur := lo
+	for cur <= upToLSN {
+		entries, err := storage.Entries(cur, upToLSN+1, maxPageBytes)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) == 0 {
+			return nil, fmt.Errorf("safekeeper: storage.Entries(%d, %d) stopped short of target LSN %d", cur, upToLSN+1, upToLSN)
+		}
+		var lastIdx uint64
+		for _, e := range entries {
+			idx := e.GetIndex()
+			expected := cur
+			if lastIdx != 0 {
+				expected = lastIdx + 1
+			}
+			if idx != expected {
+				return nil, fmt.Errorf("safekeeper: non-contiguous Raft entry index %d (expected %d)", idx, expected)
+			}
+			lastIdx = idx
+			data := e.GetData()
+			if e.GetType() == raftpb.EntryNormal && len(data) >= 8 {
+				propID := binary.BigEndian.Uint64(data[0:8])
+				cb := append([]byte(nil), data[8:]...)
+				frames = append(frames, logFrame{lsn: idx, propID: propID, cmdBytes: cb})
+			}
+		}
+		if lastIdx < cur {
+			return nil, fmt.Errorf("safekeeper: storage.Entries(%d, %d) made no progress (lastIdx=%d)", cur, upToLSN+1, lastIdx)
+		}
+		cur = lastIdx + 1
+	}
+	return frames, nil
 }
 
 func decodeEntries(raw []byte) ([]*raftpb.Entry, error) {

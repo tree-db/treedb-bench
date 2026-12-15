@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -158,5 +159,53 @@ func TestGroupWAL_NonEOFPayloadReadErrorPreservesWAL(t *testing.T) {
 	defer func() { _ = wal2.Close() }()
 	if len(recs) != 2 {
 		t.Fatalf("expected 2 intact WAL records preserved, got %d", len(recs))
+	}
+}
+
+func TestGroupWAL_AppendRejectsOversizedPayload(t *testing.T) {
+	dir := t.TempDir()
+	wal, _, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL: %v", err)
+	}
+	wal.maxPayloadBytes = 64
+
+	// Exact boundary (len == limit) must succeed.
+	atLimit := bytes.Repeat([]byte("a"), 64)
+	if err := wal.Append(context.Background(), []WALRecord{
+		{GroupID: 1, Type: WALRecordEntries, Payload: atLimit},
+	}); err != nil {
+		t.Fatalf("expected payload at exact limit (64 bytes) to succeed, got: %v", err)
+	}
+	writtenBefore := wal.BytesWritten()
+	batchesBefore := wal.BatchCount()
+
+	// Exceeding limit (len == limit + 1) must be rejected before enqueueing/writing.
+	overLimit := bytes.Repeat([]byte("b"), 65)
+	err = wal.Append(context.Background(), []WALRecord{
+		{GroupID: 1, Type: WALRecordEntries, Payload: overLimit},
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("expected oversized payload error, got: %v", err)
+	}
+	if wal.BytesWritten() != writtenBefore || wal.BatchCount() != batchesBefore {
+		t.Fatalf("oversized Append mutated WAL stats: bytes %d->%d batches %d->%d",
+			writtenBefore, wal.BytesWritten(), batchesBefore, wal.BatchCount())
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Verify replay with the same limit recovers the 64-byte record cleanly.
+	raw, err := os.ReadFile(filepath.Join(dir, "wal.log"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	recs, validOff, err := replayWALReaderWithLimit(bytes.NewReader(raw), 64)
+	if err != nil {
+		t.Fatalf("replayWALReaderWithLimit: %v", err)
+	}
+	if len(recs) != 1 || !bytes.Equal(recs[0].Payload, atLimit) || validOff != int64(len(raw)) {
+		t.Fatalf("unexpected replay result: recs=%d validOff=%d fileLen=%d", len(recs), validOff, len(raw))
 	}
 }

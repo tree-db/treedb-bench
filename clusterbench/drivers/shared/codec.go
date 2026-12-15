@@ -408,7 +408,7 @@ func ApplyCommandWithMeta(db *treedb.DB, cmd Command, metaKey, metaVal []byte) (
 			}
 			var vals []int64
 			if found && len(raw) > 0 {
-				vals = decodeInt64List(raw)
+				vals = DecodeInt64List(raw)
 			}
 			lists[k] = vals
 			return vals, nil
@@ -443,7 +443,7 @@ func ApplyCommandWithMeta(db *treedb.DB, cmd Command, metaKey, metaVal []byte) (
 		if len(dirtyKeys) > 0 || len(metaKey) > 0 {
 			b := db.NewBatch()
 			for k := range dirtyKeys {
-				if err := b.Set(PartitionKey(cmd.Partition, []byte(k)), encodeInt64List(lists[k])); err != nil {
+				if err := b.Set(PartitionKey(cmd.Partition, []byte(k)), EncodeInt64List(lists[k])); err != nil {
 					_ = b.Close()
 					return CommandResult{}, err
 				}
@@ -533,7 +533,8 @@ func ApplyCommandsBatch(db *treedb.DB, cmds []Command) ([]CommandResult, error) 
 	return results, nil
 }
 
-func encodeInt64List(vals []int64) []byte {
+// EncodeInt64List encodes vals as packed 8-byte big-endian integers.
+func EncodeInt64List(vals []int64) []byte {
 	buf := make([]byte, len(vals)*8)
 	for i, v := range vals {
 		binary.BigEndian.PutUint64(buf[i*8:(i+1)*8], uint64(v))
@@ -541,7 +542,8 @@ func encodeInt64List(vals []int64) []byte {
 	return buf
 }
 
-func decodeInt64List(raw []byte) []int64 {
+// DecodeInt64List decodes a packed 8-byte big-endian int64 slice.
+func DecodeInt64List(raw []byte) []int64 {
 	n := len(raw) / 8
 	out := make([]int64, n)
 	for i := 0; i < n; i++ {

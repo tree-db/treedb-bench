@@ -100,7 +100,7 @@ func RunNemesisSchedule(
 	s3sim *S3Sim,
 	history *HistoryRecorder,
 	cfg NemesisConfig,
-) NemesisSummary {
+) (summary NemesisSummary) {
 	if cfg.Nodes <= 0 {
 		cfg.Nodes = 3
 	}
@@ -123,7 +123,7 @@ func RunNemesisSchedule(
 	}
 
 	rng := rand.New(rand.NewSource(cfg.Seed))
-	summary := NemesisSummary{
+	summary = NemesisSummary{
 		Seed: cfg.Seed,
 	}
 

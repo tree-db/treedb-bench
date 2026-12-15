@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tree-db/treedb-bench/clusterbench"
+	"github.com/tree-db/treedb-bench/clusterbench/drivers/shared"
 )
 
 func TestEtcdMultiRaft_CRUDQuiescenceFailoverAndSnapshot(t *testing.T) {
@@ -276,8 +282,11 @@ func TestEtcdMultiRaft_SnapshotRestoreFailureDoesNotAdvanceAppliedIndex(t *testi
 		drv.wakePartition(1)
 		time.Sleep(25 * time.Millisecond)
 	}
-	if gotIdx := lag.groupAppliedIndex(ctx, 1); gotIdx < snapMeta.AppliedIndex {
-		t.Fatalf("expected lagging node to recover after S3 healed: got idx=%d want >=%d", gotIdx, snapMeta.AppliedIndex)
+	gotIdx := lag.groupAppliedIndex(ctx, 1)
+	gotSnapErr := lag.groupSnapshotError(ctx, 1)
+	if gotIdx < snapMeta.AppliedIndex || gotSnapErr != nil {
+		t.Fatalf("expected lagging node to recover after S3 healed: got idx=%d (want >=%d) snapErr=%v",
+			gotIdx, snapMeta.AppliedIndex, gotSnapErr)
 	}
 
 	// Verify restart path ALSO fails closed if snapshot restore from S3 fails
@@ -297,5 +306,249 @@ func TestEtcdMultiRaft_SnapshotRestoreFailureDoesNotAdvanceAppliedIndex(t *testi
 	s3.ClearFaults()
 	if err := drv.RestartNode(ctx, lagNode); err != nil {
 		t.Fatalf("expected RestartNode to succeed once S3 healed, got: %v", err)
+	}
+
+	// Verify fresh Start() against an existing DataDir with a persisted WAL
+	// snapshot (and cleared TreeDB) ALSO restores from S3 and fails closed on 503.
+	if err := drv.Close(); err != nil {
+		t.Fatalf("Close before cold Start: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(dataDir, fmt.Sprintf("node-%d", lagNode), "treedb")); err != nil {
+		t.Fatalf("remove treedb dir before cold Start: %v", err)
+	}
+	s3.SetFaultInjection(clusterbench.S3FaultConfig{FailAll503: true})
+	drvFail := New()
+	if err := drvFail.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     dataDir,
+		FSync:       true,
+		ObjStoreURL: s3.URL(),
+	}); err == nil {
+		_ = drvFail.Close()
+		t.Fatal("expected Start() on existing DataDir to fail closed when persisted WAL snapshot restore fails")
+	}
+	s3.ClearFaults()
+	drv2 := New()
+	if err := drv2.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     dataDir,
+		FSync:       true,
+		ObjStoreURL: s3.URL(),
+	}); err != nil {
+		t.Fatalf("expected Start() on existing DataDir to restore persisted WAL snapshot once S3 healed: %v", err)
+	}
+	defer func() { _ = drv2.Close() }()
+	drv2.mu.RLock()
+	lag2 := drv2.nodes[lagNode]
+	drv2.mu.RUnlock()
+	val, found, err := lag2.readLocal(1, []byte("k00"))
+	if err != nil || !found || string(val) != "payload" {
+		t.Fatalf("expected cold-started node %d to have restored snapshot key k00, got val=%q found=%v err=%v", lagNode, string(val), found, err)
+	}
+}
+
+func TestEtcdMultiRaft_SnapshotRestoreMidFailureRejectsLocalReads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{PutLatency: time.Millisecond, GetLatency: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	// Proxy that allows manifest/metadata GETs (so OpenRemoteSnapshot succeeds
+	// and RestorePartitionSnapshot runs clearRange on dstDB!) while failing
+	// HTTP Range GETs (remote value-log segment reads) with 503 when enabled!
+	var failRangeGets atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failRangeGets.Load() && r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, s3.URL()+r.URL.RequestURI(), r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		for k, vv := range resp.Header {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	drv := New()
+	err = drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		FSync:       false,
+		ObjStoreURL: proxy.URL,
+		Extra:       map[string]string{"initial_leader": "1"},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	// Values > PointerThreshold (256B) are stored in remote value-log segments,
+	// so streaming keys during RestorePartitionSnapshot issues HTTP Range GETs.
+	largeVal := bytes.Repeat([]byte("V"), 1024)
+	if err := drv.Put(ctx, 1, []byte("seed"), largeVal); err != nil {
+		t.Fatalf("seed Put: %v", err)
+	}
+
+	lagNode := 3
+	if lid, ok := drv.LeaderNode(1); ok && lid == lagNode {
+		lagNode = 2
+	}
+	if err := drv.PartitionNode(lagNode); err != nil {
+		t.Fatalf("PartitionNode: %v", err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("k%02d", i)), largeVal); err != nil {
+			t.Fatalf("burst Put %d: %v", i, err)
+		}
+	}
+
+	leader := drv.pickLeaderNode(1)
+	if leader == nil {
+		t.Fatal("expected active leader")
+	}
+	snapMeta, err := leader.createAndCompactSnapshot(ctx, 1)
+	if err != nil {
+		t.Fatalf("createAndCompactSnapshot: %v", err)
+	}
+
+	drv.mu.RLock()
+	lag := drv.nodes[lagNode]
+	drv.mu.RUnlock()
+
+	failRangeGets.Store(true)
+	_ = drv.HealNetwork()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var snapErr error
+	for time.Now().Before(deadline) {
+		snapErr = lag.groupSnapshotError(ctx, 1)
+		if snapErr != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if snapErr == nil {
+		t.Fatal("expected mid-restore snapshot error when Range GETs return 503")
+	}
+
+	// Confirm clearRange actually wiped local seed key in TreeDB AND that
+	// readLocal rejects reads instead of exposing empty/partial partition state!
+	lag.dbMu.RLock()
+	_, rawFound, rawErr := shared.TreeDBGet(lag.db, shared.PartitionKey(1, []byte("seed")))
+	lag.dbMu.RUnlock()
+	if rawErr != nil {
+		t.Fatalf("raw TreeDBGet: %v", rawErr)
+	}
+	if rawFound {
+		t.Fatal("expected clearRange to have cleared seed key before mid-restore Range GET failure")
+	}
+	if val, found, rerr := lag.readLocal(1, []byte("seed")); rerr == nil {
+		t.Fatalf("expected readLocal to reject read while snapshot restore is incomplete, got val=%q found=%v err=nil", string(val), found)
+	}
+
+	// Clear Range GET fault -> lagging node finishes restore and readLocal recovers!
+	failRangeGets.Store(false)
+	drv.wakePartition(1)
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if lag.groupAppliedIndex(ctx, 1) >= snapMeta.AppliedIndex && lag.groupSnapshotError(ctx, 1) == nil {
+			break
+		}
+		drv.wakePartition(1)
+		time.Sleep(25 * time.Millisecond)
+	}
+	if lag.groupAppliedIndex(ctx, 1) < snapMeta.AppliedIndex || lag.groupSnapshotError(ctx, 1) != nil {
+		t.Fatalf("expected lagging node recovery after Range fault cleared: idx=%d snap=%d err=%v",
+			lag.groupAppliedIndex(ctx, 1), snapMeta.AppliedIndex, lag.groupSnapshotError(ctx, 1))
+	}
+	val, found, rerr := lag.readLocal(1, []byte("seed"))
+	if rerr != nil || !found || !bytes.Equal(val, largeVal) {
+		t.Fatalf("expected readLocal to succeed after restore completed: found=%v len=%d err=%v", found, len(val), rerr)
+	}
+}
+
+func TestEtcdMultiRaft_ApplyErrorHaltsGroupWithoutAdvancing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drv := New()
+	err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	if err := drv.Put(ctx, 1, []byte("good"), []byte("val")); err != nil {
+		t.Fatalf("Put good: %v", err)
+	}
+	leader := drv.pickLeaderNode(1)
+	if leader == nil {
+		t.Fatal("expected active leader")
+	}
+	beforeIdx := leader.groupAppliedIndex(ctx, 1)
+
+	// Propose a TxnAppend with an invalid TxnAppendOpKind so applyEntriesToGroup
+	// returns a real state-machine error after Raft commit.
+	_, err = drv.TxnAppend(ctx, 1, []clusterbench.TxnAppendOp{
+		{Kind: clusterbench.TxnAppendOpKind(99), Key: "bad"},
+	})
+	if err == nil {
+		t.Fatal("expected invalid TxnAppendOpKind to fail apply")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var applyErr error
+	for time.Now().Before(deadline) {
+		applyErr = leader.groupApplyError(ctx, 1)
+		if applyErr != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if applyErr == nil || !strings.Contains(applyErr.Error(), "unknown TxnAppendOpKind") {
+		t.Fatalf("expected groupApplyError to record state-machine failure, got: %v", applyErr)
+	}
+	if afterIdx := leader.groupAppliedIndex(ctx, 1); afterIdx != beforeIdx {
+		t.Fatalf("appliedIndex advanced past failed entry: before=%d after=%d", beforeIdx, afterIdx)
+	}
+	if _, _, rerr := leader.readLocal(1, []byte("good")); rerr == nil {
+		t.Fatal("expected ReadEventual (readLocal) to be rejected after apply error")
+	}
+	if _, _, lerr := leader.linearizableRead(ctx, 1, []byte("good")); lerr == nil {
+		t.Fatal("expected linearizableRead to be rejected after apply error")
+	}
+	if _, serr := leader.createAndCompactSnapshot(ctx, 1); serr == nil {
+		t.Fatal("expected snapshot creation to be rejected after apply error")
+	}
+	if _, perr := leader.propose(ctx, 1, 999999, []byte("blocked-write")); perr == nil {
+		t.Fatal("expected subsequent proposal on halted partition to be rejected after apply error")
 	}
 }

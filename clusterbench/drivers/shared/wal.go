@@ -39,8 +39,9 @@ type walBatchReq struct {
 // Multiple concurrent Raft groups submit WAL appends that are coalesced by a
 // single writer goroutine into one write + one fsync per batch.
 type GroupWAL struct {
-	path  string
-	fsync bool
+	path            string
+	fsync           bool
+	maxPayloadBytes int
 
 	mu     sync.Mutex
 	file   *os.File
@@ -55,7 +56,12 @@ type GroupWAL struct {
 	batches      atomic.Int64
 }
 
-const walFrameHeaderSize = 4 + 4 + 8 + 1 // totalLen + crc32 + groupID + recType
+const (
+	walFrameHeaderSize = 4 + 4 + 8 + 1 // totalLen + crc32 + groupID + recType
+	// MaxWALRecordPayloadBytes is the maximum payload size accepted by both
+	// GroupWAL.Append and WAL crash recovery replay (128 MiB, inclusive).
+	MaxWALRecordPayloadBytes = 128 << 20
+)
 
 // OpenGroupWAL opens (or creates) wal.log inside dir, validates & replays all
 // intact CRC32-checked records, truncates any torn tail, and starts the single
@@ -89,11 +95,12 @@ func openGroupWAL(dir string, fsync bool, replayFn func(*os.File) ([]WALRecord, 
 	}
 
 	w := &GroupWAL{
-		path:   walPath,
-		fsync:  fsync,
-		file:   f,
-		notify: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
+		path:            walPath,
+		fsync:           fsync,
+		maxPayloadBytes: MaxWALRecordPayloadBytes,
+		file:            f,
+		notify:          make(chan struct{}, 1),
+		stopCh:          make(chan struct{}),
 	}
 	w.wg.Add(1)
 	go w.writerLoop()
@@ -108,6 +115,13 @@ func replayWALFile(f *os.File) ([]WALRecord, int64, error) {
 }
 
 func replayWALReader(r io.Reader) ([]WALRecord, int64, error) {
+	return replayWALReaderWithLimit(r, MaxWALRecordPayloadBytes)
+}
+
+func replayWALReaderWithLimit(r io.Reader, maxPayloadBytes int) ([]WALRecord, int64, error) {
+	if maxPayloadBytes <= 0 {
+		maxPayloadBytes = MaxWALRecordPayloadBytes
+	}
 	var (
 		records []WALRecord
 		offset  int64
@@ -130,7 +144,7 @@ func replayWALReader(r io.Reader) ([]WALRecord, int64, error) {
 		wantCRC := binary.BigEndian.Uint32(hdr[4:8])
 		groupID := binary.BigEndian.Uint64(hdr[8:16])
 		recType := WALRecordType(hdr[16])
-		if payloadLen > 128<<20 {
+		if int64(payloadLen) > int64(maxPayloadBytes) {
 			// Corrupt length at tail.
 			break
 		}
@@ -166,6 +180,15 @@ func replayWALReader(r io.Reader) ([]WALRecord, int64, error) {
 func (w *GroupWAL) Append(ctx context.Context, records []WALRecord) error {
 	if len(records) == 0 {
 		return nil
+	}
+	limit := w.maxPayloadBytes
+	if limit <= 0 {
+		limit = MaxWALRecordPayloadBytes
+	}
+	for i, rec := range records {
+		if len(rec.Payload) > limit {
+			return fmt.Errorf("shared wal: record %d payload length %d exceeds max %d bytes", i, len(rec.Payload), limit)
+		}
 	}
 	req := &walBatchReq{
 		records: records,

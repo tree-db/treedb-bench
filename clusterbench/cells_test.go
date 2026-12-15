@@ -20,6 +20,8 @@ type mockCellDriver struct {
 	getsBlocked      atomic.Bool
 	returnStaleReads bool
 	failFaults       bool
+	healCalls        atomic.Int32
+	failHealOnCall   int32
 }
 
 func newMockCellDriver(name string, opts func(*mockCellDriver)) *mockCellDriver {
@@ -87,6 +89,10 @@ func (m *mockCellDriver) PartitionNode(int) error {
 	return nil
 }
 func (m *mockCellDriver) HealNetwork() error {
+	call := m.healCalls.Add(1)
+	if m.failHealOnCall > 0 && call == m.failHealOnCall {
+		return errors.New("simulated final heal error")
+	}
 	if m.failGetsAfterOp {
 		m.getsBlocked.Store(true)
 	}
@@ -338,5 +344,43 @@ func TestB4_PropagatesExplicitVizWriteError(t *testing.T) {
 	}
 	if !strings.Contains(rep.Results[0].Error, "B4 write Porcupine viz") || !strings.Contains(rep.Results[0].Error, badVizPath) {
 		t.Fatalf("expected B4 error to include viz failure and destination path %q, got %q", badVizPath, rep.Results[0].Error)
+	}
+}
+
+func TestRunNemesisSchedule_CapturesFinalCleanupErrorsAndEvents(t *testing.T) {
+	drv := newMockCellDriver("mock-final-cleanup", func(m *mockCellDriver) {
+		// Step 1 (NemesisPartitionOne) calls HealNetwork once at step end (call #1),
+		// then deferred final-cleanup calls HealNetwork a second time (call #2).
+		m.failHealOnCall = 2
+	})
+	hist := NewHistoryRecorder(64)
+	summary := RunNemesisSchedule(context.Background(), drv, nil, hist, NemesisConfig{
+		Seed:           42,
+		Nodes:          3,
+		Partitions:     1,
+		Steps:          1,
+		FaultDuration:  5 * time.Millisecond,
+		RecoveryWindow: 5 * time.Millisecond,
+		Actions:        []NemesisAction{NemesisPartitionOne},
+	})
+	if summary.StepsAttempted != 1 || summary.StepsSucceeded != 1 {
+		t.Fatalf("expected 1/1 step succeeded before final cleanup, got %d/%d", summary.StepsSucceeded, summary.StepsAttempted)
+	}
+	if len(summary.Errors) == 0 {
+		t.Fatalf("expected deferred final-cleanup error in returned NemesisSummary, got none (summary=%+v)", summary)
+	}
+	foundCleanupErr := false
+	for _, e := range summary.Errors {
+		if strings.Contains(e, "heal(final-cleanup)") && strings.Contains(e, "simulated final heal error") {
+			foundCleanupErr = true
+			break
+		}
+	}
+	if !foundCleanupErr {
+		t.Fatalf("expected heal(final-cleanup) error in summary.Errors, got %v", summary.Errors)
+	}
+	// 2 events for partition-one (start/stop) + 2 events for final-cleanup heal (start/stop) = 4.
+	if summary.EventsLogged != 4 {
+		t.Fatalf("expected EventsLogged=4 including deferred final-cleanup start/stop, got %d", summary.EventsLogged)
 	}
 }
