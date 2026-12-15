@@ -1,0 +1,1389 @@
+{
+  "versions": {
+    "psycopg": "3.2.13",
+    "reference": 170005,
+    "candidate": 170000
+  },
+  "results": [
+    {
+      "group": "crud",
+      "name": "create",
+      "sql": "CREATE TABLE people (id integer PRIMARY KEY, name text)",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "insert",
+      "sql": "INSERT INTO people VALUES (1,'Ada'),(2,NULL),(3,'')",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "unordered",
+      "sql": "SELECT id,name FROM people",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              1
+            ],
+            [
+              "str",
+              "Ada"
+            ]
+          ],
+          [
+            [
+              "int",
+              2
+            ],
+            null
+          ],
+          [
+            [
+              "int",
+              3
+            ],
+            [
+              "str",
+              ""
+            ]
+          ]
+        ],
+        "types": [
+          23,
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "1"
+            ],
+            [
+              "str",
+              "Ada"
+            ]
+          ],
+          [
+            [
+              "str",
+              "2"
+            ],
+            null
+          ],
+          [
+            [
+              "str",
+              "3"
+            ],
+            [
+              "str",
+              ""
+            ]
+          ]
+        ],
+        "types": [
+          25,
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "order",
+      "sql": "SELECT name FROM people ORDER BY id DESC",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              ""
+            ]
+          ],
+          [
+            null
+          ],
+          [
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              ""
+            ]
+          ],
+          [
+            null
+          ],
+          [
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "update",
+      "sql": "UPDATE people SET name='Grace' WHERE id=1 RETURNING id,name",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              1
+            ],
+            [
+              "str",
+              "Grace"
+            ]
+          ]
+        ],
+        "types": [
+          23,
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "1"
+            ],
+            [
+              "str",
+              "Grace"
+            ]
+          ]
+        ],
+        "types": [
+          25,
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "upsert",
+      "sql": "INSERT INTO people VALUES (1,'Ada') ON CONFLICT (id) DO UPDATE SET name=excluded.name RETURNING name",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "duplicate",
+      "sql": "INSERT INTO people VALUES (1,NULL)",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "23505",
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "23505",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "join",
+      "sql": "SELECT a.id,b.name FROM people a LEFT JOIN people b ON a.id=b.id ORDER BY a.id",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              1
+            ],
+            [
+              "str",
+              "Ada"
+            ]
+          ],
+          [
+            [
+              "int",
+              2
+            ],
+            null
+          ],
+          [
+            [
+              "int",
+              3
+            ],
+            [
+              "str",
+              ""
+            ]
+          ]
+        ],
+        "types": [
+          23,
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "1"
+            ],
+            [
+              "str",
+              "Ada"
+            ]
+          ],
+          [
+            [
+              "str",
+              "2"
+            ],
+            null
+          ],
+          [
+            [
+              "str",
+              "3"
+            ],
+            [
+              "str",
+              ""
+            ]
+          ]
+        ],
+        "types": [
+          25,
+          25
+        ],
+        "affected": 3,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "delete",
+      "sql": "DELETE FROM people WHERE id>1",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": 2,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": 2,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "crud",
+      "name": "readback",
+      "sql": "SELECT id,name FROM people ORDER BY id",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              1
+            ],
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          23,
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "1"
+            ],
+            [
+              "str",
+              "Ada"
+            ]
+          ]
+        ],
+        "types": [
+          25,
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "tx_create",
+      "sql": "CREATE TABLE ledger (id integer PRIMARY KEY)",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "begin",
+      "sql": "BEGIN",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "tx_write",
+      "sql": "INSERT INTO ledger VALUES (1)",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": 1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": 1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "savepoint",
+      "sql": "SAVEPOINT s",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "tx_fail",
+      "sql": "INSERT INTO ledger VALUES (1)",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "23505",
+        "state": "INERROR"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "23505",
+        "state": "INERROR"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "aborted",
+      "sql": "SELECT 42",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "25P02",
+        "state": "INERROR"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "25P02",
+        "state": "INERROR"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "recover",
+      "sql": "ROLLBACK TO SAVEPOINT s",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "in_tx",
+      "sql": "SELECT id FROM ledger",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              1
+            ]
+          ]
+        ],
+        "types": [
+          23
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "1"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "release",
+      "sql": "RELEASE SAVEPOINT s",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "rollback",
+      "sql": "ROLLBACK",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "tx",
+      "name": "rolled_back",
+      "sql": "SELECT id FROM ledger",
+      "status": "mismatch",
+      "diff": [
+        "types"
+      ],
+      "reference": {
+        "rows": [],
+        "types": [
+          23
+        ],
+        "affected": 0,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [
+          25
+        ],
+        "affected": 0,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "isolation",
+      "name": "default_level",
+      "sql": "SHOW default_transaction_isolation",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "affected",
+        "error",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              "read committed"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "42704",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "isolation",
+      "name": "tx_begin",
+      "sql": "BEGIN",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "isolation",
+      "name": "level",
+      "sql": "SHOW transaction_isolation",
+      "status": "mismatch",
+      "diff": [
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              "read committed"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "INTRANS"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "repeatable read"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "INTRANS"
+      }
+    },
+    {
+      "group": "isolation",
+      "name": "end_tx",
+      "sql": "COMMIT",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "json",
+      "name": "json_field",
+      "sql": "SELECT '{\"count\":2}'::jsonb ->> 'count'",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              "2"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "2"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "json",
+      "name": "json_missing",
+      "sql": "SELECT '{\"count\":2}'::jsonb ->> 'other'",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [
+          [
+            null
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            null
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "json",
+      "name": "json_null",
+      "sql": "SELECT '{\"n\":null}'::json ->> 'n'",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [
+          [
+            null
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            null
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "record",
+      "name": "record_type",
+      "sql": "CREATE TABLE items (n integer, value text)",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "record",
+      "name": "populate",
+      "sql": "SELECT * FROM jsonb_populate_record(NULL::items, '{\"n\":7}')",
+      "status": "unsupported",
+      "diff": [
+        "types",
+        "affected",
+        "error",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              7
+            ],
+            null
+          ]
+        ],
+        "types": [
+          23,
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "0A000",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "record",
+      "name": "populate_set",
+      "sql": "SELECT * FROM json_populate_recordset(NULL::items, '[{\"n\":2},{\"n\":1}]') ORDER BY n",
+      "status": "unsupported",
+      "diff": [
+        "types",
+        "affected",
+        "error",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              1
+            ],
+            null
+          ],
+          [
+            [
+              "int",
+              2
+            ],
+            null
+          ]
+        ],
+        "types": [
+          23,
+          25
+        ],
+        "affected": 2,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "0A000",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "arrays",
+      "name": "array_nulls",
+      "sql": "SELECT array_to_string('{1,NULL,2}'::int[], ',', 'x')",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "affected",
+        "error",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              "1,x,2"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "XX000",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "arrays",
+      "name": "array_empty",
+      "sql": "SELECT array_to_string('{}'::text[], ',')",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "affected",
+        "error",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              ""
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "XX000",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "arrays",
+      "name": "array_bad",
+      "sql": "SELECT '{abc}'::integer[]",
+      "status": "mismatch",
+      "diff": [
+        "error"
+      ],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "22P02",
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "XX000",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "view",
+      "name": "create_view",
+      "sql": "CREATE VIEW v AS SELECT 1 AS n",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "view",
+      "name": "definition",
+      "sql": "SELECT pg_get_viewdef('v'::text, true)",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "affected",
+        "error",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "str",
+              " SELECT 1 AS n;"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "XX000",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "view",
+      "name": "view_read",
+      "sql": "SELECT n FROM v",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "rows"
+      ],
+      "reference": {
+        "rows": [
+          [
+            [
+              "int",
+              1
+            ]
+          ]
+        ],
+        "types": [
+          23
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            [
+              "str",
+              "1"
+            ]
+          ]
+        ],
+        "types": [
+          25
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "errors",
+      "name": "missing_relation",
+      "sql": "SELECT * FROM pg17_no_such_relation",
+      "status": "match",
+      "diff": [],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "42P01",
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "42P01",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "errors",
+      "name": "division",
+      "sql": "SELECT 1/0",
+      "status": "mismatch",
+      "diff": [
+        "types",
+        "affected",
+        "error",
+        "rows"
+      ],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "22012",
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            null
+          ]
+        ],
+        "types": [
+          701
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "errors",
+      "name": "bad_cast",
+      "sql": "SELECT 'bad'::integer",
+      "status": "mismatch",
+      "diff": [
+        "error"
+      ],
+      "reference": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "22P02",
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [],
+        "types": [],
+        "affected": -1,
+        "error": "XX000",
+        "state": "IDLE"
+      }
+    },
+    {
+      "group": "errors",
+      "name": "after_errors",
+      "sql": "SELECT NULL::text, ''::text, TRUE, 42",
+      "status": "mismatch",
+      "diff": [
+        "types"
+      ],
+      "reference": {
+        "rows": [
+          [
+            null,
+            [
+              "str",
+              ""
+            ],
+            [
+              "bool",
+              true
+            ],
+            [
+              "int",
+              42
+            ]
+          ]
+        ],
+        "types": [
+          25,
+          25,
+          16,
+          23
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      },
+      "candidate": {
+        "rows": [
+          [
+            null,
+            [
+              "str",
+              ""
+            ],
+            [
+              "bool",
+              true
+            ],
+            [
+              "int",
+              42
+            ]
+          ]
+        ],
+        "types": [
+          25,
+          25,
+          16,
+          20
+        ],
+        "affected": 1,
+        "error": null,
+        "state": "IDLE"
+      }
+    }
+  ],
+  "candidate_id": "33faaf8080000c48a9c1f9d7a6ef5d4689ce388d",
+  "injected": false,
+  "counts": {
+    "match": 23,
+    "mismatch": 16,
+    "unsupported": 2
+  },
+  "total": 41,
+  "passed": false
+}
