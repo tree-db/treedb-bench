@@ -1,0 +1,286 @@
+package shared
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+)
+
+// WALRecordType distinguishes Raft/Safekeeper record payloads in GroupWAL.
+type WALRecordType uint8
+
+const (
+	WALRecordHardState WALRecordType = 1
+	WALRecordEntries   WALRecordType = 2
+	WALRecordSnapshot  WALRecordType = 3
+	WALRecordFrame     WALRecordType = 4
+)
+
+// WALRecord is a single durability record belonging to GroupID.
+type WALRecord struct {
+	GroupID uint64
+	Type    WALRecordType
+	Payload []byte
+}
+
+type walBatchReq struct {
+	records []WALRecord
+	done    chan error
+}
+
+// GroupWAL is a crash-safe, CRC32-checksummed, shared group-commit WAL per node.
+// Multiple concurrent Raft groups submit WAL appends that are coalesced by a
+// single writer goroutine into one write + one fsync per batch.
+type GroupWAL struct {
+	path  string
+	fsync bool
+
+	mu     sync.Mutex
+	file   *os.File
+	closed bool
+	queue  []*walBatchReq
+	notify chan struct{}
+	stopCh chan struct{}
+	wg     sync.WaitGroup
+
+	fsyncCount   atomic.Int64
+	bytesWritten atomic.Int64
+	batches      atomic.Int64
+}
+
+const walFrameHeaderSize = 4 + 4 + 8 + 1 // totalLen + crc32 + groupID + recType
+
+// OpenGroupWAL opens (or creates) wal.log inside dir, validates & replays all
+// intact CRC32-checked records, truncates any torn tail, and starts the single
+// group-commit writer goroutine.
+func OpenGroupWAL(dir string, fsync bool) (*GroupWAL, []WALRecord, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, nil, err
+	}
+	walPath := filepath.Join(dir, "wal.log")
+	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("shared wal: open %q: %w", walPath, err)
+	}
+
+	recovered, validOffset, err := replayWALFile(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if err := f.Truncate(validOffset); err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("shared wal: truncate tail to %d: %w", validOffset, err)
+	}
+	if _, err := f.Seek(validOffset, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("shared wal: seek to %d: %w", validOffset, err)
+	}
+
+	w := &GroupWAL{
+		path:   walPath,
+		fsync:  fsync,
+		file:   f,
+		notify: make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+	}
+	w.wg.Add(1)
+	go w.writerLoop()
+	return w, recovered, nil
+}
+
+func replayWALFile(f *os.File) ([]WALRecord, int64, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, err
+	}
+	var (
+		records []WALRecord
+		offset  int64
+		hdr     [walFrameHeaderSize]byte
+	)
+	for {
+		n, err := io.ReadFull(f, hdr[:])
+		if err == io.EOF {
+			break
+		}
+		if err == io.ErrUnexpectedEOF {
+			// Torn tail header from crash: stop at last valid offset.
+			break
+		}
+		if err != nil {
+			return nil, offset, fmt.Errorf("shared wal: read header at %d: %w", offset, err)
+		}
+		if n != walFrameHeaderSize {
+			break
+		}
+
+		payloadLen := binary.BigEndian.Uint32(hdr[0:4])
+		wantCRC := binary.BigEndian.Uint32(hdr[4:8])
+		groupID := binary.BigEndian.Uint64(hdr[8:16])
+		recType := WALRecordType(hdr[16])
+		if payloadLen > 128<<20 {
+			// Corrupt length at tail.
+			break
+		}
+		payload := make([]byte, payloadLen)
+		if payloadLen > 0 {
+			if _, err := io.ReadFull(f, payload); err != nil {
+				// Torn tail payload from crash.
+				break
+			}
+		}
+		h := crc32.NewIEEE()
+		_, _ = h.Write(hdr[8:17])
+		_, _ = h.Write(payload)
+		if h.Sum32() != wantCRC {
+			// Corrupt checksum at tail.
+			break
+		}
+		records = append(records, WALRecord{
+			GroupID: groupID,
+			Type:    recType,
+			Payload: payload,
+		})
+		offset += int64(walFrameHeaderSize) + int64(payloadLen)
+	}
+	return records, offset, nil
+}
+
+// Append submits records to the group-commit writer and blocks until they are
+// durably written (and fsynced if enabled) or ctx is cancelled.
+func (w *GroupWAL) Append(ctx context.Context, records []WALRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	req := &walBatchReq{
+		records: records,
+		done:    make(chan error, 1),
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return errors.New("shared wal: closed")
+	}
+	w.queue = append(w.queue, req)
+	w.mu.Unlock()
+
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+
+	select {
+	case err := <-req.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *GroupWAL) writerLoop() {
+	defer w.wg.Done()
+	var buf []byte
+	for {
+		select {
+		case <-w.stopCh:
+			w.flushPending(&buf, errors.New("shared wal: closed"))
+			return
+		case <-w.notify:
+			w.flushPending(&buf, nil)
+		}
+	}
+}
+
+func (w *GroupWAL) flushPending(buf *[]byte, abortErr error) {
+	for {
+		w.mu.Lock()
+		if len(w.queue) == 0 {
+			w.mu.Unlock()
+			return
+		}
+		batch := w.queue
+		w.queue = nil
+		w.mu.Unlock()
+
+		if abortErr != nil {
+			for _, req := range batch {
+				req.done <- abortErr
+			}
+			return
+		}
+
+		// Encode all coalesced requests into a single contiguous buffer.
+		*buf = (*buf)[:0]
+		for _, req := range batch {
+			for _, rec := range req.records {
+				start := len(*buf)
+				need := walFrameHeaderSize + len(rec.Payload)
+				if cap(*buf)-len(*buf) < need {
+					grown := make([]byte, len(*buf), (len(*buf)+need)*2)
+					copy(grown, *buf)
+					*buf = grown
+				}
+				*buf = (*buf)[:start+need]
+				frame := (*buf)[start : start+need]
+				binary.BigEndian.PutUint32(frame[0:4], uint32(len(rec.Payload)))
+				binary.BigEndian.PutUint64(frame[8:16], rec.GroupID)
+				frame[16] = byte(rec.Type)
+				copy(frame[17:], rec.Payload)
+				crc := crc32.ChecksumIEEE(frame[8:])
+				binary.BigEndian.PutUint32(frame[4:8], crc)
+			}
+		}
+
+		var err error
+		if len(*buf) > 0 {
+			if _, werr := w.file.Write(*buf); werr != nil {
+				err = werr
+			} else {
+				w.bytesWritten.Add(int64(len(*buf)))
+				if w.fsync {
+					if serr := w.file.Sync(); serr != nil {
+						err = serr
+					} else {
+						w.fsyncCount.Add(1)
+					}
+				}
+			}
+			w.batches.Add(1)
+		}
+		for _, req := range batch {
+			req.done <- err
+		}
+	}
+}
+
+// FSyncCount returns the total number of fsync syscalls executed by this WAL.
+func (w *GroupWAL) FSyncCount() int64 { return w.fsyncCount.Load() }
+
+// BytesWritten returns the total framed bytes appended to this WAL.
+func (w *GroupWAL) BytesWritten() int64 { return w.bytesWritten.Load() }
+
+// BatchCount returns the total number of group-commit batches flushed.
+func (w *GroupWAL) BatchCount() int64 { return w.batches.Load() }
+
+// Close stops the writer goroutine, aborts any queued writes, and closes the file.
+func (w *GroupWAL) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	close(w.stopCh)
+	w.mu.Unlock()
+
+	w.wg.Wait()
+	return w.file.Close()
+}

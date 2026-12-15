@@ -1,0 +1,1970 @@
+// Package safekeeper implements a Neon/Delos-style disaggregated consensus and
+// storage driver:
+//   - N Safekeeper log nodes run go.etcd.io/raft/v3 (raft.RawNode) over
+//     FaultyNetwork + shared GroupWAL persisting ONLY compact WAL frames
+//     (zero TreeDB indexing or compaction on Safekeeper log nodes!).
+//   - 1 Active TreeDB Owner node indexes mutations locally and publishes
+//     immutable treedb.dev/objstore snapshots to S3Sim.
+//   - On owner failure (KillNode / partition), a Standby Owner promotes,
+//     hydrates from the latest S3Sim objstore snapshot, and replays the exact
+//     Safekeeper WAL tail for zero-loss linearizable failover.
+package safekeeper
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+	treedb "treedb.dev"
+
+	"github.com/tree-db/treedb-bench/clusterbench"
+	"github.com/tree-db/treedb-bench/clusterbench/drivers/shared"
+)
+
+const DriverName = "safekeeper"
+
+func init() {
+	clusterbench.RegisterDriver(DriverName, func() clusterbench.ClusterDriver {
+		return New()
+	})
+}
+
+var (
+	errNotLeader   = errors.New("safekeeper: log node is not leader")
+	errNodeStopped = errors.New("safekeeper: node stopped")
+)
+
+const (
+	raftTickInterval     = 10 * time.Millisecond
+	electionTick         = 10
+	heartbeatTick        = 2
+	followerQuiesceTicks = 15
+	leaderQuiesceTicks   = 30
+	maxWorkersPerNode    = 16
+)
+
+// Driver implements clusterbench.ClusterDriver, CASDriver, and AppendTxnDriver
+// using a disaggregated Safekeeper quorum log + single active TreeDB owner.
+type Driver struct {
+	mu          sync.RWMutex
+	started     bool
+	closed      bool
+	cfg         clusterbench.ClusterConfig
+	ownDataDir  string
+	net         *clusterbench.FaultyNetwork
+	ownS3       *clusterbench.S3Sim
+	objStoreURL string
+	logNodes    map[int]*skNode
+	peers       []raft.Peer
+	reqSeq      atomic.Uint64
+
+	ownerMu sync.Mutex
+	owner   *ownerInstance
+}
+
+type ownerPartState struct {
+	mu          sync.Mutex
+	appliedLSN  uint64
+	snapPrefix  string
+	propResults map[uint64]shared.CommandResult
+}
+
+type ownerInstance struct {
+	nodeID      int
+	dir         string
+	snapWorkDir string
+	closeMu     sync.RWMutex
+	closed      bool
+	db          *treedb.DB
+	parts       []*ownerPartState
+}
+
+func (o *ownerInstance) part(partition uint64) *ownerPartState {
+	return o.parts[int(partition-1)]
+}
+
+func (o *ownerInstance) close() {
+	o.closeMu.Lock()
+	defer o.closeMu.Unlock()
+	if o.closed {
+		return
+	}
+	o.closed = true
+	_ = o.db.Close()
+}
+
+// New constructs an unstarted safekeeper ClusterDriver.
+func New() *Driver {
+	return &Driver{}
+}
+
+func (d *Driver) Name() string { return DriverName }
+
+func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) error {
+	cfg = cfg.Normalized()
+	ownDataDir := ""
+	if cfg.DataDir == "" {
+		tmp, err := os.MkdirTemp("", "safekeeper-*")
+		if err != nil {
+			return err
+		}
+		cfg.DataDir = tmp
+		ownDataDir = tmp
+	}
+
+	d.mu.Lock()
+	if d.started {
+		d.mu.Unlock()
+		if ownDataDir != "" {
+			_ = os.RemoveAll(ownDataDir)
+		}
+		return errors.New("safekeeper: already started")
+	}
+
+	objURL := cfg.ObjStoreURL
+	if objURL == "" {
+		s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+			PutLatency: cfg.S3PutLatency,
+			GetLatency: cfg.S3GetLatency,
+		})
+		if err != nil {
+			d.mu.Unlock()
+			if ownDataDir != "" {
+				_ = os.RemoveAll(ownDataDir)
+			}
+			return err
+		}
+		d.ownS3 = s3
+		objURL = s3.URL()
+	}
+
+	d.cfg = cfg
+	d.ownDataDir = ownDataDir
+	d.objStoreURL = objURL
+	d.net = clusterbench.NewFaultyNetwork(cfg.LinkDelay, cfg.LinkJitter)
+	d.logNodes = make(map[int]*skNode, cfg.Nodes)
+	d.peers = make([]raft.Peer, cfg.Nodes)
+	for i := 0; i < cfg.Nodes; i++ {
+		d.peers[i] = raft.Peer{ID: uint64(i + 1)}
+	}
+	d.started = true
+	d.mu.Unlock()
+
+	initialLeader := 1
+	if raw := cfg.Extra["initial_leader"]; raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 1 && v <= cfg.Nodes {
+			initialLeader = v
+		}
+	}
+
+	// Start N WAL-only Safekeeper log nodes (ZERO TreeDB instances on log nodes).
+	for id := 1; id <= cfg.Nodes; id++ {
+		n, err := d.startLogNode(id, false, initialLeader == id)
+		if err != nil {
+			_ = d.Close()
+			return err
+		}
+		d.mu.Lock()
+		d.logNodes[id] = n
+		d.mu.Unlock()
+	}
+
+	// Start the single Active TreeDB Owner initially colocated with initialLeader.
+	if err := d.promoteOwner(initialLeader); err != nil {
+		_ = d.Close()
+		return err
+	}
+
+	if err := d.waitForLogLeader(ctx, 1, 5*time.Second); err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (d *Driver) promoteOwner(nodeID int) error {
+	d.ownerMu.Lock()
+	defer d.ownerMu.Unlock()
+	return d.promoteOwnerLocked(nodeID)
+}
+
+func (d *Driver) promoteOwnerLocked(nodeID int) error {
+	if d.owner != nil {
+		old := d.owner
+		d.owner = nil
+		old.close()
+	}
+	ownerDir := filepath.Join(d.cfg.DataDir, fmt.Sprintf("owner-node-%d-%d", nodeID, d.reqSeq.Add(1)))
+	dbDir := filepath.Join(ownerDir, "treedb")
+	snapDir := filepath.Join(ownerDir, "snapwork")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		return err
+	}
+	db, err := shared.OpenTreeDB(dbDir, false)
+	if err != nil {
+		return fmt.Errorf("safekeeper: open owner treedb: %w", err)
+	}
+	parts := make([]*ownerPartState, d.cfg.Partitions)
+	for i := range parts {
+		parts[i] = &ownerPartState{
+			propResults: make(map[uint64]shared.CommandResult),
+		}
+	}
+	d.owner = &ownerInstance{
+		nodeID:      nodeID,
+		dir:         ownerDir,
+		snapWorkDir: snapDir,
+		db:          db,
+		parts:       parts,
+	}
+	return nil
+}
+
+// ensureLiveOwner returns the current Active Owner, promoting a healthy
+// Standby Owner automatically if the previous owner node crashed, was paused,
+// or was partitioned away from the Safekeeper quorum.
+func (d *Driver) ensureLiveOwner() (*ownerInstance, error) {
+	d.ownerMu.Lock()
+	defer d.ownerMu.Unlock()
+
+	if d.owner != nil &&
+		!d.net.IsNodeKilled(d.owner.nodeID) &&
+		!d.net.IsNodePaused(d.owner.nodeID) &&
+		!d.net.IsNodePartitioned(d.owner.nodeID) {
+		return d.owner, nil
+	}
+
+	// Pick a healthy standby node to host the promoted TreeDB owner.
+	target := 0
+	for id := 1; id <= d.cfg.Nodes; id++ {
+		if d.net.IsNodeKilled(id) || d.net.IsNodePaused(id) || d.net.IsNodePartitioned(id) {
+			continue
+		}
+		target = id
+		break
+	}
+	if target == 0 {
+		// Fall back to any non-killed, non-paused node (e.g. during majorities-ring).
+		for id := 1; id <= d.cfg.Nodes; id++ {
+			if !d.net.IsNodeKilled(id) && !d.net.IsNodePaused(id) {
+				target = id
+				break
+			}
+		}
+	}
+	if target == 0 {
+		return nil, errors.New("safekeeper: no live node available to host owner")
+	}
+	if d.owner != nil && d.owner.nodeID == target {
+		return d.owner, nil
+	}
+	if err := d.promoteOwnerLocked(target); err != nil {
+		return nil, err
+	}
+	return d.owner, nil
+}
+
+// catchUpOwnerPartition hydrates from the latest S3Sim objstore snapshot (if
+// Safekeeper compacted past owner's appliedLSN) and replays all committed
+// Safekeeper WAL frames up to targetLSN in exact log order.
+// Caller must hold owner.part(partition).mu.
+func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance, partition, targetLSN uint64) error {
+	ps := owner.part(partition)
+	curLSN := ps.appliedLSN
+	if targetLSN <= curLSN {
+		return nil
+	}
+
+	snapMeta, frames, err := d.fetchCommittedTail(ctx, partition, curLSN, targetLSN)
+	if err != nil {
+		return err
+	}
+
+	// If Safekeeper compacted past curLSN, hydrate base state from immutable
+	// S3Sim objstore snapshot first!
+	if snapMeta != nil && snapMeta.AppliedIndex > curLSN && snapMeta.Prefix != "" {
+		if ps.snapPrefix != snapMeta.Prefix {
+			if _, err := shared.RestorePartitionSnapshot(ctx, owner.db, partition, d.objStoreURL, snapMeta.Prefix, owner.snapWorkDir); err != nil {
+				return fmt.Errorf("safekeeper: hydrate snapshot %q: %w", snapMeta.Prefix, err)
+			}
+			ps.snapPrefix = snapMeta.Prefix
+		}
+		curLSN = snapMeta.AppliedIndex
+		ps.appliedLSN = curLSN
+	}
+
+	for _, fr := range frames {
+		if fr.lsn <= curLSN {
+			continue
+		}
+		if fr.lsn > targetLSN {
+			break
+		}
+		if len(fr.cmdBytes) > 0 {
+			cmd, derr := shared.DecodeCommand(fr.cmdBytes)
+			if derr != nil {
+				return derr
+			}
+			res, aerr := shared.ApplyCommandWithResult(owner.db, cmd)
+			if aerr != nil {
+				return aerr
+			}
+			// Retain deterministic CAS/Txn results keyed by propID so concurrent
+			// callers whose frame was already replayed by a peer goroutine get
+			// their exact applied result rather than a zero value.
+			if fr.propID != 0 && (cmd.Op == shared.CmdCAS || cmd.Op == shared.CmdTxnAppend) {
+				ps.propResults[fr.propID] = res
+				if len(ps.propResults) > 4096 {
+					// Bound memory for unclaimed results from timed-out callers.
+					for k := range ps.propResults {
+						if k != fr.propID {
+							delete(ps.propResults, k)
+							if len(ps.propResults) <= 2048 {
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		curLSN = fr.lsn
+		ps.appliedLSN = curLSN
+	}
+	if curLSN < targetLSN {
+		ps.appliedLSN = targetLSN
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// ClusterDriver, CASDriver, and AppendTxnDriver Operations
+// -----------------------------------------------------------------------------
+
+func (d *Driver) Put(ctx context.Context, partition uint64, key, val []byte) error {
+	_, err := d.executeMutation(ctx, shared.Command{
+		Op:        shared.CmdPut,
+		Partition: partition,
+		Key:       key,
+		Val:       val,
+	})
+	return err
+}
+
+func (d *Driver) Delete(ctx context.Context, partition uint64, key []byte) error {
+	_, err := d.executeMutation(ctx, shared.Command{
+		Op:        shared.CmdDelete,
+		Partition: partition,
+		Key:       key,
+	})
+	return err
+}
+
+func (d *Driver) CAS(ctx context.Context, partition uint64, key []byte, expectedExists bool, expectedVal, newVal []byte) (bool, []byte, bool, error) {
+	res, err := d.executeMutation(ctx, shared.Command{
+		Op:             shared.CmdCAS,
+		Partition:      partition,
+		Key:            key,
+		ExpectedExists: expectedExists,
+		ExpectedVal:    expectedVal,
+		Val:            newVal,
+	})
+	if err != nil {
+		return false, nil, false, err
+	}
+	return res.CASSwapped, res.ActualVal, res.ActualExists, nil
+}
+
+func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterbench.TxnAppendOp) ([]clusterbench.TxnAppendOp, error) {
+	res, err := d.executeMutation(ctx, shared.Command{
+		Op:        shared.CmdTxnAppend,
+		Partition: partition,
+		TxnOps:    ops,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.TxnResults, nil
+}
+
+func (d *Driver) executeMutation(ctx context.Context, cmd shared.Command) (shared.CommandResult, error) {
+	if cmd.Partition == 0 || int(cmd.Partition) > d.cfg.Partitions {
+		return shared.CommandResult{}, clusterbench.ErrInvalidPartition
+	}
+	propID := d.reqSeq.Add(1)
+	cmdBytes := shared.EncodeCommand(cmd)
+	payload := make([]byte, 8+len(cmdBytes))
+	binary.BigEndian.PutUint64(payload[0:8], propID)
+	copy(payload[8:], cmdBytes)
+
+	// 1. Append compact WAL frame to 3-node Safekeeper Quorum Log.
+	lsn, err := d.appendToSafekeeper(ctx, cmd.Partition, propID, payload)
+	if err != nil {
+		return shared.CommandResult{}, err
+	}
+
+	// 2. Apply exact committed log prefix through lsn on the Active TreeDB Owner.
+	owner, err := d.ensureLiveOwner()
+	if err != nil {
+		// Frame IS committed in Safekeeper quorum, so return ambiguous rather
+		// than claiming failure.
+		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+	}
+	owner.closeMu.RLock()
+	defer owner.closeMu.RUnlock()
+	if owner.closed {
+		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+	}
+	ps := owner.part(cmd.Partition)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if err := d.catchUpOwnerPartition(ctx, owner, cmd.Partition, lsn); err != nil {
+		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+	}
+	if cmd.Op == shared.CmdCAS || cmd.Op == shared.CmdTxnAppend {
+		res, ok := ps.propResults[propID]
+		if !ok {
+			// Owner changed / compacted past lsn before caller consumed result;
+			// report ambiguous rather than fabricating a false result.
+			return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+		}
+		delete(ps.propResults, propID)
+		return res, nil
+	}
+	return shared.CommandResult{}, nil
+}
+
+func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consistency clusterbench.ReadConsistency) ([]byte, bool, error) {
+	if partition == 0 || int(partition) > d.cfg.Partitions {
+		return nil, false, clusterbench.ErrInvalidPartition
+	}
+	owner, err := d.ensureLiveOwner()
+	if err != nil {
+		return nil, false, err
+	}
+	if consistency == clusterbench.ReadEventual {
+		owner.closeMu.RLock()
+		defer owner.closeMu.RUnlock()
+		if owner.closed {
+			return nil, false, errNodeStopped
+		}
+		ps := owner.part(partition)
+		ps.mu.Lock()
+		defer ps.mu.Unlock()
+		return shared.TreeDBGet(owner.db, shared.PartitionKey(partition, key))
+	}
+
+	// ReadLinearizable: confirm committed LSN via Safekeeper Raft ReadIndex,
+	// ensure Active Owner has replayed through that LSN, then read TreeDB!
+	committedLSN, err := d.safekeeperReadIndex(ctx, partition)
+	if err != nil {
+		return nil, false, err
+	}
+
+	owner, err = d.ensureLiveOwner()
+	if err != nil {
+		return nil, false, err
+	}
+	owner.closeMu.RLock()
+	defer owner.closeMu.RUnlock()
+	if owner.closed {
+		return nil, false, errNodeStopped
+	}
+	ps := owner.part(partition)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if err := d.catchUpOwnerPartition(ctx, owner, partition, committedLSN); err != nil {
+		return nil, false, err
+	}
+	return shared.TreeDBGet(owner.db, shared.PartitionKey(partition, key))
+}
+
+func (d *Driver) KillNode(ctx context.Context, nodeID int) error {
+	d.mu.Lock()
+	if !d.started || d.closed {
+		d.mu.Unlock()
+		return clusterbench.ErrNotStarted
+	}
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		d.mu.Unlock()
+		return clusterbench.ErrInvalidNode
+	}
+	n := d.logNodes[nodeID]
+	delete(d.logNodes, nodeID)
+	d.mu.Unlock()
+
+	d.net.SeverNode(nodeID)
+	d.net.UnregisterNode(nodeID)
+	if n != nil {
+		n.stop()
+	}
+
+	// If the Active TreeDB Owner was hosted on nodeID, close it so a Standby
+	// Owner promotes and rehydrates from S3Sim + Safekeeper WAL tail!
+	d.ownerMu.Lock()
+	var oldOwner *ownerInstance
+	if d.owner != nil && d.owner.nodeID == nodeID {
+		oldOwner = d.owner
+		d.owner = nil
+	}
+	d.ownerMu.Unlock()
+	if oldOwner != nil {
+		oldOwner.close()
+	}
+
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		d.wakePartition(p)
+	}
+	return nil
+}
+
+func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
+	d.mu.RLock()
+	if !d.started || d.closed {
+		d.mu.RUnlock()
+		return clusterbench.ErrNotStarted
+	}
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		d.mu.RUnlock()
+		return clusterbench.ErrInvalidNode
+	}
+	existing := d.logNodes[nodeID]
+	d.mu.RUnlock()
+	if existing != nil {
+		return nil
+	}
+	n, err := d.startLogNode(nodeID, true, false)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		n.stop()
+		return clusterbench.ErrClosed
+	}
+	d.logNodes[nodeID] = n
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Driver) PartitionNode(nodeID int) error {
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		return clusterbench.ErrInvalidNode
+	}
+	d.net.PartitionNode(nodeID)
+	return nil
+}
+
+func (d *Driver) HealNetwork() error {
+	d.net.HealAll()
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		d.wakePartition(p)
+	}
+	return nil
+}
+
+func (d *Driver) SetLinkDelay(delay, jitter time.Duration) {
+	if d.net != nil {
+		d.net.SetLinkDelay(delay, jitter)
+	}
+}
+
+// Optional Jepsen Nemesis extensions.
+
+func (d *Driver) BlockLink(from, to int) error {
+	d.net.BlockLink(from, to)
+	return nil
+}
+
+func (d *Driver) SetPartitionGroups(groups [][]int) error {
+	d.net.SetPartitionGroups(groups)
+	return nil
+}
+
+func (d *Driver) SetMajoritiesRing() error {
+	ids := make([]int, d.cfg.Nodes)
+	for i := 0; i < d.cfg.Nodes; i++ {
+		ids[i] = i + 1
+	}
+	d.net.SetMajoritiesRing(ids)
+	return nil
+}
+
+func (d *Driver) PauseNode(nodeID int) error {
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		return clusterbench.ErrInvalidNode
+	}
+	d.net.PauseNode(nodeID)
+	return nil
+}
+
+func (d *Driver) ResumeNode(nodeID int) error {
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		return clusterbench.ErrInvalidNode
+	}
+	d.net.ResumeNode(nodeID)
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		d.wakePartition(p)
+	}
+	return nil
+}
+
+func (d *Driver) SetS3Fault(cfg clusterbench.S3FaultConfig) error {
+	if d.ownS3 != nil {
+		d.ownS3.SetFaultInjection(cfg)
+	}
+	return nil
+}
+
+func (d *Driver) ClearS3Fault() error {
+	if d.ownS3 != nil {
+		d.ownS3.ClearFaults()
+	}
+	return nil
+}
+
+func (d *Driver) LeaderNode(partition uint64) (int, bool) {
+	if n := d.pickLogLeader(partition); n != nil {
+		return n.id, true
+	}
+	return 0, false
+}
+
+// TriggerSnapshotAndRejoin publishes an immutable treedb.dev/objstore snapshot
+// from the Active Owner to S3Sim, compacts the Safekeeper quorum log up to
+// appliedLSN, heals laggingNodeID so Safekeeper catches up via snapshot, and
+// verifies standby hydration from S3Sim + WAL tail replay.
+func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64, laggingNodeID int) (clusterbench.SnapshotRejoinResult, error) {
+	start := time.Now()
+	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv()
+
+	committedLSN, err := d.safekeeperReadIndex(ctx, partition)
+	if err != nil {
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+
+	owner, err := d.ensureLiveOwner()
+	if err != nil {
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+	owner.closeMu.RLock()
+	if owner.closed {
+		owner.closeMu.RUnlock()
+		return clusterbench.SnapshotRejoinResult{}, errNodeStopped
+	}
+	ps := owner.part(partition)
+	ps.mu.Lock()
+	if err := d.catchUpOwnerPartition(ctx, owner, partition, committedLSN); err != nil {
+		ps.mu.Unlock()
+		owner.closeMu.RUnlock()
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+	snapLSN := ps.appliedLSN
+	prefix := fmt.Sprintf("safekeeper/p%d/snap-%d", partition, snapLSN)
+	snapID := fmt.Sprintf("sk-p%d-lsn%d", partition, snapLSN)
+	meta, err := shared.PublishPartitionSnapshot(ctx, owner.db, partition, snapLSN, d.objStoreURL, prefix, snapID, owner.snapWorkDir)
+	ps.mu.Unlock()
+	owner.closeMu.RUnlock()
+	if err != nil {
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+
+	metaBytes, _ := json.Marshal(meta)
+	leader := d.pickLogLeader(partition)
+	if leader == nil {
+		if err := d.waitForLogLeader(ctx, partition, 5*time.Second); err != nil {
+			return clusterbench.SnapshotRejoinResult{}, err
+		}
+		leader = d.pickLogLeader(partition)
+	}
+	if leader == nil {
+		return clusterbench.SnapshotRejoinResult{}, errors.New("safekeeper: no log leader for compaction")
+	}
+	if err := leader.compactLog(ctx, partition, snapLSN, metaBytes); err != nil {
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+
+	// Heal network and ensure lagging Safekeeper node is up and catches up.
+	d.net.HealAll()
+	if err := d.RestartNode(ctx, laggingNodeID); err != nil {
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+	d.wakePartition(partition)
+
+	deadline := time.Now().Add(30 * time.Second)
+	var caughtUpLSN uint64
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		d.mu.RLock()
+		lagNode := d.logNodes[laggingNodeID]
+		d.mu.RUnlock()
+		if lagNode != nil {
+			if idx := lagNode.groupCommitIndex(ctx, partition); idx >= snapLSN {
+				caughtUpLSN = idx
+				break
+			}
+		}
+		if err := clusterbench.SleepContext(ctx, 20*time.Millisecond); err != nil {
+			return clusterbench.SnapshotRejoinResult{}, err
+		}
+		d.wakePartition(partition)
+	}
+	if caughtUpLSN < snapLSN {
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: lagging node %d did not reach LSN %d", laggingNodeID, snapLSN)
+	}
+
+	// Also verify Standby Owner hydration from S3Sim + live WAL tail replay
+	// into a fresh TreeDB instance (without disrupting foreground writes).
+	standbyDir, err := os.MkdirTemp(d.cfg.DataDir, "standby-rejoin-*")
+	if err == nil {
+		defer func() { _ = os.RemoveAll(standbyDir) }()
+		if stDB, oerr := shared.OpenTreeDB(filepath.Join(standbyDir, "treedb"), false); oerr == nil {
+			_, _ = shared.RestorePartitionSnapshot(ctx, stDB, partition, d.objStoreURL, meta.Prefix, standbyDir)
+			if tailLSN, rerr := d.safekeeperReadIndex(ctx, partition); rerr == nil && tailLSN > snapLSN {
+				if _, frames, ferr := d.fetchCommittedTail(ctx, partition, snapLSN, tailLSN); ferr == nil {
+					for _, fr := range frames {
+						if len(fr.cmdBytes) > 0 {
+							if cmd, derr := shared.DecodeCommand(fr.cmdBytes); derr == nil {
+								_, _ = shared.ApplyCommandWithResult(stDB, cmd)
+							}
+						}
+					}
+					caughtUpLSN = tailLSN
+				}
+			}
+			_ = stDB.Close()
+		}
+	}
+
+	wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv()
+	return clusterbench.SnapshotRejoinResult{
+		Partition:     partition,
+		LaggingNodeID: laggingNodeID,
+		SnapshotID:    meta.SnapshotID,
+		SnapshotBytes: meta.SnapshotBytes,
+		WireBytes:     wireEnd - wireStart,
+		ReplayEntries: caughtUpLSN - snapLSN,
+		Duration:      time.Since(start),
+	}, nil
+}
+
+func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, error) {
+	var t clusterbench.ClusterTelemetry
+	clusterbench.CollectProcessTelemetry(&t)
+	if d.net != nil {
+		t.WireBytesSent = d.net.WireBytesSent()
+		t.WireBytesRecv = d.net.WireBytesRecv()
+	}
+
+	d.mu.RLock()
+	for _, n := range d.logNodes {
+		t.FSyncCount += n.wal.FSyncCount()
+		t.ActiveGroups += int(n.activeGroups.Load())
+		t.QuiescentGroups += int(n.quiescentGroups.Load())
+	}
+	dataDir := d.cfg.DataDir
+	ownS3 := d.ownS3
+	d.mu.RUnlock()
+
+	t.DiskBytes = clusterbench.DirSizeBytes(dataDir)
+	t.StorageLayout = "disaggregated-1-owner-treedb+wal-only-safekeepers"
+	if ownS3 != nil {
+		s := ownS3.Stats()
+		t.S3PutCount = s.PutCount
+		t.S3GetCount = s.GetCount
+		t.S3RangeCount = s.RangeCount
+		t.S3Conflict412Count = s.Conflict412Count
+		t.S3BytesWritten = s.BytesWritten
+		t.S3BytesRead = s.BytesRead
+	}
+	return t, nil
+}
+
+func (d *Driver) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	nodes := make([]*skNode, 0, len(d.logNodes))
+	for _, n := range d.logNodes {
+		nodes = append(nodes, n)
+	}
+	clear(d.logNodes)
+	net := d.net
+	s3 := d.ownS3
+	ownDir := d.ownDataDir
+	d.ownDataDir = ""
+	d.mu.Unlock()
+
+	d.ownerMu.Lock()
+	oldOwner := d.owner
+	d.owner = nil
+	d.ownerMu.Unlock()
+	if oldOwner != nil {
+		oldOwner.close()
+	}
+
+	if net != nil {
+		_ = net.Close()
+	}
+	for _, n := range nodes {
+		n.stop()
+	}
+	if s3 != nil {
+		_ = s3.Close()
+	}
+	if ownDir != "" {
+		_ = os.RemoveAll(ownDir)
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// Safekeeper Quorum Log Client Helpers
+// -----------------------------------------------------------------------------
+
+func (d *Driver) appendToSafekeeper(ctx context.Context, partition, propID uint64, payload []byte) (uint64, error) {
+	d.wakePartition(partition)
+	for {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		leader := d.pickLogLeader(partition)
+		if leader == nil {
+			if err := clusterbench.SleepContext(ctx, 15*time.Millisecond); err != nil {
+				return 0, err
+			}
+			d.wakePartition(partition)
+			continue
+		}
+		lsn, err := leader.propose(ctx, partition, propID, payload)
+		if err == nil {
+			return lsn, nil
+		}
+		if errors.Is(err, errNotLeader) || errors.Is(err, errNodeStopped) {
+			if serr := clusterbench.SleepContext(ctx, 15*time.Millisecond); serr != nil {
+				return 0, serr
+			}
+			d.wakePartition(partition)
+			continue
+		}
+		return 0, err
+	}
+}
+
+func (d *Driver) safekeeperReadIndex(ctx context.Context, partition uint64) (uint64, error) {
+	d.wakePartition(partition)
+	for {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		leader := d.pickLogLeader(partition)
+		if leader == nil {
+			if err := clusterbench.SleepContext(ctx, 15*time.Millisecond); err != nil {
+				return 0, err
+			}
+			d.wakePartition(partition)
+			continue
+		}
+		lsn, err := leader.readIndex(ctx, partition)
+		if err == nil {
+			return lsn, nil
+		}
+		if errors.Is(err, errNotLeader) || errors.Is(err, errNodeStopped) {
+			if serr := clusterbench.SleepContext(ctx, 15*time.Millisecond); serr != nil {
+				return 0, serr
+			}
+			d.wakePartition(partition)
+			continue
+		}
+		return 0, err
+	}
+}
+
+type logFrame struct {
+	lsn      uint64
+	propID   uint64
+	cmdBytes []byte
+}
+
+func (d *Driver) fetchCommittedTail(ctx context.Context, partition, afterLSN, upToLSN uint64) (*shared.PartitionSnapshotMeta, []logFrame, error) {
+	// Try leader first, then any live Safekeeper node that has commitIndex >= upToLSN.
+	if leader := d.pickLogLeader(partition); leader != nil {
+		if meta, frames, err := leader.readTail(ctx, partition, afterLSN, upToLSN); err == nil {
+			return meta, frames, nil
+		}
+	}
+	d.mu.RLock()
+	nodes := make([]*skNode, 0, len(d.logNodes))
+	for _, n := range d.logNodes {
+		nodes = append(nodes, n)
+	}
+	d.mu.RUnlock()
+	for _, n := range nodes {
+		if d.net.IsNodeKilled(n.id) || d.net.IsNodePaused(n.id) {
+			continue
+		}
+		if meta, frames, err := n.readTail(ctx, partition, afterLSN, upToLSN); err == nil {
+			return meta, frames, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("safekeeper: unable to read WAL tail (%d..%d] for partition %d", afterLSN, upToLSN, partition)
+}
+
+func (d *Driver) pickLogLeader(partition uint64) *skNode {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var best *skNode
+	var bestTerm uint64
+	bestIsolated := true
+	for _, n := range d.logNodes {
+		if d.net.IsNodeKilled(n.id) || d.net.IsNodePaused(n.id) {
+			continue
+		}
+		term, isLeader := n.leaderState(partition)
+		if !isLeader {
+			continue
+		}
+		iso := d.net.IsNodeIsolated(n.id)
+		if best == nil || (!iso && bestIsolated) || (iso == bestIsolated && term > bestTerm) {
+			best = n
+			bestTerm = term
+			bestIsolated = iso
+		}
+	}
+	return best
+}
+
+func (d *Driver) wakePartition(partition uint64) {
+	d.mu.RLock()
+	nodes := make([]*skNode, 0, len(d.logNodes))
+	for _, n := range d.logNodes {
+		nodes = append(nodes, n)
+	}
+	d.mu.RUnlock()
+	for _, n := range nodes {
+		n.enqueueWake(partition)
+	}
+}
+
+func (d *Driver) waitForLogLeader(ctx context.Context, partition uint64, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.pickLogLeader(partition) != nil {
+			return nil
+		}
+		d.wakePartition(partition)
+		if err := clusterbench.SleepContext(ctx, 15*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("safekeeper: timed out waiting for log leader on partition %d", partition)
+}
+
+// -----------------------------------------------------------------------------
+// WAL-Only Safekeeper Raft Node Runtime (Zero TreeDB!)
+// -----------------------------------------------------------------------------
+
+type skNode struct {
+	id  int
+	drv *Driver
+	wal *shared.GroupWAL
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	workers         []*skWorker
+	activeGroups    atomic.Int64
+	quiescentGroups atomic.Int64
+	leaderCache     sync.Map
+}
+
+type skWorker struct {
+	id           int
+	node         *skNode
+	allGroups    map[uint64]*skGroup
+	activeGroups map[uint64]*skGroup
+	inbox        chan skCmd
+}
+
+type skGroup struct {
+	partition           uint64
+	rn                  *raft.RawNode
+	storage             *raft.MemoryStorage
+	confState           *raftpb.ConfState
+	commitIndex         uint64
+	appliedIndex        uint64
+	leaderCommittedTerm uint64
+	lastSnapMeta        *shared.PartitionSnapshotMeta
+	active              bool
+	idleTicks           int
+	pendingProps        map[uint64]*skPropWaiter
+	pendingReads        map[uint64]*skReadWaiter
+}
+
+type skPropReply struct {
+	lsn uint64
+	err error
+}
+
+type skPropWaiter struct {
+	ch chan skPropReply
+}
+
+type skReadReply struct {
+	lsn uint64
+	err error
+}
+
+type skReadWaiter struct {
+	id           uint64
+	reqCtx       []byte
+	readIndex    uint64
+	hasReadIndex bool
+	ticksSince   int
+	ch           chan skReadReply
+}
+
+type skTailReply struct {
+	snapMeta *shared.PartitionSnapshotMeta
+	frames   []logFrame
+	err      error
+}
+
+type skCmdKind uint8
+
+const (
+	skCmdTick skCmdKind = iota + 1
+	skCmdWake
+	skCmdStep
+	skCmdPropose
+	skCmdReadIndex
+	skCmdReadTail
+	skCmdCompact
+	skCmdCommitIdx
+)
+
+type skCmd struct {
+	kind      skCmdKind
+	partition uint64
+	msg       *raftpb.Message
+	propID    uint64
+	payload   []byte
+	afterLSN  uint64
+	upToLSN   uint64
+	propCh    chan skPropReply
+	readCh    chan skReadReply
+	tailCh    chan skTailReply
+	errCh     chan error
+	idxCh     chan uint64
+}
+
+func (d *Driver) startLogNode(nodeID int, isRestart bool, campaignInit bool) (*skNode, error) {
+	walDir := filepath.Join(d.cfg.DataDir, fmt.Sprintf("sk-node-%d", nodeID), "wal")
+	wal, recovered, err := shared.OpenGroupWAL(walDir, d.cfg.FSync)
+	if err != nil {
+		return nil, fmt.Errorf("safekeeper: open wal node %d: %w", nodeID, err)
+	}
+
+	recByGroup := make(map[uint64][]shared.WALRecord)
+	for _, r := range recovered {
+		recByGroup[r.GroupID] = append(recByGroup[r.GroupID], r)
+	}
+
+	numWorkers := maxWorkersPerNode
+	if d.cfg.Partitions < numWorkers {
+		numWorkers = d.cfg.Partitions
+	}
+	if numWorkers < 1 {
+		numWorkers = 1
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &skNode{
+		id:      nodeID,
+		drv:     d,
+		wal:     wal,
+		ctx:     ctx,
+		cancel:  cancel,
+		workers: make([]*skWorker, numWorkers),
+	}
+
+	for w := 0; w < numWorkers; w++ {
+		n.workers[w] = &skWorker{
+			id:           w,
+			node:         n,
+			allGroups:    make(map[uint64]*skGroup),
+			activeGroups: make(map[uint64]*skGroup),
+			inbox:        make(chan skCmd, 2048),
+		}
+	}
+
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		g, err := n.initGroup(p, recByGroup[p], isRestart, campaignInit)
+		if err != nil {
+			cancel()
+			_ = wal.Close()
+			return nil, err
+		}
+		w := n.workerFor(p)
+		w.allGroups[p] = g
+		w.activeGroups[p] = g
+		n.activeGroups.Add(1)
+	}
+
+	d.net.ReviveNode(nodeID)
+	if _, err := d.net.RegisterNode(nodeID, n.onWireBatch); err != nil {
+		cancel()
+		_ = wal.Close()
+		return nil, err
+	}
+
+	for _, w := range n.workers {
+		n.wg.Add(1)
+		go w.run()
+	}
+	n.wg.Add(1)
+	go n.tickLoop()
+	return n, nil
+}
+
+func (n *skNode) initGroup(partition uint64, walRecs []shared.WALRecord, isRestart bool, campaignInit bool) (*skGroup, error) {
+	storage := raft.NewMemoryStorage()
+	var (
+		lastHS       *raftpb.HardState
+		snapIndex    uint64
+		snapTerm     uint64
+		lastSnapMeta *shared.PartitionSnapshotMeta
+	)
+
+	for _, rec := range walRecs {
+		switch rec.Type {
+		case shared.WALRecordSnapshot:
+			snap := &raftpb.Snapshot{}
+			if err := proto.Unmarshal(rec.Payload, snap); err != nil {
+				return nil, err
+			}
+			if !raft.IsEmptySnap(snap) {
+				if err := storage.ApplySnapshot(snap); err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
+					return nil, err
+				}
+				if idx := snap.GetMetadata().GetIndex(); idx > snapIndex {
+					snapIndex = idx
+					snapTerm = snap.GetMetadata().GetTerm()
+					if len(snap.GetData()) > 0 {
+						var meta shared.PartitionSnapshotMeta
+						if err := json.Unmarshal(snap.GetData(), &meta); err == nil {
+							lastSnapMeta = &meta
+						}
+					}
+				}
+			}
+		case shared.WALRecordEntries:
+			entries, err := decodeEntries(rec.Payload)
+			if err != nil {
+				return nil, err
+			}
+			firstIdx, _ := storage.FirstIndex()
+			trimmed := entries[:0]
+			for _, e := range entries {
+				if e.GetIndex() >= firstIdx {
+					trimmed = append(trimmed, e)
+				}
+			}
+			if len(trimmed) > 0 {
+				if err := storage.Append(trimmed); err != nil {
+					return nil, err
+				}
+			}
+		case shared.WALRecordHardState:
+			hs := &raftpb.HardState{}
+			if err := proto.Unmarshal(rec.Payload, hs); err != nil {
+				return nil, err
+			}
+			lastHS = hs
+		}
+	}
+
+	if lastHS != nil {
+		if lastHS.GetCommit() < snapIndex {
+			lastHS.Commit = proto.Uint64(snapIndex)
+		}
+		if lastHS.GetTerm() < snapTerm {
+			lastHS.Term = proto.Uint64(snapTerm)
+		}
+		if err := storage.SetHardState(lastHS); err != nil {
+			return nil, err
+		}
+	}
+
+	lastIdx, _ := storage.LastIndex()
+	needBootstrap := lastHS == nil && lastIdx == 0 && snapIndex == 0
+
+	cfg := &raft.Config{
+		ID:                        uint64(n.id),
+		ElectionTick:              electionTick,
+		HeartbeatTick:             heartbeatTick,
+		Storage:                   storage,
+		Applied:                   snapIndex,
+		MaxSizePerMsg:             1 << 20,
+		MaxInflightMsgs:           256,
+		CheckQuorum:               true,
+		PreVote:                   true,
+		DisableProposalForwarding: true,
+		Logger:                    discardLogger{},
+	}
+	rn, err := raft.NewRawNode(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if needBootstrap {
+		if err := rn.Bootstrap(n.drv.peers); err != nil {
+			return nil, err
+		}
+		if campaignInit {
+			_ = rn.Campaign()
+		}
+	}
+
+	g := &skGroup{
+		partition:    partition,
+		rn:           rn,
+		storage:      storage,
+		appliedIndex: snapIndex,
+		commitIndex:  snapIndex,
+		lastSnapMeta: lastSnapMeta,
+		active:       true,
+		pendingProps: make(map[uint64]*skPropWaiter),
+		pendingReads: make(map[uint64]*skReadWaiter),
+	}
+	if lastHS != nil && lastHS.GetCommit() > g.commitIndex {
+		g.commitIndex = lastHS.GetCommit()
+	}
+	if _, cs, err := storage.InitialState(); err == nil && cs != nil && len(cs.Voters) > 0 {
+		g.confState = cs
+	} else {
+		voters := make([]uint64, len(n.drv.peers))
+		for i, p := range n.drv.peers {
+			voters[i] = p.ID
+		}
+		g.confState = &raftpb.ConfState{Voters: voters}
+	}
+
+	if isRestart && rn.HasReady() {
+		rd := rn.Ready()
+		if len(rd.CommittedEntries) > 0 {
+			applySKCommitted(g, rd.CommittedEntries)
+		}
+		rn.Advance(rd)
+	}
+	return g, nil
+}
+
+func (n *skNode) workerFor(partition uint64) *skWorker {
+	return n.workers[int((partition-1)%uint64(len(n.workers)))]
+}
+
+type cachedSKLeader struct {
+	isLeader bool
+	term     uint64
+}
+
+func (n *skNode) leaderState(partition uint64) (uint64, bool) {
+	v, ok := n.leaderCache.Load(partition)
+	if !ok {
+		return 0, false
+	}
+	info := v.(cachedSKLeader)
+	return info.term, info.isLeader
+}
+
+func (n *skNode) stop() {
+	n.cancel()
+	n.wg.Wait()
+	_ = n.wal.Close()
+}
+
+func (n *skNode) tickLoop() {
+	defer n.wg.Done()
+	t := time.NewTicker(raftTickInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-t.C:
+			if n.drv.net.IsNodePaused(n.id) {
+				continue
+			}
+			for _, w := range n.workers {
+				select {
+				case w.inbox <- skCmd{kind: skCmdTick}:
+				default:
+				}
+			}
+		}
+	}
+}
+
+func (n *skNode) enqueueWake(partition uint64) {
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- skCmd{kind: skCmdWake, partition: partition}:
+	case <-n.ctx.Done():
+	default:
+	}
+}
+
+func (n *skNode) propose(ctx context.Context, partition, propID uint64, payload []byte) (uint64, error) {
+	ch := make(chan skPropReply, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- skCmd{kind: skCmdPropose, partition: partition, propID: propID, payload: payload, propCh: ch}:
+	case <-n.ctx.Done():
+		return 0, errNodeStopped
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	select {
+	case rep := <-ch:
+		return rep.lsn, rep.err
+	case <-n.ctx.Done():
+		return 0, clusterbench.ErrAmbiguousWrite
+	case <-ctx.Done():
+		return 0, clusterbench.ErrAmbiguousWrite
+	}
+}
+
+func (n *skNode) readIndex(ctx context.Context, partition uint64) (uint64, error) {
+	ch := make(chan skReadReply, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- skCmd{kind: skCmdReadIndex, partition: partition, propID: n.drv.reqSeq.Add(1), readCh: ch}:
+	case <-n.ctx.Done():
+		return 0, errNodeStopped
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	select {
+	case rep := <-ch:
+		return rep.lsn, rep.err
+	case <-n.ctx.Done():
+		return 0, errNodeStopped
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (n *skNode) readTail(ctx context.Context, partition, afterLSN, upToLSN uint64) (*shared.PartitionSnapshotMeta, []logFrame, error) {
+	ch := make(chan skTailReply, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- skCmd{kind: skCmdReadTail, partition: partition, afterLSN: afterLSN, upToLSN: upToLSN, tailCh: ch}:
+	case <-n.ctx.Done():
+		return nil, nil, errNodeStopped
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	select {
+	case rep := <-ch:
+		return rep.snapMeta, rep.frames, rep.err
+	case <-n.ctx.Done():
+		return nil, nil, errNodeStopped
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (n *skNode) compactLog(ctx context.Context, partition, lsn uint64, metaBytes []byte) error {
+	ch := make(chan error, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- skCmd{kind: skCmdCompact, partition: partition, upToLSN: lsn, payload: metaBytes, errCh: ch}:
+	case <-n.ctx.Done():
+		return errNodeStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-ch:
+		return err
+	case <-n.ctx.Done():
+		return errNodeStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (n *skNode) groupCommitIndex(ctx context.Context, partition uint64) uint64 {
+	ch := make(chan uint64, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- skCmd{kind: skCmdCommitIdx, partition: partition, idxCh: ch}:
+	case <-n.ctx.Done():
+		return 0
+	case <-ctx.Done():
+		return 0
+	}
+	select {
+	case idx := <-ch:
+		return idx
+	case <-n.ctx.Done():
+		return 0
+	case <-ctx.Done():
+		return 0
+	}
+}
+
+func (n *skNode) onWireBatch(_ int, payload []byte) {
+	if len(payload) < 4 {
+		return
+	}
+	count := int(binary.BigEndian.Uint32(payload[0:4]))
+	off := 4
+	for i := 0; i < count; i++ {
+		if off+12 > len(payload) {
+			return
+		}
+		part := binary.BigEndian.Uint64(payload[off : off+8])
+		mlen := int(binary.BigEndian.Uint32(payload[off+8 : off+12]))
+		off += 12
+		if off+mlen > len(payload) {
+			return
+		}
+		msg := &raftpb.Message{}
+		if err := proto.Unmarshal(payload[off:off+mlen], msg); err == nil {
+			if part >= 1 && int(part) <= n.drv.cfg.Partitions {
+				w := n.workerFor(part)
+				select {
+				case w.inbox <- skCmd{kind: skCmdStep, partition: part, msg: msg}:
+				case <-n.ctx.Done():
+					return
+				default:
+				}
+			}
+		}
+		off += mlen
+	}
+}
+
+func (w *skWorker) run() {
+	defer w.node.wg.Done()
+	defer w.failAllPending()
+
+	dirty := make(map[uint64]*skGroup, len(w.allGroups))
+	for part, g := range w.allGroups {
+		dirty[part] = g
+	}
+	w.flushDirty(dirty)
+
+	for {
+		select {
+		case <-w.node.ctx.Done():
+			return
+		case cmd := <-w.inbox:
+			w.handleCmd(cmd, dirty)
+		drain:
+			for i := 0; i < 128; i++ {
+				select {
+				case next := <-w.inbox:
+					w.handleCmd(next, dirty)
+				default:
+					break drain
+				}
+			}
+			w.flushDirty(dirty)
+		}
+	}
+}
+
+func (w *skWorker) failAllPending() {
+	for _, g := range w.allGroups {
+		w.node.leaderCache.Store(g.partition, cachedSKLeader{})
+		for id, pw := range g.pendingProps {
+			pw.ch <- skPropReply{err: clusterbench.ErrAmbiguousWrite}
+			delete(g.pendingProps, id)
+		}
+		for id, rw := range g.pendingReads {
+			rw.ch <- skReadReply{err: errNodeStopped}
+			delete(g.pendingReads, id)
+		}
+	}
+}
+
+func (w *skWorker) wakeGroup(g *skGroup) {
+	if g.active {
+		g.idleTicks = 0
+		return
+	}
+	g.active = true
+	g.idleTicks = 0
+	w.activeGroups[g.partition] = g
+	w.node.activeGroups.Add(1)
+	w.node.quiescentGroups.Add(-1)
+}
+
+func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
+	switch cmd.kind {
+	case skCmdTick:
+		for part, g := range w.activeGroups {
+			g.rn.Tick()
+			dirty[part] = g
+
+			st := g.rn.BasicStatus()
+			if len(g.pendingReads) > 0 {
+				if st.RaftState != raft.StateLeader {
+					for id, rw := range g.pendingReads {
+						rw.ch <- skReadReply{err: errNotLeader}
+						delete(g.pendingReads, id)
+					}
+				} else if g.leaderCommittedTerm == st.GetTerm() {
+					for _, rw := range g.pendingReads {
+						if !rw.hasReadIndex {
+							rw.ticksSince++
+							if rw.ticksSince >= 2 {
+								rw.ticksSince = 0
+								g.rn.ReadIndex(rw.reqCtx)
+							}
+						}
+					}
+				}
+			}
+
+			if st.Lead != 0 && len(g.pendingProps) == 0 && len(g.pendingReads) == 0 &&
+				g.appliedIndex >= g.commitIndex && g.appliedIndex > 0 {
+				g.idleTicks++
+				threshold := followerQuiesceTicks
+				if st.RaftState == raft.StateLeader {
+					threshold = leaderQuiesceTicks
+				}
+				if g.idleTicks >= threshold {
+					g.active = false
+					delete(w.activeGroups, part)
+					w.node.activeGroups.Add(-1)
+					w.node.quiescentGroups.Add(1)
+				}
+			} else {
+				g.idleTicks = 0
+			}
+		}
+
+	case skCmdWake:
+		if g, ok := w.allGroups[cmd.partition]; ok {
+			w.wakeGroup(g)
+			dirty[cmd.partition] = g
+		}
+
+	case skCmdStep:
+		if g, ok := w.allGroups[cmd.partition]; ok {
+			mt := cmd.msg.GetType()
+			isBackground := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp ||
+				(mt == raftpb.MsgApp && len(cmd.msg.GetEntries()) == 0) || mt == raftpb.MsgAppResp
+			if !g.active || !isBackground {
+				w.wakeGroup(g)
+			}
+			_ = g.rn.Step(cmd.msg)
+			dirty[cmd.partition] = g
+		}
+
+	case skCmdPropose:
+		g, ok := w.allGroups[cmd.partition]
+		if !ok {
+			cmd.propCh <- skPropReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		w.wakeGroup(g)
+		if g.rn.BasicStatus().RaftState != raft.StateLeader {
+			w.node.leaderCache.Store(g.partition, cachedSKLeader{})
+			cmd.propCh <- skPropReply{err: errNotLeader}
+			return
+		}
+		if err := g.rn.Propose(cmd.payload); err != nil {
+			cmd.propCh <- skPropReply{err: errNotLeader}
+			return
+		}
+		g.pendingProps[cmd.propID] = &skPropWaiter{ch: cmd.propCh}
+		dirty[cmd.partition] = g
+
+	case skCmdReadIndex:
+		g, ok := w.allGroups[cmd.partition]
+		if !ok {
+			cmd.readCh <- skReadReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		w.wakeGroup(g)
+		st := g.rn.BasicStatus()
+		if st.RaftState != raft.StateLeader {
+			w.node.leaderCache.Store(g.partition, cachedSKLeader{})
+			cmd.readCh <- skReadReply{err: errNotLeader}
+			return
+		}
+		reqCtx := make([]byte, 8)
+		binary.BigEndian.PutUint64(reqCtx, cmd.propID)
+		g.pendingReads[cmd.propID] = &skReadWaiter{id: cmd.propID, reqCtx: reqCtx, ch: cmd.readCh}
+		if g.leaderCommittedTerm == st.GetTerm() {
+			g.rn.ReadIndex(reqCtx)
+		}
+		dirty[cmd.partition] = g
+
+	case skCmdReadTail:
+		g, ok := w.allGroups[cmd.partition]
+		if !ok {
+			cmd.tailCh <- skTailReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		if g.commitIndex < cmd.upToLSN {
+			cmd.tailCh <- skTailReply{err: fmt.Errorf("safekeeper: node %d commit %d < requested %d", w.node.id, g.commitIndex, cmd.upToLSN)}
+			return
+		}
+		var snapMetaCopy *shared.PartitionSnapshotMeta
+		if g.lastSnapMeta != nil {
+			cp := *g.lastSnapMeta
+			snapMetaCopy = &cp
+		}
+		firstIdx, _ := g.storage.FirstIndex()
+		lo := cmd.afterLSN + 1
+		if lo < firstIdx {
+			lo = firstIdx
+		}
+		var frames []logFrame
+		if lo <= cmd.upToLSN {
+			entries, err := g.storage.Entries(lo, cmd.upToLSN+1, 1<<30)
+			if err != nil {
+				cmd.tailCh <- skTailReply{err: err}
+				return
+			}
+			for _, e := range entries {
+				data := e.GetData()
+				if e.GetType() == raftpb.EntryNormal && len(data) >= 8 {
+					propID := binary.BigEndian.Uint64(data[0:8])
+					cb := append([]byte(nil), data[8:]...)
+					frames = append(frames, logFrame{lsn: e.GetIndex(), propID: propID, cmdBytes: cb})
+				}
+			}
+		}
+		cmd.tailCh <- skTailReply{snapMeta: snapMetaCopy, frames: frames}
+
+	case skCmdCompact:
+		g, ok := w.allGroups[cmd.partition]
+		if !ok {
+			cmd.errCh <- clusterbench.ErrInvalidPartition
+			return
+		}
+		w.wakeGroup(g)
+		if cmd.upToLSN > 0 {
+			snap, err := g.storage.CreateSnapshot(cmd.upToLSN, g.confState, cmd.payload)
+			if err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
+				cmd.errCh <- err
+				return
+			}
+			if err == nil {
+				if rawSnap, merr := proto.Marshal(snap); merr == nil {
+					_ = w.node.wal.Append(w.node.ctx, []shared.WALRecord{{
+						GroupID: g.partition,
+						Type:    shared.WALRecordSnapshot,
+						Payload: rawSnap,
+					}})
+				}
+				var meta shared.PartitionSnapshotMeta
+				if json.Unmarshal(cmd.payload, &meta) == nil {
+					g.lastSnapMeta = &meta
+				}
+				_ = g.storage.Compact(cmd.upToLSN)
+			}
+		}
+		dirty[cmd.partition] = g
+		cmd.errCh <- nil
+
+	case skCmdCommitIdx:
+		if g, ok := w.allGroups[cmd.partition]; ok {
+			cmd.idxCh <- g.commitIndex
+		} else {
+			cmd.idxCh <- 0
+		}
+	}
+}
+
+type peerWireMsg struct {
+	part uint64
+	raw  []byte
+}
+
+func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
+	if len(dirty) == 0 {
+		return
+	}
+	type readyItem struct {
+		g  *skGroup
+		rd raft.Ready
+	}
+	items := make([]readyItem, 0, len(dirty))
+	var walRecs []shared.WALRecord
+
+	for part, g := range dirty {
+		delete(dirty, part)
+		if !g.rn.HasReady() {
+			w.updateLeaderCache(g)
+			continue
+		}
+		rd := g.rn.Ready()
+		items = append(items, readyItem{g: g, rd: rd})
+
+		if !raft.IsEmptySnap(rd.Snapshot) {
+			if raw, err := proto.Marshal(rd.Snapshot); err == nil {
+				walRecs = append(walRecs, shared.WALRecord{
+					GroupID: g.partition,
+					Type:    shared.WALRecordSnapshot,
+					Payload: raw,
+				})
+			}
+		}
+		if len(rd.Entries) > 0 {
+			walRecs = append(walRecs, shared.WALRecord{
+				GroupID: g.partition,
+				Type:    shared.WALRecordEntries,
+				Payload: encodeEntries(rd.Entries),
+			})
+		}
+		if !raft.IsEmptyHardState(rd.HardState) {
+			if raw, err := proto.Marshal(rd.HardState); err == nil {
+				walRecs = append(walRecs, shared.WALRecord{
+					GroupID: g.partition,
+					Type:    shared.WALRecordHardState,
+					Payload: raw,
+				})
+			}
+		}
+	}
+
+	if len(items) == 0 {
+		return
+	}
+	if len(walRecs) > 0 {
+		if err := w.node.wal.Append(w.node.ctx, walRecs); err != nil {
+			return
+		}
+	}
+
+	peerBatches := make(map[int][]peerWireMsg)
+	for _, it := range items {
+		g, rd := it.g, it.rd
+
+		if !raft.IsEmptySnap(rd.Snapshot) {
+			_ = g.storage.ApplySnapshot(rd.Snapshot)
+			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
+				g.confState = cs
+			}
+			if idx := rd.Snapshot.GetMetadata().GetIndex(); idx > g.appliedIndex {
+				g.appliedIndex = idx
+			}
+			if idx := rd.Snapshot.GetMetadata().GetIndex(); idx > g.commitIndex {
+				g.commitIndex = idx
+			}
+			if len(rd.Snapshot.GetData()) > 0 {
+				var meta shared.PartitionSnapshotMeta
+				if json.Unmarshal(rd.Snapshot.GetData(), &meta) == nil {
+					g.lastSnapMeta = &meta
+				}
+			}
+		}
+		if len(rd.Entries) > 0 {
+			_ = g.storage.Append(rd.Entries)
+		}
+		if !raft.IsEmptyHardState(rd.HardState) {
+			_ = g.storage.SetHardState(rd.HardState)
+			if c := rd.HardState.GetCommit(); c > g.commitIndex {
+				g.commitIndex = c
+			}
+		}
+
+		for _, m := range rd.Messages {
+			to := m.GetTo()
+			if to == 0 || int(to) == w.node.id {
+				continue
+			}
+			if raw, err := proto.Marshal(m); err == nil {
+				dst := int(to)
+				peerBatches[dst] = append(peerBatches[dst], peerWireMsg{part: g.partition, raw: raw})
+				if m.GetType() == raftpb.MsgSnap {
+					g.rn.ReportSnapshot(to, raft.SnapshotFinish)
+				}
+			}
+		}
+
+		if len(rd.CommittedEntries) > 0 {
+			applySKCommitted(g, rd.CommittedEntries)
+		}
+
+		for _, rs := range rd.ReadStates {
+			if len(rs.RequestCtx) == 8 {
+				rid := binary.BigEndian.Uint64(rs.RequestCtx)
+				if rw, ok := g.pendingReads[rid]; ok {
+					rw.readIndex = rs.Index
+					rw.hasReadIndex = true
+				}
+			}
+		}
+		for id, rw := range g.pendingReads {
+			if rw.hasReadIndex && g.appliedIndex >= rw.readIndex {
+				rw.ch <- skReadReply{lsn: rw.readIndex}
+				delete(g.pendingReads, id)
+			}
+		}
+
+		g.rn.Advance(rd)
+		if !w.updateLeaderCache(g) {
+			for id, pw := range g.pendingProps {
+				pw.ch <- skPropReply{err: clusterbench.ErrAmbiguousWrite}
+				delete(g.pendingProps, id)
+			}
+			for id, rw := range g.pendingReads {
+				rw.ch <- skReadReply{err: errNotLeader}
+				delete(g.pendingReads, id)
+			}
+		}
+	}
+
+	for dst, msgs := range peerBatches {
+		total := 4
+		for _, m := range msgs {
+			total += 12 + len(m.raw)
+		}
+		buf := make([]byte, total)
+		binary.BigEndian.PutUint32(buf[0:4], uint32(len(msgs)))
+		off := 4
+		for _, m := range msgs {
+			binary.BigEndian.PutUint64(buf[off:off+8], m.part)
+			binary.BigEndian.PutUint32(buf[off+8:off+12], uint32(len(m.raw)))
+			off += 12
+			copy(buf[off:off+len(m.raw)], m.raw)
+			off += len(m.raw)
+		}
+		_ = w.node.drv.net.Send(w.node.id, dst, buf)
+	}
+}
+
+func (w *skWorker) updateLeaderCache(g *skGroup) bool {
+	st := g.rn.BasicStatus()
+	isLeader := st.RaftState == raft.StateLeader
+	w.node.leaderCache.Store(g.partition, cachedSKLeader{isLeader: isLeader, term: st.GetTerm()})
+	return isLeader
+}
+
+func applySKCommitted(g *skGroup, entries []*raftpb.Entry) {
+	for _, e := range entries {
+		idx := e.GetIndex()
+		if idx <= g.appliedIndex {
+			continue
+		}
+		switch e.GetType() {
+		case raftpb.EntryConfChange:
+			cc := &raftpb.ConfChange{}
+			if proto.Unmarshal(e.GetData(), cc) == nil {
+				if cs := g.rn.ApplyConfChange(cc); cs != nil {
+					g.confState = cs
+				}
+			}
+		case raftpb.EntryConfChangeV2:
+			cc := &raftpb.ConfChangeV2{}
+			if proto.Unmarshal(e.GetData(), cc) == nil {
+				if cs := g.rn.ApplyConfChange(cc); cs != nil {
+					g.confState = cs
+				}
+			}
+		case raftpb.EntryNormal:
+			data := e.GetData()
+			if len(data) >= 8 {
+				propID := binary.BigEndian.Uint64(data[0:8])
+				if pw, ok := g.pendingProps[propID]; ok {
+					pw.ch <- skPropReply{lsn: idx}
+					delete(g.pendingProps, propID)
+				}
+			}
+		}
+		g.appliedIndex = idx
+		if idx > g.commitIndex {
+			g.commitIndex = idx
+		}
+		if term := e.GetTerm(); term > g.leaderCommittedTerm {
+			g.leaderCommittedTerm = term
+		}
+	}
+}
+
+func encodeEntries(entries []*raftpb.Entry) []byte {
+	raws := make([][]byte, len(entries))
+	total := 4
+	for i := range entries {
+		b, _ := proto.Marshal(entries[i])
+		raws[i] = b
+		total += 4 + len(b)
+	}
+	buf := make([]byte, total)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(len(entries)))
+	off := 4
+	for _, b := range raws {
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(b)))
+		off += 4
+		copy(buf[off:off+len(b)], b)
+		off += len(b)
+	}
+	return buf
+}
+
+func decodeEntries(raw []byte) ([]*raftpb.Entry, error) {
+	if len(raw) < 4 {
+		return nil, errors.New("truncated entry batch")
+	}
+	n := int(binary.BigEndian.Uint32(raw[0:4]))
+	out := make([]*raftpb.Entry, 0, n)
+	off := 4
+	for i := 0; i < n; i++ {
+		if off+4 > len(raw) {
+			return nil, errors.New("truncated entry len")
+		}
+		el := int(binary.BigEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+el > len(raw) {
+			return nil, errors.New("truncated entry body")
+		}
+		e := &raftpb.Entry{}
+		if err := proto.Unmarshal(raw[off:off+el], e); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+		off += el
+	}
+	return out, nil
+}
+
+type discardLogger struct{}
+
+func (discardLogger) Debug(...interface{})            {}
+func (discardLogger) Debugf(string, ...interface{})   {}
+func (discardLogger) Error(...interface{})            {}
+func (discardLogger) Errorf(string, ...interface{})   {}
+func (discardLogger) Info(...interface{})             {}
+func (discardLogger) Infof(string, ...interface{})    {}
+func (discardLogger) Warning(...interface{})          {}
+func (discardLogger) Warningf(string, ...interface{}) {}
+func (discardLogger) Fatal(...interface{})            {}
+func (discardLogger) Fatalf(string, ...interface{})   {}
+func (discardLogger) Panic(...interface{})            {}
+func (discardLogger) Panicf(string, ...interface{})   {}

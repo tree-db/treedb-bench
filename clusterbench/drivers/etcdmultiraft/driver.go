@@ -1,0 +1,1679 @@
+// Package etcdmultiraft implements a genuine event-driven Multi-Raft driver
+// backed by go.etcd.io/raft/v3 (raft.RawNode), a fixed sharded worker pool with
+// zero goroutines per idle group, automatic group quiescence, coalesced
+// per-peer message batching over clusterbench.FaultyNetwork, a shared
+// group-commit WAL per node, TreeDB storage, ReadIndex linearizable reads, and
+// treedb.dev/objstore immutable snapshot transfer via S3Sim.
+package etcdmultiraft
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+	treedb "treedb.dev"
+
+	"github.com/tree-db/treedb-bench/clusterbench"
+	"github.com/tree-db/treedb-bench/clusterbench/drivers/shared"
+)
+
+const DriverName = "etcd-multiraft"
+
+func init() {
+	clusterbench.RegisterDriver(DriverName, func() clusterbench.ClusterDriver {
+		return New()
+	})
+}
+
+var (
+	errNotLeader   = errors.New("etcdmultiraft: node is not leader")
+	errNodeStopped = errors.New("etcdmultiraft: node stopped")
+)
+
+const (
+	raftTickInterval     = 10 * time.Millisecond
+	electionTick         = 10 // 100ms base election timeout
+	heartbeatTick        = 2  // 20ms heartbeat interval
+	followerQuiesceTicks = 15 // 150ms idle -> followers quiesce first while leader still heartbeats
+	leaderQuiesceTicks   = 30 // 300ms idle -> leader quiesces after followers have quiesced
+	maxWorkersPerNode    = 16
+)
+
+// Driver implements clusterbench.ClusterDriver using go.etcd.io/raft/v3 RawNode.
+type Driver struct {
+	mu          sync.RWMutex
+	started     bool
+	closed      bool
+	cfg         clusterbench.ClusterConfig
+	ownDataDir  string
+	net         *clusterbench.FaultyNetwork
+	ownS3       *clusterbench.S3Sim
+	objStoreURL string
+	nodes       map[int]*raftNode
+	peers       []raft.Peer
+	reqSeq      atomic.Uint64
+}
+
+// New constructs an unstarted etcd-multiraft ClusterDriver.
+func New() *Driver {
+	return &Driver{}
+}
+
+func (d *Driver) Name() string { return DriverName }
+
+func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) error {
+	cfg = cfg.Normalized()
+	ownDataDir := ""
+	if cfg.DataDir == "" {
+		tmp, err := os.MkdirTemp("", "etcdmultiraft-*")
+		if err != nil {
+			return err
+		}
+		cfg.DataDir = tmp
+		ownDataDir = tmp
+	}
+
+	d.mu.Lock()
+	if d.started {
+		d.mu.Unlock()
+		if ownDataDir != "" {
+			_ = os.RemoveAll(ownDataDir)
+		}
+		return errors.New("etcdmultiraft: already started")
+	}
+
+	objURL := cfg.ObjStoreURL
+	if objURL == "" {
+		s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+			PutLatency: cfg.S3PutLatency,
+			GetLatency: cfg.S3GetLatency,
+		})
+		if err != nil {
+			d.mu.Unlock()
+			if ownDataDir != "" {
+				_ = os.RemoveAll(ownDataDir)
+			}
+			return err
+		}
+		d.ownS3 = s3
+		objURL = s3.URL()
+	}
+
+	d.cfg = cfg
+	d.ownDataDir = ownDataDir
+	d.objStoreURL = objURL
+	d.net = clusterbench.NewFaultyNetwork(cfg.LinkDelay, cfg.LinkJitter)
+	d.nodes = make(map[int]*raftNode, cfg.Nodes)
+	d.peers = make([]raft.Peer, cfg.Nodes)
+	for i := 0; i < cfg.Nodes; i++ {
+		d.peers[i] = raft.Peer{ID: uint64(i + 1)}
+	}
+	d.started = true
+	d.mu.Unlock()
+
+	initialLeader := 0
+	if raw := cfg.Extra["initial_leader"]; raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 1 && v <= cfg.Nodes {
+			initialLeader = v
+		}
+	}
+
+	for id := 1; id <= cfg.Nodes; id++ {
+		n, err := d.startNode(id, false, initialLeader == id)
+		if err != nil {
+			_ = d.Close()
+			return err
+		}
+		d.mu.Lock()
+		d.nodes[id] = n
+		d.mu.Unlock()
+	}
+
+	// Wait briefly for initial leader election on partition 1 so fast callers
+	// don't race against bootstrap startup.
+	if err := d.waitForLeader(ctx, 1, 5*time.Second); err != nil {
+		// Non-fatal if context cancelled; otherwise return cleanly.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (d *Driver) startNode(nodeID int, isRestart bool, campaignInit bool) (*raftNode, error) {
+	nodeDir := filepath.Join(d.cfg.DataDir, fmt.Sprintf("node-%d", nodeID))
+	dbDir := filepath.Join(nodeDir, "treedb")
+	walDir := filepath.Join(nodeDir, "wal")
+	snapDir := filepath.Join(nodeDir, "snapwork")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	db, err := shared.OpenTreeDB(dbDir, false)
+	if err != nil {
+		return nil, fmt.Errorf("etcdmultiraft: open treedb node %d: %w", nodeID, err)
+	}
+	wal, recovered, err := shared.OpenGroupWAL(walDir, d.cfg.FSync)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("etcdmultiraft: open wal node %d: %w", nodeID, err)
+	}
+
+	// Bucket recovered WAL records by partition ID.
+	recByGroup := make(map[uint64][]shared.WALRecord)
+	for _, r := range recovered {
+		recByGroup[r.GroupID] = append(recByGroup[r.GroupID], r)
+	}
+
+	numWorkers := maxWorkersPerNode
+	if d.cfg.Partitions < numWorkers {
+		numWorkers = d.cfg.Partitions
+	}
+	if numWorkers < 1 {
+		numWorkers = 1
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &raftNode{
+		id:          nodeID,
+		drv:         d,
+		nodeDir:     nodeDir,
+		snapWorkDir: snapDir,
+		db:          db,
+		wal:         wal,
+		ctx:         ctx,
+		cancel:      cancel,
+		workers:     make([]*raftWorker, numWorkers),
+	}
+
+	for w := 0; w < numWorkers; w++ {
+		n.workers[w] = &raftWorker{
+			id:           w,
+			node:         n,
+			allGroups:    make(map[uint64]*raftGroup),
+			activeGroups: make(map[uint64]*raftGroup),
+			inbox:        make(chan workerCmd, 2048),
+		}
+	}
+
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		g, err := n.initGroup(p, recByGroup[p], isRestart, campaignInit)
+		if err != nil {
+			cancel()
+			_ = wal.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("etcdmultiraft: init node %d part %d: %w", nodeID, p, err)
+		}
+		w := n.workerFor(p)
+		w.allGroups[p] = g
+		w.activeGroups[p] = g
+		n.activeGroups.Add(1)
+	}
+
+	// Register TCP receiver on FaultyNetwork before starting workers.
+	d.net.ReviveNode(nodeID)
+	if _, err := d.net.RegisterNode(nodeID, n.onWireBatch); err != nil {
+		cancel()
+		_ = wal.Close()
+		_ = db.Close()
+		return nil, err
+	}
+
+	for _, w := range n.workers {
+		n.wg.Add(1)
+		go w.run()
+	}
+	n.wg.Add(1)
+	go n.tickLoop()
+
+	return n, nil
+}
+
+func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, isRestart bool, campaignInit bool) (*raftGroup, error) {
+	storage := raft.NewMemoryStorage()
+	var (
+		lastHS       *raftpb.HardState
+		snapIndex    uint64
+		snapTerm     uint64
+		lastSnapMeta *shared.PartitionSnapshotMeta
+	)
+
+	// Replay WAL records into MemoryStorage in exact write order.
+	for _, rec := range walRecs {
+		switch rec.Type {
+		case shared.WALRecordSnapshot:
+			snap := &raftpb.Snapshot{}
+			if err := proto.Unmarshal(rec.Payload, snap); err != nil {
+				return nil, fmt.Errorf("unmarshal wal snapshot: %w", err)
+			}
+			if !raft.IsEmptySnap(snap) {
+				if err := storage.ApplySnapshot(snap); err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
+					return nil, fmt.Errorf("apply wal snapshot: %w", err)
+				}
+				if idx := snap.GetMetadata().GetIndex(); idx > snapIndex {
+					snapIndex = idx
+					snapTerm = snap.GetMetadata().GetTerm()
+					if len(snap.GetData()) > 0 {
+						var meta shared.PartitionSnapshotMeta
+						if err := json.Unmarshal(snap.GetData(), &meta); err == nil {
+							lastSnapMeta = &meta
+						}
+					}
+				}
+			}
+		case shared.WALRecordEntries:
+			entries, err := decodeEntries(rec.Payload)
+			if err != nil {
+				return nil, fmt.Errorf("decode wal entries: %w", err)
+			}
+			firstIdx, _ := storage.FirstIndex()
+			trimmed := entries[:0]
+			for _, e := range entries {
+				if e.GetIndex() >= firstIdx {
+					trimmed = append(trimmed, e)
+				}
+			}
+			if len(trimmed) > 0 {
+				if err := storage.Append(trimmed); err != nil {
+					return nil, fmt.Errorf("append wal entries: %w", err)
+				}
+			}
+		case shared.WALRecordHardState:
+			hs := &raftpb.HardState{}
+			if err := proto.Unmarshal(rec.Payload, hs); err != nil {
+				return nil, fmt.Errorf("unmarshal wal hardstate: %w", err)
+			}
+			lastHS = hs
+		}
+	}
+
+	if lastHS != nil {
+		if lastHS.GetCommit() < snapIndex {
+			lastHS.Commit = proto.Uint64(snapIndex)
+		}
+		if lastHS.GetTerm() < snapTerm {
+			lastHS.Term = proto.Uint64(snapTerm)
+		}
+		if err := storage.SetHardState(lastHS); err != nil {
+			return nil, fmt.Errorf("set wal hardstate: %w", err)
+		}
+	}
+
+	// If a persisted snapshot exists on restart, ensure local TreeDB matches it
+	// before Raft replays committed tail entries (snapIndex .. hs.Commit].
+	if isRestart && lastSnapMeta != nil && lastSnapMeta.Prefix != "" {
+		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = shared.RestorePartitionSnapshot(rctx, n.db, partition, n.drv.objStoreURL, lastSnapMeta.Prefix, n.snapWorkDir)
+		cancel()
+	}
+
+	lastIdx, _ := storage.LastIndex()
+	needBootstrap := lastHS == nil && lastIdx == 0 && snapIndex == 0
+
+	cfg := &raft.Config{
+		ID:                        uint64(n.id),
+		ElectionTick:              electionTick,
+		HeartbeatTick:             heartbeatTick,
+		Storage:                   storage,
+		Applied:                   snapIndex,
+		MaxSizePerMsg:             1 << 20,
+		MaxInflightMsgs:           256,
+		CheckQuorum:               true,
+		PreVote:                   true,
+		DisableProposalForwarding: true,
+		Logger:                    discardLogger{},
+	}
+	rn, err := raft.NewRawNode(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("NewRawNode: %w", err)
+	}
+	if needBootstrap {
+		if err := rn.Bootstrap(n.drv.peers); err != nil {
+			return nil, fmt.Errorf("Bootstrap: %w", err)
+		}
+		if campaignInit {
+			_ = rn.Campaign()
+		}
+	}
+
+	g := &raftGroup{
+		partition:    partition,
+		rn:           rn,
+		storage:      storage,
+		appliedIndex: snapIndex,
+		active:       true,
+		pendingProps: make(map[uint64]*propWaiter),
+		pendingReads: make(map[uint64]*readWaiter),
+	}
+	if _, cs, err := storage.InitialState(); err == nil && cs != nil && len(cs.Voters) > 0 {
+		g.confState = cs
+	} else {
+		voters := make([]uint64, len(n.drv.peers))
+		for i, p := range n.drv.peers {
+			voters[i] = p.ID
+		}
+		g.confState = &raftpb.ConfState{Voters: voters}
+	}
+
+	// On restart, drain the initial Ready synchronously so all previously
+	// committed ConfChange and KV entries from (snapIndex .. hs.Commit] are
+	// applied to local TreeDB before workers begin serving traffic.
+	if isRestart && rn.HasReady() {
+		rd := rn.Ready()
+		if len(rd.CommittedEntries) > 0 {
+			if err := n.applyEntriesToGroup(g, rd.CommittedEntries); err != nil {
+				return nil, fmt.Errorf("restart replay: %w", err)
+			}
+		}
+		rn.Advance(rd)
+	}
+
+	return g, nil
+}
+
+// -----------------------------------------------------------------------------
+// ClusterDriver Operations
+// -----------------------------------------------------------------------------
+
+func (d *Driver) Put(ctx context.Context, partition uint64, key, val []byte) error {
+	_, err := d.proposeCommand(ctx, shared.Command{
+		Op:        shared.CmdPut,
+		Partition: partition,
+		Key:       key,
+		Val:       val,
+	})
+	return err
+}
+
+func (d *Driver) Delete(ctx context.Context, partition uint64, key []byte) error {
+	_, err := d.proposeCommand(ctx, shared.Command{
+		Op:        shared.CmdDelete,
+		Partition: partition,
+		Key:       key,
+	})
+	return err
+}
+
+// CAS implements clusterbench.CASDriver atomically inside Raft apply.
+func (d *Driver) CAS(ctx context.Context, partition uint64, key []byte, expectedExists bool, expectedVal, newVal []byte) (bool, []byte, bool, error) {
+	res, err := d.proposeCommand(ctx, shared.Command{
+		Op:             shared.CmdCAS,
+		Partition:      partition,
+		Key:            key,
+		ExpectedExists: expectedExists,
+		ExpectedVal:    expectedVal,
+		Val:            newVal,
+	})
+	if err != nil {
+		return false, nil, false, err
+	}
+	return res.CASSwapped, res.ActualVal, res.ActualExists, nil
+}
+
+// TxnAppend implements clusterbench.AppendTxnDriver atomically inside Raft apply.
+func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterbench.TxnAppendOp) ([]clusterbench.TxnAppendOp, error) {
+	res, err := d.proposeCommand(ctx, shared.Command{
+		Op:        shared.CmdTxnAppend,
+		Partition: partition,
+		TxnOps:    ops,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.TxnResults, nil
+}
+
+func (d *Driver) proposeCommand(ctx context.Context, cmd shared.Command) (shared.CommandResult, error) {
+	if cmd.Partition == 0 || int(cmd.Partition) > d.cfg.Partitions {
+		return shared.CommandResult{}, clusterbench.ErrInvalidPartition
+	}
+	propID := d.reqSeq.Add(1)
+	cmdBytes := shared.EncodeCommand(cmd)
+	payload := make([]byte, 8+len(cmdBytes))
+	binary.BigEndian.PutUint64(payload[0:8], propID)
+	copy(payload[8:], cmdBytes)
+
+	// Wake partition across live nodes in case it had quiesced.
+	d.wakePartition(cmd.Partition)
+
+	for {
+		if ctx.Err() != nil {
+			return shared.CommandResult{}, ctx.Err()
+		}
+		leader := d.pickLeaderNode(cmd.Partition)
+		if leader == nil {
+			if err := clusterbench.SleepContext(ctx, 15*time.Millisecond); err != nil {
+				return shared.CommandResult{}, err
+			}
+			d.wakePartition(cmd.Partition)
+			continue
+		}
+
+		res, err := leader.propose(ctx, cmd.Partition, propID, payload)
+		if err == nil {
+			return res, nil
+		}
+		if errors.Is(err, errNotLeader) || errors.Is(err, errNodeStopped) {
+			// Safe to retry: proposal was never submitted to Raft!
+			if serr := clusterbench.SleepContext(ctx, 15*time.Millisecond); serr != nil {
+				return shared.CommandResult{}, serr
+			}
+			d.wakePartition(cmd.Partition)
+			continue
+		}
+		// Proposal entered Raft before timeout/leadership change -> ambiguous!
+		return shared.CommandResult{}, err
+	}
+}
+
+func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consistency clusterbench.ReadConsistency) ([]byte, bool, error) {
+	if partition == 0 || int(partition) > d.cfg.Partitions {
+		return nil, false, clusterbench.ErrInvalidPartition
+	}
+	if consistency == clusterbench.ReadEventual {
+		n := d.pickAnyLiveNode(partition)
+		if n == nil {
+			return nil, false, errors.New("etcdmultiraft: no live node")
+		}
+		return n.readLocal(partition, key)
+	}
+
+	// ReadLinearizable via Raft ReadIndex on leader.
+	d.wakePartition(partition)
+	for {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		leader := d.pickLeaderNode(partition)
+		if leader == nil {
+			if err := clusterbench.SleepContext(ctx, 15*time.Millisecond); err != nil {
+				return nil, false, err
+			}
+			d.wakePartition(partition)
+			continue
+		}
+		val, found, err := leader.linearizableRead(ctx, partition, key)
+		if err == nil {
+			return val, found, nil
+		}
+		if errors.Is(err, errNotLeader) || errors.Is(err, errNodeStopped) {
+			if serr := clusterbench.SleepContext(ctx, 15*time.Millisecond); serr != nil {
+				return nil, false, serr
+			}
+			d.wakePartition(partition)
+			continue
+		}
+		return nil, false, err
+	}
+}
+
+func (d *Driver) KillNode(ctx context.Context, nodeID int) error {
+	d.mu.Lock()
+	if !d.started || d.closed {
+		d.mu.Unlock()
+		return clusterbench.ErrNotStarted
+	}
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		d.mu.Unlock()
+		return clusterbench.ErrInvalidNode
+	}
+	n := d.nodes[nodeID]
+	delete(d.nodes, nodeID)
+	d.mu.Unlock()
+
+	// Sever TCP connections immediately so surviving peers notice instantly.
+	d.net.SeverNode(nodeID)
+	d.net.UnregisterNode(nodeID)
+	if n != nil {
+		n.stop()
+	}
+
+	// Wake all partitions on surviving nodes so quiescent groups elect new leaders promptly.
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		d.wakePartition(p)
+	}
+	return nil
+}
+
+func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
+	d.mu.RLock()
+	if !d.started || d.closed {
+		d.mu.RUnlock()
+		return clusterbench.ErrNotStarted
+	}
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		d.mu.RUnlock()
+		return clusterbench.ErrInvalidNode
+	}
+	existing := d.nodes[nodeID]
+	d.mu.RUnlock()
+	if existing != nil {
+		return nil
+	}
+
+	n, err := d.startNode(nodeID, true, false)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		n.stop()
+		return clusterbench.ErrClosed
+	}
+	d.nodes[nodeID] = n
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Driver) PartitionNode(nodeID int) error {
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		return clusterbench.ErrInvalidNode
+	}
+	d.net.PartitionNode(nodeID)
+	return nil
+}
+
+func (d *Driver) HealNetwork() error {
+	d.net.HealAll()
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		d.wakePartition(p)
+	}
+	return nil
+}
+
+func (d *Driver) SetLinkDelay(delay, jitter time.Duration) {
+	if d.net != nil {
+		d.net.SetLinkDelay(delay, jitter)
+	}
+}
+
+// Optional Jepsen Nemesis fault-control extensions.
+
+func (d *Driver) BlockLink(from, to int) error {
+	d.net.BlockLink(from, to)
+	return nil
+}
+
+func (d *Driver) SetPartitionGroups(groups [][]int) error {
+	d.net.SetPartitionGroups(groups)
+	return nil
+}
+
+func (d *Driver) SetMajoritiesRing() error {
+	ids := make([]int, d.cfg.Nodes)
+	for i := 0; i < d.cfg.Nodes; i++ {
+		ids[i] = i + 1
+	}
+	d.net.SetMajoritiesRing(ids)
+	return nil
+}
+
+func (d *Driver) PauseNode(nodeID int) error {
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		return clusterbench.ErrInvalidNode
+	}
+	d.net.PauseNode(nodeID)
+	return nil
+}
+
+func (d *Driver) ResumeNode(nodeID int) error {
+	if nodeID < 1 || nodeID > d.cfg.Nodes {
+		return clusterbench.ErrInvalidNode
+	}
+	d.net.ResumeNode(nodeID)
+	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
+		d.wakePartition(p)
+	}
+	return nil
+}
+
+func (d *Driver) SetS3Fault(cfg clusterbench.S3FaultConfig) error {
+	if d.ownS3 != nil {
+		d.ownS3.SetFaultInjection(cfg)
+	}
+	return nil
+}
+
+func (d *Driver) ClearS3Fault() error {
+	if d.ownS3 != nil {
+		d.ownS3.ClearFaults()
+	}
+	return nil
+}
+
+func (d *Driver) LeaderNode(partition uint64) (int, bool) {
+	if n := d.pickLeaderNode(partition); n != nil {
+		return n.id, true
+	}
+	return 0, false
+}
+
+// TriggerSnapshotAndRejoin publishes an immutable treedb.dev/objstore snapshot
+// of partition to S3Sim, compacts the leader's Raft log to force MsgSnap
+// delivery, heals network connectivity, and waits until laggingNodeID installs
+// the snapshot and catches up.
+func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64, laggingNodeID int) (clusterbench.SnapshotRejoinResult, error) {
+	start := time.Now()
+	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv()
+
+	d.wakePartition(partition)
+	leader := d.pickLeaderNode(partition)
+	if leader == nil {
+		if err := d.waitForLeader(ctx, partition, 5*time.Second); err != nil {
+			return clusterbench.SnapshotRejoinResult{}, err
+		}
+		leader = d.pickLeaderNode(partition)
+	}
+	if leader == nil {
+		return clusterbench.SnapshotRejoinResult{}, errors.New("etcdmultiraft: no leader for snapshot")
+	}
+
+	// Capture leader's current appliedIndex and publish immutable objstore snapshot.
+	snapMeta, err := leader.createAndCompactSnapshot(ctx, partition)
+	if err != nil {
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+
+	// Heal network (and ensure lagging node is alive) so Raft delivers MsgSnap.
+	d.net.HealAll()
+	if err := d.RestartNode(ctx, laggingNodeID); err != nil {
+		return clusterbench.SnapshotRejoinResult{}, err
+	}
+	d.wakePartition(partition)
+
+	// Wait for laggingNodeID to install the snapshot and reach >= snapMeta.AppliedIndex.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		d.mu.RLock()
+		lagNode := d.nodes[laggingNodeID]
+		d.mu.RUnlock()
+		if lagNode != nil {
+			idx := lagNode.groupAppliedIndex(ctx, partition)
+			if idx >= snapMeta.AppliedIndex {
+				wireEnd := d.net.WireBytesSent() + d.net.WireBytesRecv()
+				return clusterbench.SnapshotRejoinResult{
+					Partition:     partition,
+					LaggingNodeID: laggingNodeID,
+					SnapshotID:    snapMeta.SnapshotID,
+					SnapshotBytes: snapMeta.SnapshotBytes,
+					WireBytes:     wireEnd - wireStart,
+					ReplayEntries: idx - snapMeta.AppliedIndex,
+					Duration:      time.Since(start),
+				}, nil
+			}
+		}
+		if err := clusterbench.SleepContext(ctx, 20*time.Millisecond); err != nil {
+			return clusterbench.SnapshotRejoinResult{}, err
+		}
+		d.wakePartition(partition)
+	}
+	return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("etcdmultiraft: lagging node %d did not reach index %d", laggingNodeID, snapMeta.AppliedIndex)
+}
+
+func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, error) {
+	var t clusterbench.ClusterTelemetry
+	clusterbench.CollectProcessTelemetry(&t)
+	if d.net != nil {
+		t.WireBytesSent = d.net.WireBytesSent()
+		t.WireBytesRecv = d.net.WireBytesRecv()
+	}
+
+	d.mu.RLock()
+	for _, n := range d.nodes {
+		t.FSyncCount += n.wal.FSyncCount()
+		t.ActiveGroups += int(n.activeGroups.Load())
+		t.QuiescentGroups += int(n.quiescentGroups.Load())
+	}
+	dataDir := d.cfg.DataDir
+	ownS3 := d.ownS3
+	d.mu.RUnlock()
+
+	t.DiskBytes = clusterbench.DirSizeBytes(dataDir)
+	t.StorageLayout = "shared-prefixed-treedb-per-node"
+	if ownS3 != nil {
+		s := ownS3.Stats()
+		t.S3PutCount = s.PutCount
+		t.S3GetCount = s.GetCount
+		t.S3RangeCount = s.RangeCount
+		t.S3Conflict412Count = s.Conflict412Count
+		t.S3BytesWritten = s.BytesWritten
+		t.S3BytesRead = s.BytesRead
+	}
+	return t, nil
+}
+
+func (d *Driver) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	nodes := make([]*raftNode, 0, len(d.nodes))
+	for _, n := range d.nodes {
+		nodes = append(nodes, n)
+	}
+	clear(d.nodes)
+	net := d.net
+	s3 := d.ownS3
+	ownDir := d.ownDataDir
+	d.ownDataDir = ""
+	d.mu.Unlock()
+
+	if net != nil {
+		_ = net.Close()
+	}
+	for _, n := range nodes {
+		n.stop()
+	}
+	if s3 != nil {
+		_ = s3.Close()
+	}
+	if ownDir != "" {
+		_ = os.RemoveAll(ownDir)
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// Leader Discovery & Partition Waking
+// -----------------------------------------------------------------------------
+
+func (d *Driver) pickLeaderNode(partition uint64) *raftNode {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var best *raftNode
+	var bestTerm uint64
+	bestIsolated := true
+	for _, n := range d.nodes {
+		if d.net.IsNodeKilled(n.id) || d.net.IsNodePaused(n.id) {
+			continue
+		}
+		term, isLeader := n.leaderState(partition)
+		if !isLeader {
+			continue
+		}
+		iso := d.net.IsNodeIsolated(n.id)
+		if best == nil || (!iso && bestIsolated) || (iso == bestIsolated && term > bestTerm) {
+			best = n
+			bestTerm = term
+			bestIsolated = iso
+		}
+	}
+	return best
+}
+
+func (d *Driver) pickAnyLiveNode(partition uint64) *raftNode {
+	if l := d.pickLeaderNode(partition); l != nil {
+		return l
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, n := range d.nodes {
+		if !d.net.IsNodeKilled(n.id) && !d.net.IsNodePaused(n.id) {
+			return n
+		}
+	}
+	return nil
+}
+
+func (d *Driver) wakePartition(partition uint64) {
+	d.mu.RLock()
+	nodes := make([]*raftNode, 0, len(d.nodes))
+	for _, n := range d.nodes {
+		nodes = append(nodes, n)
+	}
+	d.mu.RUnlock()
+	for _, n := range nodes {
+		n.enqueueWake(partition)
+	}
+}
+
+func (d *Driver) waitForLeader(ctx context.Context, partition uint64, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.pickLeaderNode(partition) != nil {
+			return nil
+		}
+		d.wakePartition(partition)
+		if err := clusterbench.SleepContext(ctx, 15*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("etcdmultiraft: timed out waiting for leader on partition %d", partition)
+}
+
+// -----------------------------------------------------------------------------
+// Per-Node Sharded Event-Driven Multi-Raft Runtime
+// -----------------------------------------------------------------------------
+
+type raftNode struct {
+	id          int
+	drv         *Driver
+	nodeDir     string
+	snapWorkDir string
+	dbMu        sync.RWMutex
+	dbClosed    bool
+	db          *treedb.DB
+	wal         *shared.GroupWAL
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	workers         []*raftWorker
+	activeGroups    atomic.Int64
+	quiescentGroups atomic.Int64
+	leaderCache     sync.Map // partition uint64 -> bool
+}
+
+type raftWorker struct {
+	id           int
+	node         *raftNode
+	allGroups    map[uint64]*raftGroup
+	activeGroups map[uint64]*raftGroup
+	inbox        chan workerCmd
+}
+
+type raftGroup struct {
+	partition           uint64
+	rn                  *raft.RawNode
+	storage             *raft.MemoryStorage
+	confState           *raftpb.ConfState
+	appliedIndex        uint64
+	commitIndex         uint64
+	leaderCommittedTerm uint64
+	active              bool
+	idleTicks           int
+	pendingProps        map[uint64]*propWaiter
+	pendingReads        map[uint64]*readWaiter
+}
+
+type propReply struct {
+	res shared.CommandResult
+	err error
+}
+
+type propWaiter struct {
+	ch chan propReply
+}
+
+type readWaiter struct {
+	id           uint64
+	key          []byte
+	reqCtx       []byte
+	readIndex    uint64
+	hasReadIndex bool
+	ticksSince   int
+	ch           chan readReply
+}
+
+type readReply struct {
+	val   []byte
+	found bool
+	err   error
+}
+
+type cmdKind uint8
+
+const (
+	cmdTick cmdKind = iota + 1
+	cmdWake
+	cmdStep
+	cmdPropose
+	cmdReadIndex
+	cmdSnapshot
+	cmdAppliedIdx
+)
+
+type workerCmd struct {
+	kind      cmdKind
+	partition uint64
+	msg       *raftpb.Message
+	propID    uint64
+	payload   []byte
+	key       []byte
+	propCh    chan propReply
+	readCh    chan readReply
+	snapCh    chan snapReply
+	appliedCh chan uint64
+}
+
+type snapReply struct {
+	meta shared.PartitionSnapshotMeta
+	err  error
+}
+
+func (n *raftNode) workerFor(partition uint64) *raftWorker {
+	return n.workers[int((partition-1)%uint64(len(n.workers)))]
+}
+
+type cachedLeaderInfo struct {
+	isLeader bool
+	term     uint64
+}
+
+func (n *raftNode) leaderState(partition uint64) (uint64, bool) {
+	v, ok := n.leaderCache.Load(partition)
+	if !ok {
+		return 0, false
+	}
+	info := v.(cachedLeaderInfo)
+	return info.term, info.isLeader
+}
+
+func (n *raftNode) readLocal(partition uint64, key []byte) ([]byte, bool, error) {
+	n.dbMu.RLock()
+	defer n.dbMu.RUnlock()
+	if n.dbClosed {
+		return nil, false, errNodeStopped
+	}
+	return shared.TreeDBGet(n.db, shared.PartitionKey(partition, key))
+}
+
+func (n *raftNode) stop() {
+	n.cancel()
+	n.wg.Wait()
+	_ = n.wal.Close()
+	n.dbMu.Lock()
+	if !n.dbClosed {
+		n.dbClosed = true
+		_ = n.db.Close()
+	}
+	n.dbMu.Unlock()
+}
+
+func (n *raftNode) tickLoop() {
+	defer n.wg.Done()
+	t := time.NewTicker(raftTickInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-t.C:
+			if n.drv.net.IsNodePaused(n.id) {
+				continue
+			}
+			for _, w := range n.workers {
+				select {
+				case w.inbox <- workerCmd{kind: cmdTick}:
+				default:
+				}
+			}
+		}
+	}
+}
+
+func (n *raftNode) enqueueWake(partition uint64) {
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- workerCmd{kind: cmdWake, partition: partition}:
+	case <-n.ctx.Done():
+	default:
+	}
+}
+
+func (n *raftNode) propose(ctx context.Context, partition, propID uint64, payload []byte) (shared.CommandResult, error) {
+	ch := make(chan propReply, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- workerCmd{kind: cmdPropose, partition: partition, propID: propID, payload: payload, propCh: ch}:
+	case <-n.ctx.Done():
+		return shared.CommandResult{}, errNodeStopped
+	case <-ctx.Done():
+		return shared.CommandResult{}, ctx.Err()
+	}
+	select {
+	case rep := <-ch:
+		return rep.res, rep.err
+	case <-n.ctx.Done():
+		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+	case <-ctx.Done():
+		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+	}
+}
+
+func (n *raftNode) linearizableRead(ctx context.Context, partition uint64, key []byte) ([]byte, bool, error) {
+	ch := make(chan readReply, 1)
+	w := n.workerFor(partition)
+	cp := make([]byte, len(key))
+	copy(cp, key)
+	select {
+	case w.inbox <- workerCmd{kind: cmdReadIndex, partition: partition, propID: n.drv.reqSeq.Add(1), key: cp, readCh: ch}:
+	case <-n.ctx.Done():
+		return nil, false, errNodeStopped
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	select {
+	case rep := <-ch:
+		return rep.val, rep.found, rep.err
+	case <-n.ctx.Done():
+		return nil, false, errNodeStopped
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
+
+func (n *raftNode) createAndCompactSnapshot(ctx context.Context, partition uint64) (shared.PartitionSnapshotMeta, error) {
+	ch := make(chan snapReply, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- workerCmd{kind: cmdSnapshot, partition: partition, snapCh: ch}:
+	case <-n.ctx.Done():
+		return shared.PartitionSnapshotMeta{}, errNodeStopped
+	case <-ctx.Done():
+		return shared.PartitionSnapshotMeta{}, ctx.Err()
+	}
+	select {
+	case rep := <-ch:
+		return rep.meta, rep.err
+	case <-n.ctx.Done():
+		return shared.PartitionSnapshotMeta{}, errNodeStopped
+	case <-ctx.Done():
+		return shared.PartitionSnapshotMeta{}, ctx.Err()
+	}
+}
+
+func (n *raftNode) groupAppliedIndex(ctx context.Context, partition uint64) uint64 {
+	ch := make(chan uint64, 1)
+	w := n.workerFor(partition)
+	select {
+	case w.inbox <- workerCmd{kind: cmdAppliedIdx, partition: partition, appliedCh: ch}:
+	case <-n.ctx.Done():
+		return 0
+	case <-ctx.Done():
+		return 0
+	}
+	select {
+	case idx := <-ch:
+		return idx
+	case <-n.ctx.Done():
+		return 0
+	case <-ctx.Done():
+		return 0
+	}
+}
+
+func (n *raftNode) onWireBatch(_ int, payload []byte) {
+	if len(payload) < 4 {
+		return
+	}
+	count := int(binary.BigEndian.Uint32(payload[0:4]))
+	off := 4
+	for i := 0; i < count; i++ {
+		if off+12 > len(payload) {
+			return
+		}
+		part := binary.BigEndian.Uint64(payload[off : off+8])
+		mlen := int(binary.BigEndian.Uint32(payload[off+8 : off+12]))
+		off += 12
+		if off+mlen > len(payload) {
+			return
+		}
+		msg := &raftpb.Message{}
+		if err := proto.Unmarshal(payload[off:off+mlen], msg); err == nil {
+			if part >= 1 && int(part) <= n.drv.cfg.Partitions {
+				w := n.workerFor(part)
+				select {
+				case w.inbox <- workerCmd{kind: cmdStep, partition: part, msg: msg}:
+				case <-n.ctx.Done():
+					return
+				default:
+				}
+			}
+		}
+		off += mlen
+	}
+}
+
+func (w *raftWorker) run() {
+	defer w.node.wg.Done()
+	defer w.failAllPending()
+
+	dirty := make(map[uint64]*raftGroup, len(w.allGroups))
+	// Initial Ready drain so bootstrap entries persist immediately.
+	for part, g := range w.allGroups {
+		dirty[part] = g
+	}
+	w.flushDirty(dirty)
+
+	for {
+		select {
+		case <-w.node.ctx.Done():
+			return
+		case cmd := <-w.inbox:
+			w.handleCmd(cmd, dirty)
+			// Drain already-queued commands in a bounded batch for high throughput
+			// and coalesced per-peer wire messages + shared GroupWAL fsyncs.
+		drain:
+			for i := 0; i < 128; i++ {
+				select {
+				case next := <-w.inbox:
+					w.handleCmd(next, dirty)
+				default:
+					break drain
+				}
+			}
+			w.flushDirty(dirty)
+		}
+	}
+}
+
+func (w *raftWorker) failAllPending() {
+	for _, g := range w.allGroups {
+		w.node.leaderCache.Store(g.partition, cachedLeaderInfo{})
+		for id, pw := range g.pendingProps {
+			pw.ch <- propReply{err: clusterbench.ErrAmbiguousWrite}
+			delete(g.pendingProps, id)
+		}
+		for id, rw := range g.pendingReads {
+			rw.ch <- readReply{err: errNodeStopped}
+			delete(g.pendingReads, id)
+		}
+	}
+}
+
+func (w *raftWorker) wakeGroup(g *raftGroup) {
+	if g.active {
+		g.idleTicks = 0
+		return
+	}
+	g.active = true
+	g.idleTicks = 0
+	w.activeGroups[g.partition] = g
+	w.node.activeGroups.Add(1)
+	w.node.quiescentGroups.Add(-1)
+}
+
+func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
+	switch cmd.kind {
+	case cmdTick:
+		for part, g := range w.activeGroups {
+			g.rn.Tick()
+			dirty[part] = g
+
+			// Retry pending ReadIndex waiters that haven't received ReadStates
+			// yet (e.g. arrived right after election before leader no-op committed).
+			st := g.rn.BasicStatus()
+			if len(g.pendingReads) > 0 {
+				if st.RaftState != raft.StateLeader {
+					for id, rw := range g.pendingReads {
+						rw.ch <- readReply{err: errNotLeader}
+						delete(g.pendingReads, id)
+					}
+				} else if g.leaderCommittedTerm == st.GetTerm() {
+					for _, rw := range g.pendingReads {
+						if !rw.hasReadIndex {
+							rw.ticksSince++
+							if rw.ticksSince >= 2 {
+								rw.ticksSince = 0
+								g.rn.ReadIndex(rw.reqCtx)
+							}
+						}
+					}
+				}
+			}
+
+			// Quiescence check: followers quiesce before the leader so a follower
+			// never spuriously times out after the leader stops sending heartbeats.
+			if st.Lead != 0 && len(g.pendingProps) == 0 && len(g.pendingReads) == 0 &&
+				g.appliedIndex >= g.commitIndex && g.appliedIndex > 0 {
+				g.idleTicks++
+				threshold := followerQuiesceTicks
+				if st.RaftState == raft.StateLeader {
+					threshold = leaderQuiesceTicks
+				}
+				if g.idleTicks >= threshold {
+					g.active = false
+					delete(w.activeGroups, part)
+					w.node.activeGroups.Add(-1)
+					w.node.quiescentGroups.Add(1)
+				}
+			} else {
+				g.idleTicks = 0
+			}
+		}
+
+	case cmdWake:
+		if g, ok := w.allGroups[cmd.partition]; ok {
+			w.wakeGroup(g)
+			dirty[cmd.partition] = g
+		}
+
+	case cmdStep:
+		if g, ok := w.allGroups[cmd.partition]; ok {
+			mt := cmd.msg.GetType()
+			isBackground := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp ||
+				(mt == raftpb.MsgApp && len(cmd.msg.GetEntries()) == 0) || mt == raftpb.MsgAppResp
+			if !g.active || !isBackground {
+				w.wakeGroup(g)
+			}
+			_ = g.rn.Step(cmd.msg)
+			dirty[cmd.partition] = g
+		}
+
+	case cmdPropose:
+		g, ok := w.allGroups[cmd.partition]
+		if !ok {
+			cmd.propCh <- propReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		w.wakeGroup(g)
+		if g.rn.BasicStatus().RaftState != raft.StateLeader {
+			w.node.leaderCache.Store(g.partition, cachedLeaderInfo{})
+			cmd.propCh <- propReply{err: errNotLeader}
+			return
+		}
+		if err := g.rn.Propose(cmd.payload); err != nil {
+			cmd.propCh <- propReply{err: errNotLeader}
+			return
+		}
+		g.pendingProps[cmd.propID] = &propWaiter{ch: cmd.propCh}
+		dirty[cmd.partition] = g
+
+	case cmdReadIndex:
+		g, ok := w.allGroups[cmd.partition]
+		if !ok {
+			cmd.readCh <- readReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		w.wakeGroup(g)
+		st := g.rn.BasicStatus()
+		if st.RaftState != raft.StateLeader {
+			w.node.leaderCache.Store(g.partition, cachedLeaderInfo{})
+			cmd.readCh <- readReply{err: errNotLeader}
+			return
+		}
+		reqCtx := make([]byte, 8)
+		binary.BigEndian.PutUint64(reqCtx, cmd.propID)
+		rw := &readWaiter{
+			id:     cmd.propID,
+			key:    cmd.key,
+			reqCtx: reqCtx,
+			ch:     cmd.readCh,
+		}
+		g.pendingReads[cmd.propID] = rw
+		if g.leaderCommittedTerm == st.GetTerm() {
+			g.rn.ReadIndex(reqCtx)
+		}
+		dirty[cmd.partition] = g
+
+	case cmdSnapshot:
+		g, ok := w.allGroups[cmd.partition]
+		if !ok {
+			cmd.snapCh <- snapReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		w.wakeGroup(g)
+		prefix := fmt.Sprintf("etcdmultiraft/p%d/snap-%d", g.partition, g.appliedIndex)
+		snapID := fmt.Sprintf("p%d-idx%d", g.partition, g.appliedIndex)
+		meta, err := shared.PublishPartitionSnapshot(
+			w.node.ctx, w.node.db, g.partition, g.appliedIndex,
+			w.node.drv.objStoreURL, prefix, snapID, w.node.snapWorkDir,
+		)
+		if err != nil {
+			cmd.snapCh <- snapReply{err: err}
+			return
+		}
+		metaBytes, _ := json.Marshal(meta)
+		if g.appliedIndex > 0 {
+			snap, err := g.storage.CreateSnapshot(g.appliedIndex, g.confState, metaBytes)
+			if err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
+				cmd.snapCh <- snapReply{err: err}
+				return
+			}
+			if err == nil {
+				if rawSnap, merr := proto.Marshal(snap); merr == nil {
+					_ = w.node.wal.Append(w.node.ctx, []shared.WALRecord{{
+						GroupID: g.partition,
+						Type:    shared.WALRecordSnapshot,
+						Payload: rawSnap,
+					}})
+				}
+				_ = g.storage.Compact(g.appliedIndex)
+			}
+		}
+		dirty[cmd.partition] = g
+		cmd.snapCh <- snapReply{meta: meta}
+
+	case cmdAppliedIdx:
+		if g, ok := w.allGroups[cmd.partition]; ok {
+			cmd.appliedCh <- g.appliedIndex
+		} else {
+			cmd.appliedCh <- 0
+		}
+	}
+}
+
+type peerWireMsg struct {
+	part uint64
+	raw  []byte
+}
+
+func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
+	if len(dirty) == 0 {
+		return
+	}
+
+	type readyItem struct {
+		g  *raftGroup
+		rd raft.Ready
+	}
+	items := make([]readyItem, 0, len(dirty))
+	var walRecs []shared.WALRecord
+
+	for part, g := range dirty {
+		delete(dirty, part)
+		if !g.rn.HasReady() {
+			w.updateLeaderCache(g)
+			continue
+		}
+		rd := g.rn.Ready()
+		items = append(items, readyItem{g: g, rd: rd})
+
+		if !raft.IsEmptySnap(rd.Snapshot) {
+			if raw, err := proto.Marshal(rd.Snapshot); err == nil {
+				walRecs = append(walRecs, shared.WALRecord{
+					GroupID: g.partition,
+					Type:    shared.WALRecordSnapshot,
+					Payload: raw,
+				})
+			}
+		}
+		if len(rd.Entries) > 0 {
+			walRecs = append(walRecs, shared.WALRecord{
+				GroupID: g.partition,
+				Type:    shared.WALRecordEntries,
+				Payload: encodeEntries(rd.Entries),
+			})
+		}
+		if !raft.IsEmptyHardState(rd.HardState) {
+			if raw, err := proto.Marshal(rd.HardState); err == nil {
+				walRecs = append(walRecs, shared.WALRecord{
+					GroupID: g.partition,
+					Type:    shared.WALRecordHardState,
+					Payload: raw,
+				})
+			}
+		}
+	}
+
+	if len(items) == 0 {
+		return
+	}
+
+	// 1. Group-commit ALL WAL records from all dirty groups in this worker
+	//    together with other workers on this node into ONE shared fsync!
+	if len(walRecs) > 0 {
+		if err := w.node.wal.Append(w.node.ctx, walRecs); err != nil {
+			return
+		}
+	}
+
+	// 2. Update MemoryStorage, collect coalesced outbound Raft messages per peer,
+	//    apply committed entries to TreeDB, and serve ReadStates.
+	peerBatches := make(map[int][]peerWireMsg)
+
+	for _, it := range items {
+		g, rd := it.g, it.rd
+
+		if !raft.IsEmptySnap(rd.Snapshot) {
+			_ = g.storage.ApplySnapshot(rd.Snapshot)
+			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
+				g.confState = cs
+			}
+			g.appliedIndex = rd.Snapshot.GetMetadata().GetIndex()
+			if g.appliedIndex > g.commitIndex {
+				g.commitIndex = g.appliedIndex
+			}
+			if len(rd.Snapshot.GetData()) > 0 {
+				var meta shared.PartitionSnapshotMeta
+				if err := json.Unmarshal(rd.Snapshot.GetData(), &meta); err == nil && meta.Prefix != "" {
+					_, _ = shared.RestorePartitionSnapshot(
+						w.node.ctx, w.node.db, g.partition,
+						w.node.drv.objStoreURL, meta.Prefix, w.node.snapWorkDir,
+					)
+				}
+			}
+		}
+		if len(rd.Entries) > 0 {
+			_ = g.storage.Append(rd.Entries)
+		}
+		if !raft.IsEmptyHardState(rd.HardState) {
+			_ = g.storage.SetHardState(rd.HardState)
+			if c := rd.HardState.GetCommit(); c > g.commitIndex {
+				g.commitIndex = c
+			}
+		}
+
+		// Coalesce outbound messages per destination node ID.
+		for _, m := range rd.Messages {
+			to := m.GetTo()
+			if to == 0 || int(to) == w.node.id {
+				continue
+			}
+			if raw, err := proto.Marshal(m); err == nil {
+				dst := int(to)
+				peerBatches[dst] = append(peerBatches[dst], peerWireMsg{part: g.partition, raw: raw})
+				if m.GetType() == raftpb.MsgSnap {
+					g.rn.ReportSnapshot(to, raft.SnapshotFinish)
+				}
+			}
+		}
+
+		// Apply committed entries to TreeDB.
+		if len(rd.CommittedEntries) > 0 {
+			_ = w.node.applyEntriesToGroup(g, rd.CommittedEntries)
+		}
+
+		// Process ReadStates for linearizable ReadIndex reads.
+		for _, rs := range rd.ReadStates {
+			if len(rs.RequestCtx) == 8 {
+				rid := binary.BigEndian.Uint64(rs.RequestCtx)
+				if rw, ok := g.pendingReads[rid]; ok {
+					rw.readIndex = rs.Index
+					rw.hasReadIndex = true
+				}
+			}
+		}
+		w.serveReadyReads(g)
+
+		// Advance RawNode and update leader cache; fail pending requests if
+		// leadership was lost.
+		g.rn.Advance(rd)
+		isLeader := w.updateLeaderCache(g)
+		if !isLeader {
+			for id, pw := range g.pendingProps {
+				pw.ch <- propReply{err: clusterbench.ErrAmbiguousWrite}
+				delete(g.pendingProps, id)
+			}
+			for id, rw := range g.pendingReads {
+				rw.ch <- readReply{err: errNotLeader}
+				delete(g.pendingReads, id)
+			}
+		}
+	}
+
+	// 3. Transmit coalesced peer batches over FaultyNetwork (1 TCP frame per peer!).
+	for dst, msgs := range peerBatches {
+		total := 4
+		for _, m := range msgs {
+			total += 12 + len(m.raw)
+		}
+		buf := make([]byte, total)
+		binary.BigEndian.PutUint32(buf[0:4], uint32(len(msgs)))
+		off := 4
+		for _, m := range msgs {
+			binary.BigEndian.PutUint64(buf[off:off+8], m.part)
+			binary.BigEndian.PutUint32(buf[off+8:off+12], uint32(len(m.raw)))
+			off += 12
+			copy(buf[off:off+len(m.raw)], m.raw)
+			off += len(m.raw)
+		}
+		_ = w.node.drv.net.Send(w.node.id, dst, buf)
+	}
+}
+
+func (w *raftWorker) updateLeaderCache(g *raftGroup) bool {
+	st := g.rn.BasicStatus()
+	isLeader := st.RaftState == raft.StateLeader
+	w.node.leaderCache.Store(g.partition, cachedLeaderInfo{isLeader: isLeader, term: st.GetTerm()})
+	return isLeader
+}
+
+func (w *raftWorker) serveReadyReads(g *raftGroup) {
+	if len(g.pendingReads) == 0 {
+		return
+	}
+	for id, rw := range g.pendingReads {
+		if rw.hasReadIndex && g.appliedIndex >= rw.readIndex {
+			val, found, err := shared.TreeDBGet(w.node.db, shared.PartitionKey(g.partition, rw.key))
+			rw.ch <- readReply{val: val, found: found, err: err}
+			delete(g.pendingReads, id)
+		}
+	}
+}
+
+func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) error {
+	var cmds []shared.Command
+	var donePropIDs []uint64
+
+	for _, e := range entries {
+		idx := e.GetIndex()
+		if idx <= g.appliedIndex {
+			continue
+		}
+		switch e.GetType() {
+		case raftpb.EntryConfChange:
+			cc := &raftpb.ConfChange{}
+			if err := proto.Unmarshal(e.GetData(), cc); err == nil {
+				cs := g.rn.ApplyConfChange(cc)
+				if cs != nil {
+					g.confState = cs
+				}
+			}
+		case raftpb.EntryConfChangeV2:
+			cc := &raftpb.ConfChangeV2{}
+			if err := proto.Unmarshal(e.GetData(), cc); err == nil {
+				cs := g.rn.ApplyConfChange(cc)
+				if cs != nil {
+					g.confState = cs
+				}
+			}
+		case raftpb.EntryNormal:
+			data := e.GetData()
+			if len(data) >= 8 {
+				propID := binary.BigEndian.Uint64(data[0:8])
+				if cmd, err := shared.DecodeCommand(data[8:]); err == nil {
+					cmds = append(cmds, cmd)
+					donePropIDs = append(donePropIDs, propID)
+				}
+			}
+		}
+		g.appliedIndex = idx
+		if term := e.GetTerm(); term > g.leaderCommittedTerm {
+			g.leaderCommittedTerm = term
+		}
+	}
+
+	var (
+		results  []shared.CommandResult
+		applyErr error
+	)
+	if len(cmds) > 0 {
+		results, applyErr = shared.ApplyCommandsBatch(n.db, cmds)
+	}
+	for i, propID := range donePropIDs {
+		if pw, ok := g.pendingProps[propID]; ok {
+			var res shared.CommandResult
+			if i < len(results) {
+				res = results[i]
+			}
+			pw.ch <- propReply{res: res, err: applyErr}
+			delete(g.pendingProps, propID)
+		}
+	}
+	return applyErr
+}
+
+// -----------------------------------------------------------------------------
+// Entry Batch Serialization & Quiet Raft Logger
+// -----------------------------------------------------------------------------
+
+func encodeEntries(entries []*raftpb.Entry) []byte {
+	raws := make([][]byte, len(entries))
+	total := 4
+	for i := range entries {
+		b, _ := proto.Marshal(entries[i])
+		raws[i] = b
+		total += 4 + len(b)
+	}
+	buf := make([]byte, total)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(len(entries)))
+	off := 4
+	for _, b := range raws {
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(b)))
+		off += 4
+		copy(buf[off:off+len(b)], b)
+		off += len(b)
+	}
+	return buf
+}
+
+func decodeEntries(raw []byte) ([]*raftpb.Entry, error) {
+	if len(raw) < 4 {
+		return nil, errors.New("truncated entry batch")
+	}
+	n := int(binary.BigEndian.Uint32(raw[0:4]))
+	out := make([]*raftpb.Entry, 0, n)
+	off := 4
+	for i := 0; i < n; i++ {
+		if off+4 > len(raw) {
+			return nil, errors.New("truncated entry len")
+		}
+		el := int(binary.BigEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+el > len(raw) {
+			return nil, errors.New("truncated entry body")
+		}
+		e := &raftpb.Entry{}
+		if err := proto.Unmarshal(raw[off:off+el], e); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+		off += el
+	}
+	return out, nil
+}
+
+type discardLogger struct{}
+
+func (discardLogger) Debug(...interface{})            {}
+func (discardLogger) Debugf(string, ...interface{})   {}
+func (discardLogger) Error(...interface{})            {}
+func (discardLogger) Errorf(string, ...interface{})   {}
+func (discardLogger) Info(...interface{})             {}
+func (discardLogger) Infof(string, ...interface{})    {}
+func (discardLogger) Warning(...interface{})          {}
+func (discardLogger) Warningf(string, ...interface{}) {}
+func (discardLogger) Fatal(...interface{})            {}
+func (discardLogger) Fatalf(string, ...interface{})   {}
+func (discardLogger) Panic(...interface{})            {}
+func (discardLogger) Panicf(string, ...interface{})   {}
