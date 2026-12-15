@@ -289,6 +289,12 @@ func kvPorcupineModel() porcupine.Model {
 				if matches {
 					return false, st
 				}
+				if out.found != st.found {
+					return false, st
+				}
+				if st.found && out.val != st.val {
+					return false, st
+				}
 				return true, st
 			default:
 				return false, st
@@ -317,7 +323,14 @@ func kvPorcupineModel() porcupine.Model {
 				if in.ambiguous {
 					return fmt.Sprintf("CAS(p%d/%s, %s -> %q)%s", in.partition, in.key, exp, in.val, suffix)
 				}
-				return fmt.Sprintf("CAS(p%d/%s, %s -> %q) -> %v", in.partition, in.key, exp, in.val, out.casOK)
+				if out.casOK {
+					return fmt.Sprintf("CAS(p%d/%s, %s -> %q) -> true", in.partition, in.key, exp, in.val)
+				}
+				act := "<missing>"
+				if out.found {
+					act = fmt.Sprintf("%q", out.val)
+				}
+				return fmt.Sprintf("CAS(p%d/%s, %s -> %q) -> false (actual=%s)", in.partition, in.key, exp, in.val, act)
 			case OpGet:
 				if out.found {
 					return fmt.Sprintf("Get(p%d/%s) -> %q", in.partition, in.key, out.val)

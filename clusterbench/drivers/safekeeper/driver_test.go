@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -285,8 +288,8 @@ func TestSafekeeper_StandbyVerifyTrackerHandlesCASAndTxnAppend(t *testing.T) {
 	if res.CASSwapped {
 		t.Fatal("expected CAS with wrong expected val not to swap")
 	}
-	if !tracker.has || string(tracker.val) != "v2" {
-		t.Fatalf("failed CAS corrupted tracker: has=%v val=%q", tracker.has, string(tracker.val))
+	if !tracker.hasSample || !tracker.expectedExists || string(tracker.expectedVal) != "v2" {
+		t.Fatalf("failed CAS corrupted tracker: hasSample=%v exists=%v val=%q", tracker.hasSample, tracker.expectedExists, string(tracker.expectedVal))
 	}
 	// 4. TxnAppend modifies the sampled key "k1" -> expectation updates to encoded [10, 20].
 	applyAndObserve(shared.Command{
@@ -306,10 +309,313 @@ func TestSafekeeper_StandbyVerifyTrackerHandlesCASAndTxnAppend(t *testing.T) {
 	})
 
 	got, found, err := shared.TreeDBGet(db, shared.PartitionKey(1, tracker.key))
-	if err != nil || !found || !bytes.Equal(got, tracker.val) {
-		t.Fatalf("standby verification mismatch: got=%x want=%x found=%v err=%v", got, tracker.val, found, err)
+	if err != nil || found != tracker.expectedExists || !bytes.Equal(got, tracker.expectedVal) {
+		t.Fatalf("standby verification mismatch: got=%x want=%x found=%v err=%v", got, tracker.expectedVal, found, err)
 	}
 	if gotList := shared.DecodeInt64List(got); len(gotList) != 3 || gotList[0] != 10 || gotList[1] != 20 || gotList[2] != 30 {
 		t.Fatalf("unexpected decoded list: %v", gotList)
+	}
+
+	// 6. Delete retains sampled key with expectedExists=false and verifies absence.
+	applyAndObserve(shared.Command{Op: shared.CmdDelete, Partition: 1, Key: []byte("k1")})
+	if !tracker.hasSample || tracker.expectedExists {
+		t.Fatalf("expected Delete to retain sample with expectedExists=false, got %+v", tracker)
+	}
+	_, found, err = shared.TreeDBGet(db, shared.PartitionKey(1, tracker.key))
+	if err != nil || found != tracker.expectedExists {
+		t.Fatalf("expected deleted sampled key to be absent: found=%v err=%v", found, err)
+	}
+
+	// 7. Append-only tail seeded from pre-apply snapshot state.
+	if err := db.Set(shared.PartitionKey(1, []byte("seq")), shared.EncodeInt64List([]int64{1, 2})); err != nil {
+		t.Fatalf("seed seq: %v", err)
+	}
+	var appendOnly standbyVerifyTracker
+	preVal, preFound, err := shared.TreeDBGet(db, shared.PartitionKey(1, []byte("seq")))
+	if err != nil {
+		t.Fatalf("TreeDBGet pre-append: %v", err)
+	}
+	appendOnly.SeedSample([]byte("seq"), preFound, preVal)
+	appendCmd := shared.Command{
+		Op: shared.CmdTxnAppend, Partition: 1,
+		TxnOps: []clusterbench.TxnAppendOp{{Kind: clusterbench.TxnOpAppend, Key: "seq", Value: 3}},
+	}
+	res, err = shared.ApplyCommandWithResult(db, appendCmd)
+	if err != nil {
+		t.Fatalf("apply append-only cmd: %v", err)
+	}
+	appendOnly.Observe(appendCmd, res)
+	got, found, err = shared.TreeDBGet(db, shared.PartitionKey(1, appendOnly.key))
+	if err != nil || !found || !bytes.Equal(got, appendOnly.expectedVal) {
+		t.Fatalf("append-only standby verification mismatch: found=%v got=%x want=%x err=%v", found, got, appendOnly.expectedVal, err)
+	}
+	if gotList := shared.DecodeInt64List(got); len(gotList) != 3 || gotList[0] != 1 || gotList[1] != 2 || gotList[2] != 3 {
+		t.Fatalf("unexpected append-only list: %v", gotList)
+	}
+}
+
+func TestSafekeeper_LocalSnapshotPreservesCommittedSuffixOnRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{PutLatency: time.Millisecond, GetLatency: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		FSync:       true,
+		ObjStoreURL: s3.URL(),
+		Extra:       map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	// 1. Write pre-snapshot keys and publish snapshot at snapLSN.
+	for i := 0; i < 4; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("pre-%d", i)), []byte("before")); err != nil {
+			t.Fatalf("Put pre-%d: %v", i, err)
+		}
+	}
+	owner, err := drv.ensureLiveOwner()
+	if err != nil {
+		t.Fatalf("ensureLiveOwner: %v", err)
+	}
+	owner.closeMu.RLock()
+	ps := owner.part(1)
+	ps.mu.Lock()
+	snapLSN := ps.appliedLSN
+	meta, err := shared.PublishPartitionSnapshot(ctx, owner.db, 1, snapLSN, s3.URL(),
+		fmt.Sprintf("safekeeper/p1/snap-%d", snapLSN), fmt.Sprintf("sk-p1-lsn%d", snapLSN), owner.snapWorkDir)
+	ps.mu.Unlock()
+	owner.closeMu.RUnlock()
+	if err != nil {
+		t.Fatalf("PublishPartitionSnapshot: %v", err)
+	}
+
+	// 2. Write post-snapshot keys so WAL entries > snapLSN exist BEFORE compactLog!
+	for i := 0; i < 4; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("post-%d", i)), []byte("after-snap")); err != nil {
+			t.Fatalf("Put post-%d: %v", i, err)
+		}
+	}
+
+	// 3. Compact log at older snapLSN on the leader (appends WALRecordLocalSnapshot
+	//    AFTER the post-0..post-3 WALRecordEntries in the leader's WAL!).
+	leader := drv.pickLogLeader(1)
+	if leader == nil {
+		t.Fatal("expected log leader")
+	}
+	leaderID := leader.id
+	metaBytes, _ := json.Marshal(meta)
+	if err := leader.compactLog(ctx, 1, snapLSN, metaBytes); err != nil {
+		t.Fatalf("compactLog(%d): %v", snapLSN, err)
+	}
+
+	// 4. Restart every Safekeeper node (and force standby owner promotion) so
+	//    WALRecordLocalSnapshot replay is exercised and must preserve post-0..post-3!
+	for id := 1; id <= 3; id++ {
+		if err := drv.KillNode(ctx, id); err != nil {
+			t.Fatalf("KillNode(%d): %v", id, err)
+		}
+		if err := drv.RestartNode(ctx, id); err != nil {
+			t.Fatalf("RestartNode(%d): %v", id, err)
+		}
+	}
+	// Verify leaderID specifically retained post-snapshot entries on restart!
+	if err := drv.waitForLogLeader(ctx, 1, 5*time.Second); err != nil {
+		t.Fatalf("waitForLogLeader after restarts: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		got, found, err := drv.Get(ctx, 1, []byte(fmt.Sprintf("pre-%d", i)), clusterbench.ReadLinearizable)
+		if err != nil || !found || string(got) != "before" {
+			t.Fatalf("pre-%d after local snapshot restart (leader=%d): got=%q found=%v err=%v", i, leaderID, string(got), found, err)
+		}
+		got, found, err = drv.Get(ctx, 1, []byte(fmt.Sprintf("post-%d", i)), clusterbench.ReadLinearizable)
+		if err != nil || !found || string(got) != "after-snap" {
+			t.Fatalf("post-%d lost after local snapshot restart (leader=%d): got=%q found=%v err=%v", i, leaderID, string(got), found, err)
+		}
+	}
+}
+
+func TestSafekeeper_WALFailureHaltsGroupAndRejectsRequests(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	if err := drv.Put(ctx, 1, []byte("k"), []byte("v")); err != nil {
+		t.Fatalf("initial Put: %v", err)
+	}
+	leader := drv.pickLogLeader(1)
+	if leader == nil {
+		t.Fatal("expected active log leader")
+	}
+
+	// Close the leader's GroupWAL to force wal.Append to fail inside flushDirty.
+	if err := leader.wal.Close(); err != nil {
+		t.Fatalf("close leader wal: %v", err)
+	}
+	payload := make([]byte, 16)
+	binary.BigEndian.PutUint64(payload[0:8], 9999)
+	if _, err := leader.propose(ctx, 1, 9999, payload); err == nil {
+		t.Fatal("expected propose on leader with failed WAL to fail")
+	}
+	// Subsequent propose, readIndex, and readTail on the halted group MUST fail promptly!
+	if _, err := leader.propose(ctx, 1, 10000, payload); err == nil || !strings.Contains(err.Error(), "wal append failed") {
+		t.Fatalf("expected subsequent propose to fail with halted WAL error, got: %v", err)
+	}
+	if _, err := leader.readIndex(ctx, 1); err == nil || !strings.Contains(err.Error(), "wal append failed") {
+		t.Fatalf("expected readIndex on halted group to fail with halted WAL error, got: %v", err)
+	}
+	if _, _, _, err := leader.readTail(ctx, 1, 0, 1, true); err == nil || !strings.Contains(err.Error(), "wal append failed") {
+		t.Fatalf("expected readTail on halted group to fail with halted WAL error, got: %v", err)
+	}
+}
+
+func TestSafekeeper_PartitionBoundsOverflowAndRejoinCtxCancel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:      3,
+		Partitions: 1,
+		DataDir:    t.TempDir(),
+		FSync:      false,
+		Extra:      map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	// High-bit uint64 partition IDs (which wrap negative if cast to int first!)
+	// must cleanly return ErrInvalidPartition without panicking.
+	overflowPart := uint64(math.MaxUint64)
+	if err := drv.Put(ctx, overflowPart, []byte("k"), []byte("v")); !errors.Is(err, clusterbench.ErrInvalidPartition) {
+		t.Fatalf("Put(MaxUint64) expected ErrInvalidPartition, got: %v", err)
+	}
+	if _, _, err := drv.Get(ctx, overflowPart, []byte("k"), clusterbench.ReadEventual); !errors.Is(err, clusterbench.ErrInvalidPartition) {
+		t.Fatalf("Get(MaxUint64) expected ErrInvalidPartition, got: %v", err)
+	}
+	if _, err := drv.TriggerSnapshotAndRejoin(ctx, overflowPart, 2); !errors.Is(err, clusterbench.ErrInvalidPartition) {
+		t.Fatalf("TriggerSnapshotAndRejoin(MaxUint64) expected ErrInvalidPartition, got: %v", err)
+	}
+
+	// Hold rejoinSem[0] and confirm a waiting TriggerSnapshotAndRejoin exits
+	// immediately when its ctx is cancelled!
+	drv.rejoinSem[0] <- struct{}{}
+	defer func() { <-drv.rejoinSem[0] }()
+	cctx, ccancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer ccancel()
+	if _, err := drv.TriggerSnapshotAndRejoin(cctx, 1, 2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected waiting TriggerSnapshotAndRejoin to abort on ctx.Done(), got: %v", err)
+	}
+}
+
+func TestSafekeeper_OwnerHydratingRejectsReadEventualUntilRepaired(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{PutLatency: time.Millisecond, GetLatency: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	var blockGets atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockGets.Load() && r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, s3.URL()+r.URL.RequestURI(), r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		for k, vv := range resp.Header {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		FSync:       false,
+		ObjStoreURL: proxy.URL,
+		Extra:       map[string]string{"initial_leader": "1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	// Use 1 KiB values (> PointerThreshold) so remote value-log segments exist.
+	val := bytes.Repeat([]byte("H"), 1024)
+	for i := 0; i < 4; i++ {
+		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("hk-%d", i)), val); err != nil {
+			t.Fatalf("Put hk-%d: %v", i, err)
+		}
+	}
+	// Publish snapshot and compact log on leader (node 1) so newly promoted
+	// owner MUST hydrate partition 1 from the S3 snapshot!
+	if _, err := drv.TriggerSnapshotAndRejoin(ctx, 1, 3); err != nil {
+		t.Fatalf("TriggerSnapshotAndRejoin: %v", err)
+	}
+
+	// Promote a fresh Standby Owner on node 2 while compacted leader node 1
+	// serves the snapshot metadata, and block S3 GETs so hydration fails and
+	// leaves ps.hydrating=true.
+	if err := drv.promoteOwner(2); err != nil {
+		t.Fatalf("promoteOwner(2): %v", err)
+	}
+	blockGets.Store(true)
+	if _, _, err := drv.Get(ctx, 1, []byte("hk-0"), clusterbench.ReadLinearizable); err == nil {
+		t.Fatal("expected linearizable Get to fail while S3 GETs are blocked during owner hydration")
+	}
+	// ReadEventual MUST be rejected while partition hydration is incomplete!
+	if got, found, err := drv.Get(ctx, 1, []byte("hk-0"), clusterbench.ReadEventual); err == nil {
+		t.Fatalf("expected ReadEventual to be rejected while owner partition is hydrating, got len=%d found=%v err=nil", len(got), found)
+	}
+
+	// Clear S3 GET fault -> linearizable retry repairs hydration and unblocks ReadEventual!
+	blockGets.Store(false)
+	got, found, err := drv.Get(ctx, 1, []byte("hk-0"), clusterbench.ReadLinearizable)
+	if err != nil || !found || !bytes.Equal(got, val) {
+		t.Fatalf("expected repaired linearizable Get to succeed, len=%d found=%v err=%v", len(got), found, err)
+	}
+	got, found, err = drv.Get(ctx, 1, []byte("hk-0"), clusterbench.ReadEventual)
+	if err != nil || !found || !bytes.Equal(got, val) {
+		t.Fatalf("expected ReadEventual to succeed after hydration repaired, len=%d found=%v err=%v", len(got), found, err)
 	}
 }

@@ -20,6 +20,7 @@ type mockCellDriver struct {
 	getsBlocked      atomic.Bool
 	returnStaleReads bool
 	failFaults       bool
+	rejectAllWrites  bool
 	healCalls        atomic.Int32
 	failHealOnCall   int32
 }
@@ -40,6 +41,9 @@ func (m *mockCellDriver) Start(context.Context, ClusterConfig) error {
 	return nil
 }
 func (m *mockCellDriver) Put(_ context.Context, partition uint64, key, val []byte) error {
+	if m.rejectAllWrites {
+		return errors.New("simulated write rejected")
+	}
 	m.mu.Lock()
 	m.data[partitionKey{partition: partition, key: string(key)}] = append([]byte(nil), val...)
 	m.mu.Unlock()
@@ -62,6 +66,9 @@ func (m *mockCellDriver) Get(_ context.Context, partition uint64, key []byte, _ 
 	return append([]byte(nil), v...), true, nil
 }
 func (m *mockCellDriver) Delete(_ context.Context, partition uint64, key []byte) error {
+	if m.rejectAllWrites {
+		return errors.New("simulated delete rejected")
+	}
 	m.mu.Lock()
 	delete(m.data, partitionKey{partition: partition, key: string(key)})
 	m.mu.Unlock()
@@ -382,5 +389,103 @@ func TestRunNemesisSchedule_CapturesFinalCleanupErrorsAndEvents(t *testing.T) {
 	// 2 events for partition-one (start/stop) + 2 events for final-cleanup heal (start/stop) = 4.
 	if summary.EventsLogged != 4 {
 		t.Fatalf("expected EventsLogged=4 including deferred final-cleanup start/stop, got %d", summary.EventsLogged)
+	}
+}
+
+func TestB1AndB3_PreservePreexistingCallerSubdirs(t *testing.T) {
+	const drvName = "mock-b1-b3-preserve"
+	registerTempMockDriver(t, drvName, nil)
+
+	dataRoot := t.TempDir()
+	b1PreDir := filepath.Join(dataRoot, drvName+"-B1", "p1")
+	b3PreDir := filepath.Join(dataRoot, drvName+"-B3", "s3-express-4ms")
+	for _, dir := range []string{b1PreDir, b3PreDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("precious"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep, err := RunSuite(context.Background(), SuiteConfig{
+		Drivers:            []string{drvName},
+		Cells:              []string{"B1", "B3"},
+		Scale:              ScaleSmoke,
+		DataRoot:           dataRoot,
+		PartitionsOverride: 1,
+		DurationOverride:   25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if !rep.Passed {
+		t.Fatalf("expected B1 and B3 mock run to pass, got: %+v", rep.Results)
+	}
+	for _, dir := range []string{b1PreDir, b3PreDir} {
+		got, err := os.ReadFile(filepath.Join(dir, "keep.txt"))
+		if err != nil || string(got) != "precious" {
+			t.Fatalf("pre-existing caller subdir %q was damaged/deleted: got=%q err=%v", dir, string(got), err)
+		}
+	}
+}
+
+func TestB6_FailsWhenDriverRejectsAllMutations(t *testing.T) {
+	oldB6 := finalReadRetryTimeoutB6
+	oldFault, oldRecov := nemesisFaultDurSmokeB6, nemesisRecovDurSmokeB6
+	finalReadRetryTimeoutB6 = 60 * time.Millisecond
+	nemesisFaultDurSmokeB6 = 15 * time.Millisecond
+	nemesisRecovDurSmokeB6 = 15 * time.Millisecond
+	defer func() {
+		finalReadRetryTimeoutB6 = oldB6
+		nemesisFaultDurSmokeB6 = oldFault
+		nemesisRecovDurSmokeB6 = oldRecov
+	}()
+
+	const drvName = "mock-reject-all-writes"
+	registerTempMockDriver(t, drvName, func(m *mockCellDriver) {
+		m.rejectAllWrites = true
+	})
+
+	rep, err := RunSuite(context.Background(), SuiteConfig{
+		Drivers:            []string{drvName},
+		Cells:              []string{"B6"},
+		Scale:              ScaleSmoke,
+		PartitionsOverride: 1,
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if rep.Passed || len(rep.Results) != 1 || rep.Results[0].Passed {
+		t.Fatalf("expected B6 to FAIL when driver rejects all mutations, got: %+v", rep)
+	}
+	if rep.Results[0].B6 == nil || rep.Results[0].B6.Linearizability.CommittedWrites != 0 || rep.Results[0].B6.PostHealProgressOK {
+		t.Fatalf("expected 0 committed writes and PostHealProgressOK=false, got: %+v", rep.Results[0].B6)
+	}
+}
+
+func TestRunNemesisSchedule_FailsUnknownActionAndMissingS3FaultTarget(t *testing.T) {
+	drv := newMockCellDriver("mock-no-s3-fault", nil)
+	summary := RunNemesisSchedule(context.Background(), drv, nil, NewHistoryRecorder(16), NemesisConfig{
+		Seed:           7,
+		Nodes:          3,
+		Partitions:     1,
+		Steps:          2,
+		FaultDuration:  5 * time.Millisecond,
+		RecoveryWindow: 5 * time.Millisecond,
+		Actions:        []NemesisAction{NemesisS3Fault, NemesisAction("unknown-custom-fault")},
+	})
+	if summary.StepsAttempted != 2 {
+		t.Fatalf("expected StepsAttempted=2, got %d", summary.StepsAttempted)
+	}
+	if summary.StepsSucceeded != 0 || len(summary.SucceededActions) != 0 {
+		t.Fatalf("expected 0 succeeded steps for unexecuted/unknown actions, got succeeded=%d actions=%v",
+			summary.StepsSucceeded, summary.SucceededActions)
+	}
+	if len(summary.AttemptedActions) != 2 {
+		t.Fatalf("expected 2 AttemptedActions, got %v", summary.AttemptedActions)
+	}
+	if len(summary.Errors) < 2 {
+		t.Fatalf("expected errors for both missing S3 fault target and unknown action, got %v", summary.Errors)
 	}
 }

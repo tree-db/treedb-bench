@@ -144,8 +144,8 @@ func TestVerifyLinearizability_DefinitiveErrIgnoredAndExplicitVizPath(t *testing
 func TestVerifyLinearizability_CASAndInfoCAS(t *testing.T) {
 	// Valid CAS sequence including an indeterminate (:info) CAS that succeeded.
 	validOps := []OpRecord{
-		{ClientID: 1, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: false, InVal: "v1", CASOK: true, StartNS: 10, EndNS: 20, Outcome: OutcomeOK},
-		{ClientID: 2, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: true, ExpectedVal: "wrong", InVal: "v9", CASOK: false, StartNS: 30, EndNS: 40, Outcome: OutcomeOK},
+		{ClientID: 1, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: false, InVal: "v1", CASOK: true, OutFound: true, OutVal: "v1", StartNS: 10, EndNS: 20, Outcome: OutcomeOK},
+		{ClientID: 2, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: true, ExpectedVal: "wrong", InVal: "v9", CASOK: false, OutFound: true, OutVal: "v1", StartNS: 30, EndNS: 40, Outcome: OutcomeOK},
 		{ClientID: 3, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: true, ExpectedVal: "v1", InVal: "v2", StartNS: 50, EndNS: 60, Outcome: OutcomeAmbiguous},
 		{ClientID: 4, Partition: 1, Key: "c", Kind: OpGet, OutFound: true, OutVal: "v2", StartNS: 70, EndNS: 80, Outcome: OutcomeOK},
 	}
@@ -161,6 +161,28 @@ func TestVerifyLinearizability_CASAndInfoCAS(t *testing.T) {
 	}
 	if res := VerifyLinearizabilityWithOptions(illegalOps, VerifyOptions{AutoDumpVizDir: t.TempDir()}); res.Passed {
 		t.Fatalf("expected impossible :info CAS transition to fail Porcupine linearizability")
+	}
+}
+
+func TestVerifyLinearizability_CASMismatchWrongActualValueFails(t *testing.T) {
+	// Buggy driver returns swapped=false with wrong ActualValue ("bogus" instead of "v1").
+	wrongValOps := []OpRecord{
+		{ClientID: 1, Partition: 1, Key: "c", Kind: OpPut, InVal: "v1", StartNS: 10, EndNS: 20, Outcome: OutcomeOK},
+		{ClientID: 2, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: true, ExpectedVal: "wrong", InVal: "v2", CASOK: false, OutFound: true, OutVal: "bogus", StartNS: 30, EndNS: 40, Outcome: OutcomeOK},
+	}
+	res := VerifyLinearizabilityWithOptions(wrongValOps, VerifyOptions{AutoDumpVizDir: t.TempDir()})
+	if res.Passed || res.PorcupineStatus != "illegal" {
+		t.Fatalf("expected Porcupine Illegal when failed CAS returns wrong ActualValue, got %+v", res)
+	}
+
+	// Buggy driver returns swapped=false with wrong ActualFound (false when key exists with "v1").
+	wrongFoundOps := []OpRecord{
+		{ClientID: 1, Partition: 1, Key: "c", Kind: OpPut, InVal: "v1", StartNS: 10, EndNS: 20, Outcome: OutcomeOK},
+		{ClientID: 2, Partition: 1, Key: "c", Kind: OpCAS, ExpectedFound: true, ExpectedVal: "wrong", InVal: "v2", CASOK: false, OutFound: false, OutVal: "", StartNS: 30, EndNS: 40, Outcome: OutcomeOK},
+	}
+	res2 := VerifyLinearizabilityWithOptions(wrongFoundOps, VerifyOptions{AutoDumpVizDir: t.TempDir()})
+	if res2.Passed || res2.PorcupineStatus != "illegal" {
+		t.Fatalf("expected Porcupine Illegal when failed CAS returns wrong ActualFound, got %+v", res2)
 	}
 }
 

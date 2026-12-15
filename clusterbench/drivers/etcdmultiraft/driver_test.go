@@ -15,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/tree-db/treedb-bench/clusterbench"
 	"github.com/tree-db/treedb-bench/clusterbench/drivers/shared"
 )
@@ -415,6 +418,26 @@ func TestEtcdMultiRaft_SnapshotRestoreMidFailureRejectsLocalReads(t *testing.T) 
 	if lid, ok := drv.LeaderNode(1); ok && lid == lagNode {
 		lagNode = 2
 	}
+	drv.mu.RLock()
+	lag := drv.nodes[lagNode]
+	drv.mu.RUnlock()
+
+	// Wait until the follower has actually replicated and applied "seed" into
+	// its local TreeDB BEFORE partitioning it, guaranteeing clearRange has a
+	// real key to wipe during snapshot restoration!
+	seedDeadline := time.Now().Add(5 * time.Second)
+	seedReplicated := false
+	for time.Now().Before(seedDeadline) {
+		if val, found, rerr := lag.readLocal(1, []byte("seed")); rerr == nil && found && bytes.Equal(val, largeVal) {
+			seedReplicated = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !seedReplicated {
+		t.Fatalf("follower node %d did not replicate seed key before partition", lagNode)
+	}
+
 	if err := drv.PartitionNode(lagNode); err != nil {
 		t.Fatalf("PartitionNode: %v", err)
 	}
@@ -432,10 +455,6 @@ func TestEtcdMultiRaft_SnapshotRestoreMidFailureRejectsLocalReads(t *testing.T) 
 	if err != nil {
 		t.Fatalf("createAndCompactSnapshot: %v", err)
 	}
-
-	drv.mu.RLock()
-	lag := drv.nodes[lagNode]
-	drv.mu.RUnlock()
 
 	failRangeGets.Store(true)
 	_ = drv.HealNetwork()
@@ -513,15 +532,29 @@ func TestEtcdMultiRaft_ApplyErrorHaltsGroupWithoutAdvancing(t *testing.T) {
 	if leader == nil {
 		t.Fatal("expected active leader")
 	}
+	// 1. Public TxnAppend admission MUST reject unsupported TxnAppendOpKind
+	//    upfront BEFORE consensus without halting the partition!
+	if _, err := drv.TxnAppend(ctx, 1, []clusterbench.TxnAppendOp{
+		{Kind: clusterbench.TxnAppendOpKind(99), Key: "bad"},
+	}); err == nil || !strings.Contains(err.Error(), "unknown TxnAppendOpKind") {
+		t.Fatalf("expected public TxnAppend admission to reject invalid op kind, got: %v", err)
+	}
+	if err := drv.Put(ctx, 1, []byte("still-healthy"), []byte("yes")); err != nil {
+		t.Fatalf("partition must remain healthy after admission rejection: %v", err)
+	}
 	beforeIdx := leader.groupAppliedIndex(ctx, 1)
 
-	// Propose a TxnAppend with an invalid TxnAppendOpKind so applyEntriesToGroup
-	// returns a real state-machine error after Raft commit.
-	_, err = drv.TxnAppend(ctx, 1, []clusterbench.TxnAppendOp{
-		{Kind: clusterbench.TxnAppendOpKind(99), Key: "bad"},
+	// 2. Inject a malformed CmdTxnAppend entry BELOW public admission so Raft
+	//    commits it and applyEntriesToGroup returns a real state-machine error.
+	_, err = drv.proposeCommand(ctx, shared.Command{
+		Op:        shared.CmdTxnAppend,
+		Partition: 1,
+		TxnOps: []clusterbench.TxnAppendOp{
+			{Kind: clusterbench.TxnAppendOpKind(99), Key: "bad"},
+		},
 	})
 	if err == nil {
-		t.Fatal("expected invalid TxnAppendOpKind to fail apply")
+		t.Fatal("expected malformed committed entry to fail apply")
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
@@ -550,5 +583,50 @@ func TestEtcdMultiRaft_ApplyErrorHaltsGroupWithoutAdvancing(t *testing.T) {
 	}
 	if _, perr := leader.propose(ctx, 1, 999999, []byte("blocked-write")); perr == nil {
 		t.Fatal("expected subsequent proposal on halted partition to be rejected after apply error")
+	}
+}
+
+func TestEtcdMultiRaft_EntryChunkingSplitsWithinLimit(t *testing.T) {
+	entries := make([]*raftpb.Entry, 6)
+	for i := range entries {
+		et := raftpb.EntryNormal
+		entries[i] = &raftpb.Entry{
+			Index: proto.Uint64(uint64(i + 1)),
+			Term:  proto.Uint64(1),
+			Type:  &et,
+			Data:  bytes.Repeat([]byte{byte('a' + i)}, 40),
+		}
+	}
+	// Limit each chunk to 120 bytes so 6 entries (~52 bytes each) split cleanly
+	// across multiple replayable WAL frames.
+	chunks, err := encodeEntryChunks(entries, 120)
+	if err != nil {
+		t.Fatalf("encodeEntryChunks: %v", err)
+	}
+	if len(chunks) < 3 {
+		t.Fatalf("expected multi-chunk split, got %d chunk(s)", len(chunks))
+	}
+	var decoded []*raftpb.Entry
+	for i, ch := range chunks {
+		if len(ch) > 120 {
+			t.Fatalf("chunk[%d] exceeded limit: len=%d > 120", i, len(ch))
+		}
+		got, err := decodeEntries(ch)
+		if err != nil {
+			t.Fatalf("decodeEntries(chunk %d): %v", i, err)
+		}
+		decoded = append(decoded, got...)
+	}
+	if len(decoded) != len(entries) {
+		t.Fatalf("decoded %d entries, want %d", len(decoded), len(entries))
+	}
+	for i := range entries {
+		if decoded[i].GetIndex() != entries[i].GetIndex() || !bytes.Equal(decoded[i].GetData(), entries[i].GetData()) {
+			t.Fatalf("entry[%d] mismatch after chunk round-trip", i)
+		}
+	}
+	// Single entry larger than maxPayloadBytes must return an error.
+	if _, err := encodeEntryChunks(entries[:1], 32); err == nil {
+		t.Fatal("expected error when single entry exceeds maxPayloadBytes")
 	}
 }

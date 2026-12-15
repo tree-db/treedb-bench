@@ -114,3 +114,56 @@ func TestS3CAS_MicroBatchFencingColdMountCASAndSnapshot(t *testing.T) {
 		t.Fatalf("post-snapshot Get k19: got=%q found=%v err=%v", string(got), found, err)
 	}
 }
+
+func TestS3CAS_KillRestartWithoutInterveningOpsRehydrates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+		PutLatency: time.Millisecond,
+		GetLatency: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close() }()
+
+	drv := New()
+	if err := drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:       3,
+		Partitions:  1,
+		DataDir:     t.TempDir(),
+		ObjStoreURL: s3.URL(),
+		Extra:       map[string]string{"batch_window": "1ms"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Close() }()
+
+	if err := drv.Put(ctx, 1, []byte("persist-key"), []byte("persist-val")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	ownerID, ok := drv.LeaderNode(1)
+	if !ok {
+		t.Fatal("expected mounted owner node for partition 1")
+	}
+
+	// Kill and immediately restart the owner node with ZERO intervening ops.
+	// The restarted node has a fresh empty local TreeDB and a new generation, so
+	// ensureMountedLocked MUST re-hydrate from S3 before serving reads!
+	if err := drv.KillNode(ctx, ownerID); err != nil {
+		t.Fatalf("KillNode(%d): %v", ownerID, err)
+	}
+	if err := drv.RestartNode(ctx, ownerID); err != nil {
+		t.Fatalf("RestartNode(%d): %v", ownerID, err)
+	}
+
+	got, found, err := drv.Get(ctx, 1, []byte("persist-key"), clusterbench.ReadEventual)
+	if err != nil || !found || string(got) != "persist-val" {
+		t.Fatalf("ReadEventual after Kill+Restart with zero intervening ops: got=%q found=%v err=%v", string(got), found, err)
+	}
+	got, found, err = drv.Get(ctx, 1, []byte("persist-key"), clusterbench.ReadLinearizable)
+	if err != nil || !found || string(got) != "persist-val" {
+		t.Fatalf("ReadLinearizable after Kill+Restart with zero intervening ops: got=%q found=%v err=%v", string(got), found, err)
+	}
+}

@@ -66,6 +66,7 @@ type writeReply struct {
 
 type s3Node struct {
 	id          int
+	gen         uint64
 	dir         string
 	snapWorkDir string
 	closeMu     sync.RWMutex
@@ -91,6 +92,7 @@ type partState struct {
 	ioMu        sync.Mutex
 	mounted     bool
 	ownerNodeID int
+	ownerGen    uint64
 	epoch       uint64
 	nextSeq     uint64
 	manifest    partitionManifest
@@ -124,6 +126,7 @@ type Driver struct {
 
 	activeMounts atomic.Int64
 	reqSeq       atomic.Uint64
+	nodeGenSeq   atomic.Uint64
 	stopCh       chan struct{}
 	flusherWG    sync.WaitGroup
 }
@@ -224,6 +227,7 @@ func (d *Driver) openNode(nodeID int) (*s3Node, error) {
 	}
 	return &s3Node{
 		id:          nodeID,
+		gen:         d.nodeGenSeq.Add(1),
 		dir:         nodeDir,
 		snapWorkDir: snapDir,
 		db:          db,
@@ -269,6 +273,9 @@ func (d *Driver) CAS(ctx context.Context, partition uint64, key []byte, expected
 }
 
 func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterbench.TxnAppendOp) ([]clusterbench.TxnAppendOp, error) {
+	if err := shared.ValidateTxnAppendOps(ops); err != nil {
+		return nil, err
+	}
 	res, err := d.submitWrite(ctx, shared.Command{
 		Op:        shared.CmdTxnAppend,
 		Partition: partition,
@@ -494,10 +501,11 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferredNodeID int) (*s3Node, error) {
 	if ps.mounted {
 		node := d.healthyNode(ps.ownerNodeID)
-		if node != nil && (preferredNodeID == 0 || preferredNodeID == ps.ownerNodeID) {
+		if node != nil && node.gen == ps.ownerGen && (preferredNodeID == 0 || preferredNodeID == ps.ownerNodeID) {
 			return node, nil
 		}
 		ps.mounted = false
+		ps.ownerGen = 0
 		d.activeMounts.Add(-1)
 	}
 
@@ -643,6 +651,7 @@ func (d *Driver) ensureMountedLocked(ctx context.Context, ps *partState, preferr
 
 	ps.mounted = true
 	ps.ownerNodeID = targetNode.id
+	ps.ownerGen = targetNode.gen
 	ps.epoch = man.Epoch
 	ps.nextSeq = fenceSeq + 1
 	ps.manifest = man

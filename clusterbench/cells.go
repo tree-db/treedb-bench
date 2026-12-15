@@ -240,9 +240,11 @@ func runOneCell(ctx context.Context, drvName, cell string, cfg SuiteConfig, cell
 		res.B6, res.Telemetry, err = runB6JepsenNemesis(ctx, drvName, cfg, cellDir, autoDumpVizDir, multiDriver)
 		res.Passed = err == nil && res.B6 != nil &&
 			res.B6.FinalReadsFailed == 0 &&
+			res.B6.PostHealProgressOK &&
 			len(res.B6.Nemesis.Errors) == 0 &&
 			res.B6.Nemesis.StepsSucceeded == res.B6.Nemesis.StepsAttempted &&
 			res.B6.Nemesis.StepsSucceeded > 0 &&
+			res.B6.Linearizability.CommittedWrites > 0 &&
 			res.B6.Linearizability.Passed &&
 			res.B6.Linearizability.CommittedWritesLost == 0
 		if err == nil && res.B6 != nil && len(res.B6.Nemesis.Errors) > 0 {
@@ -326,8 +328,17 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 			return nil, lastTel, err
 		}
 
-		subDir := filepath.Join(cellDir, fmt.Sprintf("p%d", parts))
-		_ = os.MkdirAll(subDir, 0o755)
+		if err := os.MkdirAll(cellDir, 0o755); err != nil {
+			_ = s3.Close()
+			return nil, lastTel, fmt.Errorf("B1 prepare cell dir: %w", err)
+		}
+		// Always allocate a fresh suite-owned temp subdir via os.MkdirTemp so
+		// cleanup never deletes a pre-existing caller directory.
+		subDir, err := os.MkdirTemp(cellDir, fmt.Sprintf("p%d-*", parts))
+		if err != nil {
+			_ = s3.Close()
+			return nil, lastTel, fmt.Errorf("B1 create temp dir: %w", err)
+		}
 		ccfg := ClusterConfig{
 			Nodes:        3,
 			Partitions:   parts,
@@ -341,6 +352,7 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 		}
 		if err := drv.Start(ctx, ccfg); err != nil {
 			_ = s3.Close()
+			_ = os.RemoveAll(subDir)
 			return nil, lastTel, fmt.Errorf("B1 start(%d): %w", parts, err)
 		}
 
@@ -357,6 +369,7 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 			if err != nil {
 				_ = drv.Close()
 				_ = s3.Close()
+				_ = os.RemoveAll(subDir)
 				return nil, lastTel, fmt.Errorf("B1 seed partition %d: %w", p, err)
 			}
 		}
@@ -366,6 +379,7 @@ func runB1IdleDensity(ctx context.Context, drvName string, cfg SuiteConfig, cell
 		if err != nil {
 			_ = drv.Close()
 			_ = s3.Close()
+			_ = os.RemoveAll(subDir)
 			return nil, lastTel, err
 		}
 		wallStart := time.Now()
@@ -696,8 +710,17 @@ func runB3ServerlessCAS(ctx context.Context, drvName string, cfg SuiteConfig, ce
 			_ = s3.Close()
 			return nil, lastTel, err
 		}
-		subDir := filepath.Join(cellDir, tier.name)
-		_ = os.MkdirAll(subDir, 0o755)
+		if err := os.MkdirAll(cellDir, 0o755); err != nil {
+			_ = s3.Close()
+			return nil, lastTel, fmt.Errorf("B3 prepare cell dir: %w", err)
+		}
+		// Always allocate a fresh suite-owned temp subdir via os.MkdirTemp so
+		// cleanup never deletes a pre-existing caller directory.
+		subDir, err := os.MkdirTemp(cellDir, fmt.Sprintf("%s-*", tier.name))
+		if err != nil {
+			_ = s3.Close()
+			return nil, lastTel, fmt.Errorf("B3 create temp dir: %w", err)
+		}
 		ccfg := ClusterConfig{
 			Nodes:        3,
 			Partitions:   2,
@@ -715,6 +738,7 @@ func runB3ServerlessCAS(ctx context.Context, drvName string, cfg SuiteConfig, ce
 		}
 		if err := drv.Start(ctx, ccfg); err != nil {
 			_ = s3.Close()
+			_ = os.RemoveAll(subDir)
 			return nil, lastTel, fmt.Errorf("B3 %s start: %w", tier.name, err)
 		}
 
@@ -788,6 +812,7 @@ func runB3ServerlessCAS(ctx context.Context, drvName string, cfg SuiteConfig, ce
 		if err := drv.KillNode(ctx, 1); err != nil {
 			_ = drv.Close()
 			_ = s3.Close()
+			_ = os.RemoveAll(subDir)
 			return nil, lastTel, fmt.Errorf("B3 %s KillNode(1): %w", tier.name, err)
 		}
 		handoffKey := []byte("b3-handoff-verify")
@@ -1459,7 +1484,11 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 					seq++
 					swapped, actualVal, actualFound, cerr := casDrv.CAS(opCtx, part, []byte(key), expFound, []byte(expVal), []byte(newVal))
 					eNS := time.Now().UnixNano()
+					var outVal string
+					var outFound bool
 					if cerr == nil {
+						outVal = string(actualVal)
+						outFound = actualFound
 						if swapped {
 							lastSeen[pk] = newVal
 						} else if actualFound {
@@ -1477,6 +1506,8 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 						ExpectedVal:   expVal,
 						InVal:         newVal,
 						CASOK:         swapped,
+						OutVal:        outVal,
+						OutFound:      outFound,
 						StartNS:       sNS,
 						EndNS:         eNS,
 						Outcome:       classifyWriteOutcome(cerr),
@@ -1532,6 +1563,15 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 	_ = SleepContext(ctx, 200*time.Millisecond)
 	close(stopClients)
 	wg.Wait()
+
+	// Count committed mutations executed during the nemesis campaign itself so
+	// a driver that rejects every mutation cannot pass vacuously.
+	campaignCommittedWrites := 0
+	for _, r := range history.Snapshot() {
+		if r.Outcome == OutcomeOK && (r.Kind == OpPut || r.Kind == OpDelete || (r.Kind == OpCAS && r.CASOK)) {
+			campaignCommittedWrites++
+		}
+	}
 
 	// Final linearizable verification sweep across every touched key. Every
 	// touched key MUST produce a valid linearizable read after heal; any
@@ -1606,6 +1646,92 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 		})
 	}
 
+	// Post-heal mutation progress check: verify the healed cluster accepts a
+	// fresh Put and immediately serves it back via linearizable Get.
+	postHealProgressOK := false
+	var postHealErr error
+	if finalReadFailures == 0 {
+		probeKey := "b6-post-heal-progress"
+		probeVal := fmt.Sprintf("healed-%d", cfg.JepsenSeed)
+		probeDeadline := time.Now().Add(finalReadRetryTimeoutB6)
+		for time.Now().Before(probeDeadline) && ctx.Err() == nil {
+			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+			psNS := time.Now().UnixNano()
+			perr := drv.Put(pctx, 1, []byte(probeKey), []byte(probeVal))
+			peNS := time.Now().UnixNano()
+			pcancel()
+			if perr != nil {
+				postHealErr = fmt.Errorf("post-heal Put: %w", perr)
+				history.Record(OpRecord{
+					ClientID:  clients + 2,
+					Partition: 1,
+					Key:       probeKey,
+					Kind:      OpPut,
+					InVal:     probeVal,
+					StartNS:   psNS,
+					EndNS:     peNS,
+					Outcome:   classifyWriteOutcome(perr),
+				})
+				_ = SleepContext(ctx, 25*time.Millisecond)
+				continue
+			}
+			history.Record(OpRecord{
+				ClientID:  clients + 2,
+				Partition: 1,
+				Key:       probeKey,
+				Kind:      OpPut,
+				InVal:     probeVal,
+				StartNS:   psNS,
+				EndNS:     peNS,
+				Outcome:   OutcomeOK,
+			})
+
+			gctx, gcancel := context.WithTimeout(ctx, 2*time.Second)
+			gsNS := time.Now().UnixNano()
+			got, found, gerr := drv.Get(gctx, 1, []byte(probeKey), ReadLinearizable)
+			geNS := time.Now().UnixNano()
+			gcancel()
+			if gerr != nil {
+				postHealErr = fmt.Errorf("post-heal Get: %w", gerr)
+				history.Record(OpRecord{
+					ClientID:  clients + 2,
+					Partition: 1,
+					Key:       probeKey,
+					Kind:      OpGet,
+					StartNS:   gsNS,
+					EndNS:     geNS,
+					Outcome:   OutcomeErr,
+				})
+				_ = SleepContext(ctx, 25*time.Millisecond)
+				continue
+			}
+			history.Record(OpRecord{
+				ClientID:  clients + 2,
+				Partition: 1,
+				Key:       probeKey,
+				Kind:      OpGet,
+				OutVal:    string(got),
+				OutFound:  found,
+				StartNS:   gsNS,
+				EndNS:     geNS,
+				Outcome:   OutcomeOK,
+			})
+			if !found || string(got) != probeVal {
+				postHealErr = fmt.Errorf("post-heal Get mismatch: got=(%v,%q) want=(true,%q)", found, string(got), probeVal)
+				break
+			}
+			postHealProgressOK = true
+			postHealErr = nil
+			break
+		}
+		if ctx.Err() != nil {
+			return nil, ClusterTelemetry{}, fmt.Errorf("B6 post-heal mutation progress check cancelled: %w", ctx.Err())
+		}
+		if !postHealProgressOK && postHealErr == nil {
+			postHealErr = errors.New("post-heal Put+Get timed out")
+		}
+	}
+
 	vizPath := scopedArtifactPath(cfg.JepsenVizPath, drvName, "B6", ".html", multiDriver)
 	linRes := VerifyLinearizabilityWithOptions(history.Snapshot(), VerifyOptions{
 		Timeout:        30 * time.Second,
@@ -1628,18 +1754,25 @@ func runB6JepsenNemesis(ctx context.Context, drvName string, cfg SuiteConfig, ce
 
 	tel, _ := drv.Telemetry(ctx)
 	b6Res := &B6Result{
-		Nodes:            nodes,
-		Partitions:       parts,
-		Clients:          clients,
-		FinalReadsFailed: finalReadFailures,
-		Nemesis:          nemSummary,
-		Linearizability:  linRes,
-		EDNPath:          ednPath,
-		VizPath:          linRes.VizPath,
-		DurationSec:      time.Since(startTime).Seconds(),
+		Nodes:              nodes,
+		Partitions:         parts,
+		Clients:            clients,
+		FinalReadsFailed:   finalReadFailures,
+		PostHealProgressOK: postHealProgressOK,
+		Nemesis:            nemSummary,
+		Linearizability:    linRes,
+		EDNPath:            ednPath,
+		VizPath:            linRes.VizPath,
+		DurationSec:        time.Since(startTime).Seconds(),
 	}
 	if finalReadFailures > 0 {
 		return b6Res, tel, fmt.Errorf("B6 final linearizable verification failed on %d/%d keys (first: %v)", finalReadFailures, len(touchedKeys), firstReadErr)
+	}
+	if campaignCommittedWrites == 0 {
+		return b6Res, tel, errors.New("B6 campaign recorded 0 committed writes")
+	}
+	if !postHealProgressOK {
+		return b6Res, tel, fmt.Errorf("B6 post-heal mutation progress check failed: %v", postHealErr)
 	}
 	return b6Res, tel, nil
 }

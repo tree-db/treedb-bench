@@ -3,6 +3,7 @@ package shared
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -207,5 +208,94 @@ func TestGroupWAL_AppendRejectsOversizedPayload(t *testing.T) {
 	}
 	if len(recs) != 1 || !bytes.Equal(recs[0].Payload, atLimit) || validOff != int64(len(raw)) {
 		t.Fatalf("unexpected replay result: recs=%d validOff=%d fileLen=%d", len(recs), validOff, len(raw))
+	}
+}
+
+func TestGroupWAL_InteriorCorruptionReturnsErrorWithoutTruncating(t *testing.T) {
+	dir := t.TempDir()
+	wal, _, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL: %v", err)
+	}
+	if err := wal.Append(context.Background(), []WALRecord{
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("rec-1-valid")},
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("rec-2-middle")},
+		{GroupID: 1, Type: WALRecordEntries, Payload: []byte("rec-3-valid-tail")},
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	walPath := filepath.Join(dir, "wal.log")
+	origBytes, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	rec1Len := walFrameHeaderSize + len("rec-1-valid")
+
+	// 1. Corrupt a payload byte in record #2 (CRC mismatch) followed by valid record #3.
+	crcCorrupt := append([]byte(nil), origBytes...)
+	crcCorrupt[rec1Len+walFrameHeaderSize+2] ^= 0xff
+	if err := os.WriteFile(walPath, crcCorrupt, 0o644); err != nil {
+		t.Fatalf("WriteFile crcCorrupt: %v", err)
+	}
+	_, _, err = OpenGroupWAL(dir, false)
+	if err == nil || !strings.Contains(err.Error(), "crc mismatch") {
+		t.Fatalf("expected CRC mismatch hard error on interior corruption, got: %v", err)
+	}
+	afterCRC, err := os.ReadFile(walPath)
+	if err != nil || !bytes.Equal(afterCRC, crcCorrupt) {
+		t.Fatalf("WAL file was truncated/modified on CRC mismatch: err=%v len=%d want=%d", err, len(afterCRC), len(crcCorrupt))
+	}
+
+	// 2. Corrupt record #2's length header to exceed MaxWALRecordPayloadBytes.
+	lenCorrupt := append([]byte(nil), origBytes...)
+	binary.BigEndian.PutUint32(lenCorrupt[rec1Len:rec1Len+4], uint32(MaxWALRecordPayloadBytes+1))
+	if err := os.WriteFile(walPath, lenCorrupt, 0o644); err != nil {
+		t.Fatalf("WriteFile lenCorrupt: %v", err)
+	}
+	_, _, err = OpenGroupWAL(dir, false)
+	if err == nil || !strings.Contains(err.Error(), "corrupt frame length") {
+		t.Fatalf("expected corrupt frame length hard error, got: %v", err)
+	}
+	afterLen, err := os.ReadFile(walPath)
+	if err != nil || !bytes.Equal(afterLen, lenCorrupt) {
+		t.Fatalf("WAL file was truncated/modified on corrupt frame length: err=%v len=%d want=%d", err, len(afterLen), len(lenCorrupt))
+	}
+}
+
+func TestGroupWAL_AppendEncodesBeforeEnqueueNoRaceOnCancel(t *testing.T) {
+	dir := t.TempDir()
+	wal, _, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL: %v", err)
+	}
+	payload := []byte("immutable-payload-contents")
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Append may return context.Canceled immediately while the background writer
+	// flushes the enqueued frame; mutating payload immediately must not race or
+	// corrupt the CRC/contents written to disk!
+	_ = wal.Append(cctx, []WALRecord{{GroupID: 1, Type: WALRecordEntries, Payload: payload}})
+	for i := range payload {
+		payload[i] = 'Z'
+	}
+	// Follow with a synchronous append so the writer drains completely before Close.
+	if err := wal.Append(context.Background(), []WALRecord{{GroupID: 1, Type: WALRecordEntries, Payload: []byte("sync-tail")}}); err != nil {
+		t.Fatalf("sync Append: %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	wal2, recs, err := OpenGroupWAL(dir, false)
+	if err != nil {
+		t.Fatalf("OpenGroupWAL reopen (corrupt frame if payload mutated during write!): %v", err)
+	}
+	defer func() { _ = wal2.Close() }()
+	if len(recs) != 2 || string(recs[0].Payload) != "immutable-payload-contents" || string(recs[1].Payload) != "sync-tail" {
+		t.Fatalf("unexpected recovered records after caller mutated slice: %+v", recs)
 	}
 }

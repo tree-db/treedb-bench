@@ -17,10 +17,11 @@ import (
 type WALRecordType uint8
 
 const (
-	WALRecordHardState WALRecordType = 1
-	WALRecordEntries   WALRecordType = 2
-	WALRecordSnapshot  WALRecordType = 3
-	WALRecordFrame     WALRecordType = 4
+	WALRecordHardState     WALRecordType = 1
+	WALRecordEntries       WALRecordType = 2
+	WALRecordSnapshot      WALRecordType = 3
+	WALRecordFrame         WALRecordType = 4
+	WALRecordLocalSnapshot WALRecordType = 5
 )
 
 // WALRecord is a single durability record belonging to GroupID.
@@ -31,8 +32,8 @@ type WALRecord struct {
 }
 
 type walBatchReq struct {
-	records []WALRecord
-	done    chan error
+	framed []byte
+	done   chan error
 }
 
 // GroupWAL is a crash-safe, CRC32-checksummed, shared group-commit WAL per node.
@@ -145,8 +146,7 @@ func replayWALReaderWithLimit(r io.Reader, maxPayloadBytes int) ([]WALRecord, in
 		groupID := binary.BigEndian.Uint64(hdr[8:16])
 		recType := WALRecordType(hdr[16])
 		if int64(payloadLen) > int64(maxPayloadBytes) {
-			// Corrupt length at tail.
-			break
+			return nil, offset, fmt.Errorf("shared wal: corrupt frame length %d at offset %d (max %d)", payloadLen, offset, maxPayloadBytes)
 		}
 		payload := make([]byte, payloadLen)
 		if payloadLen > 0 {
@@ -161,9 +161,8 @@ func replayWALReaderWithLimit(r io.Reader, maxPayloadBytes int) ([]WALRecord, in
 		h := crc32.NewIEEE()
 		_, _ = h.Write(hdr[8:17])
 		_, _ = h.Write(payload)
-		if h.Sum32() != wantCRC {
-			// Corrupt checksum at tail.
-			break
+		if gotCRC := h.Sum32(); gotCRC != wantCRC {
+			return nil, offset, fmt.Errorf("shared wal: crc mismatch at offset %d (got 0x%08x want 0x%08x)", offset, gotCRC, wantCRC)
 		}
 		records = append(records, WALRecord{
 			GroupID: groupID,
@@ -175,8 +174,9 @@ func replayWALReaderWithLimit(r io.Reader, maxPayloadBytes int) ([]WALRecord, in
 	return records, offset, nil
 }
 
-// Append submits records to the group-commit writer and blocks until they are
-// durably written (and fsynced if enabled) or ctx is cancelled.
+// Append validates record sizes, synchronously encodes immutable framed bytes,
+// submits them to the group-commit writer, and blocks until they are durably
+// written (and fsynced if enabled) or ctx is cancelled.
 func (w *GroupWAL) Append(ctx context.Context, records []WALRecord) error {
 	if len(records) == 0 {
 		return nil
@@ -185,14 +185,34 @@ func (w *GroupWAL) Append(ctx context.Context, records []WALRecord) error {
 	if limit <= 0 {
 		limit = MaxWALRecordPayloadBytes
 	}
+	total := 0
 	for i, rec := range records {
 		if len(rec.Payload) > limit {
 			return fmt.Errorf("shared wal: record %d payload length %d exceeds max %d bytes", i, len(rec.Payload), limit)
 		}
+		total += walFrameHeaderSize + len(rec.Payload)
 	}
+
+	// Synchronously encode immutable framed bytes BEFORE enqueueing so caller
+	// reuse of records/Payload after ctx cancellation can never race with the
+	// background writer goroutine.
+	framed := make([]byte, total)
+	off := 0
+	for _, rec := range records {
+		need := walFrameHeaderSize + len(rec.Payload)
+		frame := framed[off : off+need]
+		binary.BigEndian.PutUint32(frame[0:4], uint32(len(rec.Payload)))
+		binary.BigEndian.PutUint64(frame[8:16], rec.GroupID)
+		frame[16] = byte(rec.Type)
+		copy(frame[17:], rec.Payload)
+		crc := crc32.ChecksumIEEE(frame[8:])
+		binary.BigEndian.PutUint32(frame[4:8], crc)
+		off += need
+	}
+
 	req := &walBatchReq{
-		records: records,
-		done:    make(chan error, 1),
+		framed: framed,
+		done:   make(chan error, 1),
 	}
 
 	w.mu.Lock()
@@ -248,26 +268,10 @@ func (w *GroupWAL) flushPending(buf *[]byte, abortErr error) {
 			return
 		}
 
-		// Encode all coalesced requests into a single contiguous buffer.
+		// Coalesce pre-encoded immutable frames into a single contiguous write buffer.
 		*buf = (*buf)[:0]
 		for _, req := range batch {
-			for _, rec := range req.records {
-				start := len(*buf)
-				need := walFrameHeaderSize + len(rec.Payload)
-				if cap(*buf)-len(*buf) < need {
-					grown := make([]byte, len(*buf), (len(*buf)+need)*2)
-					copy(grown, *buf)
-					*buf = grown
-				}
-				*buf = (*buf)[:start+need]
-				frame := (*buf)[start : start+need]
-				binary.BigEndian.PutUint32(frame[0:4], uint32(len(rec.Payload)))
-				binary.BigEndian.PutUint64(frame[8:16], rec.GroupID)
-				frame[16] = byte(rec.Type)
-				copy(frame[17:], rec.Payload)
-				crc := crc32.ChecksumIEEE(frame[8:])
-				binary.BigEndian.PutUint32(frame[4:8], crc)
-			}
+			*buf = append(*buf, req.framed...)
 		}
 
 		var err error

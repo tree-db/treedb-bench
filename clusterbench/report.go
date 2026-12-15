@@ -148,15 +148,16 @@ type B5Result struct {
 // B6Result holds B6 (jepsen-nemesis) campaign metrics, Porcupine result, and
 // Jepsen EDN / HTML visualization artifact paths.
 type B6Result struct {
-	Nodes            int                   `json:"nodes"`
-	Partitions       int                   `json:"partitions"`
-	Clients          int                   `json:"clients"`
-	FinalReadsFailed int                   `json:"final_reads_failed,omitempty"`
-	Nemesis          NemesisSummary        `json:"nemesis"`
-	Linearizability  LinearizabilityResult `json:"linearizability"`
-	EDNPath          string                `json:"edn_path,omitempty"`
-	VizPath          string                `json:"viz_path,omitempty"`
-	DurationSec      float64               `json:"duration_sec"`
+	Nodes              int                   `json:"nodes"`
+	Partitions         int                   `json:"partitions"`
+	Clients            int                   `json:"clients"`
+	FinalReadsFailed   int                   `json:"final_reads_failed,omitempty"`
+	PostHealProgressOK bool                  `json:"post_heal_progress_ok"`
+	Nemesis            NemesisSummary        `json:"nemesis"`
+	Linearizability    LinearizabilityResult `json:"linearizability"`
+	EDNPath            string                `json:"edn_path,omitempty"`
+	VizPath            string                `json:"viz_path,omitempty"`
+	DurationSec        float64               `json:"duration_sec"`
 }
 
 // CellResult wraps the output of executing one benchmark cell on one driver.

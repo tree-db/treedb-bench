@@ -364,6 +364,11 @@ func RunNemesisSchedule(
 			record(act, "stop", detail)
 
 		case NemesisS3Fault:
+			s3d, hasS3Drv := drv.(S3FaultDriver)
+			if s3sim == nil && !hasS3Drv {
+				summary.Errors = append(summary.Errors, fmt.Sprintf("%s: neither S3Sim nor S3FaultDriver is available", act))
+				break
+			}
 			fcfg := S3FaultConfig{
 				ExtraPutLatency: 15 * time.Millisecond,
 				ExtraGetLatency: 10 * time.Millisecond,
@@ -375,7 +380,7 @@ func RunNemesisSchedule(
 			if s3sim != nil {
 				s3sim.SetFaultInjection(fcfg)
 			}
-			if s3d, ok := drv.(S3FaultDriver); ok {
+			if hasS3Drv {
 				if err := s3d.SetS3Fault(fcfg); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", act, err))
 				}
@@ -384,7 +389,7 @@ func RunNemesisSchedule(
 			if s3sim != nil {
 				s3sim.ClearFaults()
 			}
-			if s3d, ok := drv.(S3FaultDriver); ok {
+			if hasS3Drv {
 				if err := s3d.ClearS3Fault(); err != nil {
 					summary.Errors = append(summary.Errors, fmt.Sprintf("%s clear: %v", act, err))
 				}
@@ -393,6 +398,9 @@ func RunNemesisSchedule(
 
 		case NemesisHeal:
 			healEverything("scheduled")
+
+		default:
+			summary.Errors = append(summary.Errors, fmt.Sprintf("unknown nemesis action %q", act))
 		}
 
 		if len(summary.Errors) == errCountBefore {

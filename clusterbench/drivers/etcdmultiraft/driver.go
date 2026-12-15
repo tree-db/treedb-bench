@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -48,6 +49,9 @@ const (
 	followerQuiesceTicks = 15 // 150ms idle -> followers quiesce first while leader still heartbeats
 	leaderQuiesceTicks   = 30 // 300ms idle -> leader quiesces after followers have quiesced
 	maxWorkersPerNode    = 16
+	// Reserve 1 MiB for protobuf + entry-batch framing so no admitted proposal
+	// can ever exceed shared.MaxWALRecordPayloadBytes on flush.
+	maxRaftProposalPayloadBytes = shared.MaxWALRecordPayloadBytes - (1 << 20)
 )
 
 // Driver implements clusterbench.ClusterDriver using go.etcd.io/raft/v3 RawNode.
@@ -130,7 +134,7 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	}
 
 	for id := 1; id <= cfg.Nodes; id++ {
-		n, err := d.startNode(id, initialLeader == id)
+		n, err := d.startNode(ctx, id, initialLeader == id)
 		if err != nil {
 			_ = d.Close()
 			return err
@@ -151,7 +155,14 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	return nil
 }
 
-func (d *Driver) startNode(nodeID int, campaignInit bool) (*raftNode, error) {
+func (d *Driver) validPartition(partition uint64) bool {
+	return partition >= 1 && d.cfg.Partitions > 0 && partition <= uint64(d.cfg.Partitions)
+}
+
+func (d *Driver) startNode(ctx context.Context, nodeID int, campaignInit bool) (*raftNode, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	nodeDir := filepath.Join(d.cfg.DataDir, fmt.Sprintf("node-%d", nodeID))
 	dbDir := filepath.Join(nodeDir, "treedb")
 	walDir := filepath.Join(nodeDir, "wal")
@@ -209,7 +220,7 @@ func (d *Driver) startNode(nodeID int, campaignInit bool) (*raftNode, error) {
 	}
 
 	for p := uint64(1); p <= uint64(d.cfg.Partitions); p++ {
-		g, err := n.initGroup(p, recByGroup[p], campaignInit)
+		g, err := n.initGroup(ctx, p, recByGroup[p], campaignInit)
 		if err != nil {
 			cancel()
 			_ = wal.Close()
@@ -241,7 +252,10 @@ func (d *Driver) startNode(nodeID int, campaignInit bool) (*raftNode, error) {
 	return n, nil
 }
 
-func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, campaignInit bool) (*raftGroup, error) {
+func (n *raftNode) initGroup(ctx context.Context, partition uint64, walRecs []shared.WALRecord, campaignInit bool) (*raftGroup, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	storage := raft.NewMemoryStorage()
 	var (
 		lastHS       *raftpb.HardState
@@ -265,16 +279,34 @@ func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, campa
 	// Replay WAL records into MemoryStorage in exact write order.
 	for _, rec := range walRecs {
 		switch rec.Type {
-		case shared.WALRecordSnapshot:
+		case shared.WALRecordSnapshot, shared.WALRecordLocalSnapshot:
 			snap := &raftpb.Snapshot{}
 			if err := proto.Unmarshal(rec.Payload, snap); err != nil {
 				return nil, fmt.Errorf("unmarshal wal snapshot: %w", err)
 			}
 			if !raft.IsEmptySnap(snap) {
+				idx := snap.GetMetadata().GetIndex()
+				var preservedTail []*raftpb.Entry
+				if rec.Type == shared.WALRecordLocalSnapshot {
+					lastIdx, _ := storage.LastIndex()
+					firstIdx, _ := storage.FirstIndex()
+					if lastIdx > idx && idx+1 >= firstIdx {
+						tail, err := storage.Entries(idx+1, lastIdx+1, math.MaxUint64)
+						if err != nil {
+							return nil, fmt.Errorf("preserve wal suffix above local snapshot %d: %w", idx, err)
+						}
+						preservedTail = tail
+					}
+				}
 				if err := storage.ApplySnapshot(snap); err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
 					return nil, fmt.Errorf("apply wal snapshot: %w", err)
 				}
-				if idx := snap.GetMetadata().GetIndex(); idx > snapIndex {
+				if len(preservedTail) > 0 {
+					if err := storage.Append(preservedTail); err != nil {
+						return nil, fmt.Errorf("restore wal suffix above local snapshot %d: %w", idx, err)
+					}
+				}
+				if idx > snapIndex {
 					snapIndex = idx
 					snapTerm = snap.GetMetadata().GetTerm()
 					if len(snap.GetData()) > 0 {
@@ -332,8 +364,11 @@ func (n *raftNode) initGroup(partition uint64, walRecs []shared.WALRecord, campa
 	// and RestartNode; fail closed if restoration fails rather than starting
 	// with stale/missing state.
 	if lastSnapMeta != nil && snapIndex > persistedApplied {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		n.setPartitionRestoring(partition, true)
-		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		_, restErr := shared.RestorePartitionSnapshot(rctx, n.db, partition, n.drv.objStoreURL, lastSnapMeta.Prefix, n.snapWorkDir)
 		cancel()
 		if restErr != nil {
@@ -453,6 +488,9 @@ func (d *Driver) CAS(ctx context.Context, partition uint64, key []byte, expected
 
 // TxnAppend implements clusterbench.AppendTxnDriver atomically inside Raft apply.
 func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterbench.TxnAppendOp) ([]clusterbench.TxnAppendOp, error) {
+	if err := shared.ValidateTxnAppendOps(ops); err != nil {
+		return nil, err
+	}
 	res, err := d.proposeCommand(ctx, shared.Command{
 		Op:        shared.CmdTxnAppend,
 		Partition: partition,
@@ -465,7 +503,7 @@ func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterb
 }
 
 func (d *Driver) proposeCommand(ctx context.Context, cmd shared.Command) (shared.CommandResult, error) {
-	if cmd.Partition == 0 || int(cmd.Partition) > d.cfg.Partitions {
+	if !d.validPartition(cmd.Partition) {
 		return shared.CommandResult{}, clusterbench.ErrInvalidPartition
 	}
 	propID := d.reqSeq.Add(1)
@@ -473,6 +511,9 @@ func (d *Driver) proposeCommand(ctx context.Context, cmd shared.Command) (shared
 	payload := make([]byte, 8+len(cmdBytes))
 	binary.BigEndian.PutUint64(payload[0:8], propID)
 	copy(payload[8:], cmdBytes)
+	if len(payload) > maxRaftProposalPayloadBytes {
+		return shared.CommandResult{}, fmt.Errorf("etcdmultiraft: proposal payload size %d exceeds max %d bytes", len(payload), maxRaftProposalPayloadBytes)
+	}
 
 	// Wake partition across live nodes in case it had quiesced.
 	d.wakePartition(cmd.Partition)
@@ -508,7 +549,7 @@ func (d *Driver) proposeCommand(ctx context.Context, cmd shared.Command) (shared
 }
 
 func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consistency clusterbench.ReadConsistency) ([]byte, bool, error) {
-	if partition == 0 || int(partition) > d.cfg.Partitions {
+	if !d.validPartition(partition) {
 		return nil, false, clusterbench.ErrInvalidPartition
 	}
 	if consistency == clusterbench.ReadEventual {
@@ -592,7 +633,7 @@ func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
 		return nil
 	}
 
-	n, err := d.startNode(nodeID, false)
+	n, err := d.startNode(ctx, nodeID, false)
 	if err != nil {
 		return err
 	}
@@ -695,6 +736,9 @@ func (d *Driver) LeaderNode(partition uint64) (int, bool) {
 // delivery, heals network connectivity, and waits until laggingNodeID installs
 // the snapshot and catches up.
 func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64, laggingNodeID int) (clusterbench.SnapshotRejoinResult, error) {
+	if !d.validPartition(partition) {
+		return clusterbench.SnapshotRejoinResult{}, clusterbench.ErrInvalidPartition
+	}
 	start := time.Now()
 	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv()
 
@@ -928,6 +972,7 @@ type raftWorker struct {
 	allGroups    map[uint64]*raftGroup
 	activeGroups map[uint64]*raftGroup
 	inbox        chan workerCmd
+	tickPending  atomic.Bool
 }
 
 type raftGroup struct {
@@ -1026,7 +1071,7 @@ func (n *raftNode) leaderState(partition uint64) (uint64, bool) {
 }
 
 func (n *raftNode) health(partition uint64) *partHealth {
-	if partition == 0 || int(partition) > len(n.partHealth) {
+	if partition == 0 || partition > uint64(len(n.partHealth)) {
 		return nil
 	}
 	return &n.partHealth[int(partition-1)]
@@ -1103,9 +1148,13 @@ func (n *raftNode) tickLoop() {
 				continue
 			}
 			for _, w := range n.workers {
+				if !w.tickPending.CompareAndSwap(false, true) {
+					continue
+				}
 				select {
 				case w.inbox <- workerCmd{kind: cmdTick}:
 				default:
+					w.tickPending.Store(false)
 				}
 			}
 		}
@@ -1261,7 +1310,7 @@ func (n *raftNode) onWireBatch(_ int, payload []byte) {
 		}
 		msg := &raftpb.Message{}
 		if err := proto.Unmarshal(payload[off:off+mlen], msg); err == nil {
-			if part >= 1 && int(part) <= n.drv.cfg.Partitions {
+			if n.drv.validPartition(part) {
 				w := n.workerFor(part)
 				select {
 				case w.inbox <- workerCmd{kind: cmdStep, partition: part, msg: msg}:
@@ -1337,6 +1386,7 @@ func (w *raftWorker) wakeGroup(g *raftGroup) {
 func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 	switch cmd.kind {
 	case cmdTick:
+		w.tickPending.Store(false)
 		for part, g := range w.activeGroups {
 			if g.applyErr != nil {
 				continue
@@ -1367,7 +1417,8 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 			}
 
 			// Quiescence check: followers quiesce before the leader so a follower
-			// never spuriously times out after the leader stops sending heartbeats.
+			// never spuriously times out after the leader stops sending heartbeats,
+			// and a leader never quiesces while any replica still lags commitIndex.
 			if st.Lead != 0 && len(g.pendingProps) == 0 && len(g.pendingReads) == 0 &&
 				g.pendingSnapReady == nil && g.lastSnapErr == nil && g.applyErr == nil &&
 				g.appliedIndex >= g.commitIndex && g.appliedIndex > 0 {
@@ -1377,10 +1428,23 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 					threshold = leaderQuiesceTicks
 				}
 				if g.idleTicks >= threshold {
-					g.active = false
-					delete(w.activeGroups, part)
-					w.node.activeGroups.Add(-1)
-					w.node.quiescentGroups.Add(1)
+					canQuiesce := true
+					if st.RaftState == raft.StateLeader {
+						for _, pr := range g.rn.Status().Progress {
+							if pr.Match < g.commitIndex {
+								canQuiesce = false
+								break
+							}
+						}
+					}
+					if canQuiesce {
+						g.active = false
+						delete(w.activeGroups, part)
+						w.node.activeGroups.Add(-1)
+						w.node.quiescentGroups.Add(1)
+					} else {
+						g.idleTicks = 0
+					}
 				}
 			} else {
 				g.idleTicks = 0
@@ -1409,6 +1473,10 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 		g, ok := w.allGroups[cmd.partition]
 		if !ok {
 			cmd.propCh <- propReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		if len(cmd.payload) > maxRaftProposalPayloadBytes {
+			cmd.propCh <- propReply{err: fmt.Errorf("etcdmultiraft: proposal payload size %d exceeds max %d bytes", len(cmd.payload), maxRaftProposalPayloadBytes)}
 			return
 		}
 		if g.applyErr != nil {
@@ -1503,7 +1571,7 @@ func (w *raftWorker) handleCmd(cmd workerCmd, dirty map[uint64]*raftGroup) {
 				}
 				if werr := w.node.wal.Append(w.node.ctx, []shared.WALRecord{{
 					GroupID: g.partition,
-					Type:    shared.WALRecordSnapshot,
+					Type:    shared.WALRecordLocalSnapshot,
 					Payload: rawSnap,
 				}}); werr != nil {
 					cmd.snapCh <- snapReply{err: werr}
@@ -1631,11 +1699,33 @@ func (w *raftWorker) flushDirty(dirty map[uint64]*raftGroup) {
 		}
 
 		if len(rd.Entries) > 0 {
-			groupWAL = append(groupWAL, shared.WALRecord{
-				GroupID: g.partition,
-				Type:    shared.WALRecordEntries,
-				Payload: encodeEntries(rd.Entries),
-			})
+			chunks, err := encodeEntryChunks(rd.Entries, shared.MaxWALRecordPayloadBytes)
+			if err != nil {
+				eerr := fmt.Errorf("etcdmultiraft: partition %d encode entries: %w", g.partition, err)
+				if hasSnap {
+					g.lastSnapErr = eerr
+				} else {
+					g.applyErr = eerr
+					w.node.setPartitionApplyErr(g.partition, eerr)
+					w.node.leaderCache.Store(g.partition, cachedLeaderInfo{})
+				}
+				for id, pw := range g.pendingProps {
+					pw.ch <- propReply{err: eerr}
+					delete(g.pendingProps, id)
+				}
+				for id, rw := range g.pendingReads {
+					rw.ch <- readReply{err: eerr}
+					delete(g.pendingReads, id)
+				}
+				continue
+			}
+			for _, chunk := range chunks {
+				groupWAL = append(groupWAL, shared.WALRecord{
+					GroupID: g.partition,
+					Type:    shared.WALRecordEntries,
+					Payload: chunk,
+				})
+			}
 		}
 		if !raft.IsEmptyHardState(rd.HardState) {
 			rawHS, err := proto.Marshal(rd.HardState)
@@ -2065,24 +2155,52 @@ func (n *raftNode) applyEntriesToGroup(g *raftGroup, entries []*raftpb.Entry) er
 // Entry Batch Serialization & Quiet Raft Logger
 // -----------------------------------------------------------------------------
 
-func encodeEntries(entries []*raftpb.Entry) []byte {
-	raws := make([][]byte, len(entries))
-	total := 4
-	for i := range entries {
-		b, _ := proto.Marshal(entries[i])
-		raws[i] = b
-		total += 4 + len(b)
+func encodeEntryChunks(entries []*raftpb.Entry, maxPayloadBytes int) ([][]byte, error) {
+	if len(entries) == 0 {
+		return nil, nil
 	}
-	buf := make([]byte, total)
-	binary.BigEndian.PutUint32(buf[0:4], uint32(len(entries)))
-	off := 4
-	for _, b := range raws {
-		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(b)))
-		off += 4
-		copy(buf[off:off+len(b)], b)
-		off += len(b)
+	if maxPayloadBytes <= 0 {
+		maxPayloadBytes = shared.MaxWALRecordPayloadBytes
 	}
-	return buf
+	var (
+		chunks   [][]byte
+		curRaws  [][]byte
+		curTotal = 4
+	)
+	flush := func() {
+		if len(curRaws) == 0 {
+			return
+		}
+		buf := make([]byte, curTotal)
+		binary.BigEndian.PutUint32(buf[0:4], uint32(len(curRaws)))
+		off := 4
+		for _, b := range curRaws {
+			binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(b)))
+			off += 4
+			copy(buf[off:off+len(b)], b)
+			off += len(b)
+		}
+		chunks = append(chunks, buf)
+		curRaws = curRaws[:0]
+		curTotal = 4
+	}
+	for _, e := range entries {
+		b, err := proto.Marshal(e)
+		if err != nil {
+			return nil, err
+		}
+		itemBytes := 4 + len(b)
+		if 4+itemBytes > maxPayloadBytes {
+			return nil, fmt.Errorf("single Raft entry (%d bytes) exceeds WAL max payload %d bytes", 4+itemBytes, maxPayloadBytes)
+		}
+		if len(curRaws) > 0 && curTotal+itemBytes > maxPayloadBytes {
+			flush()
+		}
+		curRaws = append(curRaws, b)
+		curTotal += itemBytes
+	}
+	flush()
+	return chunks, nil
 }
 
 func decodeEntries(raw []byte) ([]*raftpb.Entry, error) {

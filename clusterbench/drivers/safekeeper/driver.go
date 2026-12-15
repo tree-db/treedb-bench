@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,13 +48,14 @@ var (
 )
 
 const (
-	raftTickInterval     = 10 * time.Millisecond
-	electionTick         = 10
-	heartbeatTick        = 2
-	followerQuiesceTicks = 15
-	leaderQuiesceTicks   = 30
-	maxWorkersPerNode    = 16
-	tailReadPageBytes    = 16 << 20
+	raftTickInterval          = 10 * time.Millisecond
+	electionTick              = 10
+	heartbeatTick             = 2
+	followerQuiesceTicks      = 15
+	leaderQuiesceTicks        = 30
+	maxWorkersPerNode         = 16
+	tailReadPageBytes         = 16 << 20
+	maxSKProposalPayloadBytes = shared.MaxWALRecordPayloadBytes - (1 << 20)
 )
 
 // Driver implements clusterbench.ClusterDriver, CASDriver, and AppendTxnDriver
@@ -69,7 +71,7 @@ type Driver struct {
 	objStoreURL string
 	logNodes    map[int]*skNode
 	peers       []raft.Peer
-	rejoinMu    []sync.Mutex
+	rejoinSem   []chan struct{}
 	reqSeq      atomic.Uint64
 
 	ownerMu sync.Mutex
@@ -78,6 +80,7 @@ type Driver struct {
 
 type ownerPartState struct {
 	mu          sync.Mutex
+	hydrating   atomic.Bool
 	appliedLSN  uint64
 	snapPrefix  string
 	propResults map[uint64]shared.CommandResult
@@ -161,7 +164,10 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	for i := 0; i < cfg.Nodes; i++ {
 		d.peers[i] = raft.Peer{ID: uint64(i + 1)}
 	}
-	d.rejoinMu = make([]sync.Mutex, cfg.Partitions)
+	d.rejoinSem = make([]chan struct{}, cfg.Partitions)
+	for i := range d.rejoinSem {
+		d.rejoinSem[i] = make(chan struct{}, 1)
+	}
 	d.started = true
 	d.mu.Unlock()
 
@@ -295,13 +301,17 @@ func (d *Driver) catchUpOwnerPartition(ctx context.Context, owner *ownerInstance
 	}
 
 	// If Safekeeper compacted past curLSN, hydrate base state from immutable
-	// S3Sim objstore snapshot first!
+	// S3Sim objstore snapshot first! Mark partition hydrating BEFORE clearing
+	// keys so concurrent ReadEventual callers never observe partial/empty state,
+	// and clear ONLY after full restore succeeds (keeping retries able to repair).
 	if snapMeta != nil && snapMeta.AppliedIndex > curLSN && snapMeta.Prefix != "" {
-		if ps.snapPrefix != snapMeta.Prefix {
+		if ps.snapPrefix != snapMeta.Prefix || ps.hydrating.Load() {
+			ps.hydrating.Store(true)
 			if _, err := shared.RestorePartitionSnapshot(ctx, owner.db, partition, d.objStoreURL, snapMeta.Prefix, owner.snapWorkDir); err != nil {
 				return fmt.Errorf("safekeeper: hydrate snapshot %q: %w", snapMeta.Prefix, err)
 			}
 			ps.snapPrefix = snapMeta.Prefix
+			ps.hydrating.Store(false)
 		}
 		curLSN = snapMeta.AppliedIndex
 		ps.appliedLSN = curLSN
@@ -391,7 +401,14 @@ func (d *Driver) CAS(ctx context.Context, partition uint64, key []byte, expected
 	return res.CASSwapped, res.ActualVal, res.ActualExists, nil
 }
 
+func (d *Driver) validPartition(partition uint64) bool {
+	return partition >= 1 && d.cfg.Partitions > 0 && partition <= uint64(d.cfg.Partitions)
+}
+
 func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterbench.TxnAppendOp) ([]clusterbench.TxnAppendOp, error) {
+	if err := shared.ValidateTxnAppendOps(ops); err != nil {
+		return nil, err
+	}
 	res, err := d.executeMutation(ctx, shared.Command{
 		Op:        shared.CmdTxnAppend,
 		Partition: partition,
@@ -404,7 +421,7 @@ func (d *Driver) TxnAppend(ctx context.Context, partition uint64, ops []clusterb
 }
 
 func (d *Driver) executeMutation(ctx context.Context, cmd shared.Command) (shared.CommandResult, error) {
-	if cmd.Partition == 0 || int(cmd.Partition) > d.cfg.Partitions {
+	if !d.validPartition(cmd.Partition) {
 		return shared.CommandResult{}, clusterbench.ErrInvalidPartition
 	}
 	propID := d.reqSeq.Add(1)
@@ -412,6 +429,9 @@ func (d *Driver) executeMutation(ctx context.Context, cmd shared.Command) (share
 	payload := make([]byte, 8+len(cmdBytes))
 	binary.BigEndian.PutUint64(payload[0:8], propID)
 	copy(payload[8:], cmdBytes)
+	if len(payload) > maxSKProposalPayloadBytes {
+		return shared.CommandResult{}, fmt.Errorf("safekeeper: proposal payload size %d exceeds max %d bytes", len(payload), maxSKProposalPayloadBytes)
+	}
 
 	// 1. Append compact WAL frame to 3-node Safekeeper Quorum Log.
 	lsn, err := d.appendToSafekeeper(ctx, cmd.Partition, propID, payload)
@@ -452,7 +472,7 @@ func (d *Driver) executeMutation(ctx context.Context, cmd shared.Command) (share
 }
 
 func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consistency clusterbench.ReadConsistency) ([]byte, bool, error) {
-	if partition == 0 || int(partition) > d.cfg.Partitions {
+	if !d.validPartition(partition) {
 		return nil, false, clusterbench.ErrInvalidPartition
 	}
 	owner, err := d.ensureLiveOwner()
@@ -466,8 +486,14 @@ func (d *Driver) Get(ctx context.Context, partition uint64, key []byte, consiste
 			return nil, false, errNodeStopped
 		}
 		ps := owner.part(partition)
+		if ps.hydrating.Load() {
+			return nil, false, fmt.Errorf("safekeeper: partition %d snapshot hydration in progress or incomplete", partition)
+		}
 		ps.mu.Lock()
 		defer ps.mu.Unlock()
+		if ps.hydrating.Load() {
+			return nil, false, fmt.Errorf("safekeeper: partition %d snapshot hydration in progress or incomplete", partition)
+		}
 		return shared.TreeDBGet(owner.db, shared.PartitionKey(partition, key))
 	}
 
@@ -643,6 +669,9 @@ func (d *Driver) ClearS3Fault() error {
 }
 
 func (d *Driver) LeaderNode(partition uint64) (int, bool) {
+	if !d.validPartition(partition) {
+		return 0, false
+	}
 	if n := d.pickLogLeader(partition); n != nil {
 		return n.id, true
 	}
@@ -654,14 +683,19 @@ func (d *Driver) LeaderNode(partition uint64) (int, bool) {
 // appliedLSN, heals laggingNodeID so Safekeeper catches up via snapshot, and
 // verifies standby hydration from S3Sim + WAL tail replay.
 func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64, laggingNodeID int) (clusterbench.SnapshotRejoinResult, error) {
-	if partition == 0 || int(partition) > d.cfg.Partitions {
+	if !d.validPartition(partition) {
 		return clusterbench.SnapshotRejoinResult{}, clusterbench.ErrInvalidPartition
 	}
-	// Serialize snapshot/compaction/standby-rejoin per partition so concurrent
-	// compactions cannot advance Raft's FirstIndex past snapLSN while standby
-	// tail replay is in flight.
-	d.rejoinMu[int(partition-1)].Lock()
-	defer d.rejoinMu[int(partition-1)].Unlock()
+	// Context-aware per-partition serialization so concurrent compactions
+	// cannot advance Raft's FirstIndex past snapLSN while standby tail replay
+	// is in flight, while still unblocking immediately on ctx.Done().
+	sem := d.rejoinSem[int(partition-1)]
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return clusterbench.SnapshotRejoinResult{}, ctx.Err()
+	}
 
 	start := time.Now()
 	wireStart := d.net.WireBytesSent() + d.net.WireBytesRecv()
@@ -797,6 +831,21 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 					_ = stDB.Close()
 					return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: decode standby WAL tail frame lsn=%d: %w", fr.lsn, derr)
 				}
+				// Seed append-only tails from pre-apply standby state so the
+				// first TxnOpAppend establishes an exact expected list sample.
+				if !tracker.hasSample && cmd.Op == shared.CmdTxnAppend {
+					for _, op := range cmd.TxnOps {
+						if op.Kind == clusterbench.TxnOpAppend {
+							preVal, preFound, gerr := shared.TreeDBGet(stDB, shared.PartitionKey(partition, []byte(op.Key)))
+							if gerr != nil {
+								_ = stDB.Close()
+								return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: read standby pre-append state for key %q: %w", op.Key, gerr)
+							}
+							tracker.SeedSample([]byte(op.Key), preFound, preVal)
+							break
+						}
+					}
+				}
 				res, aerr := shared.ApplyCommandWithResult(stDB, cmd)
 				if aerr != nil {
 					_ = stDB.Close()
@@ -813,11 +862,14 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	}
 
 	// Verify reconstructed standby TreeDB contains the expected applied state.
-	if tracker.has {
+	if tracker.hasSample {
 		got, found, gerr := shared.TreeDBGet(stDB, shared.PartitionKey(partition, tracker.key))
-		if gerr != nil || !found || !bytes.Equal(got, tracker.val) {
+		if gerr != nil || found != tracker.expectedExists || (tracker.expectedExists && !bytes.Equal(got, tracker.expectedVal)) {
 			_ = stDB.Close()
-			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("safekeeper: standby verification mismatch for key %q: found=%v err=%v", string(tracker.key), found, gerr)
+			return clusterbench.SnapshotRejoinResult{}, fmt.Errorf(
+				"safekeeper: standby verification mismatch for key %q: got found=%v want found=%v err=%v",
+				string(tracker.key), found, tracker.expectedExists, gerr,
+			)
 		}
 	}
 	if err := stDB.Close(); err != nil {
@@ -981,9 +1033,25 @@ type logFrame struct {
 }
 
 type standbyVerifyTracker struct {
-	key []byte
-	val []byte
-	has bool
+	hasSample      bool
+	key            []byte
+	expectedExists bool
+	expectedVal    []byte
+}
+
+func (t *standbyVerifyTracker) SeedSample(key []byte, exists bool, val []byte) {
+	t.hasSample = true
+	t.key = append([]byte(nil), key...)
+	t.expectedExists = exists
+	if exists {
+		if val == nil {
+			t.expectedVal = []byte{}
+		} else {
+			t.expectedVal = append([]byte(nil), val...)
+		}
+	} else {
+		t.expectedVal = nil
+	}
 }
 
 func (t *standbyVerifyTracker) Observe(cmd shared.Command, res shared.CommandResult) {
@@ -993,29 +1061,32 @@ func (t *standbyVerifyTracker) Observe(cmd shared.Command, res shared.CommandRes
 		if v == nil {
 			v = []byte{}
 		}
+		t.hasSample = true
 		t.key = append([]byte(nil), cmd.Key...)
-		t.val = append([]byte(nil), v...)
-		t.has = true
+		t.expectedExists = true
+		t.expectedVal = append([]byte(nil), v...)
 	case shared.CmdDelete:
-		if t.has && bytes.Equal(cmd.Key, t.key) {
-			t.has = false
-			t.key = nil
-			t.val = nil
+		if !t.hasSample || bytes.Equal(cmd.Key, t.key) {
+			t.hasSample = true
+			t.key = append([]byte(nil), cmd.Key...)
+			t.expectedExists = false
+			t.expectedVal = nil
 		}
 	case shared.CmdCAS:
 		if res.CASSwapped {
-			if !t.has || bytes.Equal(cmd.Key, t.key) {
+			if !t.hasSample || bytes.Equal(cmd.Key, t.key) {
 				v := res.ActualVal
 				if v == nil {
 					v = []byte{}
 				}
+				t.hasSample = true
 				t.key = append([]byte(nil), cmd.Key...)
-				t.val = append([]byte(nil), v...)
-				t.has = true
+				t.expectedExists = true
+				t.expectedVal = append([]byte(nil), v...)
 			}
 		}
 	case shared.CmdTxnAppend:
-		if t.has {
+		if t.hasSample {
 			var appended []int64
 			for _, op := range cmd.TxnOps {
 				if op.Kind == clusterbench.TxnOpAppend && op.Key == string(t.key) {
@@ -1023,9 +1094,13 @@ func (t *standbyVerifyTracker) Observe(cmd shared.Command, res shared.CommandRes
 				}
 			}
 			if len(appended) > 0 {
-				cur := shared.DecodeInt64List(t.val)
+				var cur []int64
+				if t.expectedExists && len(t.expectedVal) > 0 {
+					cur = shared.DecodeInt64List(t.expectedVal)
+				}
 				cur = append(cur, appended...)
-				t.val = shared.EncodeInt64List(cur)
+				t.expectedExists = true
+				t.expectedVal = shared.EncodeInt64List(cur)
 			}
 		}
 	}
@@ -1141,6 +1216,7 @@ type skWorker struct {
 	allGroups    map[uint64]*skGroup
 	activeGroups map[uint64]*skGroup
 	inbox        chan skCmd
+	tickPending  atomic.Bool
 }
 
 type skGroup struct {
@@ -1152,6 +1228,7 @@ type skGroup struct {
 	appliedIndex        uint64
 	leaderCommittedTerm uint64
 	lastSnapMeta        *shared.PartitionSnapshotMeta
+	walErr              error
 	active              bool
 	idleTicks           int
 	pendingProps        map[uint64]*skPropWaiter
@@ -1297,16 +1374,34 @@ func (n *skNode) initGroup(partition uint64, walRecs []shared.WALRecord, isResta
 
 	for _, rec := range walRecs {
 		switch rec.Type {
-		case shared.WALRecordSnapshot:
+		case shared.WALRecordSnapshot, shared.WALRecordLocalSnapshot:
 			snap := &raftpb.Snapshot{}
 			if err := proto.Unmarshal(rec.Payload, snap); err != nil {
 				return nil, err
 			}
 			if !raft.IsEmptySnap(snap) {
+				idx := snap.GetMetadata().GetIndex()
+				var preservedTail []*raftpb.Entry
+				if rec.Type == shared.WALRecordLocalSnapshot {
+					lastIdx, _ := storage.LastIndex()
+					firstIdx, _ := storage.FirstIndex()
+					if lastIdx > idx && idx+1 >= firstIdx {
+						tail, err := storage.Entries(idx+1, lastIdx+1, math.MaxUint64)
+						if err != nil {
+							return nil, fmt.Errorf("safekeeper: preserve wal suffix above local snapshot %d: %w", idx, err)
+						}
+						preservedTail = tail
+					}
+				}
 				if err := storage.ApplySnapshot(snap); err != nil && !errors.Is(err, raft.ErrSnapOutOfDate) {
 					return nil, err
 				}
-				if idx := snap.GetMetadata().GetIndex(); idx > snapIndex {
+				if len(preservedTail) > 0 {
+					if err := storage.Append(preservedTail); err != nil {
+						return nil, fmt.Errorf("safekeeper: restore wal suffix above local snapshot %d: %w", idx, err)
+					}
+				}
+				if idx > snapIndex {
 					snapIndex = idx
 					snapTerm = snap.GetMetadata().GetTerm()
 					if len(snap.GetData()) > 0 {
@@ -1455,9 +1550,13 @@ func (n *skNode) tickLoop() {
 				continue
 			}
 			for _, w := range n.workers {
+				if !w.tickPending.CompareAndSwap(false, true) {
+					continue
+				}
 				select {
 				case w.inbox <- skCmd{kind: skCmdTick}:
 				default:
+					w.tickPending.Store(false)
 				}
 			}
 		}
@@ -1591,7 +1690,7 @@ func (n *skNode) onWireBatch(_ int, payload []byte) {
 		}
 		msg := &raftpb.Message{}
 		if err := proto.Unmarshal(payload[off:off+mlen], msg); err == nil {
-			if part >= 1 && int(part) <= n.drv.cfg.Partitions {
+			if n.drv.validPartition(part) {
 				w := n.workerFor(part)
 				select {
 				case w.inbox <- skCmd{kind: skCmdStep, partition: part, msg: msg}:
@@ -1664,7 +1763,11 @@ func (w *skWorker) wakeGroup(g *skGroup) {
 func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 	switch cmd.kind {
 	case skCmdTick:
+		w.tickPending.Store(false)
 		for part, g := range w.activeGroups {
+			if g.walErr != nil {
+				continue
+			}
 			g.rn.Tick()
 			dirty[part] = g
 
@@ -1689,17 +1792,30 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 			}
 
 			if st.Lead != 0 && len(g.pendingProps) == 0 && len(g.pendingReads) == 0 &&
-				g.appliedIndex >= g.commitIndex && g.appliedIndex > 0 {
+				g.walErr == nil && g.appliedIndex >= g.commitIndex && g.appliedIndex > 0 {
 				g.idleTicks++
 				threshold := followerQuiesceTicks
 				if st.RaftState == raft.StateLeader {
 					threshold = leaderQuiesceTicks
 				}
 				if g.idleTicks >= threshold {
-					g.active = false
-					delete(w.activeGroups, part)
-					w.node.activeGroups.Add(-1)
-					w.node.quiescentGroups.Add(1)
+					canQuiesce := true
+					if st.RaftState == raft.StateLeader {
+						for _, pr := range g.rn.Status().Progress {
+							if pr.Match < g.commitIndex {
+								canQuiesce = false
+								break
+							}
+						}
+					}
+					if canQuiesce {
+						g.active = false
+						delete(w.activeGroups, part)
+						w.node.activeGroups.Add(-1)
+						w.node.quiescentGroups.Add(1)
+					} else {
+						g.idleTicks = 0
+					}
 				}
 			} else {
 				g.idleTicks = 0
@@ -1707,13 +1823,13 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 		}
 
 	case skCmdWake:
-		if g, ok := w.allGroups[cmd.partition]; ok {
+		if g, ok := w.allGroups[cmd.partition]; ok && g.walErr == nil {
 			w.wakeGroup(g)
 			dirty[cmd.partition] = g
 		}
 
 	case skCmdStep:
-		if g, ok := w.allGroups[cmd.partition]; ok {
+		if g, ok := w.allGroups[cmd.partition]; ok && g.walErr == nil {
 			mt := cmd.msg.GetType()
 			isBackground := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp ||
 				(mt == raftpb.MsgApp && len(cmd.msg.GetEntries()) == 0) || mt == raftpb.MsgAppResp
@@ -1728,6 +1844,14 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 		g, ok := w.allGroups[cmd.partition]
 		if !ok {
 			cmd.propCh <- skPropReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		if len(cmd.payload) > maxSKProposalPayloadBytes {
+			cmd.propCh <- skPropReply{err: fmt.Errorf("safekeeper: proposal payload size %d exceeds max %d bytes", len(cmd.payload), maxSKProposalPayloadBytes)}
+			return
+		}
+		if g.walErr != nil {
+			cmd.propCh <- skPropReply{err: g.walErr}
 			return
 		}
 		w.wakeGroup(g)
@@ -1749,6 +1873,10 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 			cmd.readCh <- skReadReply{err: clusterbench.ErrInvalidPartition}
 			return
 		}
+		if g.walErr != nil {
+			cmd.readCh <- skReadReply{err: g.walErr}
+			return
+		}
 		w.wakeGroup(g)
 		st := g.rn.BasicStatus()
 		if st.RaftState != raft.StateLeader {
@@ -1768,6 +1896,10 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 		g, ok := w.allGroups[cmd.partition]
 		if !ok {
 			cmd.tailCh <- skTailReply{err: clusterbench.ErrInvalidPartition}
+			return
+		}
+		if g.walErr != nil {
+			cmd.tailCh <- skTailReply{err: g.walErr}
 			return
 		}
 		if g.commitIndex < cmd.upToLSN {
@@ -1811,6 +1943,10 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 			cmd.errCh <- clusterbench.ErrInvalidPartition
 			return
 		}
+		if g.walErr != nil {
+			cmd.errCh <- g.walErr
+			return
+		}
 		w.wakeGroup(g)
 		if cmd.upToLSN > 0 {
 			snap, err := g.storage.CreateSnapshot(cmd.upToLSN, g.confState, cmd.payload)
@@ -1819,12 +1955,19 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 				return
 			}
 			if err == nil {
-				if rawSnap, merr := proto.Marshal(snap); merr == nil {
-					_ = w.node.wal.Append(w.node.ctx, []shared.WALRecord{{
-						GroupID: g.partition,
-						Type:    shared.WALRecordSnapshot,
-						Payload: rawSnap,
-					}})
+				rawSnap, merr := proto.Marshal(snap)
+				if merr != nil {
+					cmd.errCh <- merr
+					return
+				}
+				if werr := w.node.wal.Append(w.node.ctx, []shared.WALRecord{{
+					GroupID: g.partition,
+					Type:    shared.WALRecordLocalSnapshot,
+					Payload: rawSnap,
+				}}); werr != nil {
+					w.haltGroup(g, fmt.Errorf("safekeeper: partition %d persist local snapshot WAL: %w", g.partition, werr))
+					cmd.errCh <- g.walErr
+					return
 				}
 				var meta shared.PartitionSnapshotMeta
 				if json.Unmarshal(cmd.payload, &meta) == nil {
@@ -1842,6 +1985,21 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[uint64]*skGroup) {
 		} else {
 			cmd.idxCh <- 0
 		}
+	}
+}
+
+func (w *skWorker) haltGroup(g *skGroup, err error) {
+	if g.walErr == nil {
+		g.walErr = err
+	}
+	w.node.leaderCache.Store(g.partition, cachedSKLeader{})
+	for id, pw := range g.pendingProps {
+		pw.ch <- skPropReply{err: g.walErr}
+		delete(g.pendingProps, id)
+	}
+	for id, rw := range g.pendingReads {
+		rw.ch <- skReadReply{err: g.walErr}
+		delete(g.pendingReads, id)
 	}
 }
 
@@ -1863,38 +2021,58 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 
 	for part, g := range dirty {
 		delete(dirty, part)
+		if g.walErr != nil {
+			w.haltGroup(g, g.walErr)
+			continue
+		}
 		if !g.rn.HasReady() {
 			w.updateLeaderCache(g)
 			continue
 		}
 		rd := g.rn.Ready()
-		items = append(items, readyItem{g: g, rd: rd})
+		var groupWAL []shared.WALRecord
 
 		if !raft.IsEmptySnap(rd.Snapshot) {
-			if raw, err := proto.Marshal(rd.Snapshot); err == nil {
-				walRecs = append(walRecs, shared.WALRecord{
-					GroupID: g.partition,
-					Type:    shared.WALRecordSnapshot,
-					Payload: raw,
-				})
+			raw, err := proto.Marshal(rd.Snapshot)
+			if err != nil {
+				w.haltGroup(g, fmt.Errorf("safekeeper: partition %d marshal snapshot: %w", g.partition, err))
+				continue
 			}
-		}
-		if len(rd.Entries) > 0 {
-			walRecs = append(walRecs, shared.WALRecord{
+			groupWAL = append(groupWAL, shared.WALRecord{
 				GroupID: g.partition,
-				Type:    shared.WALRecordEntries,
-				Payload: encodeEntries(rd.Entries),
+				Type:    shared.WALRecordSnapshot,
+				Payload: raw,
 			})
 		}
-		if !raft.IsEmptyHardState(rd.HardState) {
-			if raw, err := proto.Marshal(rd.HardState); err == nil {
-				walRecs = append(walRecs, shared.WALRecord{
+		if len(rd.Entries) > 0 {
+			chunks, err := encodeEntryChunks(rd.Entries, shared.MaxWALRecordPayloadBytes)
+			if err != nil {
+				w.haltGroup(g, fmt.Errorf("safekeeper: partition %d encode entries: %w", g.partition, err))
+				continue
+			}
+			for _, chunk := range chunks {
+				groupWAL = append(groupWAL, shared.WALRecord{
 					GroupID: g.partition,
-					Type:    shared.WALRecordHardState,
-					Payload: raw,
+					Type:    shared.WALRecordEntries,
+					Payload: chunk,
 				})
 			}
 		}
+		if !raft.IsEmptyHardState(rd.HardState) {
+			raw, err := proto.Marshal(rd.HardState)
+			if err != nil {
+				w.haltGroup(g, fmt.Errorf("safekeeper: partition %d marshal hardstate: %w", g.partition, err))
+				continue
+			}
+			groupWAL = append(groupWAL, shared.WALRecord{
+				GroupID: g.partition,
+				Type:    shared.WALRecordHardState,
+				Payload: raw,
+			})
+		}
+
+		walRecs = append(walRecs, groupWAL...)
+		items = append(items, readyItem{g: g, rd: rd})
 	}
 
 	if len(items) == 0 {
@@ -1902,6 +2080,11 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 	}
 	if len(walRecs) > 0 {
 		if err := w.node.wal.Append(w.node.ctx, walRecs); err != nil {
+			// Never silently drop taken Ready batches on WAL append failure:
+			// halt every affected group and settle all pending requests!
+			for _, it := range items {
+				w.haltGroup(it.g, fmt.Errorf("safekeeper: partition %d wal append failed: %w", it.g.partition, err))
+			}
 			return
 		}
 	}
@@ -2005,6 +2188,10 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 }
 
 func (w *skWorker) updateLeaderCache(g *skGroup) bool {
+	if g.walErr != nil {
+		w.node.leaderCache.Store(g.partition, cachedSKLeader{})
+		return false
+	}
 	st := g.rn.BasicStatus()
 	isLeader := st.RaftState == raft.StateLeader
 	w.node.leaderCache.Store(g.partition, cachedSKLeader{isLeader: isLeader, term: st.GetTerm()})
@@ -2052,24 +2239,52 @@ func applySKCommitted(g *skGroup, entries []*raftpb.Entry) {
 	}
 }
 
-func encodeEntries(entries []*raftpb.Entry) []byte {
-	raws := make([][]byte, len(entries))
-	total := 4
-	for i := range entries {
-		b, _ := proto.Marshal(entries[i])
-		raws[i] = b
-		total += 4 + len(b)
+func encodeEntryChunks(entries []*raftpb.Entry, maxPayloadBytes int) ([][]byte, error) {
+	if len(entries) == 0 {
+		return nil, nil
 	}
-	buf := make([]byte, total)
-	binary.BigEndian.PutUint32(buf[0:4], uint32(len(entries)))
-	off := 4
-	for _, b := range raws {
-		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(b)))
-		off += 4
-		copy(buf[off:off+len(b)], b)
-		off += len(b)
+	if maxPayloadBytes <= 0 {
+		maxPayloadBytes = shared.MaxWALRecordPayloadBytes
 	}
-	return buf
+	var (
+		chunks   [][]byte
+		curRaws  [][]byte
+		curTotal = 4
+	)
+	flush := func() {
+		if len(curRaws) == 0 {
+			return
+		}
+		buf := make([]byte, curTotal)
+		binary.BigEndian.PutUint32(buf[0:4], uint32(len(curRaws)))
+		off := 4
+		for _, b := range curRaws {
+			binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(b)))
+			off += 4
+			copy(buf[off:off+len(b)], b)
+			off += len(b)
+		}
+		chunks = append(chunks, buf)
+		curRaws = curRaws[:0]
+		curTotal = 4
+	}
+	for _, e := range entries {
+		b, err := proto.Marshal(e)
+		if err != nil {
+			return nil, err
+		}
+		itemBytes := 4 + len(b)
+		if 4+itemBytes > maxPayloadBytes {
+			return nil, fmt.Errorf("single Raft entry (%d bytes) exceeds WAL max payload %d bytes", 4+itemBytes, maxPayloadBytes)
+		}
+		if len(curRaws) > 0 && curTotal+itemBytes > maxPayloadBytes {
+			flush()
+		}
+		curRaws = append(curRaws, b)
+		curTotal += itemBytes
+	}
+	flush()
+	return chunks, nil
 }
 
 func readStorageTailEntries(storage *raft.MemoryStorage, lo, upToLSN, maxPageBytes uint64) ([]logFrame, error) {

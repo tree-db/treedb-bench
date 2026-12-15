@@ -467,6 +467,19 @@ func ApplyCommandWithMeta(db *treedb.DB, cmd Command, metaKey, metaVal []byte) (
 	}
 }
 
+// ValidateTxnAppendOps validates every micro-operation kind in ops upfront at
+// public driver admission so malformed ops are rejected before consensus.
+func ValidateTxnAppendOps(ops []clusterbench.TxnAppendOp) error {
+	for i, op := range ops {
+		switch op.Kind {
+		case clusterbench.TxnOpRead, clusterbench.TxnOpAppend:
+		default:
+			return fmt.Errorf("shared: unknown TxnAppendOpKind %d at index %d", op.Kind, i)
+		}
+	}
+	return nil
+}
+
 // EncodeUint64 encodes v in 8-byte big-endian form.
 func EncodeUint64(v uint64) []byte {
 	var b [8]byte
