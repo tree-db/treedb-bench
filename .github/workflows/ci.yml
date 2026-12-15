@@ -38,8 +38,8 @@ jobs:
             gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
       - name: Vet and Core Tests
         run: |
-          go vet -trimpath ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
-          go test -trimpath -race -short -timeout 10m ./clusterbench/... ./cmd/treedb_cluster_bench
+          go vet -trimpath ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb ./cmd/pg_ycsb
+          go test -trimpath -race -short -timeout 10m ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/pg_ycsb
           go test -trimpath ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench -run TestProfileArtifactDir
           go test -trimpath -tags sqlite_bench ./collections_comparators -run 'TestSQLite|TestParseSQLite'
           go build -trimpath ./cmd/treedb_cluster_bench ./cmd/unified_bench ./cmd/benchprof ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
