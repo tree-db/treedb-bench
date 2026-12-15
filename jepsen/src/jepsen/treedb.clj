@@ -38,10 +38,11 @@
             [jepsen.net :as net]
             [jepsen.os :as os]
             [jepsen.os.debian :as debian]
+            [jepsen.store :as store]
             [jepsen.tests :as tests]
             [jepsen.tests.cycle.append :as append]
             [knossos.model :as model])
-  (:import (java.io IOException)
+  (:import (java.io File IOException)
            (java.net ConnectException SocketTimeoutException)
            (java.util UUID))
   (:gen-class))
@@ -437,12 +438,14 @@
 
       :else nil)))
 
-(defn- discover-leader-node
+(defn discover-leader-node
   "Queries /v1/health on configured endpoints to identify the live leader host
-  for target partition. Returns nil if no active leader can be determined."
+  for the requested partition (:partition test, default 1). Returns nil if no
+  endpoint reports an active leader for that exact partition."
   [test]
   (let [nodes (vec (:nodes test))
-        part-key (keyword (str (or (:partition test) 1)))
+        part-str (str (or (:partition test) 1))
+        part-key (keyword part-str)
         timeout-ms (max 2000 (or (:request-timeout-ms test) 3000))
         urls (distinct
               (if (and (some? (:node-port test)) (pos? (:node-port test)))
@@ -452,10 +455,12 @@
             (try
               (let [{:keys [status body]} (get-json url "/v1/health" timeout-ms)
                     leaders (:leaders body)]
-                (when (and (= 200 status) (map? leaders) (seq leaders))
-                  (let [candidate (or (get leaders part-key)
-                                      (second (first leaders)))]
-                    (resolve-leader-hostname nodes candidate))))
+                (when (and (= 200 status) (map? leaders))
+                  (let [candidate (if (contains? leaders part-key)
+                                    (get leaders part-key)
+                                    (get leaders part-str))]
+                    (when (some? candidate)
+                      (resolve-leader-hostname nodes candidate)))))
               (catch Throwable _ nil)))
           urls)))
 
@@ -704,6 +709,16 @@
 
     :else false))
 
+(defn- nemesis-op-error?
+  "Returns true if a nemesis event indicates failure either via top-level
+  :error/:exception fields (how Jepsen records exceptions thrown inside
+  nemesis/invoke!) or via an error-bearing :value payload."
+  [op]
+  (boolean
+   (or (some? (:error op))
+       (some? (:exception op))
+       (nemesis-error-value? (:value op)))))
+
 (def ^:private os-start-f->fault
   {:start-partition-ring   :partition-majorities-ring
    :start-partition-halves :partition-halves
@@ -713,15 +728,26 @@
    :kill-leader            :kill-leader
    :bump-clock             :clock})
 
-(defn- canonical-fault-name [nem-mode f]
+(defn- canonical-fault-name [nem-mode op]
   (case nem-mode
-    :os-container (get os-start-f->fault f f)
-    f))
+    :http-bridge
+    (let [executed (:executed_action (:value op))]
+      (if (and (some? executed) (not (str/blank? (str executed))))
+        (keyword (str/lower-case (str/trim (str executed))))
+        (:f op)))
+
+    :os-container
+    (let [f (:f op)]
+      (get os-start-f->fault f f))
+
+    (:f op)))
 
 (defn nemesis-checker
   "Verifies that every invoked nemesis action actually succeeded (zero HTTP/OS
-  rejections or errors), every requested disruptive fault type was successfully
-  injected at least once, and final heal/recovery succeeded."
+  rejections, exceptions, or errors), every requested disruptive fault type was
+  actually executed and succeeded at least once (counting :executed_action in
+  http-bridge mode so fallbacks like kill-node-fallback never satisfy
+  kill-leader), and final heal/recovery succeeded."
   [nem-mode faults]
   (let [requested (vec (distinct faults))]
     (reify checker/Checker
@@ -732,13 +758,18 @@
              :mode nem-mode
              :events (count nem-events)}
             (let [error-events (->> nem-events
-                                    (filter #(nemesis-error-value? (:value %)))
+                                    (filter nemesis-op-error?)
                                     (mapv (fn [op]
-                                            {:index (:index op)
-                                             :f (:f op)
-                                             :value (:value op)})))
+                                            (cond-> {:index (:index op)
+                                                     :f (:f op)
+                                                     :value (:value op)}
+                                              (some? (:error op))
+                                              (assoc :error (:error op))
+
+                                              (some? (:exception op))
+                                              (assoc :exception (str (:exception op)))))))
                   completions (case nem-mode
-                                :http-bridge (filterv #(map? (:value %)) nem-events)
+                                :http-bridge (filterv #(or (map? (:value %)) (nemesis-op-error? %)) nem-events)
                                 (vec (take-nth 2 (rest nem-events))))
                   stop-fn (case nem-mode
                             :http-bridge #(contains? #{:heal :stop} (:f %))
@@ -746,25 +777,23 @@
                   fault-completions (filterv #(not (stop-fn %)) completions)
                   heal-completions (filterv stop-fn completions)
                   ok-faults (filterv (fn [op]
-                                       (let [v (:value op)]
-                                         (and (not (nemesis-error-value? v))
-                                              (if (= nem-mode :http-bridge)
-                                                (true? (:ok v))
-                                                true))))
+                                       (and (not (nemesis-op-error? op))
+                                            (if (= nem-mode :http-bridge)
+                                              (true? (:ok (:value op)))
+                                              true)))
                                      fault-completions)
-                  observed-faults (into #{} (map #(canonical-fault-name nem-mode (:f %)) ok-faults))
+                  observed-faults (into #{} (map #(canonical-fault-name nem-mode %) ok-faults))
                   missing-faults (vec (remove observed-faults requested))
                   ok-heals (filterv (fn [op]
-                                      (let [v (:value op)]
-                                        (and (not (nemesis-error-value? v))
-                                             (if (= nem-mode :http-bridge)
-                                               (true? (:ok v))
-                                               true))))
+                                      (and (not (nemesis-op-error? op))
+                                           (if (= nem-mode :http-bridge)
+                                             (true? (:ok (:value op)))
+                                             true)))
                                     heal-completions)
                   last-heal (last heal-completions)
                   final-heal-ok? (boolean
                                   (and (some? last-heal)
-                                       (not (nemesis-error-value? (:value last-heal)))
+                                       (not (nemesis-op-error? last-heal))
                                        (if (= nem-mode :http-bridge)
                                          (true? (:ok (:value last-heal)))
                                          true)))
@@ -855,10 +884,36 @@
 ;; Test Assembly & CLI
 ;; ---------------------------------------------------------------------------
 
+(defn configure-store-dir!
+  "Overrides jepsen.store/base-dir when either cli-store-dir or the
+  JEPSEN_STORE_DIR environment variable is non-blank (CLI flag takes
+  precedence). Returns the configured absolute path or nil when unchanged."
+  [cli-store-dir]
+  (let [raw (if-not (str/blank? cli-store-dir)
+              cli-store-dir
+              (System/getenv "JEPSEN_STORE_DIR"))]
+    (when-not (str/blank? raw)
+      (let [abs-dir (.getAbsolutePath (.getCanonicalFile (File. (str/trim raw))))]
+        (alter-var-root #'store/base-dir (constantly abs-dir))
+        abs-dir))))
+
+(defn- extract-store-dir-arg
+  "Extracts --store-dir DIR or --store-dir=DIR from raw CLI args before
+  jepsen.cli/run! starts logging or creating store directories."
+  [args]
+  (loop [xs (seq args)]
+    (when xs
+      (let [[a b & more] xs]
+        (cond
+          (= a "--store-dir") (when (and (some? b) (not (str/starts-with? b "-"))) b)
+          (str/starts-with? a "--store-dir=") (subs a (count "--store-dir="))
+          :else (recur (next xs)))))))
+
 (defn treedb-test
   "Constructs a complete Jepsen test map for either Phase 0 (http-bridge) or
   Phase 1 (os-container) verification."
   [opts]
+  (configure-store-dir! (:store-dir opts))
   (let [workload-kw (keyword (str/lower-case (or (:workload opts) "register")))
         nem-mode (keyword (str/lower-case (or (:nemesis-mode opts) "http-bridge")))
         faults (parse-faults nem-mode (:nemesis opts))
@@ -987,10 +1042,13 @@
     :parse-fn #(Long/parseLong %)]
    [nil "--process-name NAME" "Process pattern for os-container hammer-time / kill nemesis"
     :default "treedb-cluster"]
+   [nil "--store-dir DIR" "Base directory for Jepsen store/ reports (overrides JEPSEN_STORE_DIR env var)"
+    :default ""]
    [nil "--restart-cmd CMD" "Shell command to restart killed process in os-container mode"
     :default ""]])
 
 (defn -main [& args]
+  (configure-store-dir! (extract-store-dir-arg args))
   (cli/run! (merge (cli/single-test-cmd {:test-fn treedb-test
                                          :opt-spec cli-opts})
                    (cli/serve-cmd))

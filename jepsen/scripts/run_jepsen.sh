@@ -18,7 +18,7 @@ set -euo pipefail
 #   JEPSEN_RATE            (default: 20)
 #   JEPSEN_STORE_DIR       (default: <repo>/jepsen/store)
 #   JEPSEN_BRIDGE_URL      (optional; if empty, launches local serve-jepsen)
-#   JEPSEN_DOCKER_IMAGE    (default: clojure:temurin-21-lein)
+#   JEPSEN_DOCKER_IMAGE    (default: treedb-jepsen-control:local)
 #   JEPSEN_M2_VOLUME       (default: treedb-jepsen-m2)
 #   JEPSEN_USE_DOCKER      (default: auto)
 
@@ -94,6 +94,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$STORE_DIR"
+ABS_STORE_DIR="$(cd "$STORE_DIR" && pwd)"
 
 HOST_OS="$(uname -s)"
 CONTAINER_BRIDGE_URL="$BRIDGE_URL"
@@ -193,7 +194,7 @@ run_workload() {
       -v "$JEPSEN_DIR/src:/jepsen/src:ro" \
       -v "$JEPSEN_DIR/resources:/jepsen/resources:ro" \
       -v "$JEPSEN_DIR/fixtures:/jepsen/fixtures:ro" \
-      -v "$STORE_DIR:/jepsen/store" \
+      -v "$ABS_STORE_DIR:/jepsen/store" \
       -v "$M2_VOLUME:/root/.m2" \
       -w /jepsen \
       "$DOCKER_IMAGE" \
@@ -202,7 +203,7 @@ run_workload() {
   else
     (
       cd "$JEPSEN_DIR"
-      lein run "${args[@]}"
+      JEPSEN_STORE_DIR="$ABS_STORE_DIR" lein run "${args[@]}" --store-dir "$ABS_STORE_DIR"
     )
   fi
 }
@@ -212,5 +213,5 @@ for w in $WORKLOADS; do
 done
 
 echo ""
-echo "==> Jepsen runs complete. Reports stored under: $STORE_DIR"
-ls -la "$STORE_DIR"
+echo "==> Jepsen runs complete. Reports stored under: $ABS_STORE_DIR"
+ls -la "$ABS_STORE_DIR"
