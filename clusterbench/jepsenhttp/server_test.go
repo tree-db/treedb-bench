@@ -876,3 +876,65 @@ func TestServer_S3FaultReportsObservedRequestsAndInjectedFaults(t *testing.T) {
 		t.Fatalf("expected 3/3 s3 fault counters during fail_all_503 window, got %+v raw=%s", healHit, raw)
 	}
 }
+
+func TestServer_ConcurrentNemesisOpsSerializedBookkeeping(t *testing.T) {
+	mock := newMinimalMockDriver()
+	srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     mock,
+		DriverName: "mock-race",
+		Nodes:      3,
+		Partitions: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	actions := []string{
+		`{"action":"kill-node","node":1}`,
+		`{"action":"restart-node","node":1}`,
+		`{"action":"restart-node"}`,
+		`{"action":"heal"}`,
+	}
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			cli := &http.Client{Timeout: 5 * time.Second}
+			for i := 0; i < 12; i++ {
+				body := actions[(id+i)%len(actions)]
+				req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/admin/nemesis", strings.NewReader(body))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := cli.Do(req)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					errCh <- errors.New("unexpected non-200 status during concurrent nemesis")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent nemesis error: %v", err)
+	}
+
+	// Final heal succeeds and leaves no unrecovered killed nodes.
+	resp, raw := doJSON(t, http.MethodPost, ts.URL+"/v1/admin/nemesis", `{"action":"heal"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("final heal status=%d body=%s", resp.StatusCode, raw)
+	}
+}

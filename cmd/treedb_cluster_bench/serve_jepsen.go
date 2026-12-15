@@ -116,6 +116,7 @@ func runServeJepsen(ctx context.Context, args []string, onReady func(addr string
 	})
 	startCancel()
 	if err != nil {
+		_ = drv.Close()
 		if ctx.Err() != nil {
 			return 0
 		}

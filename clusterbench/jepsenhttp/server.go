@@ -59,6 +59,12 @@ type Server struct {
 	closed  bool
 	httpSrv *http.Server
 
+	// nemesisOpMu serializes driver nemesis mutations with their corresponding
+	// killedNodes/pausedNodes/s3FaultActive state transitions. Always acquire
+	// nemesisOpMu before nemMu to avoid deadlocks; release nemesisOpMu while
+	// sleeping during timed (duration_ms > 0) fault windows.
+	nemesisOpMu sync.Mutex
+
 	nemMu         sync.Mutex
 	rng           *rand.Rand
 	killedNodes   map[int]bool
@@ -549,18 +555,24 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "partition-one":
+		s.nemesisOpMu.Lock()
 		target := req.Node
 		if target == 0 {
 			target, _ = s.pickLeaderOrRandom(ctx, req.Partition, req.Seed, false)
 		}
-		if err := s.drv.PartitionNode(target); err != nil {
+		err := s.drv.PartitionNode(target)
+		s.nemesisOpMu.Unlock()
+		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
 		}
 		healed := false
 		if dur > 0 {
 			sleepErr := clusterbench.SleepContext(ctx, dur)
-			if healErr := s.drv.HealNetwork(); healErr != nil {
+			s.nemesisOpMu.Lock()
+			healErr := s.drv.HealNetwork()
+			s.nemesisOpMu.Unlock()
+			if healErr != nil {
 				s.writeDriverError(w, fmt.Errorf("partition-one heal: %w", healErr), false)
 				return
 			}
@@ -602,14 +614,20 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Ints(left)
 		sort.Ints(right)
-		if err := lm.SetPartitionGroups([][]int{left, right}); err != nil {
+		s.nemesisOpMu.Lock()
+		err := lm.SetPartitionGroups([][]int{left, right})
+		s.nemesisOpMu.Unlock()
+		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
 		}
 		healed := false
 		if dur > 0 {
 			sleepErr := clusterbench.SleepContext(ctx, dur)
-			if healErr := s.drv.HealNetwork(); healErr != nil {
+			s.nemesisOpMu.Lock()
+			healErr := s.drv.HealNetwork()
+			s.nemesisOpMu.Unlock()
+			if healErr != nil {
 				s.writeDriverError(w, fmt.Errorf("partition-halves heal: %w", healErr), false)
 				return
 			}
@@ -638,14 +656,20 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_cluster_size", "partition-majorities-ring requires at least 3 nodes", false)
 			return
 		}
-		if err := lm.SetMajoritiesRing(); err != nil {
+		s.nemesisOpMu.Lock()
+		err := lm.SetMajoritiesRing()
+		s.nemesisOpMu.Unlock()
+		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
 		}
 		healed := false
 		if dur > 0 {
 			sleepErr := clusterbench.SleepContext(ctx, dur)
-			if healErr := s.drv.HealNetwork(); healErr != nil {
+			s.nemesisOpMu.Lock()
+			healErr := s.drv.HealNetwork()
+			s.nemesisOpMu.Unlock()
+			if healErr != nil {
 				s.writeDriverError(w, fmt.Errorf("partition-majorities-ring heal: %w", healErr), false)
 				return
 			}
@@ -673,6 +697,7 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotImplemented, "not_implemented", fmt.Sprintf("driver %q does not implement LeaderAwareDriver for kill-leader", s.driverName), false)
 			return
 		}
+		s.nemesisOpMu.Lock()
 		target, foundLeader := s.pickLeaderOrRandom(ctx, req.Partition, req.Seed, true)
 		executed := action
 		detail := fmt.Sprintf("node=%d", target)
@@ -680,22 +705,30 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			executed = string(clusterbench.NemesisKillNodeFallback)
 			detail = fmt.Sprintf("node=%d (no active leader detected)", target)
 		}
-		if err := s.drv.KillNode(ctx, target); err != nil {
+		err := s.drv.KillNode(ctx, target)
+		if err == nil {
+			s.markKilled(target, true)
+		}
+		s.nemesisOpMu.Unlock()
+		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
 		}
-		s.markKilled(target, true)
 		healed := false
 		if dur > 0 {
 			sleepErr := clusterbench.SleepContext(ctx, dur)
 			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			s.nemesisOpMu.Lock()
 			rerr := s.drv.RestartNode(rctx, target)
+			if rerr == nil {
+				s.markKilled(target, false)
+			}
+			s.nemesisOpMu.Unlock()
 			rcancel()
 			if rerr != nil {
 				s.writeDriverError(w, fmt.Errorf("kill-leader restart node %d: %w", target, rerr), false)
 				return
 			}
-			s.markKilled(target, false)
 			healed = true
 			if sleepErr != nil {
 				s.writeDriverError(w, sleepErr, false)
@@ -712,26 +745,35 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "kill-node":
+		s.nemesisOpMu.Lock()
 		target := req.Node
 		if target == 0 {
 			target = 1 + s.randomIntn(s.nodes, req.Seed)
 		}
-		if err := s.drv.KillNode(ctx, target); err != nil {
+		err := s.drv.KillNode(ctx, target)
+		if err == nil {
+			s.markKilled(target, true)
+		}
+		s.nemesisOpMu.Unlock()
+		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
 		}
-		s.markKilled(target, true)
 		healed := false
 		if dur > 0 {
 			sleepErr := clusterbench.SleepContext(ctx, dur)
 			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			s.nemesisOpMu.Lock()
 			rerr := s.drv.RestartNode(rctx, target)
+			if rerr == nil {
+				s.markKilled(target, false)
+			}
+			s.nemesisOpMu.Unlock()
 			rcancel()
 			if rerr != nil {
 				s.writeDriverError(w, fmt.Errorf("kill-node restart node %d: %w", target, rerr), false)
 				return
 			}
-			s.markKilled(target, false)
 			healed = true
 			if sleepErr != nil {
 				s.writeDriverError(w, sleepErr, false)
@@ -748,18 +790,25 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "restart-node":
+		s.nemesisOpMu.Lock()
 		var targets []int
 		if req.Node > 0 {
 			targets = []int{req.Node}
 		} else {
 			targets = s.snapshotKilled()
 		}
+		var restartErr error
 		for _, id := range targets {
 			if err := s.drv.RestartNode(ctx, id); err != nil {
-				s.writeDriverError(w, fmt.Errorf("restart node %d: %w", id, err), false)
-				return
+				restartErr = fmt.Errorf("restart node %d: %w", id, err)
+				break
 			}
 			s.markKilled(id, false)
+		}
+		s.nemesisOpMu.Unlock()
+		if restartErr != nil {
+			s.writeDriverError(w, restartErr, false)
+			return
 		}
 		writeJSON(w, http.StatusOK, NemesisResponse{
 			OK:             true,
@@ -776,23 +825,33 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotImplemented, "not_implemented", fmt.Sprintf("driver %q does not implement PauseableDriver", s.driverName), false)
 			return
 		}
+		s.nemesisOpMu.Lock()
 		target := req.Node
 		if target == 0 {
 			target, _ = s.pickLeaderOrRandom(ctx, req.Partition, req.Seed, false)
 		}
-		if err := pd.PauseNode(target); err != nil {
+		err := pd.PauseNode(target)
+		if err == nil {
+			s.markPaused(target, true)
+		}
+		s.nemesisOpMu.Unlock()
+		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
 		}
-		s.markPaused(target, true)
 		healed := false
 		if dur > 0 {
 			sleepErr := clusterbench.SleepContext(ctx, dur)
-			if rerr := pd.ResumeNode(target); rerr != nil {
+			s.nemesisOpMu.Lock()
+			rerr := pd.ResumeNode(target)
+			if rerr == nil {
+				s.markPaused(target, false)
+			}
+			s.nemesisOpMu.Unlock()
+			if rerr != nil {
 				s.writeDriverError(w, fmt.Errorf("pause-node resume node %d: %w", target, rerr), false)
 				return
 			}
-			s.markPaused(target, false)
 			healed = true
 			if sleepErr != nil {
 				s.writeDriverError(w, sleepErr, false)
@@ -814,18 +873,25 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotImplemented, "not_implemented", fmt.Sprintf("driver %q does not implement PauseableDriver", s.driverName), false)
 			return
 		}
+		s.nemesisOpMu.Lock()
 		var targets []int
 		if req.Node > 0 {
 			targets = []int{req.Node}
 		} else {
 			targets = s.snapshotPaused()
 		}
+		var resumeErr error
 		for _, id := range targets {
 			if err := pd.ResumeNode(id); err != nil {
-				s.writeDriverError(w, fmt.Errorf("resume node %d: %w", id, err), false)
-				return
+				resumeErr = fmt.Errorf("resume node %d: %w", id, err)
+				break
 			}
 			s.markPaused(id, false)
+		}
+		s.nemesisOpMu.Unlock()
+		if resumeErr != nil {
+			s.writeDriverError(w, resumeErr, false)
+			return
 		}
 		writeJSON(w, http.StatusOK, NemesisResponse{
 			OK:             true,
@@ -862,48 +928,61 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 			fcfg.FailAll503 = req.S3Fault.FailAll503
 		}
 		var startStats clusterbench.S3SimStats
+		s.nemesisOpMu.Lock()
 		if s.s3sim != nil {
 			startStats = s.s3sim.Stats()
 			s.s3sim.SetFaultInjection(fcfg)
 		}
+		var s3SetErr error
 		if hasS3Drv {
 			if err := s3d.SetS3Fault(fcfg); err != nil {
 				if s.s3sim != nil {
 					s.s3sim.ClearFaults()
 				}
-				s.writeDriverError(w, err, false)
-				return
+				s3SetErr = err
 			}
 		}
-		healed := false
-		var s3ReqsPtr, s3InjPtr *int64
-		if dur > 0 {
-			sleepErr := clusterbench.SleepContext(ctx, dur)
-			if s.s3sim != nil {
-				s.s3sim.ClearFaults()
-			}
-			if hasS3Drv {
-				if cerr := s3d.ClearS3Fault(); cerr != nil {
-					s.writeDriverError(w, fmt.Errorf("s3-fault clear: %w", cerr), false)
-					return
-				}
-			}
-			healed = true
-			if s.s3sim != nil {
-				reqs, inj := computeS3FaultDelta(startStats, s.s3sim.Stats(), fcfg)
-				s3ReqsPtr = &reqs
-				s3InjPtr = &inj
-			}
-			if sleepErr != nil {
-				s.writeDriverError(w, sleepErr, false)
-				return
-			}
-		} else {
+		if s3SetErr == nil && dur == 0 {
 			s.nemMu.Lock()
 			s.s3FaultActive = true
 			s.s3FaultStart = startStats
 			s.s3FaultCfg = fcfg
 			s.nemMu.Unlock()
+		}
+		s.nemesisOpMu.Unlock()
+		if s3SetErr != nil {
+			s.writeDriverError(w, s3SetErr, false)
+			return
+		}
+		healed := false
+		var s3ReqsPtr, s3InjPtr *int64
+		if dur > 0 {
+			sleepErr := clusterbench.SleepContext(ctx, dur)
+			s.nemesisOpMu.Lock()
+			if s.s3sim != nil {
+				s.s3sim.ClearFaults()
+			}
+			var clearErr error
+			if hasS3Drv {
+				if cerr := s3d.ClearS3Fault(); cerr != nil {
+					clearErr = fmt.Errorf("s3-fault clear: %w", cerr)
+				}
+			}
+			if clearErr == nil && s.s3sim != nil {
+				reqs, inj := computeS3FaultDelta(startStats, s.s3sim.Stats(), fcfg)
+				s3ReqsPtr = &reqs
+				s3InjPtr = &inj
+			}
+			s.nemesisOpMu.Unlock()
+			if clearErr != nil {
+				s.writeDriverError(w, clearErr, false)
+				return
+			}
+			healed = true
+			if sleepErr != nil {
+				s.writeDriverError(w, sleepErr, false)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, NemesisResponse{
 			OK:             true,
@@ -917,7 +996,9 @@ func (s *Server) handleNemesis(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "heal":
+		s.nemesisOpMu.Lock()
 		healedNodes, s3ReqsPtr, s3InjPtr, err := s.healAll(ctx)
+		s.nemesisOpMu.Unlock()
 		if err != nil {
 			s.writeDriverError(w, err, false)
 			return
@@ -970,13 +1051,17 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cancel()
 
+	s.nemesisOpMu.Lock()
 	res, err := s.drv.TriggerSnapshotAndRejoin(ctx, req.Partition, laggingNode)
+	if err == nil {
+		s.markKilled(laggingNode, false)
+		s.markPaused(laggingNode, false)
+	}
+	s.nemesisOpMu.Unlock()
 	if err != nil {
 		s.writeDriverError(w, err, false)
 		return
 	}
-	s.markKilled(laggingNode, false)
-	s.markPaused(laggingNode, false)
 
 	writeJSON(w, http.StatusOK, SnapshotResponse{
 		OK:            true,

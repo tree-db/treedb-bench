@@ -212,12 +212,12 @@
       (cond-> []
         (and (true? (:link_matrix caps)) (>= nodes 3)) (conj :partition-majorities-ring)
         (and (true? (:link_matrix caps)) (>= nodes 2)) (conj :partition-halves)
-        true                                           (conj :partition-one)
+        true                                           (conj :partition-one :kill-node)
         (true? (:leader_aware caps))                   (conj :kill-leader)
         (true? (:pause_node caps))                     (conj :pause-node)
         (true? (:s3_fault_foreground caps))            (conj :s3-fault))
       [:partition-majorities-ring :partition-one :partition-halves
-       :kill-leader :pause-node])))
+       :kill-node :kill-leader :pause-node])))
 
 ;; ---------------------------------------------------------------------------
 ;; Register Client (Knossos linearizability on /v1/kv/{read,write,cas})
@@ -331,28 +331,46 @@
       :append {:type "append" :key wire-k :value (long v)}
       (throw (ex-info (str "Unsupported Elle micro-op: " (pr-str f)) {:mop [f k v]})))))
 
-(defn- json-mops->elle
-  "Reconstructs Elle transaction micro-ops from /v1/txn/append response while
-  preserving original integer key types and mapping empty list reads [] to
-  nil (absent list in Elle list-append)."
-  [key-prefix orig-txn resp-ops]
-  (when (not= (count orig-txn) (count resp-ops))
-    (throw (ex-info "Server returned mismatched micro-op count in /v1/txn/append"
-                    {:expected (count orig-txn) :actual (count resp-ops)})))
-  (mapv (fn [[f k v] rop]
-          (let [want-k (append-wire-key key-prefix k)]
-            (when (and (some? (:key rop)) (not= want-k (:key rop)))
-              (throw (ex-info "Server returned mismatched micro-op key in /v1/txn/append"
-                              {:expected want-k :actual (:key rop)}))))
-          (case f
-            :r
-            (let [res (:result rop)]
-              [:r k (when (seq res) (mapv long res))])
+(defn- decode-append-response
+  "Strictly validates a /v1/txn/append HTTP 200 JSON body against orig-txn and
+  reconstructs Elle micro-ops while preserving original integer key types and
+  mapping empty list reads [] to nil. Returns nil on any schema mismatch so
+  AppendClient classifies malformed 200 responses as :info :malformed-response."
+  [key-prefix orig-txn body]
+  (when (and (map? body)
+             (sequential? (:ops body))
+             (= (count orig-txn) (count (:ops body))))
+    (let [decoded
+          (reduce
+           (fn [acc [[f k v] rop]]
+             (let [want-k (append-wire-key key-prefix k)]
+               (if-not (and (map? rop)
+                            (string? (:key rop))
+                            (= want-k (:key rop)))
+                 (reduced nil)
+                 (case f
+                   :r
+                   (let [res (:result rop)]
+                     (if (and (= "r" (:type rop))
+                              (contains? rop :result)
+                              (or (nil? res)
+                                  (and (vector? res) (every? integer? res))))
+                       (conj acc [:r k (when (seq res) (mapv long res))])
+                       (reduced nil)))
 
-            :append
-            [:append k (long (if (some? (:value rop)) (:value rop) v))]))
-        orig-txn
-        resp-ops))
+                   :append
+                   (let [rv (:value rop)]
+                     (if (and (= "append" (:type rop))
+                              (contains? rop :value)
+                              (integer? rv)
+                              (= (long rv) (long v)))
+                       (conj acc [:append k (long rv)])
+                       (reduced nil)))
+
+                   (reduced nil)))))
+           []
+           (map vector orig-txn (:ops body)))]
+      decoded)))
 
 (defrecord AppendClient [base-url partition key-prefix timeout-ms]
   client/Client
@@ -377,10 +395,8 @@
           (let [{:keys [status body raw]}
                 (post-json base-url "/v1/txn/append" payload timeout-ms)]
             (if (= 200 status)
-              (if (and (map? body) (sequential? (:ops body)))
-                (assoc op
-                       :type :ok
-                       :value (json-mops->elle key-prefix txn (:ops body)))
+              (if-let [decoded (decode-append-response key-prefix txn body)]
+                (assoc op :type :ok :value decoded)
                 (assoc op :type :info :error :malformed-response :malformed-body body))
               (classify-http-error op status body raw (not read-only?))))
           (catch Throwable e
@@ -513,11 +529,11 @@
             (if (empty? nodes)
               (assoc op :value {:ok false :error "kill-node failed: no cluster nodes configured"})
               (let [target (rand-nth nodes)]
+                (swap! killed-atom conj target)
                 (try
                   (c/on-nodes test [target]
                               (fn [_ _]
                                 (c/su (c/exec :pkill :-9 :-f proc-pattern))))
-                  (swap! killed-atom conj target)
                   (assoc op :value {:ok true :action "kill-node" :killed target})
                   (catch Throwable e
                     (assoc op :value {:ok false
@@ -527,17 +543,18 @@
 
             :kill-leader
             (if-let [leader-node (discover-leader-node test)]
-              (try
-                (c/on-nodes test [leader-node]
-                            (fn [_ _]
-                              (c/su (c/exec :pkill :-9 :-f proc-pattern))))
+              (do
                 (swap! killed-atom conj leader-node)
-                (assoc op :value {:ok true :action "kill-leader" :killed leader-node})
-                (catch Throwable e
-                  (assoc op :value {:ok false
-                                    :action "kill-leader"
-                                    :target leader-node
-                                    :error (str "pkill -9 -f " proc-pattern " failed on leader " leader-node ": " (.getMessage e))})))
+                (try
+                  (c/on-nodes test [leader-node]
+                              (fn [_ _]
+                                (c/su (c/exec :pkill :-9 :-f proc-pattern))))
+                  (assoc op :value {:ok true :action "kill-leader" :killed leader-node})
+                  (catch Throwable e
+                    (assoc op :value {:ok false
+                                      :action "kill-leader"
+                                      :target leader-node
+                                      :error (str "pkill -9 -f " proc-pattern " failed on leader " leader-node ": " (.getMessage e))}))))
               (assoc op :value {:ok false
                                 :action "kill-leader"
                                 :error "kill-leader failed: unable to identify active leader from /v1/health"}))
@@ -622,9 +639,9 @@
                  (= s "all")
                  (case nem-mode
                    :http-bridge  [:partition-majorities-ring :partition-one :partition-halves
-                                  :kill-leader :pause-node]
+                                  :kill-node :kill-leader :pause-node]
                    :os-container [:partition-majorities-ring :partition-halves :partition-one
-                                  :pause-node :kill-leader :clock]
+                                  :pause-node :kill-node :kill-leader :clock]
                    [])
 
                  :else
@@ -996,19 +1013,32 @@
         rate (max 1 (long (or (:rate opts) 20)))
         time-limit (max 5 (long (or (:time-limit opts) 15)))
         nem-interval (max 1 (long (or (:nemesis-interval opts) 3)))
-        nem-impl (case nem-mode
-                   :none nemesis/noop
-                   :http-bridge (http-bridge-nemesis (:bridge-url opts)
-                                                     timeout-ms
-                                                     (or (:seed opts) 42))
-                   :os-container (build-os-container-nemesis faults
-                                                             (or (:process-name opts) "treedb-cluster")
-                                                             (:restart-cmd opts))
-                   (throw (ex-info (str "Unknown --nemesis-mode: " nem-mode)
-                                   {:nemesis-mode nem-mode})))
         nodes (if (seq (:nodes opts))
                 (:nodes opts)
                 ["n1" "n2" "n3"])
+        _ (when (= nem-mode :os-container)
+            (let [fset (set faults)
+                  ncount (count nodes)]
+              (when (and (contains? fset :partition-majorities-ring) (< ncount 3))
+                (throw (ex-info (str "OS-container fault :partition-majorities-ring requires at least 3 nodes (got " ncount ")")
+                                {:nemesis-mode nem-mode :fault :partition-majorities-ring :nodes nodes})))
+              (when (and (or (contains? fset :partition-one)
+                             (contains? fset :partition-halves))
+                         (< ncount 2))
+                (throw (ex-info (str "OS-container partition fault requires at least 2 nodes (got " ncount ")")
+                                {:nemesis-mode nem-mode :faults faults :nodes nodes})))))
+        nem-impl (if (empty? faults)
+                   nemesis/noop
+                   (case nem-mode
+                     :none nemesis/noop
+                     :http-bridge (http-bridge-nemesis (:bridge-url opts)
+                                                       timeout-ms
+                                                       (or (:seed opts) 42))
+                     :os-container (build-os-container-nemesis faults
+                                                               (or (:process-name opts) "treedb-cluster")
+                                                               (:restart-cmd opts))
+                     (throw (ex-info (str "Unknown --nemesis-mode: " nem-mode)
+                                     {:nemesis-mode nem-mode}))))
         nem-gen (nemesis-generator nem-mode nodes faults nem-interval)
         stop-ops (nemesis-final-stops nem-mode nodes faults)
         main-gen (->> (:generator workload)

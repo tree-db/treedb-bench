@@ -62,6 +62,8 @@ services:
       - http-bridge
       - --nemesis
       - ${JEPSEN_NEMESIS:-partition-majorities-ring}
+      - --partitions
+      - "${JEPSEN_PARTITIONS:-4}"
       - --concurrency
       - "${JEPSEN_CONCURRENCY:-4}"
       - --time-limit
