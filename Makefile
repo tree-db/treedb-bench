@@ -1,6 +1,6 @@
 TREEDB ?= ../treedb
 
-.PHONY: work-local work-clean build unified-bench benchprof collection-canonical-bench-bin collection-load-fixture treemap-bin
+.PHONY: work-local work-clean build unified-bench benchprof cluster-bench collection-canonical-bench-bin collection-load-fixture treemap-bin
 
 work-local:
 	rm -f go.work go.work.sum
@@ -9,7 +9,7 @@ work-local:
 work-clean:
 	rm -f go.work go.work.sum
 
-build: unified-bench benchprof
+build: unified-bench benchprof cluster-bench
 
 unified-bench:
 	mkdir -p bin
@@ -18,6 +18,10 @@ unified-bench:
 benchprof:
 	mkdir -p bin
 	go build -o bin/benchprof ./cmd/benchprof
+
+cluster-bench:
+	mkdir -p bin
+	go build -o bin/treedb-cluster-bench ./cmd/treedb_cluster_bench
 
 collection-canonical-bench-bin:
 	mkdir -p bin

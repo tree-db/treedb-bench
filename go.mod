@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/akrylysov/pogreb v0.10.2
+	github.com/anishathalye/porcupine v1.3.1
 	github.com/bmatsuo/lmdb-go v1.8.0
 	github.com/buger/jsonparser v1.1.2
 	github.com/cockroachdb/pebble v1.1.5
@@ -16,10 +17,12 @@ require (
 	github.com/unum-cloud/usearch/golang v0.0.0-20260502205332-29e527731957
 	github.com/yuin/goldmark v1.4.13
 	go.etcd.io/bbolt v1.4.3
+	go.etcd.io/raft/v3 v3.7.0
 	go.mongodb.org/mongo-driver/v2 v2.6.0
 	go.uber.org/goleak v1.3.0
 	golang.org/x/sys v0.48.0
 	gonum.org/v1/plot v0.16.0
+	google.golang.org/protobuf v1.36.12
 	treedb.dev v0.1.3-0.20261215104700-c5ffc9394fe8
 )
 
@@ -121,6 +124,5 @@ require (
 	golang.org/x/net v0.41.0 // indirect
 	golang.org/x/sync v0.19.0 // indirect
 	golang.org/x/text v0.34.0 // indirect
-	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
