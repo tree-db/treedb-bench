@@ -61,3 +61,42 @@ class Oracle(unittest.TestCase):
         names = [case.name for group in cases().values() for case in group]
         self.assertEqual(len(names), len(set(names)))
         self.assertGreater(len(names), 25)
+
+    def simulate(self, candidate, inject=False):
+        import oracle
+        statements = [Case("write", "INSERT INTO t VALUES (1)"), Case("order", "SELECT a FROM t")]
+        report = {"results": []}
+        with patch.object(oracle, "cases", return_value={"group": statements}), patch.object(
+                oracle, "session", side_effect=[[self.base, self.base], candidate]):
+            oracle.run(report, "ref", "candidate", inject)
+        return report
+
+    def test_zero_row_write_cascades(self):
+        report = self.simulate([dict(self.base, affected=0), dict(self.base, rows=[])])
+        self.assertEqual(report["counts"], {"mismatch": 1, "cascade": 1})
+
+    def test_injection_preserves_missing_row(self):
+        for rows in ([], [[]]):
+            report = self.simulate([self.base, dict(self.base, rows=rows)], True)
+            self.assertEqual(report["results"][-1]["candidate"]["rows"], rows)
+            self.assertEqual(report["calibration"], "injection-failed")
+            self.assertFalse(report["passed"])
+
+    def test_cleanup_or_timeout_keeps_completed_observations(self):
+        import oracle
+        for failure, count in ((TimeoutError, 1), (RuntimeError, 2)):
+            def partial(dsn, group, report, side, observed=None):
+                if side == "reference":
+                    return [self.base, self.base]
+                observed.extend([dict(self.base, rows=[])] * count)
+                raise failure("private")
+
+            report = {"results": []}
+            group = [Case("one", "SELECT 1"), Case("two", "SELECT 2")]
+            with patch.object(oracle, "cases", return_value={"g": group}), patch.object(
+                    oracle, "session", side_effect=partial):
+                oracle.run(report, "ref", "candidate", False)
+            self.assertEqual(report["counts"]["mismatch"], count)
+            self.assertEqual(report["failures"][0]["side"], "candidate")
+            self.assertFalse(report["passed"])
+            self.assertNotIn("private", str(report))

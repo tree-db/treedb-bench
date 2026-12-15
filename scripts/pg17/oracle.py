@@ -162,10 +162,11 @@ def deadline(seconds):
         signal.signal(signal.SIGALRM, handler)
 
 
-def session(dsn, group, report, side):
+def session(dsn, group, report, side, observed=None):
     import psycopg
     schema = "oracle_" + secrets.token_hex(10)
-    observed = []
+    if observed is None:
+        observed = []
     with psycopg.connect(dsn, autocommit=True, connect_timeout=5, prepare_threshold=None) as conn:
         report["versions"][side] = conn.info.server_version
         if side == "reference" and conn.info.server_version // 10000 != 17:
@@ -191,33 +192,50 @@ def session(dsn, group, report, side):
 
 
 def run(report, ref_dsn, candidate_dsn, inject):
+    if inject:
+        report["calibration"] = "injection-failed"
     for name, group in cases().items():
+        refs, got = [], []
+        failure = None
         try:
             side = "reference"
             with deadline(30):
-                refs = session(ref_dsn, group, report, side)
+                refs = session(ref_dsn, group, report, side, refs)
             side = "candidate"
             with deadline(30):
-                got = session(candidate_dsn, group, report, side)
+                got = session(candidate_dsn, group, report, side, got)
         except Exception as exc:
-            # Never include driver text containing connection details.
-            report["results"].extend(dict(group=name, name=c.name, side=side,
-                                          status="timeout" if isinstance(exc, TimeoutError) else "setup",
-                                          exception=type(exc).__name__, sqlstate=getattr(exc, "sqlstate", None))
-                                     for c in group)
-            continue
+            # A cleanup failure can occur after every comparison is available.
+            completed = len(refs if side == "reference" else got)
+            failure = dict(group=name, side=side, completed=completed,
+                           stage="cleanup" if completed == len(group) else "session",
+                           status="timeout" if isinstance(exc, TimeoutError) else "setup",
+                           exception=type(exc).__name__, sqlstate=getattr(exc, "sqlstate", None))
+            report.setdefault("failures", []).append(failure)
         cascade = False
-        for case, ref, candidate in zip(group, refs, got, strict=True):
+        for index, case in enumerate(group):
+            if index >= min(len(refs), len(got)):
+                report["results"].append(dict(failure, name=case.name, sql=case.sql,
+                                               reference=refs[index] if index < len(refs) else None,
+                                               candidate=None))
+                continue
+            ref, candidate = refs[index], got[index]
             if inject and case.name == "order":
-                candidate["rows"][0][0] = freeze("injected")
+                rows = candidate["rows"]
+                if not cascade and rows and rows[0] and not candidate["error"] and not compare(ref, candidate):
+                    candidate = dict(candidate, rows=[[freeze("injected"), *rows[0][1:]], *rows[1:]])
+                    report["calibration"] = "injected"
             result = evaluate(case, ref, candidate)
             if cascade and result["status"] not in ("invalid-control", "timeout"):
                 result["status"] = "cascade"
             report["results"].append(dict(group=name, name=case.name, sql=case.sql, **result))
-            if candidate["state"] != ref["state"] or (
-                    candidate["error"] != ref["error"] and case.sql.startswith(("CREATE", "INSERT", "BEGIN", "UPDATE", "DELETE"))):
+            prerequisite = case.sql.startswith(("CREATE", "INSERT", "BEGIN", "UPDATE", "DELETE"))
+            if candidate["state"] != ref["state"] or (prerequisite and (
+                    candidate["error"] != ref["error"] or candidate["affected"] != ref["affected"])):
                 cascade = True
     report.update(summary(report["results"]))
+    if inject or report.get("failures"):
+        report["passed"] = False
 
 
 def main():
@@ -229,11 +247,13 @@ def main():
     args = parser.parse_args()
     report = dict(versions={"psycopg": psycopg.__version__}, results=[], candidate_id=args.candidate_id,
                   injected=args.inject_mismatch)
+    if args.out.exists():
+        parser.error("choose a fresh output path")
+    run(report, os.environ["REFERENCE_DSN"], os.environ["CANDIDATE_DSN"], args.inject_mismatch)
     with args.out.open("x") as out:
-        run(report, os.environ["REFERENCE_DSN"], os.environ["CANDIDATE_DSN"], args.inject_mismatch)
         json.dump(report, out, indent=2)
         out.write("\n")
-    print(json.dumps(summary(report["results"])))
+    print(json.dumps({k: report[k] for k in ("counts", "total", "passed", "calibration") if k in report}))
     return 0 if report["passed"] else 1
 
 
