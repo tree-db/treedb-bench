@@ -56,6 +56,7 @@ type Server struct {
 	mux *http.ServeMux
 
 	srvMu   sync.Mutex
+	closed  bool
 	httpSrv *http.Server
 
 	nemMu       sync.Mutex
@@ -123,6 +124,11 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("/v1/admin/nemesis", s.handleNemesis)
 	mux.HandleFunc("/v1/admin/snapshot", s.handleSnapshot)
 	s.mux = mux
+	s.httpSrv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 
 	return s, nil
 }
@@ -150,16 +156,19 @@ func (s *Server) Capabilities() Capabilities {
 	}
 }
 
-// Serve serves HTTP requests on ln until Shutdown or Close is called.
+// Serve serves HTTP requests on ln until Shutdown is called. If Shutdown has
+// already been invoked before Serve starts, Serve closes ln and returns nil
+// immediately without blocking.
 func (s *Server) Serve(ln net.Listener) error {
-	hs := &http.Server{
-		Handler:           s.mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
 	s.srvMu.Lock()
-	s.httpSrv = hs
+	if s.closed {
+		s.srvMu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
+	hs := s.httpSrv
 	s.srvMu.Unlock()
+
 	err := hs.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -169,6 +178,12 @@ func (s *Server) Serve(ln net.Listener) error {
 
 // ListenAndServe binds addr and serves HTTP requests until Shutdown is called.
 func (s *Server) ListenAndServe(addr string) error {
+	s.srvMu.Lock()
+	closed := s.closed
+	s.srvMu.Unlock()
+	if closed {
+		return nil
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -176,9 +191,11 @@ func (s *Server) ListenAndServe(addr string) error {
 	return s.Serve(ln)
 }
 
-// Shutdown gracefully drains active HTTP requests using ctx.
+// Shutdown gracefully drains active HTTP requests using ctx and prevents any
+// subsequent Serve call from blocking.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.srvMu.Lock()
+	s.closed = true
 	hs := s.httpSrv
 	s.srvMu.Unlock()
 	if hs == nil {

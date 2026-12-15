@@ -66,6 +66,10 @@ func runServeJepsen(ctx context.Context, args []string, onReady func(addr string
 		return 1
 	}
 
+	if ctx.Err() != nil {
+		return 0
+	}
+
 	ownedDir := ""
 	rootDir := strings.TrimSpace(*dataDir)
 	if rootDir == "" {
@@ -112,10 +116,16 @@ func runServeJepsen(ctx context.Context, args []string, onReady func(addr string
 	})
 	startCancel()
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0
+		}
 		fmt.Fprintf(os.Stderr, "serve-jepsen: start driver %q: %v\n", name, err)
 		return 1
 	}
 	defer func() { _ = drv.Close() }()
+	if ctx.Err() != nil {
+		return 0
+	}
 
 	srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
 		Driver:         drv,

@@ -223,3 +223,28 @@ func TestCLI_ServeJepsenLifecycleAndEndpoints(t *testing.T) {
 		t.Fatalf("serve-jepsen did not shut down within 15s")
 	}
 }
+
+func TestCLI_ServeJepsenAlreadyCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	exitCh := make(chan int, 1)
+	go func() {
+		exitCh <- runServeJepsen(ctx, []string{
+			"-listen=127.0.0.1:0",
+			"-driver=etcd-multiraft",
+			"-nodes=3",
+			"-partitions=1",
+			"-fsync=false",
+		}, nil)
+	}()
+
+	select {
+	case code := <-exitCh:
+		if code != 0 {
+			t.Fatalf("expected exit code 0 for already-cancelled context, got %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("serve-jepsen hung on already-cancelled context")
+	}
+}

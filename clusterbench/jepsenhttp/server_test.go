@@ -632,3 +632,79 @@ func TestNewServer_NilDriverRejected(t *testing.T) {
 		t.Fatalf("sentinel mismatch")
 	}
 }
+
+func TestServer_ShutdownBeforeServeNeverBlocks(t *testing.T) {
+	// 1. Deterministic ordering: Shutdown called strictly before Serve.
+	mock := newMinimalMockDriver()
+	srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+		Driver:     mock,
+		Nodes:      3,
+		Partitions: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown before Serve: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ln)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve after Shutdown returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		_ = ln.Close()
+		t.Fatalf("Serve blocked after Shutdown was already called")
+	}
+
+	// 2. Concurrent race stress: Serve and Shutdown raced across 20 fresh servers.
+	for i := 0; i < 20; i++ {
+		s, err := jepsenhttp.NewServer(jepsenhttp.Config{
+			Driver:     mock,
+			Nodes:      3,
+			Partitions: 1,
+		})
+		if err != nil {
+			t.Fatalf("iter %d NewServer: %v", i, err)
+		}
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("iter %d Listen: %v", i, err)
+		}
+		serveCh := make(chan error, 1)
+		shutCh := make(chan error, 1)
+		go func() {
+			serveCh <- s.Serve(l)
+		}()
+		go func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			shutCh <- s.Shutdown(sctx)
+		}()
+		select {
+		case serr := <-serveCh:
+			if serr != nil {
+				t.Fatalf("iter %d Serve error: %v", i, serr)
+			}
+		case <-time.After(3 * time.Second):
+			_ = l.Close()
+			t.Fatalf("iter %d Serve deadlocked racing with Shutdown", i)
+		}
+		select {
+		case herr := <-shutCh:
+			if herr != nil {
+				t.Fatalf("iter %d Shutdown error: %v", i, herr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iter %d Shutdown timed out", i)
+		}
+	}
+}

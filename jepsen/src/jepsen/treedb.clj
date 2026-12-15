@@ -13,14 +13,18 @@
   Nemesis modes:
     - http-bridge  : Phase 0 nemesis calling POST /v1/admin/nemesis on
                      serve-jepsen (partition-majorities-ring, partition-one,
-                     partition-halves, kill-leader, pause-node, s3-fault, heal).
-    - os-container : Phase 1 Docker/SSH OS nemesis (iptables partitions,
-                     SIGSTOP/SIGCONT hammer-time, SIGKILL, clock skew).
+                     partition-halves, kill-leader, kill-node, pause-node,
+                     s3-fault, heal) with upfront /v1/health capability checks
+                     and a strict nemesis-checker.
+    - os-container : Phase 1 Docker/SSH OS nemesis composed via
+                     jepsen.nemesis/compose (iptables partitions, SIGSTOP/SIGCONT
+                     hammer-time, honest SIGKILL with /v1/health leader lookup,
+                     and clock skew).
     - none         : No fault injection."
   (:require [cheshire.core :as json]
             [clj-http.client :as http]
             [clojure.string :as str]
-            [clojure.tools.logging :refer [info warn]]
+            [clojure.tools.logging :refer [warn]]
             [jepsen.checker :as checker]
             [jepsen.checker.timeline :as timeline]
             [jepsen.cli :as cli]
@@ -38,16 +42,53 @@
             [jepsen.tests.cycle.append :as append]
             [knossos.model :as model])
   (:import (java.io IOException)
-           (java.net ConnectException SocketTimeoutException))
+           (java.net ConnectException SocketTimeoutException)
+           (java.util UUID))
   (:gen-class))
 
 (def ^:private absent-sentinel :absent)
 
 (def ^:private register-values ["v0" "v1" "v2" "v3" "v4"])
 
+(def ^:private http-bridge-supported-faults
+  #{:partition-one
+    :partition-halves
+    :partition-majorities-ring
+    :kill-leader
+    :kill-node
+    :restart-node
+    :pause-node
+    :resume-node
+    :s3-fault
+    :heal})
+
+(def ^:private os-container-supported-faults
+  #{:partition-majorities-ring
+    :partition-halves
+    :partition-one
+    :pause-node
+    :kill-node
+    :kill-leader
+    :clock})
+
+(def ^:private http-bridge-fault-capabilities
+  {:partition-majorities-ring :link_matrix
+   :partition-halves          :link_matrix
+   :pause-node                :pause_node
+   :resume-node               :pause_node
+   :s3-fault                  :s3_fault
+   :kill-leader               :leader_aware})
+
 ;; ---------------------------------------------------------------------------
-;; HTTP Bridge Helpers & Strict :ok / :fail / :info Classification
+;; Key Namespace Isolation & HTTP Bridge Helpers
 ;; ---------------------------------------------------------------------------
+
+(defn generate-run-namespace
+  "Generates a unique per-test key prefix so successive Jepsen runs against a
+  persistent bridge or cluster never collide on prior register/list state."
+  []
+  (str "j-" (System/currentTimeMillis) "-"
+       (subs (str/replace (str (UUID/randomUUID)) "-" "") 0 8)))
 
 (defn- normalize-base-url [url]
   (str/replace (or url "http://127.0.0.1:18080") #"/+$" ""))
@@ -60,6 +101,24 @@
              (some? node))
       (str "http://" node ":" node-port)
       (normalize-base-url (:bridge-url test)))))
+
+(defn- get-json
+  "GETs base-url + path and returns {:status int :body map-or-nil :raw string}."
+  [base-url path timeout-ms]
+  (let [url (str (normalize-base-url base-url) path)
+        resp (http/get url
+                       {:accept :json
+                        :socket-timeout timeout-ms
+                        :conn-timeout (min timeout-ms 3000)
+                        :throw-exceptions false})
+        raw (:body resp)
+        parsed (when (and (string? raw) (not (str/blank? raw)))
+                 (try
+                   (json/parse-string raw true)
+                   (catch Exception _ nil)))]
+    {:status (:status resp)
+     :body parsed
+     :raw raw}))
 
 (defn- post-json
   "POSTs payload as JSON to base-url + path and returns {:status int :body map-or-nil :raw string}."
@@ -111,6 +170,34 @@
            :type (if mutation? :info :fail)
            :error [kind (.getMessage e)])))
 
+(defn validate-http-bridge-capabilities!
+  "Queries GET /v1/health on base-url and fails fast if the wrapped driver lacks
+  capabilities required by workload-kw or any requested fault."
+  [base-url workload-kw faults timeout-ms]
+  (let [{:keys [status body raw]} (get-json base-url "/v1/health" (max timeout-ms 5000))]
+    (when-not (and (= 200 status) (true? (:ok body)))
+      (throw (ex-info (str "Preflight GET /v1/health failed on " base-url
+                           " (status=" status "): " (or (:error body) raw))
+                      {:bridge-url base-url :status status :body body})))
+    (let [caps (:capabilities body)
+          driver (:driver body)]
+      (when (and (= workload-kw :register) (not (true? (:cas caps))))
+        (throw (ex-info (str "Driver " (pr-str driver) " lacks required :cas capability for register workload")
+                        {:driver driver :capabilities caps :workload workload-kw})))
+      (when (and (= workload-kw :append) (not (true? (:append_txn caps))))
+        (throw (ex-info (str "Driver " (pr-str driver) " lacks required :append_txn capability for append workload")
+                        {:driver driver :capabilities caps :workload workload-kw})))
+      (doseq [fault faults]
+        (when-let [req-cap (get http-bridge-fault-capabilities fault)]
+          (when-not (true? (get caps req-cap))
+            (throw (ex-info (str "Driver " (pr-str driver) " does not support requested http-bridge nemesis fault "
+                                 (name fault) " (capability " (name req-cap) "=false)")
+                            {:driver driver
+                             :fault fault
+                             :required-capability req-cap
+                             :capabilities caps})))))
+      body)))
+
 ;; ---------------------------------------------------------------------------
 ;; Register Client (Knossos linearizability on /v1/kv/{read,write,cas})
 ;; ---------------------------------------------------------------------------
@@ -122,19 +209,25 @@
             (Math/abs (long (hash k))))]
     (inc (mod h p))))
 
-(defrecord RegisterClient [base-url partitions timeout-ms]
+(defn- register-wire-key [key-prefix k]
+  (if (str/blank? key-prefix)
+    (str "reg-" k)
+    (str key-prefix "/reg-" k)))
+
+(defrecord RegisterClient [base-url partitions key-prefix timeout-ms]
   client/Client
   (open! [this test node]
     (assoc this
            :base-url (endpoint-url-for-node test node)
            :partitions (or (:partitions test) 4)
+           :key-prefix (:key-prefix test)
            :timeout-ms (or (:request-timeout-ms test) 3000)))
 
   (setup! [_ _test] nil)
 
   (invoke! [_ _test op]
     (let [[k v] (:value op)
-          key-str (str "reg-" k)
+          key-str (register-wire-key key-prefix k)
           part (partition-for-key partitions k)]
       (case (:f op)
         :read
@@ -197,21 +290,31 @@
 ;; Elle list-append Client (strict serializability on /v1/txn/append)
 ;; ---------------------------------------------------------------------------
 
-(defn- elle-mop->json [[f k v]]
-  (case f
-    :r      {:type "r" :key (str k)}
-    :append {:type "append" :key (str k) :value (long v)}
-    (throw (ex-info (str "Unsupported Elle micro-op: " (pr-str f)) {:mop [f k v]}))))
+(defn- append-wire-key [key-prefix k]
+  (if (str/blank? key-prefix)
+    (str k)
+    (str key-prefix "/list-" k)))
+
+(defn- elle-mop->json [key-prefix [f k v]]
+  (let [wire-k (append-wire-key key-prefix k)]
+    (case f
+      :r      {:type "r" :key wire-k}
+      :append {:type "append" :key wire-k :value (long v)}
+      (throw (ex-info (str "Unsupported Elle micro-op: " (pr-str f)) {:mop [f k v]})))))
 
 (defn- json-mops->elle
   "Reconstructs Elle transaction micro-ops from /v1/txn/append response while
-  preserving original key types (integers) and mapping empty list reads [] to
+  preserving original integer key types and mapping empty list reads [] to
   nil (absent list in Elle list-append)."
-  [orig-txn resp-ops]
+  [key-prefix orig-txn resp-ops]
   (when (not= (count orig-txn) (count resp-ops))
     (throw (ex-info "Server returned mismatched micro-op count in /v1/txn/append"
                     {:expected (count orig-txn) :actual (count resp-ops)})))
   (mapv (fn [[f k v] rop]
+          (let [want-k (append-wire-key key-prefix k)]
+            (when (and (some? (:key rop)) (not= want-k (:key rop)))
+              (throw (ex-info "Server returned mismatched micro-op key in /v1/txn/append"
+                              {:expected want-k :actual (:key rop)}))))
           (case f
             :r
             (let [res (:result rop)]
@@ -222,12 +325,13 @@
         orig-txn
         resp-ops))
 
-(defrecord AppendClient [base-url partition timeout-ms]
+(defrecord AppendClient [base-url partition key-prefix timeout-ms]
   client/Client
   (open! [this test node]
     (assoc this
            :base-url (endpoint-url-for-node test node)
            :partition (long (or (:partition test) 1))
+           :key-prefix (:key-prefix test)
            :timeout-ms (or (:request-timeout-ms test) 3000)))
 
   (setup! [_ _test] nil)
@@ -238,7 +342,7 @@
       (let [txn (:value op)
             read-only? (every? #(= :r (first %)) txn)
             payload {:partition partition
-                     :ops (mapv elle-mop->json txn)
+                     :ops (mapv #(elle-mop->json key-prefix %) txn)
                      :timeout_ms timeout-ms}]
         (try
           (let [{:keys [status body raw]}
@@ -246,7 +350,7 @@
             (if (= 200 status)
               (assoc op
                      :type :ok
-                     :value (json-mops->elle txn (:ops body)))
+                     :value (json-mops->elle key-prefix txn (:ops body)))
               (classify-http-error op status body raw (not read-only?))))
           (catch Throwable e
             (classify-exception op e (not read-only?)))))
@@ -257,19 +361,23 @@
   (close! [_ _test] nil))
 
 ;; ---------------------------------------------------------------------------
-;; Nemeses: Phase 0 http-bridge + Phase 1 os-container
+;; Nemeses: Phase 0 http-bridge + Phase 1 os-container (nemesis/compose)
 ;; ---------------------------------------------------------------------------
 
 (defn http-bridge-nemesis
-  "Phase 0 Jepsen Nemesis driving POST /v1/admin/nemesis on serve-jepsen."
+  "Phase 0 Jepsen Nemesis driving POST /v1/admin/nemesis on serve-jepsen.
+  Every invoke! returns a map with explicit :ok true|false so nemesis-checker
+  rejects any failed/unsupported nemesis action."
   [base-url timeout-ms seed]
   (let [step-atom (atom 0)]
     (reify nemesis/Nemesis
       (setup! [this _test]
-        (try
-          (post-json base-url "/v1/admin/nemesis" {:action "heal"} timeout-ms)
-          (catch Throwable e
-            (warn e "Initial heal during http-bridge nemesis setup failed")))
+        (let [{:keys [status body raw]}
+              (post-json base-url "/v1/admin/nemesis" {:action "heal"} (max timeout-ms 10000))]
+          (when-not (and (= 200 status) (true? (:ok body)))
+            (throw (ex-info (str "Initial heal during http-bridge nemesis setup failed (status="
+                                 status "): " (or (:error body) raw))
+                            {:status status :body body :raw raw}))))
         this)
 
       (invoke! [_ _test op]
@@ -284,84 +392,260 @@
           (try
             (let [{:keys [status body raw]}
                   (post-json base-url "/v1/admin/nemesis" payload (max timeout-ms 10000))]
-              (if (= 200 status)
+              (if (and (= 200 status) (true? (:ok body)))
                 (assoc op :value body)
-                (assoc op :value {:http_status status
-                                  :error (or (:error body) raw)
-                                  :code (:code body)})))
+                (assoc op :value {:ok false
+                                  :action action
+                                  :http_status status
+                                  :code (:code body)
+                                  :error (or (:error body) raw (str "HTTP " status))})))
             (catch Throwable e
               (warn e "http-bridge nemesis action failed" action)
-              (assoc op :value {:error (.getMessage e)})))))
+              (assoc op :value {:ok false
+                                :action action
+                                :error (.getMessage e)})))))
 
       (teardown! [_ _test]
         (try
-          (post-json base-url "/v1/admin/nemesis" {:action "heal"} (max timeout-ms 10000))
+          (let [{:keys [status body raw]}
+                (post-json base-url "/v1/admin/nemesis" {:action "heal"} (max timeout-ms 10000))]
+            (when-not (and (= 200 status) (true? (:ok body)))
+              (warn "Teardown heal on http-bridge nemesis returned non-ok" status body raw)))
           (catch Throwable e
             (warn e "Teardown heal on http-bridge nemesis failed")))))))
 
+(defn- resolve-leader-hostname
+  "Maps a leader identifier reported by /v1/health (`leaders` map value: either
+  1-based integer node ID or hostname string) to a node in (:nodes test)."
+  [nodes leader-val]
+  (let [node-vec (vec nodes)
+        node-set (set node-vec)]
+    (cond
+      (and (string? leader-val) (contains? node-set leader-val))
+      leader-val
+
+      (integer? leader-val)
+      (let [idx (dec (long leader-val))]
+        (when (and (>= idx 0) (< idx (count node-vec)))
+          (nth node-vec idx)))
+
+      (string? leader-val)
+      (try
+        (let [idx (dec (Long/parseLong (str/trim leader-val)))]
+          (when (and (>= idx 0) (< idx (count node-vec)))
+            (nth node-vec idx)))
+        (catch NumberFormatException _ nil))
+
+      :else nil)))
+
+(defn- discover-leader-node
+  "Queries /v1/health on configured endpoints to identify the live leader host
+  for target partition. Returns nil if no active leader can be determined."
+  [test]
+  (let [nodes (vec (:nodes test))
+        part-key (keyword (str (or (:partition test) 1)))
+        timeout-ms (max 2000 (or (:request-timeout-ms test) 3000))
+        urls (distinct
+              (if (and (some? (:node-port test)) (pos? (:node-port test)))
+                (map #(str "http://" % ":" (:node-port test)) nodes)
+                [(normalize-base-url (:bridge-url test))]))]
+    (some (fn [url]
+            (try
+              (let [{:keys [status body]} (get-json url "/v1/health" timeout-ms)
+                    leaders (:leaders body)]
+                (when (and (= 200 status) (map? leaders) (seq leaders))
+                  (let [candidate (or (get leaders part-key)
+                                      (second (first leaders)))]
+                    (resolve-leader-hostname nodes candidate))))
+              (catch Throwable _ nil)))
+          urls)))
+
 (defn- os-kill-process-nemesis
-  "Phase 1 OS-level SIGKILL nemesis for standalone treedb-cluster containers."
+  "Phase 1 OS-level SIGKILL nemesis for standalone treedb-cluster containers.
+  - Fails closed if `pkill` exits non-zero (never masks missing process via `|| true`).
+  - For :kill-leader, queries /v1/health to target the actual leader and fails
+    honestly rather than killing a random follower if no leader is identifiable."
   [proc-pattern restart-cmd]
-  (reify nemesis/Nemesis
-    (setup! [this _test] this)
-    (invoke! [_ test op]
-      (let [nodes (:nodes test)
-            target (first (shuffle nodes))]
-        (case (:f op)
-          (:kill-node :kill-leader)
-          (do
-            (c/on-nodes test [target]
-                        (fn [_ _]
-                          (c/su (c/exec :pkill :-9 :-f proc-pattern :|| :true))))
-            (assoc op :value {:killed target}))
+  (let [killed-atom (atom #{})]
+    (reify nemesis/Nemesis
+      (setup! [this _test] this)
+      (invoke! [_ test op]
+        (let [nodes (vec (:nodes test))]
+          (case (:f op)
+            :kill-node
+            (if (empty? nodes)
+              (assoc op :value {:ok false :error "kill-node failed: no cluster nodes configured"})
+              (let [target (rand-nth nodes)]
+                (try
+                  (c/on-nodes test [target]
+                              (fn [_ _]
+                                (c/su (c/exec :pkill :-9 :-f proc-pattern))))
+                  (swap! killed-atom conj target)
+                  (assoc op :value {:ok true :action "kill-node" :killed target})
+                  (catch Throwable e
+                    (assoc op :value {:ok false
+                                      :action "kill-node"
+                                      :target target
+                                      :error (str "pkill -9 -f " proc-pattern " failed on " target ": " (.getMessage e))})))))
 
-          (:stop :heal)
-          (do
-            (when-not (str/blank? restart-cmd)
-              (c/on-nodes test nodes
-                          (fn [_ _]
-                            (c/su (c/exec :sh :-c restart-cmd)))))
-            (assoc op :value :restarted))
+            :kill-leader
+            (if-let [leader-node (discover-leader-node test)]
+              (try
+                (c/on-nodes test [leader-node]
+                            (fn [_ _]
+                              (c/su (c/exec :pkill :-9 :-f proc-pattern))))
+                (swap! killed-atom conj leader-node)
+                (assoc op :value {:ok true :action "kill-leader" :killed leader-node})
+                (catch Throwable e
+                  (assoc op :value {:ok false
+                                    :action "kill-leader"
+                                    :target leader-node
+                                    :error (str "pkill -9 -f " proc-pattern " failed on leader " leader-node ": " (.getMessage e))})))
+              (assoc op :value {:ok false
+                                :action "kill-leader"
+                                :error "kill-leader failed: unable to identify active leader from /v1/health"}))
 
-          (assoc op :value [:ignored (:f op)]))))
-    (teardown! [_ _test] nil)))
+            :restart-node
+            (let [targets (let [ks (vec @killed-atom)]
+                            (if (seq ks) ks nodes))]
+              (cond
+                (str/blank? restart-cmd)
+                (assoc op :value {:ok false
+                                  :action "restart-node"
+                                  :error "restart-node failed: --restart-cmd must be configured for OS kill nemesis"})
 
-(defn- build-os-container-nemesis [faults proc-pattern restart-cmd]
-  (let [fault-set (set faults)]
-    (cond
-      (contains? fault-set :partition-majorities-ring)
-      (nemesis/partition-majorities-ring)
+                (empty? targets)
+                (assoc op :value {:ok true :action "restart-node" :restarted []})
 
-      (contains? fault-set :partition-halves)
-      (nemesis/partition-random-halves)
+                :else
+                (try
+                  (c/on-nodes test targets
+                              (fn [_ _]
+                                (c/su (c/exec :sh :-c restart-cmd))))
+                  (reset! killed-atom #{})
+                  (assoc op :value {:ok true :action "restart-node" :restarted targets})
+                  (catch Throwable e
+                    (assoc op :value {:ok false
+                                      :action "restart-node"
+                                      :targets targets
+                                      :error (str "restart-cmd failed: " (.getMessage e))})))))
 
-      (contains? fault-set :partition-one)
-      (nemesis/partition-random-node)
+            (assoc op :value {:ok false :error (str "unsupported OS kill nemesis op: " (pr-str (:f op)))}))))
+      (teardown! [_ _test] nil))))
 
-      (contains? fault-set :pause-node)
-      (nemesis/hammer-time proc-pattern)
+(defn build-os-container-nemesis
+  "Composes all requested Phase 1 OS-level nemeses via jepsen.nemesis/compose so
+  multi-fault schedules execute every requested fault type cleanly."
+  [faults proc-pattern restart-cmd]
+  (let [fault-set (set faults)
+        kill-nem (when (or (contains? fault-set :kill-node)
+                           (contains? fault-set :kill-leader))
+                   (os-kill-process-nemesis proc-pattern restart-cmd))
+        entries (cond-> {}
+                  (contains? fault-set :partition-majorities-ring)
+                  (assoc {:start-partition-ring :start
+                          :stop-partition-ring  :stop}
+                         (nemesis/partition-majorities-ring))
 
-      (or (contains? fault-set :kill-leader) (contains? fault-set :kill-node))
-      (os-kill-process-nemesis proc-pattern restart-cmd)
+                  (contains? fault-set :partition-halves)
+                  (assoc {:start-partition-halves :start
+                          :stop-partition-halves  :stop}
+                         (nemesis/partition-random-halves))
 
-      (contains? fault-set :clock)
-      (nt/clock-nemesis)
+                  (contains? fault-set :partition-one)
+                  (assoc {:start-partition-one :start
+                          :stop-partition-one  :stop}
+                         (nemesis/partition-random-node))
 
-      :else
-      nemesis/noop)))
+                  (contains? fault-set :pause-node)
+                  (assoc {:start-pause :start
+                          :stop-pause  :stop}
+                         (nemesis/hammer-time proc-pattern))
 
-(defn- parse-faults [raw]
-  (let [s (str/lower-case (str/trim (or raw "partition-majorities-ring")))]
-    (cond
-      (or (str/blank? s) (= s "none")) []
-      (= s "all") [:partition-majorities-ring :partition-one :partition-halves
-                   :kill-leader :pause-node :s3-fault]
-      :else (->> (str/split s #",")
-                 (map str/trim)
-                 (remove str/blank?)
-                 (mapv keyword)))))
+                  (some? kill-nem)
+                  (assoc #{:kill-node :kill-leader :restart-node} kill-nem)
 
-(defn- nemesis-generator [mode faults interval-sec]
+                  (contains? fault-set :clock)
+                  (assoc {:bump-clock   :bump
+                          :strobe-clock :strobe
+                          :reset-clock  :reset}
+                         (nt/clock-nemesis)))]
+    (if (empty? entries)
+      nemesis/noop
+      (nemesis/compose entries))))
+
+(defn parse-faults
+  "Parses and strictly validates requested fault names for nemesis-mode."
+  [nem-mode raw]
+  (let [s (str/lower-case (str/trim (or raw "partition-majorities-ring")))
+        faults (cond
+                 (or (= nem-mode :none) (str/blank? s) (= s "none"))
+                 []
+
+                 (= s "all")
+                 (case nem-mode
+                   :http-bridge  [:partition-majorities-ring :partition-one :partition-halves
+                                  :kill-leader :pause-node :s3-fault]
+                   :os-container [:partition-majorities-ring :partition-halves :partition-one
+                                  :pause-node :kill-leader :clock]
+                   [])
+
+                 :else
+                 (->> (str/split s #",")
+                      (map str/trim)
+                      (remove str/blank?)
+                      (mapv keyword)))
+        allowed (case nem-mode
+                  :http-bridge  http-bridge-supported-faults
+                  :os-container os-container-supported-faults
+                  :none         #{}
+                  #{})
+        unsupported (remove allowed faults)]
+    (when (seq unsupported)
+      (throw (ex-info (str "Unsupported --nemesis fault(s) for --nemesis-mode "
+                           (name nem-mode) ": " (str/join ", " (map name unsupported))
+                           " (allowed: " (str/join ", " (sort (map name allowed))) ")")
+                      {:nemesis-mode nem-mode
+                       :unsupported (vec unsupported)
+                       :allowed (sort allowed)})))
+    faults))
+
+(defn- os-fault-ops
+  "Returns [start-op stop-op] for a single os-container fault."
+  [nodes fault]
+  (let [node-vec (vec nodes)]
+    (case fault
+      :partition-majorities-ring [{:type :info :f :start-partition-ring}
+                                  {:type :info :f :stop-partition-ring}]
+      :partition-halves          [{:type :info :f :start-partition-halves}
+                                  {:type :info :f :stop-partition-halves}]
+      :partition-one             [{:type :info :f :start-partition-one}
+                                  {:type :info :f :stop-partition-one}]
+      :pause-node                [{:type :info :f :start-pause}
+                                  {:type :info :f :stop-pause}]
+      :kill-node                 [{:type :info :f :kill-node}
+                                  {:type :info :f :restart-node}]
+      :kill-leader               [{:type :info :f :kill-leader}
+                                  {:type :info :f :restart-node}]
+      :clock                     [(fn [test _]
+                                    (let [ns (vec (:nodes test))]
+                                      {:type :info
+                                       :f :bump-clock
+                                       :value {(rand-nth ns) 250}}))
+                                  {:type :info :f :reset-clock :value node-vec}]
+      (throw (ex-info (str "Unsupported os-container fault: " (pr-str fault)) {:fault fault})))))
+
+(def ^:private os-stop-fs
+  #{:stop-partition-ring
+    :stop-partition-halves
+    :stop-partition-one
+    :stop-pause
+    :restart-node
+    :reset-clock
+    :stop
+    :heal})
+
+(defn- nemesis-generator [mode nodes faults interval-sec]
   (let [interval (max 1 (long (or interval-sec 3)))]
     (if (or (= mode :none) (empty? faults))
       nil
@@ -376,22 +660,115 @@
                  faults))
 
         :os-container
-        (let [start-f (let [f (first faults)]
-                        (if (#{:kill-node :kill-leader} f) f :start))]
-          (cycle
-           [(gen/sleep interval)
-            {:type :info :f start-f}
-            (gen/sleep interval)
-            {:type :info :f :stop}]))
+        (cycle
+         (mapcat (fn [fault]
+                   (let [[start-op stop-op] (os-fault-ops nodes fault)]
+                     [(gen/sleep interval)
+                      start-op
+                      (gen/sleep interval)
+                      stop-op]))
+                 faults))
 
         nil))))
 
-(defn- nemesis-final-stop [mode faults]
+(defn- nemesis-final-stops [mode nodes faults]
   (when (and (not= mode :none) (seq faults))
     (case mode
-      :http-bridge {:type :info :f :heal}
-      :os-container {:type :info :f :stop}
+      :http-bridge
+      [{:type :info :f :heal}]
+
+      :os-container
+      (vec (distinct (map #(second (os-fault-ops nodes %)) faults)))
+
       nil)))
+
+;; ---------------------------------------------------------------------------
+;; Nemesis Execution Integrity Checker (Fail-Closed on Rejected/Failed Faults)
+;; ---------------------------------------------------------------------------
+
+(defn- nemesis-error-value?
+  "Returns true if a nemesis event :value represents a rejected/failed action."
+  [v]
+  (cond
+    (map? v)
+    (or (false? (:ok v))
+        (some? (:error v))
+        (and (some? (:http_status v)) (not= 200 (:http_status v))))
+
+    (and (vector? v) (= :ignored (first v)))
+    true
+
+    :else false))
+
+(defn nemesis-checker
+  "Verifies that every invoked nemesis action actually succeeded (zero HTTP/OS
+  rejections or errors), at least one fault injected successfully when a nemesis
+  is enabled, and final heal/recovery succeeded."
+  [nem-mode faults]
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [nem-events (filterv #(= :nemesis (:process %)) history)]
+        (if (or (= nem-mode :none) (empty? faults))
+          {:valid? true
+           :mode nem-mode
+           :events (count nem-events)}
+          (let [error-events (->> nem-events
+                                  (filter #(nemesis-error-value? (:value %)))
+                                  (mapv (fn [op]
+                                          {:index (:index op)
+                                           :f (:f op)
+                                           :value (:value op)})))
+                completions (case nem-mode
+                              :http-bridge (filterv #(map? (:value %)) nem-events)
+                              (vec (take-nth 2 (rest nem-events))))
+                stop-fn (case nem-mode
+                          :http-bridge #(contains? #{:heal :stop} (:f %))
+                          #(contains? os-stop-fs (:f %)))
+                fault-completions (filterv #(not (stop-fn %)) completions)
+                heal-completions (filterv stop-fn completions)
+                ok-faults (filterv (fn [op]
+                                     (let [v (:value op)]
+                                       (and (not (nemesis-error-value? v))
+                                            (if (= nem-mode :http-bridge)
+                                              (true? (:ok v))
+                                              true))))
+                                   fault-completions)
+                ok-heals (filterv (fn [op]
+                                    (let [v (:value op)]
+                                      (and (not (nemesis-error-value? v))
+                                           (if (= nem-mode :http-bridge)
+                                             (true? (:ok v))
+                                             true))))
+                                  heal-completions)
+                last-heal (last heal-completions)
+                final-heal-ok? (boolean
+                                (and (some? last-heal)
+                                     (not (nemesis-error-value? (:value last-heal)))
+                                     (if (= nem-mode :http-bridge)
+                                       (true? (:ok (:value last-heal)))
+                                       true)))
+                errors (cond-> []
+                         (seq error-events)
+                         (conj {:reason :nemesis-action-failed
+                                :count (count error-events)
+                                :events error-events})
+
+                         (zero? (count ok-faults))
+                         (conj {:reason :zero-successful-fault-injections
+                                :faults-requested faults
+                                :completions (count completions)})
+
+                         (not final-heal-ok?)
+                         (conj {:reason :final-heal-failed
+                                :last-heal last-heal}))]
+            {:valid? (empty? errors)
+             :mode nem-mode
+             :faults-requested faults
+             :nemesis-events (count nem-events)
+             :successful-faults (count ok-faults)
+             :successful-heals (count ok-heals)
+             :final-heal-ok? final-heal-ok?
+             :errors errors}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Workloads
@@ -421,7 +798,7 @@
   (let [concurrency (max 1 (long (or (:concurrency opts) 4)))
         grp-size (group-size-for-concurrency concurrency)
         ops-per-key (max 12 (* grp-size 12))]
-    {:client (->RegisterClient nil nil nil)
+    {:client (->RegisterClient nil nil nil nil)
      :generator (independent/concurrent-generator
                  grp-size
                  (range)
@@ -442,7 +819,7 @@
                         :max-txn-length (or (:max-txn-length opts) 4)
                         :max-writes-per-key (or (:max-writes-per-key opts) 32)
                         :consistency-models [model-kw]})]
-    {:client (->AppendClient nil nil nil)
+    {:client (->AppendClient nil nil nil nil)
      :generator (:generator w)
      :checker (:checker w)}))
 
@@ -456,7 +833,13 @@
   [opts]
   (let [workload-kw (keyword (str/lower-case (or (:workload opts) "register")))
         nem-mode (keyword (str/lower-case (or (:nemesis-mode opts) "http-bridge")))
-        faults (parse-faults (:nemesis opts))
+        faults (parse-faults nem-mode (:nemesis opts))
+        timeout-ms (or (:request-timeout-ms opts) 3000)
+        _ (when (and (= nem-mode :http-bridge) (not (:skip-preflight opts)))
+            (validate-http-bridge-capabilities! (:bridge-url opts) workload-kw faults timeout-ms))
+        key-prefix (if (str/blank? (:key-prefix opts))
+                     (generate-run-namespace)
+                     (str/trim (:key-prefix opts)))
         workload (case workload-kw
                    :register (register-workload opts)
                    :append   (append-workload opts)
@@ -468,28 +851,28 @@
         nem-impl (case nem-mode
                    :none nemesis/noop
                    :http-bridge (http-bridge-nemesis (:bridge-url opts)
-                                                     (or (:request-timeout-ms opts) 3000)
+                                                     timeout-ms
                                                      (or (:seed opts) 42))
                    :os-container (build-os-container-nemesis faults
                                                              (or (:process-name opts) "treedb-cluster")
                                                              (:restart-cmd opts))
                    (throw (ex-info (str "Unknown --nemesis-mode: " nem-mode)
                                    {:nemesis-mode nem-mode})))
-        nem-gen (nemesis-generator nem-mode faults nem-interval)
-        stop-op (nemesis-final-stop nem-mode faults)
+        nodes (if (seq (:nodes opts))
+                (:nodes opts)
+                ["n1" "n2" "n3"])
+        nem-gen (nemesis-generator nem-mode nodes faults nem-interval)
+        stop-ops (nemesis-final-stops nem-mode nodes faults)
         main-gen (->> (:generator workload)
                       (gen/stagger (/ 1 rate))
                       (gen/nemesis nem-gen)
                       (gen/time-limit time-limit))
-        full-gen (if stop-op
+        full-gen (if (seq stop-ops)
                    (gen/phases main-gen
                                (gen/log "Healing nemesis and letting cluster recover")
-                               (gen/nemesis stop-op)
+                               (gen/nemesis stop-ops)
                                (gen/sleep 1))
                    main-gen)
-        nodes (if (seq (:nodes opts))
-                (:nodes opts)
-                ["n1" "n2" "n3"])
         test-name (str "treedb-" (name workload-kw) "-" (name nem-mode)
                        "-" (if (seq faults)
                              (str/join "+" (map name faults))
@@ -507,11 +890,13 @@
             :pure-generators true
             :workload workload-kw
             :nemesis-mode nem-mode
+            :key-prefix key-prefix
             :client (:client workload)
             :nemesis nem-impl
             :generator full-gen
             :checker (checker/compose
                       {:workload (:checker workload)
+                       :nemesis (nemesis-checker nem-mode faults)
                        :stats (checker/stats)
                        :exceptions (checker/unhandled-exceptions)})})))
 
@@ -526,7 +911,7 @@
     :default "http-bridge"
     :validate [#(contains? #{"http-bridge" "os-container" "none"} (str/lower-case %))
                "Must be 'http-bridge', 'os-container', or 'none'"]]
-   [nil "--nemesis FAULTS" "Comma-separated faults (partition-majorities-ring,partition-one,partition-halves,kill-leader,pause-node,s3-fault,clock,all,none)"
+   [nil "--nemesis FAULTS" "Comma-separated faults (http-bridge: partition-majorities-ring,partition-one,partition-halves,kill-leader,kill-node,pause-node,s3-fault,all,none; os-container: partition-majorities-ring,partition-halves,partition-one,pause-node,kill-node,kill-leader,clock,all,none)"
     :default "partition-majorities-ring"]
    [nil "--nemesis-interval SEC" "Seconds between nemesis fault start and heal"
     :default 3
@@ -540,6 +925,10 @@
     :default 1
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be a positive integer"]]
+   [nil "--key-prefix PREFIX" "Optional explicit key namespace prefix (default: unique auto-generated prefix per test run)"
+    :default ""]
+   [nil "--skip-preflight" "Skip upfront /v1/health capability preflight (for testing runtime nemesis-checker failure paths)"
+    :default false]
    [nil "--rate N" "Target client operation rate (ops/sec)"
     :default 20
     :parse-fn #(Long/parseLong %)

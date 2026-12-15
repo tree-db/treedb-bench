@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Offline Knossos EDN cross-verifier wrapper.
-# Uses native `lein` when available, otherwise runs inside official
-# `clojure:temurin-21-lein` Docker container with a cached Maven/Clojars volume.
+# Uses native `lein` when available, otherwise runs inside the local
+# `treedb-jepsen-control:local` Docker image with a cached Maven/Clojars volume.
 #
 # Usage:
 #   jepsen/scripts/verify_edn.sh [--format json|edn] [--negative-control] <history.edn> [...]
@@ -72,12 +72,13 @@ should_use_docker() {
 
 run_knossos_file() {
   local edn_path="$1"
-  local abs_path
-  abs_path="$(cd "$(dirname "$edn_path")" && pwd)/$(basename "$edn_path")"
-  if [[ ! -f "$abs_path" ]]; then
-    echo "error: EDN file not found: $abs_path" >&2
+  local fmt="${2:-$FORMAT}"
+  if [[ ! -f "$edn_path" ]]; then
+    echo "error: EDN file not found: $edn_path" >&2
     return 2
   fi
+  local abs_path
+  abs_path="$(cd "$(dirname "$edn_path")" && pwd)/$(basename "$edn_path")"
 
   if should_use_docker; then
     if ! command -v docker >/dev/null 2>&1; then
@@ -98,31 +99,74 @@ run_knossos_file() {
       -v "$M2_VOLUME:/root/.m2" \
       -w /jepsen \
       "$DOCKER_IMAGE" \
-      run -m jepsen.verify-edn --format "$FORMAT" "/input/$file_name"
+      run -m jepsen.verify-edn --format "$fmt" "/input/$file_name"
   else
     (
       cd "$JEPSEN_DIR"
-      lein run -m jepsen.verify-edn --format "$FORMAT" "$abs_path"
+      lein run -m jepsen.verify-edn --format "$fmt" "$abs_path"
     )
+  fi
+}
+
+assert_negative_control_json() {
+  local payload="$1"
+  local fixture="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    if ! printf '%s' "$payload" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    sys.stderr.write("ERROR: negative control stdout is not valid JSON: %s\n" % exc)
+    sys.exit(1)
+val = data.get("valid?")
+if val is not False:
+    sys.stderr.write("ERROR: negative control JSON valid?=%r, expected False\n" % (val,))
+    sys.exit(1)
+invalid = data.get("invalid_keys")
+if not isinstance(invalid, list) or len(invalid) < 1:
+    sys.stderr.write("ERROR: negative control JSON missing non-empty invalid_keys: %r\n" % (invalid,))
+    sys.exit(1)
+'; then
+      echo "ERROR: negative control JSON assertion failed for $fixture" >&2
+      return 1
+    fi
+  elif command -v jq >/dev/null 2>&1; then
+    if ! printf '%s' "$payload" | jq -e '."valid?" == false and (.invalid_keys | type == "array" and length >= 1)' >/dev/null; then
+      echo "ERROR: negative control jq assertion failed for $fixture" >&2
+      return 1
+    fi
+  else
+    if ! printf '%s' "$payload" | grep -Eq '"valid\?"[[:space:]]*:[[:space:]]*false'; then
+      echo "ERROR: negative control output missing \"valid?\" : false for $fixture" >&2
+      return 1
+    fi
   fi
 }
 
 for f in "${FILES[@]}"; do
   echo "==> Verifying EDN history with official Knossos: $f"
-  run_knossos_file "$f"
+  run_knossos_file "$f" "$FORMAT"
 done
 
 if [[ "$RUN_NEG_CONTROL" == "true" ]]; then
   for neg in "$JEPSEN_DIR/fixtures/stale_read_invalid.edn" "$JEPSEN_DIR/fixtures/lost_write_invalid.edn"; do
-    echo "==> Negative control (expecting Knossos valid? false / non-zero exit): $neg"
-    set +e
-    run_knossos_file "$neg"
-    rc=$?
-    set -e
-    if [[ $rc -eq 0 ]]; then
-      echo "ERROR: negative control unexpectedly passed (exit 0): $neg" >&2
+    echo "==> Negative control (expecting exit code 1 + JSON valid?=false): $neg"
+    if [[ ! -f "$neg" ]]; then
+      echo "ERROR: negative control fixture missing: $neg" >&2
       exit 1
     fi
-    echo "OK: negative control rejected with exit code $rc"
+    set +e
+    neg_out="$(run_knossos_file "$neg" json)"
+    rc=$?
+    set -e
+    printf '%s\n' "$neg_out"
+    if [[ $rc -ne 1 ]]; then
+      echo "ERROR: negative control must exit with code 1 (Knossos rejection), got exit code $rc: $neg" >&2
+      exit 1
+    fi
+    assert_negative_control_json "$neg_out" "$neg"
+    echo "OK: negative control strictly rejected (exit 1, JSON valid?=false)"
   done
 fi
