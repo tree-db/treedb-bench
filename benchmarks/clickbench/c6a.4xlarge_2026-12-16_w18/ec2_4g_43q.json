@@ -1,0 +1,659 @@
+{
+  "generated_at": "2026-12-16T18:59:19Z",
+  "db_dir": "/home/ubuntu/clickbench/db_w18_balanced",
+  "engine": "column",
+  "omit_primary_key_index": true,
+  "profile": "durable",
+  "compression": "minlz",
+  "disk_total_bytes": 9169869301,
+  "disk_wal_excl_bytes": 9161470444,
+  "queries_passed": 43,
+  "queries_failed": 0,
+  "queries": [
+    {
+      "index": 0,
+      "name": "Q0",
+      "sql": "SELECT COUNT(*) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.03709116,
+        0.002738627,
+        0.000964383
+      ],
+      "first_sec": 0.03709116,
+      "best_sec": 0.000964383,
+      "median_sec": 0.002738627
+    },
+    {
+      "index": 1,
+      "name": "Q1",
+      "sql": "SELECT COUNT(*) FROM hits WHERE AdvEngineID \u003c\u003e 0",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.209179246,
+        0.013914951,
+        0.013160413
+      ],
+      "first_sec": 0.209179246,
+      "best_sec": 0.013160413,
+      "median_sec": 0.013914951
+    },
+    {
+      "index": 2,
+      "name": "Q2",
+      "sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.031944125,
+        0.006321685,
+        0.003902226
+      ],
+      "first_sec": 0.031944125,
+      "best_sec": 0.003902226,
+      "median_sec": 0.006321685
+    },
+    {
+      "index": 3,
+      "name": "Q3",
+      "sql": "SELECT AVG(UserID) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.004198743,
+        0.003953438,
+        0.003855065
+      ],
+      "first_sec": 0.004198743,
+      "best_sec": 0.003855065,
+      "median_sec": 0.003953438
+    },
+    {
+      "index": 4,
+      "name": "Q4",
+      "sql": "SELECT COUNT(DISTINCT UserID) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.208177821,
+        0.060336911,
+        0.059228234
+      ],
+      "first_sec": 0.208177821,
+      "best_sec": 0.059228234,
+      "median_sec": 0.060336911
+    },
+    {
+      "index": 5,
+      "name": "Q5",
+      "sql": "SELECT COUNT(DISTINCT SearchPhrase) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.470310286,
+        0.129751465,
+        0.122877856
+      ],
+      "first_sec": 0.470310286,
+      "best_sec": 0.122877856,
+      "median_sec": 0.129751465
+    },
+    {
+      "index": 6,
+      "name": "Q6",
+      "sql": "SELECT MIN(EventDate), MAX(EventDate) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.011069822,
+        0.004853199,
+        0.003804083
+      ],
+      "first_sec": 0.011069822,
+      "best_sec": 0.003804083,
+      "median_sec": 0.004853199
+    },
+    {
+      "index": 7,
+      "name": "Q7",
+      "sql": "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID \u003c\u003e 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC",
+      "status": "ok",
+      "result_rows": 18,
+      "times_sec": [
+        0.024663016,
+        0.016189247,
+        0.017265144
+      ],
+      "first_sec": 0.024663016,
+      "best_sec": 0.016189247,
+      "median_sec": 0.017265144
+    },
+    {
+      "index": 8,
+      "name": "Q8",
+      "sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.261067159,
+        0.134151483,
+        0.134240066
+      ],
+      "first_sec": 0.261067159,
+      "best_sec": 0.134151483,
+      "median_sec": 0.134240066
+    },
+    {
+      "index": 9,
+      "name": "Q9",
+      "sql": "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.525988492,
+        0.414092926,
+        0.412968537
+      ],
+      "first_sec": 0.525988492,
+      "best_sec": 0.412968537,
+      "median_sec": 0.414092926
+    },
+    {
+      "index": 10,
+      "name": "Q10",
+      "sql": "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel \u003c\u003e '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.168425654,
+        0.125993424,
+        0.126366162
+      ],
+      "first_sec": 0.168425654,
+      "best_sec": 0.125993424,
+      "median_sec": 0.126366162
+    },
+    {
+      "index": 11,
+      "name": "Q11",
+      "sql": "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel \u003c\u003e '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.148386343,
+        0.070243274,
+        0.070907021
+      ],
+      "first_sec": 0.148386343,
+      "best_sec": 0.070243274,
+      "median_sec": 0.070907021
+    },
+    {
+      "index": 12,
+      "name": "Q12",
+      "sql": "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase \u003c\u003e '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.156122063,
+        0.088191565,
+        0.079538722
+      ],
+      "first_sec": 0.156122063,
+      "best_sec": 0.079538722,
+      "median_sec": 0.088191565
+    },
+    {
+      "index": 13,
+      "name": "Q13",
+      "sql": "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits WHERE SearchPhrase \u003c\u003e '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.31936423,
+        0.282514445,
+        0.278982248
+      ],
+      "first_sec": 0.31936423,
+      "best_sec": 0.278982248,
+      "median_sec": 0.282514445
+    },
+    {
+      "index": 14,
+      "name": "Q14",
+      "sql": "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase \u003c\u003e '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.288876221,
+        0.182180573,
+        0.184416307
+      ],
+      "first_sec": 0.288876221,
+      "best_sec": 0.182180573,
+      "median_sec": 0.184416307
+    },
+    {
+      "index": 15,
+      "name": "Q15",
+      "sql": "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.159344192,
+        0.139087734,
+        0.129808577
+      ],
+      "first_sec": 0.159344192,
+      "best_sec": 0.129808577,
+      "median_sec": 0.139087734
+    },
+    {
+      "index": 16,
+      "name": "Q16",
+      "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.325004079,
+        0.241696983,
+        0.239370626
+      ],
+      "first_sec": 0.325004079,
+      "best_sec": 0.239370626,
+      "median_sec": 0.241696983
+    },
+    {
+      "index": 17,
+      "name": "Q17",
+      "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.034448576,
+        0.034495637,
+        0.03421369
+      ],
+      "first_sec": 0.034448576,
+      "best_sec": 0.03421369,
+      "median_sec": 0.034448576
+    },
+    {
+      "index": 18,
+      "name": "Q18",
+      "sql": "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.996520017,
+        0.806115412,
+        0.807318952
+      ],
+      "first_sec": 0.996520017,
+      "best_sec": 0.806115412,
+      "median_sec": 0.807318952
+    },
+    {
+      "index": 19,
+      "name": "Q19",
+      "sql": "SELECT UserID FROM hits WHERE UserID = 435090932899640449",
+      "status": "ok",
+      "result_rows": 4,
+      "times_sec": [
+        0.010762429,
+        0.009602879,
+        0.009580859
+      ],
+      "first_sec": 0.010762429,
+      "best_sec": 0.009580859,
+      "median_sec": 0.009602879
+    },
+    {
+      "index": 20,
+      "name": "Q20",
+      "sql": "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%'",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.770876984,
+        0.288880611,
+        0.292836278
+      ],
+      "first_sec": 0.770876984,
+      "best_sec": 0.288880611,
+      "median_sec": 0.292836278
+    },
+    {
+      "index": 21,
+      "name": "Q21",
+      "sql": "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase \u003c\u003e '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.405183809,
+        0.615616854,
+        0.508274248
+      ],
+      "first_sec": 0.405183809,
+      "best_sec": 0.405183809,
+      "median_sec": 0.508274248
+    },
+    {
+      "index": 22,
+      "name": "Q22",
+      "sql": "SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase \u003c\u003e '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        1.415748067,
+        1.442902793,
+        1.460690137
+      ],
+      "first_sec": 1.415748067,
+      "best_sec": 1.415748067,
+      "median_sec": 1.442902793
+    },
+    {
+      "index": 23,
+      "name": "Q23",
+      "sql": "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.233808617,
+        0.015275171,
+        0.01485147
+      ],
+      "first_sec": 0.233808617,
+      "best_sec": 0.01485147,
+      "median_sec": 0.015275171
+    },
+    {
+      "index": 24,
+      "name": "Q24",
+      "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase \u003c\u003e '' ORDER BY EventTime LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.027985327,
+        0.015286901,
+        0.013578729
+      ],
+      "first_sec": 0.027985327,
+      "best_sec": 0.013578729,
+      "median_sec": 0.015286901
+    },
+    {
+      "index": 25,
+      "name": "Q25",
+      "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase \u003c\u003e '' ORDER BY SearchPhrase LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.080688421,
+        0.013142268,
+        0.012373198
+      ],
+      "first_sec": 0.080688421,
+      "best_sec": 0.012373198,
+      "median_sec": 0.013142268
+    },
+    {
+      "index": 26,
+      "name": "Q26",
+      "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase \u003c\u003e '' ORDER BY EventTime, SearchPhrase LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.014674075,
+        0.0140555,
+        0.013801434
+      ],
+      "first_sec": 0.014674075,
+      "best_sec": 0.013801434,
+      "median_sec": 0.0140555
+    },
+    {
+      "index": 27,
+      "name": "Q27",
+      "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL \u003c\u003e '' GROUP BY CounterID HAVING COUNT(*) \u003e 100000 ORDER BY l DESC LIMIT 25",
+      "status": "ok",
+      "result_rows": 25,
+      "times_sec": [
+        1.006369613,
+        0.374351771,
+        0.343644375
+      ],
+      "first_sec": 1.006369613,
+      "best_sec": 0.343644375,
+      "median_sec": 0.374351771
+    },
+    {
+      "index": 28,
+      "name": "Q28",
+      "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer \u003c\u003e '' GROUP BY k HAVING COUNT(*) \u003e 100000 ORDER BY l DESC LIMIT 25",
+      "status": "ok",
+      "result_rows": 25,
+      "times_sec": [
+        1.108417159,
+        0.507562285,
+        0.413745518
+      ],
+      "first_sec": 1.108417159,
+      "best_sec": 0.413745518,
+      "median_sec": 0.507562285
+    },
+    {
+      "index": 29,
+      "name": "Q29",
+      "sql": "SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(ResolutionWidth + 37), SUM(ResolutionWidth + 38), SUM(ResolutionWidth + 39), SUM(ResolutionWidth + 40), SUM(ResolutionWidth + 41), SUM(ResolutionWidth + 42), SUM(ResolutionWidth + 43), SUM(ResolutionWidth + 44), SUM(ResolutionWidth + 45), SUM(ResolutionWidth + 46), SUM(ResolutionWidth + 47), SUM(ResolutionWidth + 48), SUM(ResolutionWidth + 49), SUM(ResolutionWidth + 50), SUM(ResolutionWidth + 51), SUM(ResolutionWidth + 52), SUM(ResolutionWidth + 53), SUM(ResolutionWidth + 54), SUM(ResolutionWidth + 55), SUM(ResolutionWidth + 56), SUM(ResolutionWidth + 57), SUM(ResolutionWidth + 58), SUM(ResolutionWidth + 59), SUM(ResolutionWidth + 60), SUM(ResolutionWidth + 61), SUM(ResolutionWidth + 62), SUM(ResolutionWidth + 63), SUM(ResolutionWidth + 64), SUM(ResolutionWidth + 65), SUM(ResolutionWidth + 66), SUM(ResolutionWidth + 67), SUM(ResolutionWidth + 68), SUM(ResolutionWidth + 69), SUM(ResolutionWidth + 70), SUM(ResolutionWidth + 71), SUM(ResolutionWidth + 72), SUM(ResolutionWidth + 73), SUM(ResolutionWidth + 74), SUM(ResolutionWidth + 75), SUM(ResolutionWidth + 76), SUM(ResolutionWidth + 77), SUM(ResolutionWidth + 78), SUM(ResolutionWidth + 79), SUM(ResolutionWidth + 80), SUM(ResolutionWidth + 81), SUM(ResolutionWidth + 82), SUM(ResolutionWidth + 83), SUM(ResolutionWidth + 84), SUM(ResolutionWidth + 85), SUM(ResolutionWidth + 86), SUM(ResolutionWidth + 87), SUM(ResolutionWidth + 88), SUM(ResolutionWidth + 89) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.006923132,
+        0.005569818,
+        0.005006314
+      ],
+      "first_sec": 0.006923132,
+      "best_sec": 0.005006314,
+      "median_sec": 0.005569818
+    },
+    {
+      "index": 30,
+      "name": "Q30",
+      "sql": "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase \u003c\u003e '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.615029569,
+        0.184275569,
+        0.192749569
+      ],
+      "first_sec": 0.615029569,
+      "best_sec": 0.184275569,
+      "median_sec": 0.192749569
+    },
+    {
+      "index": 31,
+      "name": "Q31",
+      "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase \u003c\u003e '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.421127411,
+        0.136819213,
+        0.140967165
+      ],
+      "first_sec": 0.421127411,
+      "best_sec": 0.136819213,
+      "median_sec": 0.140967165
+    },
+    {
+      "index": 32,
+      "name": "Q32",
+      "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.832276906,
+        0.718992247,
+        0.690321996
+      ],
+      "first_sec": 0.832276906,
+      "best_sec": 0.690321996,
+      "median_sec": 0.718992247
+    },
+    {
+      "index": 33,
+      "name": "Q33",
+      "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        1.160706459,
+        0.560857356,
+        0.565099221
+      ],
+      "first_sec": 1.160706459,
+      "best_sec": 0.560857356,
+      "median_sec": 0.565099221
+    },
+    {
+      "index": 34,
+      "name": "Q34",
+      "sql": "SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.456385406,
+        0.457275057,
+        0.48597124
+      ],
+      "first_sec": 0.456385406,
+      "best_sec": 0.456385406,
+      "median_sec": 0.457275057
+    },
+    {
+      "index": 35,
+      "name": "Q35",
+      "sql": "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.362865627,
+        0.151906677,
+        0.146878111
+      ],
+      "first_sec": 0.362865627,
+      "best_sec": 0.146878111,
+      "median_sec": 0.151906677
+    },
+    {
+      "index": 36,
+      "name": "Q36",
+      "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate \u003e= '2013-07-01' AND EventDate \u003c= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL \u003c\u003e '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.043693314,
+        0.032391593,
+        0.032520016
+      ],
+      "first_sec": 0.043693314,
+      "best_sec": 0.032391593,
+      "median_sec": 0.032520016
+    },
+    {
+      "index": 37,
+      "name": "Q37",
+      "sql": "SELECT Title, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate \u003e= '2013-07-01' AND EventDate \u003c= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title \u003c\u003e '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.041365555,
+        0.025188975,
+        0.032142367
+      ],
+      "first_sec": 0.041365555,
+      "best_sec": 0.025188975,
+      "median_sec": 0.032142367
+    },
+    {
+      "index": 38,
+      "name": "Q38",
+      "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate \u003e= '2013-07-01' AND EventDate \u003c= '2013-07-31' AND IsRefresh = 0 AND IsLink \u003c\u003e 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.04276235,
+        0.033754197,
+        0.029772259
+      ],
+      "first_sec": 0.04276235,
+      "best_sec": 0.029772259,
+      "median_sec": 0.033754197
+    },
+    {
+      "index": 39,
+      "name": "Q39",
+      "sql": "SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate \u003e= '2013-07-01' AND EventDate \u003c= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.121564544,
+        0.044849522,
+        0.042057323
+      ],
+      "first_sec": 0.121564544,
+      "best_sec": 0.042057323,
+      "median_sec": 0.044849522
+    },
+    {
+      "index": 40,
+      "name": "Q40",
+      "sql": "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate \u003e= '2013-07-01' AND EventDate \u003c= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.06086836,
+        0.024781915,
+        0.027253456
+      ],
+      "first_sec": 0.06086836,
+      "best_sec": 0.024781915,
+      "median_sec": 0.027253456
+    },
+    {
+      "index": 41,
+      "name": "Q41",
+      "sql": "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate \u003e= '2013-07-01' AND EventDate \u003c= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.043385006,
+        0.033234024,
+        0.0298435
+      ],
+      "first_sec": 0.043385006,
+      "best_sec": 0.0298435,
+      "median_sec": 0.033234024
+    },
+    {
+      "index": 42,
+      "name": "Q42",
+      "sql": "SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate \u003e= '2013-07-14' AND EventDate \u003c= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000",
+      "status": "ok",
+      "result_rows": 10,
+      "times_sec": [
+        0.031762968,
+        0.026757753,
+        0.024829706
+      ],
+      "first_sec": 0.031762968,
+      "best_sec": 0.024829706,
+      "median_sec": 0.026757753
+    }
+  ]
+}
