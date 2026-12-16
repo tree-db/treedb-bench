@@ -1,0 +1,44 @@
+{
+  "hindsight": "39803fb540f41e2ce3d6dde674acdf6329b504eb",
+  "engine": "33faaf8080000c48a9c1f9d7a6ef5d4689ce388d",
+  "reps": 3,
+  "arms": {
+    "REFERENCE": {
+      "status": "passed",
+      "stage": "verified",
+      "samples": [
+        {
+          "retain_ns": 687418147,
+          "recall_ns": 8429475
+        },
+        {
+          "retain_ns": 110356987,
+          "recall_ns": 5556542
+        },
+        {
+          "retain_ns": 91690157,
+          "recall_ns": 5870251
+        }
+      ]
+    },
+    "CANDIDATE": {
+      "status": "failed",
+      "stage": "migrate",
+      "samples": [],
+      "causes": [
+        {
+          "exception": "RuntimeError"
+        },
+        {
+          "exception": "InternalError"
+        },
+        {
+          "exception": "InternalError_",
+          "sqlstate": "XX000",
+          "primary": "query: unsupported plan: unsupported function \"PG_TRY_ADVISORY_LOCK\""
+        }
+      ]
+    }
+  },
+  "qualified": false
+}
