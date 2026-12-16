@@ -8,13 +8,38 @@ from pathlib import Path
 import statistics
 import sys
 
-from run import ARMS, SUITES, Cell, comparable, plan, sql_operations, unsupported
+from run import ARMS, SUITES, Cell, comparable, plan, sql_operations, unsupported, ycsb_disk
 
 
 def identity(m):
     # lscpu includes dynamic clock readings and should remain in the manifest only.
     return tuple(m.get(k) for k in ("benchmark", "integrations", "host", "kernel", "ram",
                                     "postgres", "pgbench", "seed", "settings"))
+
+
+def check_client_sample(row):
+    """Recompute the rate and percentile buckets independently of pg_ycsb."""
+    raw = row["raw"]
+    if ycsb_disk(raw) != row["disk_bytes_after_cell"]:
+        raise ValueError("YCSB disk sample differs from client readback")
+    sample = raw["measurement"]
+    n, seconds = sample["completed"], sample["seconds"]
+    if (n <= 0 or n != row["completed"] or not math.isfinite(seconds) or seconds <= 0
+            or not math.isclose(n / seconds, row["qps"], rel_tol=1e-9)
+            or sample["ops_per_second"] != row["qps"] or sample["trace_checksum"] != row["trace"]):
+        raise ValueError("YCSB rate, count or trace differs from client readback")
+    latency = sample["latency_ns"]
+    bins = latency["log2_histogram"]
+    if len(bins) != 64 or any(type(x) is not int or x < 0 for x in bins) or sum(bins) != n:
+        raise ValueError("invalid YCSB latency histogram")
+    for p in (50, 95, 99):
+        count = 0
+        for index, value in enumerate(bins):
+            count += value
+            if count * 100 >= n * p:
+                if latency[f"p{p}"] != (1 << index) - 1:
+                    raise ValueError("YCSB percentile disagrees with histogram")
+                break
 
 
 def load(folders):
@@ -57,6 +82,7 @@ def load(folders):
             if key.workload == "COPY":
                 count = key.records
             elif key.suite == "ycsb":
+                check_client_sample(r)
                 count = ops
             else:
                 count = sql_operations(key.workload, key.clients, max(1, ops // key.clients))
@@ -82,6 +108,11 @@ def metrics(r):
                 data[stream+"_"+key] = raw[stream+"_"+key]
         else:
             data[key] = raw[key]
+    if r["suite"] == "ycsb":
+        data["load_seconds"] = raw["load"]["seconds"]
+        data["conflicts"] = raw["measurement"]["conflicts"]
+    if "load_seconds" in r:
+        data["load_seconds"] = r["load_seconds"]
     if r["suite"] == "sql" and r["workload"] != "COPY":
         data["retries"] = raw["retries"]
     if not all(math.isfinite(x) and x >= 0 for x in data.values()):

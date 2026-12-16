@@ -133,6 +133,9 @@ SHA-256 digests for every program and installed FDW file. Results include the
 median, minimum and maximum of the three repetitions. The range describes
 run-to-run variation. Each p99 summary is the median of three reported
 p99 values. YCSB latency estimates use histogram bucket upper bounds.
+The report recomputes YCSB throughput and p50, p95 and p99 from the
+client's elapsed time, completed operations and log2 histogram. It checks
+that disk usage agrees with the positive sample taken before cleanup.
 Use the emitted raw records for operation counts, trace hashes and errors.
 
 Exit status zero requires both full plans, 100,000 requested operations,

@@ -18,7 +18,11 @@ def cells(sha, measurements=(22, 19, 23)):
                                                  "pgwire-document": "durable"}.get(arm,"command-wal-durable"),
                              profile="durable", errors=0, planned=100, completed=100, verified=True,
                              trace="measurement", warmup_trace="warm", checksum="verified",
-                             raw=dict(measurement=dict(latency_ns={"p50":1000, "p95":2000, "p99":3000})),
+                             raw=dict(disk_bytes_before_cleanup=1234, load=dict(seconds=.5),
+                                      measurement=dict(seconds=100/qps, completed=100, conflicts=0,
+                                                       ops_per_second=qps, trace_checksum="measurement",
+                                                       latency_ns={"p50":1023, "p95":2047, "p99":4095,
+                                                                   "log2_histogram":[0]*10+[50,45,5]+[0]*51})),
                              process_cpu_seconds=3, max_child_rss_kib=1024, disk_bytes_after_cell=1234)
     return rows
 
@@ -53,11 +57,36 @@ class Report(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rotated"):
                 read(rows)
 
+    def test_client_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rows = cells("a")
+            (folder / "manifest.json").write_text(json.dumps(capture(rows)))
+            for change in ("disk", "missing", "rate", "histogram", "p99", "trace"):
+                rows = cells("a")
+                row = next(iter(rows.values()))
+                sample = row["raw"]["measurement"]
+                if change == "disk":
+                    row["disk_bytes_after_cell"] += 1
+                elif change == "missing":
+                    del row["raw"]["disk_bytes_before_cleanup"]
+                elif change == "rate":
+                    row["qps"] *= 2
+                elif change == "histogram":
+                    sample["latency_ns"]["log2_histogram"][10] -= 1
+                elif change == "p99":
+                    sample["latency_ns"]["p99"] -= 1
+                elif change == "trace":
+                    sample["trace_checksum"] = "different"
+                (folder / "results.jsonl").write_text(encode(rows))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    load([folder])
+
     def test_exact_medians(self):
         entry, = aggregate(cells("a"))
         self.assertTrue(entry["qualified"])
         self.assertEqual(entry["arms"]["postgres"]["qps"], dict(median=22, low=19, high=23))
-        self.assertEqual(entry["arms"]["nativewire"]["p99_us"]["median"], 3)
+        self.assertEqual(entry["arms"]["nativewire"]["p99_us"]["median"], 4.095)
         self.assertEqual(entry["arms"]["embedded-sql"]["qps"]["median"], 22)
 
     def test_no_survivor_bias(self):
