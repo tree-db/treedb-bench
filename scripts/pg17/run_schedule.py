@@ -10,6 +10,7 @@ import sys
 
 
 def execute(root, target, port, seconds, pid, client="psql"):
+    (root / "results").mkdir(exist_ok=True)  # upstream psql uses :abs_builddir/results
     schedule = (root / "parallel_schedule").read_text().splitlines()
     names = [name for row in schedule if row.startswith("test:") for name in row.split()[1:]]
     if not names or len(names) != len(set(names)):
@@ -62,8 +63,8 @@ def execute(root, target, port, seconds, pid, client="psql"):
         for line in actual.decode(errors="replace").splitlines():
             if re.fullmatch(r"\(\d+ rows?\)", line):
                 sets += 1
-            if "ERROR:" in line:
-                raw.append(line.rsplit("ERROR:", 1)[1].strip())
+            if line.startswith("ERROR:"):
+                raw.append(line.removeprefix("ERROR:").strip())
     log = (target / "server.log").read_text(errors="replace")
     panics = max(panics, len(re.findall(r"(?im)^.*?(?:\bpanic:|panicked|fatal error:|panic recovered)", log)))
     counts = Counter(re.sub(r"\d+", "N", re.sub(r'"[^"]*"', '"X"', s)) for s in raw)

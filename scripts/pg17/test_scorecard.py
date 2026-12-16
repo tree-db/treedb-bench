@@ -348,18 +348,18 @@ class ScheduleTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         p = Path(tmp.name)
-        for d in ("expected", "sql", "results"):
+        for d in ("expected", "sql", "artifacts"):
             (p / d).mkdir()
         (p / "parallel_schedule").write_text("test: sample\n")
         if not skip:
             (p / "sql/sample.sql").write_text("SELECT 1;")
         (p / "expected/sample.out").write_text("(1 row)\n")
-        (p / "results/server.log").touch()
+        (p / "artifacts/server.log").touch()
         client = p / "client"
         client.write_text("#!/bin/sh\n" + command + "\n")
         client.chmod(0o700)
-        execute(p, p / "results", 5432, 2, pid or os.getpid(), str(client))
-        return p / "results"
+        execute(p, p / "artifacts", 5432, 2, pid or os.getpid(), str(client))
+        return p / "artifacts"
 
     def test_exact_and_different(self):
         p = self.run_fixture("echo '(1 row)'")
@@ -368,6 +368,14 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual((p / "counts").read_text().strip(), "1 0 0 0 1 0")
         self.assertTrue((p / "sample.diff").stat().st_size)
         self.assertFalse((p / "failures.txt").stat().st_size)
+
+    def test_psql_build_directory(self):
+        p = self.run_fixture("test -d results || exit 1")
+        self.assertFalse((p / "failures.txt").stat().st_size)
+
+    def test_echoed_comments_are_not_diagnostics(self):
+        p = self.run_fixture("echo '-- ERROR: example'; echo 'SELECT 1; -- ERROR: example'; echo 'ERROR: bad'")
+        self.assertEqual((p / "raw_errors.txt").read_text(), "bad\n")
 
     def test_incomplete_run(self):
         for cmd, reason in [("exit 2", "exit 2"), ("sleep 10", "exit 124")]:

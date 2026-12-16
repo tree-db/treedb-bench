@@ -3,31 +3,31 @@
   "pg_tag": "REL_17_12",
   "commit_sha": "33faaf8080000c48a9c1f9d7a6ef5d4689ce388d",
   "run_id": "",
-  "generated_at": "2026-12-15T23:18:53Z",
+  "generated_at": "2026-12-16T00:03:13Z",
   "metrics": {
     "tests_in_schedule": 229,
     "missing_sql_files": 0,
     "full_passes": 3,
-    "select_result_sets": 7485,
-    "error_lines": 28194,
+    "select_result_sets": 7502,
+    "error_lines": 28108,
     "server_panics": 0
   },
   "top_errors": [
     {
       "pattern": "query: unsupported plan: unsupported function \"X\"",
-      "count": 3078
+      "count": 3084
     },
     {
       "pattern": "current transaction is aborted, commands ignored until end of transaction block",
-      "count": 2498
+      "count": 2457
     },
     {
       "pattern": "treedb/sql: syntax error: unexpected trailing token \"X\" at offset N",
-      "count": 2102
+      "count": 2103
     },
     {
       "pattern": "collections: collection not found",
-      "count": 1779
+      "count": 1785
     },
     {
       "pattern": "treedb/sql: syntax error: unexpected token \"X\" at offset N",
@@ -50,20 +50,20 @@
       "count": 694
     },
     {
-      "pattern": "treedb/sql: syntax error: unexpected statement starting with \"X\" at offset N",
-      "count": 640
-    },
-    {
       "pattern": "treedb/sql: unsupported SQL construct: unsupported cast target type \"X\"",
       "count": 595
     },
     {
+      "pattern": "treedb/sql: syntax error: unexpected statement starting with \"X\" at offset N",
+      "count": 573
+    },
+    {
       "pattern": "treedb/sql: unsupported SQL construct: CREATE FUNCTION ... LANGUAGE plpgsql is not supported",
-      "count": 284
+      "count": 287
     },
     {
       "pattern": "type \"X\" does not exist",
-      "count": 233
+      "count": 232
     },
     {
       "pattern": "treedb/sql: syntax error: unexpected character ':' at offset N",
@@ -71,7 +71,7 @@
     },
     {
       "pattern": "collections: collection not found: table \"X\" does not exist",
-      "count": 205
+      "count": 203
     },
     {
       "pattern": "treedb/sql: syntax error: expected identifier, got \"X\" at offset N",
@@ -83,7 +83,7 @@
     },
     {
       "pattern": "collections: existing schema for \"X\" is incompatible: treedb: command kind has no native semantic preparation",
-      "count": 171
+      "count": 172
     },
     {
       "pattern": "treedb/sql: unsupported SQL construct: multi-level sub-partitioning on \"X\" is not supported",
@@ -95,24 +95,24 @@
     }
   ],
   "error_counts": {
-    "query: unsupported plan: unsupported function \"X\"": 3078,
-    "current transaction is aborted, commands ignored until end of transaction block": 2498,
-    "treedb/sql: syntax error: unexpected trailing token \"X\" at offset N": 2102,
-    "collections: collection not found": 1779,
+    "query: unsupported plan: unsupported function \"X\"": 3084,
+    "current transaction is aborted, commands ignored until end of transaction block": 2457,
+    "treedb/sql: syntax error: unexpected trailing token \"X\" at offset N": 2103,
+    "collections: collection not found": 1785,
     "treedb/sql: syntax error: unexpected token \"X\" at offset N": 1720,
     "treedb/sql: unsupported SQL construct: unsupported table function \"X\"": 1013,
     "relation \"X\" does not exist": 1007,
     "treedb/sql: positional INSERT INTO \"X\" requires declared schema columns; specify an explicit column list": 934,
     "treedb/sql: syntax error: unexpected token \"X\" in expression at offset N": 694,
-    "treedb/sql: syntax error: unexpected statement starting with \"X\" at offset N": 640,
     "treedb/sql: unsupported SQL construct: unsupported cast target type \"X\"": 595,
-    "treedb/sql: unsupported SQL construct: CREATE FUNCTION ... LANGUAGE plpgsql is not supported": 284,
-    "type \"X\" does not exist": 233,
+    "treedb/sql: syntax error: unexpected statement starting with \"X\" at offset N": 573,
+    "treedb/sql: unsupported SQL construct: CREATE FUNCTION ... LANGUAGE plpgsql is not supported": 287,
+    "type \"X\" does not exist": 232,
     "treedb/sql: syntax error: unexpected character ':' at offset N": 212,
-    "collections: collection not found: table \"X\" does not exist": 205,
+    "collections: collection not found: table \"X\" does not exist": 203,
     "treedb/sql: syntax error: expected identifier, got \"X\" at offset N": 198,
     "treedb/sql: unsupported SQL construct: collation \"X\" is not supported (only \"X\", \"X\", and \"X\" are supported)": 183,
-    "collections: existing schema for \"X\" is incompatible: treedb: command kind has no native semantic preparation": 171,
+    "collections: existing schema for \"X\" is incompatible: treedb: command kind has no native semantic preparation": 172,
     "treedb/sql: unsupported SQL construct: multi-level sub-partitioning on \"X\" is not supported": 171,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER PUBLICATION is not supported": 166,
     "treedb/sql: unsupported column type \"X\" for column \"X\"": 143,
@@ -122,22 +122,22 @@
     "treedb/sql: unsupported SQL construct: DDL statement CREATE RULE is not supported": 121,
     "treedb/sql: unsupported SQL construct: DDL statement CREATE AGGREGATE is not supported": 113,
     "query: unsupported plan: jsonpath item method .datetime() is not supported": 113,
-    "collections: collection not found: relation \"X\" does not exist": 112,
-    "treedb/sql: unsupported SQL construct: DDL statement CREATE POLICY is not supported": 109,
+    "collections: collection not found: relation \"X\" does not exist": 111,
+    "treedb/sql: unsupported SQL construct: DDL statement CREATE POLICY is not supported": 110,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER FOREIGN is not supported": 104,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER OPERATOR is not supported": 103,
     "treedb/sql: unsupported SQL construct: @> operator is only supported for JSONB operands": 91,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER INDEX is not supported": 91,
+    "treedb/sql: unsupported SQL construct: function type VOID is not supported": 90,
     "treedb/sql: unsupported SQL construct: subqueries inside function arguments are not supported": 90,
-    "treedb/sql: unsupported SQL construct: function type VOID is not supported": 89,
     "treedb/sql: unsupported SQL construct: EXPLAIN only supports SELECT, INSERT, UPDATE, and DELETE statements": 89,
     "treedb/sql: unsupported SQL construct: DDL statement CREATE OPERATOR is not supported": 87,
     "treedb/sql: column \"X\" requires intN": 86,
     "treedb/sql: unsupported SQL construct: DDL statement CREATE PUBLICATION is not supported": 86,
     "treedb/sql: unsupported SQL construct: ALTER TABLE is not supported on partitioned tables or partitions": 84,
     "treedb/sql: syntax error: expected IN, FROM, or WITH after FOR VALUES at offset N": 80,
+    "COPY TO is not supported": 75,
     "treedb/sql: unsupported SQL construct: CREATE TRIGGER ... REFERENCING OLD/NEW TABLE is not supported": 72,
-    "COPY TO is not supported": 71,
     "collections: index not found: index \"X\" does not exist": 70,
     "treedb/sql: unsupported CREATE TABLE option \"X\"": 69,
     "treedb/sql: unsupported SQL construct: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)": 69,
@@ -151,6 +151,7 @@
     "treedb/sql: unsupported SQL construct: DDL statement DROP OPERATOR is not supported": 65,
     "treedb/sql: unsupported SQL construct: function type ANYELEMENT is not supported": 64,
     "collections: savepoint does not exist: \"X\"": 64,
+    "COPY option \"X\" is not supported": 62,
     "no partition of relation \"X\" found for row": 61,
     "treedb/sql: view \"X\" does not exist": 60,
     "treedb/sql: unsupported SQL construct: DDL statement CREATE SEQUENCE is not supported": 60,
@@ -168,7 +169,6 @@
     "\"X\" is not partitioned": 49,
     "treedb/sql: unknown column \"X\" for row_schema table \"X\"": 47,
     "invalid input syntax for type time with time zone: \"X\"": 46,
-    "COPY option \"X\" is not supported": 45,
     "treedb/sql: unsupported SQL construct: REINDEX INDEX requires ON table_name": 45,
     "treedb/sql: unsupported SQL construct: ALTER TABLE REPLICA is not supported (only ADD/DROP/ALTER COLUMN or CONSTRAINT are supported)": 45,
     "treedb/sql: syntax error: expected INDEX after CREATE TEXT, got \"X\" at offset N": 44,
@@ -200,6 +200,7 @@
     "treedb/sql: view \"X\" already exists": 32,
     "treedb/sql: unsupported SQL construct: GENERATED ALWAYS AS IDENTITY is not supported (use SERIAL)": 32,
     "invalid input syntax for type jsonpath: trailing identifier after number at position N": 32,
+    "treedb/sql: read-write transactions are unsupported: DDL statements are not permitted inside a transaction": 31,
     "treedb/sql: syntax error: expected TABLE after CREATE TEMP, got \"X\" at offset N": 31,
     "function trigger_notice() does not exist": 31,
     "treedb/sql: unsupported SQL construct: parenthesized join groups on the right-hand side of JOIN are not supported": 31,
@@ -210,7 +211,6 @@
     "treedb/sql: syntax error: expected integer type parameter for KEY, got \"X\" at offset N": 30,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER SEQUENCE is not supported": 30,
     "treedb/sql: unsupported SQL construct: DDL statement CREATE SERVER is not supported": 30,
-    "treedb/sql: read-write transactions are unsupported: DDL statements are not permitted inside a transaction": 29,
     "partition \"X\" would overlap partition \"X\"": 29,
     "treedb/sql: syntax error: expected VIEW, FUNCTION, or TRIGGER after CREATE OR REPLACE, got \"X\" at offset N": 29,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER SERVER is not supported": 29,
@@ -233,6 +233,7 @@
     "treedb/sql: unsupported SQL construct: GRANT/REVOKE ON FOREIGN is not supported": 25,
     "query: unsupported plan: jsonpath item method .bigint() is not supported": 25,
     "treedb/sql: schema \"X\" does not exist": 24,
+    "COPY FORMAT csv is not supported": 24,
     "treedb/sql: unsupported SQL construct: function parameter DEFAULT values are not supported": 24,
     "treedb/sql: new row violates check constraint \"X\" on table \"X\"": 24,
     "treedb/sql: unsupported SQL construct: CREATE TABLE ... PARTITION OF column options and table constraints are not supported": 23,
@@ -280,7 +281,6 @@
     "treedb/sql: unsupported SQL construct: DDL statement ALTER STATISTICS is not supported": 17,
     "treedb/sql: unsupported SQL construct: window frame exclusion (EXCLUDE CURRENT ROW) is not supported": 17,
     "unsupported date/time format pattern in \"X\"": 16,
-    "COPY FORMAT csv is not supported": 16,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER AGGREGATE is not supported": 16,
     "collections: document already exists": 16,
     "treedb/sql: unknown column \"X\" for row_schema table": 16,
@@ -409,7 +409,6 @@
     "cannot insert into view \"X\": views containing subqueries in WHERE are not automatically updatable": 7,
     "treedb/sql: there is no unique or exclusion constraint matching the ON CONFLICT specification: (aa)": 7,
     "treedb/sql: unsupported SQL construct: DDL statement CREATE ACCESS is not supported": 7,
-    "SAVEPOINT can only be used in transaction blocks": 7,
     "treedb/sql: unsupported SQL construct: ALL() right-hand side must be an array": 7,
     "treedb/sql: there is no unique or exclusion constraint matching the ON CONFLICT specification: (two)": 7,
     "treedb/sql: unsupported SQL construct: ALTER COLUMN DROP EXPRESSION is not supported": 7,
@@ -431,6 +430,7 @@
     "column \"X\" of relation \"X\" does not exist": 6,
     "treedb/sql: unsupported SQL construct: DDL statement DROP CONVERSION is not supported": 6,
     "treedb/sql: read-write transactions are unsupported: DEFERRABLE transaction mode is not supported": 6,
+    "SAVEPOINT can only be used in transaction blocks": 6,
     "ROLLBACK AND CHAIN can only be used in transaction blocks": 6,
     "treedb/sql: unsupported SQL construct: ANY() right-hand side must be an array": 6,
     "function trigfunc() does not exist": 6,
@@ -441,6 +441,7 @@
     "treedb/sql: unsupported SQL construct: ATTACH PARTITION requires a child table with a strict row schema": 6,
     "treedb/sql: unsupported SQL construct: DDL statement ALTER RULE is not supported": 6,
     "treedb/sql: unsupported SQL construct: CREATE FUNCTION parameter mode VARIADIC is not supported": 6,
+    "COPY ON_ERROR is only supported with FORMAT json": 6,
     "treedb/sql: cannot drop all columns of table \"X\"": 6,
     "treedb/sql: unsupported SQL construct: ALTER TABLE LIST_PARTEDN is not supported (only ADD/DROP/ALTER COLUMN or CONSTRAINT are supported)": 6,
     "treedb/sql: unsupported SQL construct: ALTER TYPE rta_type ALTER is not supported": 6,
@@ -617,12 +618,10 @@
     "treedb/sql: unsupported SQL construct: COMMENT ON FUNCTION is not supported": 3,
     "function tg_chkbacklink() does not exist": 3,
     "function tg_backlink_a() does not exist": 3,
-    "COPY ON_ERROR is only supported with FORMAT json": 3,
     "function testrngfunc() does not exist": 3,
     "treedb/sql: unsupported SQL construct: COMMENT ON CONVERSION is not supported": 3,
     "treedb/sql: unsupported SQL construct: ALTER TABLE PN is not supported (only ADD/DROP/ALTER COLUMN or CONSTRAINT are supported)": 3,
     "treedb/sql: unsupported SQL construct: ALTER TYPE test_typeN DROP is not supported": 3,
-    "ffnp(anyarray) not matched by ffnp(int[])": 3,
     "treedb/sql: unsupported SQL construct: COMMENT ON LARGE is not supported": 3,
     "treedb/sql: syntax error: CTE \"X\" declares N columns, query produces N": 3,
     "treedb/sql: unsupported SQL construct: recursive reference to query \"X\" combined with an outer join": 3,
@@ -792,17 +791,6 @@
     "partition constraint for table \"X\" is violated by some row": 2,
     "function func_part_attach() does not exist": 2,
     "treedb/sql: column \"X\" intN overflow": 2,
-    "stfnp(anyarray) not matched by stfnp(int[])": 2,
-    "we have no way to resolve S": 2,
-    "tfnp(int[], anyelement) not matched by tfnp(int[], int)": 2,
-    "tfNp(int[],anyelement) not matched by tfNp(anyarray,int)": 2,
-    "tfp(int[],anyelement) not matched by tfp(anyarray,anyelement)": 2,
-    "tfnp(anyarray, int) not matched by tfnp(int[],int)": 2,
-    "tfNp(anyarray, int) not matched by tfNp(int[],anyelement)": 2,
-    "tfnp(anyarray, anyelement) not matched by tfnp(int[],int)": 2,
-    "tfNp(anyarray, anyelement) not matched by tfNp(int[],anyelement)": 2,
-    "tfp(anyarray, int) not matched by tfp(anyarray, anyelement)": 2,
-    "tfNp(anyarray, anyelement) not matched by tfNp(anyarray, int)": 2,
     "function dfunc(INTN, INTN, INTN, INTN) does not exist": 2,
     "function testpolym(INTN) does not exist": 2,
     "treedb/sql: unsupported SQL construct: function type ANYCOMPATIBLENONARRAY is not supported": 2,
@@ -1062,7 +1050,6 @@
     "function tsvector_update_trigger() does not exist": 1,
     "function test_fdw_handler() does not exist": 1,
     "treedb/sql: unsupported SQL construct: COMMENT ON SERVER is not supported": 1,
-    "no usage on FDW": 1,
     "function dummy_trigger() does not exist": 1,
     "treedb/sql: unsupported SQL construct: unsupported window function PERCENT_RANK()": 1,
     "treedb/sql: unsupported SQL construct: unsupported window function CUME_DIST()": 1,

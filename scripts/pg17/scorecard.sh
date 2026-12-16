@@ -400,6 +400,7 @@ psql --version >"$out_dir/client.txt"
 sha256sum "$PGWIRE_BIN" >"$out_dir/binary.sha256"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pg17-scorecard.XXXXXX")"
 SERVER_PID=""
+RUNNER_PID=""
 stop_server() {
   if [[ -n "$SERVER_PID" ]]; then
     kill "$SERVER_PID" 2>/dev/null || true
@@ -413,6 +414,11 @@ stop_server() {
   fi
 }
 cleanup() {
+  trap '' INT TERM
+  if [[ -n "$RUNNER_PID" ]]; then
+    kill -TERM "$RUNNER_PID" 2>/dev/null || true
+    wait "$RUNNER_PID" || true
+  fi
   stop_server || true
   rm -rf -- "$WORK"
 }
@@ -440,7 +446,12 @@ for _ in {1..100}; do
   sleep 0.2
 done
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo 'Server startup failed' >&2; exit 1; }
-python3 "$ROOT/scripts/pg17/run_schedule.py" "$WORK" "$out_dir" "$PORT" "$TEST_TIMEOUT" "$SERVER_PID"
+python3 "$ROOT/scripts/pg17/run_schedule.py" "$WORK" "$out_dir" "$PORT" "$TEST_TIMEOUT" "$SERVER_PID" &
+RUNNER_PID=$!
+rc=0
+wait "$RUNNER_PID" || rc=$?
+RUNNER_PID=""
+if (( rc != 0 )); then exit "$rc"; fi
 if ! stop_server; then
   SERVER_PID=""
   echo 'Server exited abnormally' >&2
