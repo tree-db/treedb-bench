@@ -568,7 +568,7 @@
     PID chain (`$$` -> `bash` -> `sudo` -> `sshd`) so wrapper processes are
     excluded without rewriting the caller's regex."
   [proc-pattern]
-  (let [p (str/trim (str proc-pattern))]
+  (let [p (if (some? proc-pattern) (str proc-pattern) "")]
     (cond
       (str/blank? p)
       (throw (ex-info "os-container --process-name must be non-blank"
