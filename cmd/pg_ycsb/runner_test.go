@@ -22,9 +22,10 @@ func testConfig() config {
 }
 
 type controlStore struct {
-	mu    sync.Mutex
-	rows  map[int64]record
-	fault string
+	mu      sync.Mutex
+	rows    map[int64]record
+	fault   string
+	updates int
 }
 
 func controlBackend(fault string) func(context.Context, config) (backend, error) {
@@ -66,7 +67,8 @@ func (s *controlStore) update(_ context.Context, row record) error {
 	if _, found := s.rows[row.ID]; !found {
 		return sql.ErrNoRows
 	}
-	if s.fault != "dropped update" {
+	s.updates++
+	if s.fault != "dropped update" && (s.fault != "dropped first update" || s.updates > 1) {
 		s.rows[row.ID] = row
 	}
 	return nil
@@ -184,6 +186,103 @@ func TestCellRejectsBadControls(t *testing.T) {
 				t.Fatal("timeout was not accounted")
 			}
 		})
+	}
+}
+
+func TestVerificationObservesFinalUpdate(t *testing.T) {
+	cfg := testConfig()
+	cfg.Records, cfg.Clients, cfg.Seed, cfg.WarmupOps, cfg.Ops = 1, 1, 1, 0, 2
+	// Both updates target the sole key. The second update replaces the first
+	// before the first observation of that key.
+	r := runCell(t.Context(), cfg, controlBackend("dropped first update"))
+	requirePass(t, r)
+	if r.Measurement.Counts["update"] != 2 || r.Measurement.Reads != 0 {
+		t.Fatalf("expected two updates without a read: %+v", r.Measurement)
+	}
+}
+
+func TestCellMeasuresDiskBeforeCleanup(t *testing.T) {
+	root := t.TempDir()
+	cfg := testConfig()
+	cfg.MeasureDir = filepath.Join(root, "storage")
+	nested := filepath.Join(cfg.MeasureDir, "nested")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{
+		filepath.Join(cfg.MeasureDir, "base"): "12345",
+		filepath.Join(nested, "data"):         "678",
+		filepath.Join(root, "outside"):        "outside storage",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(root, filepath.Join(nested, "linked_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "outside"), filepath.Join(nested, "linked_file")); err != nil {
+		t.Fatal(err)
+	}
+	r := runCell(t.Context(), cfg, func(ctx context.Context, cfg config) (backend, error) {
+		target, err := controlBackend("")(ctx, cfg)
+		target.cleanup = func(context.Context) error { return os.RemoveAll(cfg.MeasureDir) }
+		return target, err
+	})
+	requirePass(t, r)
+	if r.DiskBytesBeforeCleanup == nil || *r.DiskBytesBeforeCleanup != 8 {
+		t.Fatalf("expected 8 bytes before cleanup, got %v", r.DiskBytesBeforeCleanup)
+	}
+	if _, err := os.Stat(cfg.MeasureDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("storage cleanup stat: %v", err)
+	}
+}
+
+func TestCellDiskMeasurementOptional(t *testing.T) {
+	cfg := testConfig()
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "omitted"},
+		{name: "empty-directory", path: t.TempDir(), want: `"disk_bytes_before_cleanup":0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.MeasureDir = tc.path
+			r := runCell(t.Context(), cfg, controlBackend(""))
+			requirePass(t, r)
+			body, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" && strings.Contains(string(body), "disk_bytes_before_cleanup") ||
+				tc.want != "" && !strings.Contains(string(body), tc.want) {
+				t.Fatalf("unexpected disk field: %s", body)
+			}
+		})
+	}
+}
+
+func TestCellDiskMeasurementErrors(t *testing.T) {
+	root := t.TempDir()
+	link := filepath.Join(root, "linked_dir")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	for _, path := range []string{link, filepath.Join(root, "missing")} {
+		cfg.MeasureDir = path
+		r := runCell(t.Context(), cfg, controlBackend(""))
+		if r.Status != "failed" || !r.Verification.Passed || r.DiskBytesBeforeCleanup != nil ||
+			!strings.Contains(r.Reason, "disk measurement") {
+			t.Fatalf("unexpected disk measurement result for %s: %+v", path, r)
+		}
+	}
+	r := runCell(t.Context(), cfg, controlBackend("dropped update"))
+	if r.Status != "failed" || r.Verification.Passed || r.DiskBytesBeforeCleanup != nil ||
+		!strings.Contains(r.Reason, "verification") {
+		t.Fatalf("unexpected result for failed verification: %+v", r)
 	}
 }
 

@@ -39,6 +39,7 @@ type config struct {
 	DSN              string        `json:"-"`
 	NativeAddr       string        `json:"-"`
 	Dir              string        `json:"-"`
+	MeasureDir       string        `json:"-"`
 	Target           string        `json:"target"`
 	Precreated       bool          `json:"precreated"`
 	Records          int           `json:"records"`
@@ -54,21 +55,22 @@ type config struct {
 }
 
 type result struct {
-	SchemaVersion int          `json:"schema_version"`
-	Status        string       `json:"status"`
-	Reason        string       `json:"reason,omitempty"`
-	Arm           string       `json:"arm"`
-	Workload      string       `json:"workload"`
-	EngineSHA     string       `json:"engine_sha"`
-	Durability    string       `json:"durability"`
-	AckEvidence   string       `json:"ack_evidence"`
-	Config        config       `json:"config"`
-	ActualTarget  string       `json:"actual_target"`
-	Load          loadReport   `json:"load"`
-	Warmup        phaseReport  `json:"warmup"`
-	Measurement   phaseReport  `json:"measurement"`
-	Verification  verification `json:"verification"`
-	CleanupError  string       `json:"cleanup_error,omitempty"`
+	SchemaVersion          int          `json:"schema_version"`
+	Status                 string       `json:"status"`
+	Reason                 string       `json:"reason,omitempty"`
+	Arm                    string       `json:"arm"`
+	Workload               string       `json:"workload"`
+	EngineSHA              string       `json:"engine_sha"`
+	Durability             string       `json:"durability"`
+	AckEvidence            string       `json:"ack_evidence"`
+	Config                 config       `json:"config"`
+	ActualTarget           string       `json:"actual_target"`
+	Load                   loadReport   `json:"load"`
+	Warmup                 phaseReport  `json:"warmup"`
+	Measurement            phaseReport  `json:"measurement"`
+	Verification           verification `json:"verification"`
+	DiskBytesBeforeCleanup *int64       `json:"disk_bytes_before_cleanup,omitempty"`
+	CleanupError           string       `json:"cleanup_error,omitempty"`
 }
 
 func parseFlags(args []string, stderr io.Writer) (config, error) {
@@ -82,6 +84,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	flags.StringVar(&cfg.DSN, "dsn", "", "PostgreSQL or TreeDB pgwire connection string (or PG_YCSB_DSN)")
 	flags.StringVar(&cfg.NativeAddr, "native-addr", "", "standalone TreeDB NativeWire TCP address")
 	flags.StringVar(&cfg.Dir, "dir", "", "new directory for the embedded SQL database (optional)")
+	flags.StringVar(&cfg.MeasureDir, "measure-dir", "", "directory to measure after successful verification and before cleanup (optional)")
 	flags.StringVar(&cfg.Target, "target", "ycsb", "precreated table or collection name, or prefix for a runner-owned target")
 	flags.BoolVar(&cfg.Precreated, "precreated", false, "use a dedicated empty target owned by the caller")
 	flags.IntVar(&cfg.Records, "records", 1000, "initial record count")

@@ -12,6 +12,8 @@ import (
 	"hash"
 	"math/bits"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -195,12 +197,62 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 			r.Verification.Passed = false
 			r.Reason = fmt.Sprintf("cell: %v", ctx.Err())
 		case r.Verification.Passed:
+			if cfg.MeasureDir != "" {
+				size, err := measureDirBytes(ctx, cfg.MeasureDir)
+				if err != nil {
+					r.Reason = fmt.Sprintf("disk measurement: %v", err)
+					return r
+				}
+				r.DiskBytesBeforeCleanup = &size
+			}
 			r.Status = "passed"
 		default:
 			r.Reason = fmt.Sprintf("verification: %s", r.Verification.Error)
 		}
 	}
 	return r
+}
+
+func measureDirBytes(ctx context.Context, path string) (int64, error) {
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-timer.C:
+	}
+
+	path = filepath.Clean(path)
+	root, err := os.Lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !root.IsDir() {
+		return 0, fmt.Errorf("%q must be a directory", path)
+	}
+	var size int64
+	err = filepath.WalkDir(path, func(_ string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.Type().IsRegular() {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				size += info.Size()
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		err = ctx.Err()
+	}
+	return size, err
 }
 
 func finishOperation(ctx context.Context, cancel context.CancelFunc, err error) error {

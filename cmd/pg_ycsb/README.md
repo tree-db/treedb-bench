@@ -115,9 +115,18 @@ binary payloads are variations from upstream YCSB. Load uses sequential ids and
 one multi-value SQL insert or NativeWire batch per acknowledgment. `-load-batch`
 defaults to 2000, with a shorter last batch. Warmup has independent per-worker
 random streams and its acknowledged writes are included in the reference state.
-Verification checks cardinality and all rows against the exact acknowledged
-outcomes, including their payload bytes, after both phases. Teardown runs
-outside measurement under its own bounded context.
+The runner checks read results during both phases, then verifies cardinality
+and every row's final contents against the reference state. An acknowledged
+update overwritten before any read of that key can escape detection. Teardown
+runs outside measurement under its own bounded context.
+
+Pass `-measure-dir PATH` to report `disk_bytes_before_cleanup` after successful
+verification. The runner waits 250 ms, then sums the logical sizes of regular
+files recursively under the directory before closing clients or cleaning up
+the target. It skips symlinks and fails the cell on a traversal error or cell
+timeout. Use a dedicated storage directory for each cell and give Embedded
+SQL the same explicit path for `-dir` and `-measure-dir`. The field is
+omitted when `-measure-dir` is omitted.
 
 Every valid invocation emits one JSON cell with a result status, durability
 evidence, settings, operation counters, per-phase trace checksums, latency and
@@ -126,9 +135,9 @@ verification. Latency uses log2 nanosecond bins where bin 0 is zero and bin
 upper bounds. Histograms bear only completed logical operations. Physical
 read/write/scan counts are successful calls during the stated phase, including
 the two component calls of F. Error details and partial counters remain
-available when a cell fails. A dropped write, missing row, wrong bucket or
-payload, unexpected result count, timeout, or cleanup failure disqualifies the
-cell. Exit codes are 0 for `passed`, 1 for `failed`, and 2 for invalid invocation
+available when a cell fails. A missing row, wrong bucket or payload, unexpected
+result count, timeout, or cleanup failure disqualifies the cell. Exit codes are
+0 for `passed`, 1 for `failed`, and 2 for invalid invocation
 or a backend-reported `unsupported` cell. Invalid invocation is on stderr
 and valid unsupported cells emit JSON. Do not compare the throughput of failed
 or different-semantics cells.
