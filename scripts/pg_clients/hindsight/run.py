@@ -37,8 +37,10 @@ def vector(text):
 
 def diagnostics(exc):
     chain = []
-    while exc and len(chain)<8:
+    while exc and len(chain) < 8:
         item = {"exception": type(exc).__name__}
+        if isinstance(exc, ImportError) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,127}", exc.name or ""):
+            item["module"] = exc.name
         code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
         if code and re.fullmatch("[A-Z0-9]{5}", str(code)):
             item["sqlstate"] = code
@@ -52,7 +54,26 @@ def diagnostics(exc):
     return chain
 
 
-async def exercise(dsn, state, source, repetitions):
+def checkpoint(path, state, stage):
+    state["stage"] = stage
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(state))
+    temp.replace(path)
+
+
+def interrupted(result, exc):
+    try:
+        row = json.loads(result.read_text())
+        if not isinstance(row, dict) or not isinstance(row.get("samples"), list):
+            raise ValueError("invalid checkpoint")
+    except (OSError, ValueError):
+        row = {"stage": "setup", "samples": []}
+    row.update(status="setup" if row.get("stage") in ("setup", "import") else "failed",
+               exception=type(exc).__name__)
+    return row
+
+
+async def exercise(dsn, state, source, repetitions, out):
     import hindsight_api
     from hindsight_api import MemoryEngine, RequestContext
     from hindsight_api.engine.embeddings import Embeddings
@@ -83,9 +104,9 @@ async def exercise(dsn, state, source, repetitions):
         async def _predict(self, pairs):
             return [sum(x*y for x, y in zip(vector(q), vector(doc))) for q, doc in pairs]
 
-    state["stage"] = "migrate"
+    checkpoint(out, state, "migrate")
     PostgreSQLBackend().run_migrations(dsn)
-    state["stage"] = "initialize"
+    checkpoint(out, state, "initialize")
     engine = MemoryEngine(db_url=dsn, memory_llm_provider="mock", memory_llm_api_key="", memory_llm_model="mock",
                           embeddings=LocalVectors(), cross_encoder=LocalRanking(), query_analyzer=DateparserQueryAnalyzer(),
                           pool_min_size=1, pool_max_size=5, run_migrations=False, task_backend=SyncTaskBackend())
@@ -94,19 +115,20 @@ async def exercise(dsn, state, source, repetitions):
         ctx = RequestContext()
         for i in range(repetitions):
             bank = f"test-{i}"
-            state["stage"] = "retain"
+            checkpoint(out, state, "retain")
             begin = time.perf_counter_ns()
             ids = await engine.retain_async(bank, FACT, request_context=ctx)
             retained = time.perf_counter_ns()
             if not ids:
                 raise ValueError("no retained ids")
-            state["stage"] = "recall"
+            checkpoint(out, state, "recall")
+            recall_begin = time.perf_counter_ns()
             result = await engine.recall_async(bank, QUERY, request_context=ctx)
             end = time.perf_counter_ns()
             if not any(TOKEN in r.text.lower() and str(r.id) in {str(v) for v in ids} for r in result.results):
                 raise ValueError("retained fact missing")
-            state["samples"].append(dict(retain_ns=retained-begin, recall_ns=end-retained))
-        state["stage"] = "close"
+            state["samples"].append(dict(retain_ns=retained-begin, recall_ns=end-recall_begin))
+        checkpoint(out, state, "close")
     finally:
         try:
             await engine.close()
@@ -127,11 +149,14 @@ def worker(args):
 
     sys.addaudithook(restrict)
     state = dict(status="failed", stage="import", samples=[])
+    checkpoint(args.out, state, "import")
     try:
-        asyncio.run(exercise(dsn, state, args.source, args.reps))
+        asyncio.run(exercise(dsn, state, args.source, args.reps, args.out))
     except Exception as exc:
         state["causes"] = diagnostics(exc)
-    args.out.write_text(json.dumps(state))
+        if state["stage"] == "import":
+            state["status"] = "setup"
+    checkpoint(args.out, state, state["stage"])
 
 
 def main():
@@ -142,20 +167,31 @@ def main():
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    args.source = args.source.resolve(strict=True)
     if args.reps < 1 or not re.fullmatch("[a-f0-9]{40}", args.engine_sha) or args.out.exists():
         parser.error("expected positive reps, engine SHA and fresh output")
+
+    def git(*argv):
+        return subprocess.check_output(["git", "-C", args.source, *argv], text=True,
+                                       stderr=subprocess.DEVNULL, timeout=30).strip()
+
+    try:
+        args.source = args.source.resolve(strict=True)
+        if not args.out.parent.is_dir() or not args.source.is_dir():
+            parser.error("expected source directory and existing output parent")
+        if args.worker:
+            validate(os.environ["TEST_URL"])
+        else:
+            if git("rev-parse", "HEAD") != REVISION or git("status", "--porcelain", "--untracked-files=all"):
+                parser.error("use a clean pinned Hindsight checkout")
+            controls = {name: os.environ[name+"_DSN"] for name in ("REFERENCE", "CANDIDATE")}
+            if len(set(map(validate, controls.values()))) != 2:
+                parser.error("require separate database servers")
+    except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError):
+        parser.error("check the pinned source checkout, output path and private loopback database URLs")
     if args.worker:
         return worker(args)
-    def git(*argv):
-        return subprocess.check_output(["git", "-C", args.source, *argv], text=True).strip()
-    if git("rev-parse","HEAD") != REVISION or git("status", "--porcelain", "--untracked-files=all"):
-        parser.error("use a clean pinned Hindsight checkout")
-    controls = {name: os.environ[name+"_DSN"] for name in ("REFERENCE","CANDIDATE")}
-    if len(set(map(validate, controls.values()))) != 2:
-        parser.error("require separate database servers")
     report = dict(hindsight=REVISION, engine=args.engine_sha, reps=args.reps, arms={})
-    for name,url in controls.items():
+    for name, url in controls.items():
         with tempfile.TemporaryDirectory() as temp:
             result = Path(temp) / "result.json"
             env = dict(PATH=os.environ["PATH"], HOME=temp, TEST_URL=url, LITELLM_LOCAL_MODEL_COST_MAP="True",
@@ -169,7 +205,7 @@ def main():
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240)
                 row = json.loads(result.read_text())
             except (subprocess.SubprocessError, OSError, ValueError) as exc:
-                row = dict(status="setup", exception=type(exc).__name__)
+                row = interrupted(result, exc)
             report["arms"][name] = row
     report["qualified"] = all(r["status"]=="passed" and len(r["samples"])==args.reps for r in report["arms"].values())
     with args.out.open("x") as dest:

@@ -31,3 +31,37 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual((actual["stage"], actual["samples"]), ("migrate", []))
         self.assertIn("PG_TRY_ADVISORY_LOCK", actual["causes"][-1]["primary"])
         self.assertFalse(r["qualified"])
+
+    def test_missing_dependency(self):
+        error = ModuleNotFoundError("sensitive contents", name="asyncpg")
+        self.assertEqual(run.diagnostics(error), [{"exception": "ModuleNotFoundError", "module": "asyncpg"}])
+        self.assertNotIn("module", run.diagnostics(ImportError(name="postgres://example"))[0])
+
+    def test_worker_timeout(self):
+        import tempfile
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.json"
+            error = subprocess.TimeoutExpired("worker", 1)
+            self.assertEqual(run.interrupted(path, error)["status"], "setup")
+            state = dict(status="failed", samples=[{"retain_ns": 100, "recall_ns": 120}])
+            run.checkpoint(path, state, "retain")
+            row = run.interrupted(path, error)
+            self.assertEqual(row["samples"], state["samples"])
+            self.assertEqual((row["status"], row["stage"], row["exception"]), ("failed", "retain", "TimeoutExpired"))
+
+    def test_preflight(self):
+        from unittest.mock import patch
+        import contextlib
+        import io
+        import tempfile
+        import sys
+        with tempfile.TemporaryDirectory() as folder:
+            args = ["probe", "--engine-sha", "a"*40, "--out", folder+"/out", "--source", folder]
+            with patch.object(sys, "argv", args), patch.dict(run.os.environ, REFERENCE_DSN="remote-secret",
+                    CANDIDATE_DSN="invalid"), patch.object(run.subprocess, "check_output",
+                    side_effect=[run.REVISION, ""]), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as caught:
+                    run.main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertNotIn("remote-secret", err.getvalue())

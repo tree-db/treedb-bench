@@ -18,3 +18,5 @@ uv pip install --python "$tmp/venv/bin/python" -r "$fixture/requirements.txt" -e
 ```
 
 The unmodified PostgreSQLBackend and MemoryEngine run in separate child processes per endpoint. Use the upstream mock LLM, deterministic 384-dimensional token vectors and local dot-product ranking. Python socket connections are restricted to the selected database. No hosted model keys are required. Samples use elapsed nanoseconds, including the first call. They only check application compatibility. Exit 1 retains an unqualified report, including setup failures or a failed control. Each arm times out after 240 seconds. Invalid invocation exits 2. Review the earliest failing stage before interpreting a comparison.
+
+The parent keeps the most recent stage and completed samples when an arm times out. An interrupted arm can never qualify. Missing Python packages appear by module name in setup diagnostics. Each recall timer starts after the stage checkpoint.
