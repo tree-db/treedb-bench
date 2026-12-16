@@ -315,6 +315,27 @@ func TestSQLWireRetainsLateAcknowledgment(t *testing.T) {
 	}
 }
 
+func TestSQLCreateRejectionCertainty(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		rejected bool
+	}{
+		{"TreeDB commit ambiguity", &pq.Error{Severity: "ERROR", Code: "XX000", Message: "commit outcome ambiguous: journal write failed"}, false},
+		{"ordinary internal failure", &pq.Error{Severity: "ERROR", Code: "XX000", Message: "invalid catalog entry"}, true},
+		{"statement completion unknown", &pq.Error{Severity: "ERROR", Code: "40003"}, false},
+		{"duplicate table", &pq.Error{Severity: "ERROR", Code: "42P07"}, true},
+		{"connection failed", &pq.Error{Severity: "FATAL", Code: "08006"}, false},
+		{"no server response", context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sqlCreateRejected(tc.err); got != tc.rejected {
+				t.Errorf("sqlCreateRejected(%v) = %t, want %t", tc.err, got, tc.rejected)
+			}
+		})
+	}
+}
+
 func TestPostgresOwnedTargetCreate(t *testing.T) {
 	dsn := os.Getenv("PG_YCSB_TEST_PG17_DSN")
 	if dsn == "" {

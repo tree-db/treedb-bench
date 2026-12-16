@@ -151,6 +151,10 @@ func sqlCreateRejected(err error) bool {
 	if !errors.As(err, &pgErr) || pgErr.Severity != "ERROR" {
 		return false
 	}
+	// The pinned TreeDB server reports ErrCommitAmbiguous as XX000.
+	if pgErr.Code == "XX000" && strings.HasPrefix(pgErr.Message, "commit outcome ambiguous:") {
+		return false
+	}
 	return pgErr.Code != "40003" && pgErr.Code.Class() != "08"
 }
 
