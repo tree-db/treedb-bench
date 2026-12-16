@@ -190,6 +190,80 @@ for fn, reason in [(fail, "wait status"), (detach, "left live"), (stall, "deadli
                 validate(r)
             validate(dict(r, **proof))
 
+    def test_required_harness(self):
+        from unittest.mock import MagicMock
+        import run
+        f = MagicMock()
+        run.check_harness(f)
+        f.mixed_cell = lambda a, b, c, d, e, write_state: None
+        with self.assertRaisesRegex(ValueError, "cell API"):
+            run.check_harness(f)
+        del f.install_run_signal_handlers
+        with self.assertRaisesRegex(ValueError, "install_run_signal_handlers"):
+            run.check_harness(f)
+
+    @unittest.skipUnless(__import__("sys").platform == "linux", "Linux subreaper")
+    def test_first_cancellation_during_teardown(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        subprocess.run([sys.executable, "-B", "-c", """
+import os, signal, run
+from types import SimpleNamespace
+args = SimpleNamespace(timeout=1, sha="sha", seed=42)
+c = run.Cell("ycsb", "A", 1000, 1, 1, "postgres")
+drain = run.drain_children
+finished = []
+def cancel(signum, _):
+    raise SystemExit(signum)
+def drain_with_signal():
+    os.kill(os.getpid(), sig)
+    result = drain()
+    finished.append(sig)
+    return result
+run.run_cell = lambda *_: dict(status="passed")
+run.drain_children = drain_with_signal
+for sig in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, cancel)
+    try:
+        run.isolated(args, None, c, None)
+    except SystemExit as exc:
+        assert exc.code == sig and finished == [sig], (exc, finished)
+    else:
+        raise AssertionError("lost cancellation")
+    finished.clear()
+"""], cwd=Path(__file__).parent, check=True, timeout=15)
+
+    @unittest.skipUnless(__import__("sys").platform == "linux", "Linux subreaper")
+    def test_coordinator_cancel_during_wait(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        subprocess.run([sys.executable, "-B", "-c", """
+import os, signal, time, run
+from types import SimpleNamespace
+def cancel(sig, _):
+    raise SystemExit(sig)
+def stall(*_):
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(30)
+signal.signal(signal.SIGTERM, cancel)
+run.run_cell = stall
+try:
+    run.isolated(SimpleNamespace(timeout=30, sha="sha", seed=42), None,
+                 run.Cell("ycsb", "A", 1000, 1, 1, "postgres"), None)
+except SystemExit as exc:
+    assert exc.code == signal.SIGTERM, exc
+else:
+    raise AssertionError("cancellation lost")
+try:
+    os.waitpid(-1, os.WNOHANG)
+except ChildProcessError:
+    pass
+else:
+    raise AssertionError("worker still present")
+"""], cwd=Path(__file__).parent, check=True, timeout=15)
+
     def test_checkout_guards(self):
         from pathlib import Path
         import os
@@ -201,13 +275,14 @@ for fn, reason in [(fail, "wait status"), (detach, "left live"), (stall, "deadli
             root = Path(tmp).resolve()
             for name in ("engine", "bench", "fdw", "prefix", "stubs"):
                 (root / name).mkdir()
+            (root / "pg-alias").symlink_to(root / "prefix", target_is_directory=True)
             builder = root / "bench/build.sh"
             shutil.copy(Path(__file__).with_name("build.sh"), builder)
-            (root / "fdw/build.sh").write_text('echo first > "$2/engine.sha"\n')
+            (root / "fdw/build.sh").write_text('test "$1" = "$2/pg17" || exit 12\ntouch "$1/local-extension"\necho first > "$2/engine.sha"\n')
             for name, code in {
                 "go": """
 case "$1" in
-  list) echo "$ENGINE_DIR" ;;
+  list) echo "$ROOT/engine" ;;
   build) touch "$ROOT/moved" ;;
 esac
 """,
@@ -224,8 +299,8 @@ esac
                 exe = root / "stubs" / name
                 exe.write_text("#!/bin/bash\n" + code)
                 exe.chmod(0o700)
-            env = dict(os.environ, ROOT=str(root), ENGINE_DIR=str(root / "engine"), FDW_DIR=str(root / "fdw"),
-                       PG_PRIVATE_PREFIX=str(root / "prefix"), GO_P="1",
+            env = dict(os.environ, ROOT=str(root), ENGINE_DIR=str(root / "engine") + "/", FDW_DIR=str(root / "fdw"),
+                       PG_PRIVATE_PREFIX=str(root / "pg-alias"), GO_P="1",
                        PATH=str(root / "stubs") + os.pathsep + os.environ["PATH"])
             for failure in ("status", "engine", "fdw", "bench"):
                 (root / "moved").unlink(missing_ok=True)
@@ -235,3 +310,6 @@ esac
                 self.assertEqual((root / "moved").exists(), failure != "status", result.stderr)
                 self.assertFalse((out / "bench.sha").exists(), (failure, result.stderr))
                 self.assertFalse((out / "fdw.sha").exists())
+                self.assertFalse((out / "pg17").is_symlink())
+                self.assertFalse((root / "prefix/local-extension").exists())
+                self.assertEqual((out / "pg17/local-extension").exists(), failure != "status")

@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -112,7 +113,24 @@ def harness(args):
     spec = importlib.util.spec_from_file_location("fdw_replay", folder / "run.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    check_harness(module)
     return module
+
+
+def check_harness(module):
+    required = ("install_run_signal_handlers", "build_metadata", "dir_bytes", "stop_child",
+                "PGWireServer", "PGWireCluster", "Owner", "Cluster", "Binary", "prep",
+                "make_blob", "qplan", "mixed_cell", "cell")
+    for name in required:
+        if not callable(getattr(module, name, None)):
+            raise ValueError(f"incompatible FDW harness, missing {name}")
+    if not callable(getattr(getattr(module, "I64", None), "pack", None)):
+        raise ValueError("incompatible FDW harness, missing I64.pack")
+    try:
+        inspect.signature(module.mixed_cell).bind(*([None] * 5), write_state={}, clients=4, verify_reads=True)
+        inspect.signature(module.cell).bind(*([None] * 7), write_state={})
+    except TypeError as exc:
+        raise ValueError("incompatible FDW cell API") from exc
 
 
 def check_artifacts(root, stamp, names):
@@ -496,6 +514,21 @@ def drain_children(grace=5):
     return stray, False
 
 
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM}
+
+
+@contextlib.contextmanager
+def protected_worker():
+    # Keep cancellation masked in the coordinator from fork through cleanup.
+    # The worker restores normal delivery. The coordinator observes pending
+    # signals during the wait and delivers them after reaping the worker.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield mask
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def isolated(args, f, c, out):
     if unsupported(c):
         return run_cell(args, f, c, out)
@@ -506,37 +539,44 @@ def isolated(args, f, c, out):
                   seed=args.seed if c.suite != "sql" else None,
                   status="failed", errors=1, verified=False)
     with tempfile.TemporaryFile() as result:
-        pid = os.fork()
-        if not pid:
-            try:
-                os.setsid()
-                row = run_cell(args, f, c, out)
-                result.write(json.dumps(row, allow_nan=False).encode())
-                result.flush()
-                os._exit(0)
-            except BaseException:
-                os._exit(1)
-        try:
-            signal.alarm(args.timeout + 150)
-            _, status = os.waitpid(pid, 0)
-            signal.alarm(0)
-        except TimeoutError:
-            row = dict(failed, reason="worker deadline exceeded")
-        else:
-            if status:
-                row = dict(failed, reason=f"worker wait status {status}")
-            else:
-                result.seek(0)
+        with protected_worker() as mask:
+            pid = os.fork()
+            if not pid:
                 try:
-                    row = json.load(result)
-                except (ValueError, UnicodeError):
-                    row = dict(failed, reason="invalid worker result")
-        finally:
-            signal.alarm(0)
+                    os.setsid()
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                    row = run_cell(args, f, c, out)
+                    result.write(json.dumps(row, allow_nan=False).encode())
+                    result.flush()
+                    os._exit(0)
+                except BaseException:
+                    os._exit(1)
             try:
-                stray, clean = drain_children()
-            except OSError:
-                stray, clean = True, False
+                deadline = time.monotonic() + args.timeout + 150
+                while True:
+                    if signal.sigpending() & STOP_SIGNALS:
+                        row = dict(failed, reason="cancelled")
+                        break
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                    if done:
+                        if status:
+                            row = dict(failed, reason=f"worker wait status {status}")
+                        else:
+                            result.seek(0)
+                            try:
+                                row = json.load(result)
+                            except (ValueError, UnicodeError):
+                                row = dict(failed, reason="invalid worker result")
+                        break
+                    if time.monotonic() >= deadline:
+                        row = dict(failed, reason="worker deadline exceeded")
+                        break
+                    time.sleep(0.05)
+            finally:
+                try:
+                    stray, clean = drain_children()
+                except OSError:
+                    stray, clean = True, False
         if stray:
             row.update(status="failed", verified=False, errors=1, cleanup_complete=clean)
             row.setdefault("reason", "worker left live services")
@@ -589,6 +629,8 @@ def main():
         return 0
     if not all([args.fdw, args.bin, args.prefix, args.sha, args.out]):
         parser.error("provide --fdw --bin --prefix --sha --out")
+    if (args.bin / "pg17").is_symlink() or not (args.bin / "pg17").samefile(args.prefix):
+        parser.error("--prefix must point to the build's own bin/pg17")
     args.pg_bindir = args.prefix.resolve() / "usr/lib/postgresql/17/bin"
     args.pg_sharedir = args.prefix.resolve() / "usr/share/postgresql/17"
     if args.work_dir:
