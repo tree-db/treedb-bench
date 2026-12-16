@@ -110,9 +110,13 @@ async def exercise(dsn, state, source, repetitions, out):
     engine = MemoryEngine(db_url=dsn, memory_llm_provider="mock", memory_llm_api_key="", memory_llm_model="mock",
                           embeddings=LocalVectors(), cross_encoder=LocalRanking(), query_analyzer=DateparserQueryAnalyzer(),
                           pool_min_size=1, pool_max_size=5, run_migrations=False, task_backend=SyncTaskBackend())
+    await exercise_engine(engine, state, repetitions, out, RequestContext)
+
+
+async def exercise_engine(engine, state, repetitions, out, request_context):
     try:
         await engine.initialize()
-        ctx = RequestContext()
+        ctx = request_context()
         for i in range(repetitions):
             bank = f"test-{i}"
             checkpoint(out, state, "retain")
@@ -129,6 +133,11 @@ async def exercise(dsn, state, source, repetitions, out):
                 raise ValueError("retained fact missing")
             state["samples"].append(dict(retain_ns=retained-begin, recall_ns=end-recall_begin))
         checkpoint(out, state, "close")
+    except Exception as exc:
+        # Cleanup can outlast the parent deadline. Persist the original failure first.
+        state["causes"] = diagnostics(exc)
+        checkpoint(out, state, state["stage"])
+        raise
     finally:
         try:
             await engine.close()

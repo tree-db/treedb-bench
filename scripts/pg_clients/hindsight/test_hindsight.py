@@ -50,6 +50,33 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(row["samples"], state["samples"])
             self.assertEqual((row["status"], row["stage"], row["exception"]), ("failed", "retain", "TimeoutExpired"))
 
+    def test_failure_checkpoint_precedes_cleanup(self):
+        import asyncio
+        import subprocess
+        import tempfile
+        from unittest.mock import AsyncMock
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.json"
+            engine = AsyncMock()
+            engine.retain_async.return_value = [42]
+            failure = RuntimeError("sensitive")
+            failure.sqlstate = "42P01"
+            engine.recall_async.side_effect = failure
+            observed = []
+
+            async def close():
+                observed.append(run.interrupted(path, subprocess.TimeoutExpired("worker", 240)))
+                raise ValueError("separate cleanup failure")
+
+            engine.close.side_effect = close
+            state = dict(status="failed", stage="initialize", samples=[])
+            with self.assertRaises(RuntimeError):
+                asyncio.run(run.exercise_engine(engine, state, 1, path, object))
+            self.assertEqual(observed[0]["stage"], "recall")
+            self.assertEqual(observed[0]["exception"], "TimeoutExpired")
+            self.assertEqual(observed[0]["causes"], [{"exception": "RuntimeError", "sqlstate": "42P01"}])
+            self.assertEqual(state["cleanup"][0]["exception"], "ValueError")
+
     def test_preflight(self):
         from unittest.mock import patch
         import contextlib
