@@ -57,6 +57,21 @@ class Report(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rotated"):
                 read(rows)
 
+    def test_sql_raw_repetition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rows = {}
+            for k, r in cells("a").items():
+                key = k._replace(suite="sql", workload="update")
+                rows[key] = dict(r, **key._asdict(), seed=None, raw=dict(rep=key.rep))
+            (folder / "manifest.json").write_text(json.dumps(capture(rows)))
+            (folder / "results.jsonl").write_text(encode(rows))
+            self.assertEqual(load([folder])[1], rows)
+            rows[next(iter(rows))]["raw"]["rep"] = 2
+            (folder / "results.jsonl").write_text(encode(rows))
+            with self.assertRaisesRegex(ValueError, "repetition mismatch"):
+                load([folder])
+
     def test_client_readback(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

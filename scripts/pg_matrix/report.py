@@ -85,6 +85,8 @@ def load(folders):
                 check_client_sample(r)
                 count = ops
             else:
+                if key.suite == "sql" and r["raw"].get("rep") != key.rep:
+                    raise ValueError(f"SQL replay repetition mismatch in {key}")
                 count = sql_operations(key.workload, key.clients, max(1, ops // key.clients))
             if r["planned"] != count or r["seed"] != (None if key.suite == "sql" else manifest["seed"]):
                 raise ValueError(f"result configuration differs from manifest in {key}")
