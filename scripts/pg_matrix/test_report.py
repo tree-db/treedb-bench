@@ -10,7 +10,8 @@ from report import aggregate, load, paired, has_build_evidence
 def cells(sha, measurements=(22, 19, 23)):
     rows = {}
     for rep, qps in enumerate(measurements, start=1):
-        for arm in ARMS:
+        shift = rep - 1
+        for arm in ARMS[shift:] + ARMS[:shift]:
             key = Cell("ycsb", "B", 64000, 4, rep, arm)
             rows[key] = dict(**key._asdict(), status="passed", qps=qps, engine_sha=sha, seed=42,
                              durability_setting={"postgres": "fsync+synchronous_commit+full_page_writes",
@@ -22,7 +23,36 @@ def cells(sha, measurements=(22, 19, 23)):
     return rows
 
 
+def capture(rows, **kwargs):
+    return dict(engine_sha="a", cells=[k._asdict() for k in rows], seed=42,
+                settings=dict(preset="full", ops=100), **kwargs)
+
+
+def encode(rows):
+    return "".join(json.dumps(r)+"\n" for r in rows.values())
+
+
 class Report(unittest.TestCase):
+    def test_reassembly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rows = cells("a")
+            def read(data, ops=100):
+                manifest = capture(data)
+                manifest["settings"]["ops"] = ops
+                (folder / "manifest.json").write_text(json.dumps(manifest))
+                (folder / "results.jsonl").write_text(encode(data))
+                return load([folder])
+
+            self.assertEqual(read(rows)[1], rows)
+            with self.assertRaisesRegex(ValueError, "rotated"):
+                read(dict(sorted(rows.items(), key=lambda pair: pair[0].arm)))
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                read(rows, 101)
+            del rows[next(iter(rows))]
+            with self.assertRaisesRegex(ValueError, "rotated"):
+                read(rows)
+
     def test_exact_medians(self):
         entry, = aggregate(cells("a"))
         self.assertTrue(entry["qualified"])
@@ -80,15 +110,41 @@ class Report(unittest.TestCase):
         del meta["sha256"][files[0]]
         self.assertFalse(has_build_evidence(meta))
 
+    def test_update_trace_changes_by_rep(self):
+        def updates(sha):
+            rows = {}
+            for k, r in cells(sha).items():
+                if k.arm in ("nativewire", "embedded-sql"):
+                    continue
+                key = k._replace(suite="sql", workload="update")
+                rows[key] = dict(r, **key._asdict(), trace=f"rep-{key.rep}", seed=None,
+                                 raw=dict(retries=0, p50_us=1, p95_us=2, p99_us=3))
+            return rows
+
+        left, right = updates("a"), updates("b")
+        def compare():
+            row, = paired((dict(engine_sha="a"), left), (dict(engine_sha="b"), right))
+            return row["qualified"]
+
+        self.assertTrue(compare())
+        for k, r in right.items():
+            if k.rep == 2:
+                r["trace"] = "different"
+        self.assertFalse(compare())
+        right[next(iter(right))]["trace"] = "broken"
+        row, = aggregate(right)
+        self.assertFalse(row["qualified"])
+
     def test_artifact_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             folders = [Path(tmp) / k for k in ("one", "two")]
-            for folder, row in zip(folders, cells("a").values()):
+            rows = cells("a")
+            for folder in folders:
                 folder.mkdir()
-                manifest = dict(engine_sha="a", sha256={"owner":folder.name})
+                manifest = capture(rows, sha256={"owner":folder.name})
                 (folder / "manifest.json").write_text(json.dumps(manifest))
-                (folder / "results.jsonl").write_text(json.dumps(row)+"\n")
-            with self.assertRaises(ValueError):
+                (folder / "results.jsonl").write_text(encode(rows))
+            with self.assertRaisesRegex(ValueError, "different builds"):
                 load(folders)
 
     def test_unplanned_result(self):
@@ -103,7 +159,7 @@ class Report(unittest.TestCase):
         rows = cells("a")
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
-            (folder / "manifest.json").write_text(json.dumps({"engine_sha":"a"}))
+            (folder / "manifest.json").write_text(json.dumps(capture(rows)))
             result = folder / "results.jsonl"
             result.write_text("".join(json.dumps(r)+"\n" for r in rows.values()))
             with self.assertRaises(ValueError):

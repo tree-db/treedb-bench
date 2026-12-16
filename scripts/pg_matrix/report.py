@@ -8,7 +8,7 @@ from pathlib import Path
 import statistics
 import sys
 
-from run import ARMS, SUITES, Cell, comparable, plan, unsupported
+from run import ARMS, SUITES, Cell, comparable, plan, sql_operations, unsupported
 
 
 def identity(m):
@@ -18,7 +18,7 @@ def identity(m):
 
 
 def load(folders):
-    meta, cells = None, {}
+    meta, cells, jobs = None, {}, {}
     for folder in folders:
         manifest = json.loads((folder / "manifest.json").read_text())
         if meta is None:
@@ -27,18 +27,41 @@ def load(folders):
             raise ValueError("cannot pool different hosts, settings or revisions")
         elif meta.get("sha256") != manifest.get("sha256") or meta.get("binaries") != manifest.get("binaries"):
             raise ValueError("cannot pool different builds on one side")
-        planned = {Cell(**row) for row in manifest["cells"]} if "cells" in manifest else None
+        planned = [Cell(**row) for row in manifest["cells"]]
+        if len(set(planned)) != len(planned):
+            raise ValueError("duplicate planned cell")
+        actual = []
         with (folder / "results.jsonl").open() as source:
             for line in source:
                 r = json.loads(line)
                 key = Cell(*(r[field] for field in Cell._fields))
-                if planned is not None and key not in planned:
-                    raise ValueError(f"unplanned cell {key}")
+                actual.append(key)
+                if jobs.setdefault(key[:4], folder) != folder:
+                    raise ValueError("cannot split one workload across jobs")
                 if key in cells:
                     raise ValueError(f"duplicate cell {key}")
                 if r["engine_sha"] != meta["engine_sha"]:
                     raise ValueError(f"engine mismatch in {key}")
                 cells[key] = r
+        if actual != planned:
+            raise ValueError("results do not match the manifest in plan order")
+        expected = [c for c in plan(manifest["settings"]["preset"], SUITES, ARMS)
+                    if jobs.get(c[:4]) == folder]
+        if actual != expected:
+            raise ValueError("each job needs complete, rotated workload groups in plan order")
+        for key in actual:
+            r = cells[key]
+            if r["status"] != "passed":
+                continue
+            ops = manifest["settings"]["ops"]
+            if key.workload == "COPY":
+                count = key.records
+            elif key.suite == "ycsb":
+                count = ops
+            else:
+                count = sql_operations(key.workload, key.clients, max(1, ops // key.clients))
+            if r["planned"] != count or r["seed"] != (None if key.suite == "sql" else manifest["seed"]):
+                raise ValueError(f"result configuration differs from manifest in {key}")
     if not cells:
         raise ValueError("no results")
     return meta, cells
@@ -78,7 +101,11 @@ def stable_trials(rows):
             return False
     fields = ("engine_sha", "planned", "seed", "profile", "unit", "scale", "account_rows",
               "trace", "warmup_trace", "checksum")
-    return all(len({r.get(k) for r in rows}) == 1 for k in fields)
+    # SQL replay intentionally changes the update trace by repetition.
+    # comparable checks all arms within a trial and paired checks both
+    # engines for the same trial. YCSB uses a fixed trace for all trials.
+    return all(len({r.get(k) for r in rows}) == 1 for k in fields
+               if k != "trace" or rows[0]["suite"] != "sql")
 
 
 def aggregate(cells):

@@ -112,8 +112,11 @@ python3 -B scripts/pg_matrix/report.py --before "$work"/baseline-* \
 ```
 
 The tool requires distinct engine revisions and the same harness, host,
-settings and cell keys. It rejects duplicate cells and mixing builds within
-one revision. The final report requires matching Go build stamps and recorded
+settings and cell keys. It rejects duplicate cells, mixed builds, group
+splits and results recorded outside plan order. Keep each job in the canonical
+order from the unfiltered plan. Check SQL update digests for matching arms
+and matching before/after repetitions. The SQL replay varies the trace by
+repetition. YCSB repeats the same seed and trace. The final report requires matching Go build stamps and recorded
 SHA-256 digests for every program and installed FDW file. Results include the
 median, minimum and maximum of the three repetitions. The range describes
 run-to-run variation. Each p99 summary is the median of three reported

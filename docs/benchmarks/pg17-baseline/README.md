@@ -69,12 +69,15 @@ produced [192 observations](smoke-results.jsonl). All 72 YCSB A–F cells passed
 including trace and final checksum comparisons. Direct SQL passed 55 cells and
 pgbench passed six. There were 57 exclusions and two failures.
 [Coverage](smoke-coverage.json) identifies applicable arms per workload.
+The initial mixed SQL smoke checked row counts and committed updates.
+The original COPY check sampled payloads by key. These captures predate
+the checks for sampled mixed row contents and COPY bucket equality.
 The banking scripts used identical manually loaded scale-one tables with 100,000 accounts.
 
 The [first larger pilot](pilot-manifest.json) on host185 stopped after the first
 [six observations](pilot-results.jsonl) of workload A. Pgwire document exceeded
 the 240-second deadline. The other five paths completed 1,993 reads and 2,007
-updates at four clients and 64,000 records. No group has three complete repetitions.
+updates at four clients and 64,000 records. That run has no complete three-repetition group.
 The manifest lists the requested plan. Only the observations file records completed cells.
 NativeWire uses BSON documents and synced acknowledgments. Pgwire document uses
 SQL against BSON with a unique id index. Each arm records its configured durability.
@@ -102,10 +105,42 @@ The pgwire document cell used almost a full CPU while NativeWire used
 execution and measure time spent waiting on the NativeWire path separately
 before attributing either result to a specific operation.
 
+### Shorter workload A pilot
+
+On the same host185 and binaries, all [18 observations](short-a-results.jsonl)
+passed in [three rotated repetitions](short-a-coverage.json). The [manifest](short-a-manifest.json)
+records seed 42, four clients, 64,000 records and GOMAXPROCS=1. Each cell ran
+40 warmup operations and 400 timed operations, with 194 reads and 206 updates.
+Warmup and measurement traces and final checksums matched. The table uses
+medians across runs. Percentiles are histogram bucket upper bounds. CPU and
+wall times include startup, load, verification and shutdown.
+
+| Path | Median ops/s | Min–max ops/s | p50 / p95 / p99 (ms) | Cell CPU (s) | Cell wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 1,024.9 | 898.9–1,298.2 | 8.389 / 8.389 / 8.389 | 1.15 | 3.79 |
+| PostgreSQL + TreeDB FDW | 981.8 | 970.4–1,051.1 | 8.389 / 8.389 / 16.777 | 1.45 | 3.30 |
+| TreeDB pgwire row | 554.7 | 537.9–817.9 | 8.389 / 16.777 / 33.554 | 1.11 | 2.44 |
+| TreeDB pgwire document | 20.3 | 19.5–20.9 | 268.435 / 536.871 / 536.871 | 56.65 | 59.55 |
+| TreeDB NativeWire | 47.6 | 37.3–48.7 | 67.109 / 268.435 / 536.871 | 1.40 | 12.73 |
+| TreeDB Embedded SQL | 1,081.3 | 690.0–1,169.9 | 4.194 / 8.389 / 16.777 | 0.52 | 1.50 |
+
+Treat this as a diagnostic. The host load varied and some timed intervals
+lasted less than half a second. The provisional build predates the separate
+binary digest checks. The data cannot establish which of the three fastest
+paths leads or predict higher concurrency.
+
+A separate [EXPLAIN probe](document-plan.log) on the same engine with
+psql 17.5 created the same document table and unique int64 ID index, with
+64,000 rows and a constant 128-byte payload. Literal ID lookups, with and
+without a bigint cast, and a bounded ID range all showed
+`parallel_projected_scan` with no selected index. Check the parameterized
+execution path separately. The plan does not explain NativeWire waiting.
+
 ## Reproduction
 
 Follow the [matrix guide](../../../scripts/pg_matrix/README.md) to reproduce setup.
 The smoke used the default smoke preset. The pilot used the full preset filtered by
 `--suite ycsb --records 64000 --clients 4 --ops 4000 --timeout 240`.
+For the short pilot use the same filters with `--workload A --ops 400 --timeout 150`.
 Machine-specific scratch paths have been removed from failure records.
 Run `sha256sum -c SHA256SUMS` here to check the archived inputs.
