@@ -51,3 +51,26 @@ class ClientTests(unittest.TestCase):
         injected = run.parse('{"status":"failed","stage":"readback","reason":"injected"}', 1)
         self.assertTrue(run.calibrated(injected))
         self.assertFalse(run.calibrated(dict(injected, sqlstate="08006")))
+
+    def test_failure_evidence_normalizes_sql_and_rejects_credentials(self):
+        import json
+        import sys
+        from unittest.mock import MagicMock
+        with patch.dict(sys.modules, psycopg=MagicMock()), patch.object(run.secrets, "token_hex", return_value="abc"), \
+                patch.object(run.subprocess, "run") as child:
+            child.return_value.returncode = 1
+            for client in run.CLIENTS:
+                for stmt, expected in (("UPDATE fixture_abc SET label=$1", "UPDATE fixture SET label=$1"),
+                                       ("UPDATE postgres://user:pass@host", None), ("SELECT secret", None)):
+                    child.return_value.stdout = json.dumps(dict(status="failed", stage="update", statement=stmt))
+                    self.assertEqual(run.probe(client, "secret").get("statement"), expected)
+
+    def test_python_failure_templates(self):
+        import os
+        with patch.dict(os.environ, PROBE_TABLE="fixture", PROBE_DSN="unused"):
+            import probe
+        self.assertIn("$1", probe.failure_sql("asyncpg", "upsert", ValueError()))
+        self.assertIn("'uncommitted'", probe.failure_sql("psycopg", "update_before_rollback", ValueError()))
+        error = RuntimeError()
+        error.statement = "SELECT pg_catalog.test"
+        self.assertEqual(probe.failure_sql("sqlalchemy", "introspect", error), error.statement)

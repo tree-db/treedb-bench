@@ -9,7 +9,7 @@ cd scripts/pg_clients
 uv venv --python 3.12 .venv
 uv pip install -r requirements.txt
 (cd node && npm ci --ignore-scripts && ./node_modules/.bin/prisma generate)
-(cd go && go vet -trimpath ./... && go test -trimpath ./... && go build -trimpath -o probe .)
+(cd go && export GOWORK=off && go vet -trimpath ./... && go test -trimpath ./... && go build -trimpath -o probe .)
 .venv/bin/python -m unittest
 node --test node/probe.test.js
 .venv/bin/python run.py --engine-sha "$ENGINE_SHA" --out /tmp/clients.json
@@ -20,3 +20,5 @@ Use a fresh output path. The runner injects one bad expected value into the psyc
 Each fixture creates a table, checks catalog metadata, inserts a row, performs a bound upsert with RETURNING, checks a savepoint rollback, rolls back another change and verifies the committed value. SQLAlchemy uses Alembic Operations and dialect reflection. GORM uses its migrator. Prisma uses the generated client and its raw SQL and interactive transaction APIs. Drizzle uses the node-postgres driver and its SQL template and transaction APIs. The latter two exercise DDL via those clients, without running a schema migration CLI. These cases do not establish compatibility with all ORM-generated SQL, migration tools or pool settings.
 
 The [verified baseline](baseline.json) used PostgreSQL 17.12 and TreeDB 33faaf80. All seven controls passed. Six TreeDB probes reached readback. SQLAlchemy raised 42P01 while reflecting the new table after Alembic creation. The failing generated SELECT is retained without bind values. Do not infer which catalog relation failed from the SQLSTATE alone.
+
+SQL failures retain the statement template with the random table name normalized to fixture. Bound values, connection errors and DSNs are excluded.

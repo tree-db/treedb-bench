@@ -52,9 +52,9 @@ def probe(client, dsn, inject=False):
     try:
         child = subprocess.run(cmd, cwd=HERE, env=env, timeout=45, capture_output=True, text=True)
         result = parse(child.stdout, child.returncode)
-        if client == "sqlalchemy" and result.get("stage") == "introspect" and result["status"] == "failed":
+        if result["status"] in ("failed", "unsupported") and not inject:
             stmt = json.loads(child.stdout).get("statement")
-            if isinstance(stmt, str) and stmt.startswith("SELECT ") and "://" not in stmt:
+            if isinstance(stmt, str) and re.match(r"^(SELECT|CREATE|UPDATE|INSERT|BEGIN|SAVEPOINT|ROLLBACK)\b", stmt) and "://" not in stmt and dsn not in stmt:
                 result["statement"] = stmt.replace(table, "fixture")
     except subprocess.TimeoutExpired:
         result = dict(status="timeout")

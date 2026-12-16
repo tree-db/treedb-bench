@@ -30,10 +30,23 @@ def statements():
     yield "before_restore", select, "temporary"
     yield "restore", "ROLLBACK TO SAVEPOINT s", None
     yield "check", select, "committed"
-    yield "update", f"UPDATE {table} SET label='uncommitted' WHERE id=1 RETURNING label", "uncommitted"
+    yield "update_before_rollback", f"UPDATE {table} SET label='uncommitted' WHERE id=1 RETURNING label", "uncommitted"
     yield "before_rollback", select, "uncommitted"
     yield "rollback", "ROLLBACK", None
     yield "readback", select, "committed"
+
+
+def failure_sql(client, step, error):
+    if client == "sqlalchemy":
+        generated = getattr(error, "statement", None)
+        if generated:
+            return generated.strip()
+        if step in ("migrate", "introspect"):
+            return None
+    bind = {"asyncpg": "$1", "sqlalchemy": ":value"}.get(client, "%s")
+    queries = dict(migrate=ddl, introspect=inspect, insert=insert, upsert=upsert.replace("%s", bind))
+    queries.update((name, sql) for name, sql, _ in statements())
+    return queries.get(step)
 
 
 def psycopg_probe():
@@ -130,7 +143,7 @@ if __name__ == "__main__":
         print(json.dumps(dict(status="passed", stage=stage, value="committed")))
     except Exception as exc:
         error = getattr(exc, "orig", exc)
-        statement = getattr(exc, "statement", None) if stage == "introspect" else None
+        statement = failure_sql(sys.argv[1], stage, exc)
         print(json.dumps(dict(status="failed", stage=stage, sqlstate=getattr(error, "sqlstate", None),
                               statement=statement, reason="injected" if isinstance(exc, InjectedMismatch) else None)))
         sys.exit(1)
