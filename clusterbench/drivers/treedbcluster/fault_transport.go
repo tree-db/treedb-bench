@@ -462,7 +462,9 @@ func (w *countingWALStore) Load() (safekeeper.WALState, error) {
 
 func (w *countingWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
 	err := w.inner.SaveCompactSnapshot(hs, snap)
-	if err == nil && w.fsync && w.fsyncCount != nil && snap != nil && (len(snap.Data) > 0 || snap.Metadata.Index > 0) {
+	hasSnap := snap != nil && (len(snap.GetData()) > 0 || snap.GetMetadata().GetIndex() > 0)
+	hasHS := hs != nil && (hs.GetTerm() > 0 || hs.GetVote() > 0 || hs.GetCommit() > 0)
+	if err == nil && w.fsync && w.fsyncCount != nil && (hasSnap || hasHS) {
 		w.fsyncCount.Add(1)
 	}
 	return err
