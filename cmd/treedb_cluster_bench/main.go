@@ -31,7 +31,7 @@ func run(args []string) int {
 
 	fs := flag.NewFlagSet("treedb-cluster-bench", flag.ContinueOnError)
 	var (
-		driversFlag  = fs.String("drivers", "all", "Comma-separated driver names or 'all'")
+		driversFlag  = fs.String("drivers", "all", "Comma-separated driver names (etcd-multiraft, safekeeper, s3cas, treedb-cluster-hot, treedb-cluster-cold, treedb-cluster-selfhosted) or 'all'")
 		cellsFlag    = fs.String("cells", "B1,B2,B3,B4,B5,B6", "Comma-separated benchmark cells (B1..B6)")
 		scaleFlag    = fs.String("scale", "smoke", "Benchmark scale: smoke | medium | full")
 		partitions   = fs.Int("partitions", 0, "Override partition count for applicable cells (0 = scale default)")
