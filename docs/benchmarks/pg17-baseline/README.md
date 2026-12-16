@@ -133,8 +133,18 @@ A separate [EXPLAIN probe](document-plan.log) on the same engine with
 psql 17.5 created the same document table and unique int64 ID index, with
 64,000 rows and a constant 128-byte payload. Literal ID lookups, with and
 without a bigint cast, and a bounded ID range all showed
-`parallel_projected_scan` with no selected index. Check the parameterized
-execution path separately. The plan does not explain NativeWire waiting.
+`parallel_projected_scan` with no selected index. The [bound-parameter probe](document-bound.log)
+repeated the plans with psql `\bind`, including the adapter's explicit
+bigint casts. It also found no selected index. The point query took
+45 ms and the eight-row scan 78 ms in this single probe.
+
+NativeWire accesses BSON by document ID. For single updates the client
+requests `AckSynced`. On [the tested server](https://github.com/tree-db/treedb/blob/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d/protocol/nativewire/server_mutation.go#L965-L989),
+that acknowledgment flushes the collection and calls a storage checkpoint.
+The [manager](https://github.com/tree-db/treedb/blob/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d/collections/api.go#L3915-L3930)
+uses the shared COW owner's accepted-prefix sync on the default route.
+This is a candidate cause of the write gap. We have yet to measure the
+time spent in each step.
 
 ### Short YCSB BC pilot
 
@@ -175,6 +185,46 @@ measured after client cleanup, which removed the data for some arms.
 The checksum covers observed values and the final state. A later write
 can mask a dropped intermediate update when no intervening read saw it.
 
+### Short YCSB DE pilot
+
+The [manifest](short-de-manifest.json), [raw cells](short-de-results.jsonl) and [coverage](short-de-coverage.json)
+use the same configuration and units as short A. All 36 cells passed.
+
+YCSB D 22 inserts · 378 reads
+
+| Path | Median ops/s | Min–max ops/s | p50 / p95 / p99 (ms) | Cell CPU (s) | Cell wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 8,311.4 | 6,963.6–10,743.9 | 0.131 / 4.194 / 8.389 | 1.12 | 2.28 |
+| PostgreSQL + TreeDB FDW | 7,526.5 | 7,453.5–8,316.5 | 0.131 / 4.194 / 8.389 | 1.44 | 2.64 |
+| TreeDB pgwire row | 8,583.1 | 3,999.2–8,636.7 | 0.131 / 4.194 / 8.389 | 0.90 | 1.46 |
+| TreeDB pgwire document | 20.2 | 15.9–21.2 | 268.435 / 536.871 / 536.871 | 52.73 | 53.55 |
+| TreeDB NativeWire | 507.0 | 497.8–541.2 | 0.066 / 67.109 / 268.435 | 0.88 | 4.04 |
+| TreeDB Embedded SQL | 6,510.0 | 4,962.8–8,345.4 | 0.016 / 4.194 / 8.389 | 0.45 | 1.17 |
+
+YCSB E 23 inserts · 377 scans
+
+| Path | Median ops/s | Min–max ops/s | p50 / p95 / p99 (ms) | Cell CPU (s) | Cell wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 7,096.0 | 6,327.7–8,156.0 | 0.262 / 4.194 / 8.389 | 1.30 | 2.41 |
+| PostgreSQL + TreeDB FDW | 6,958.9 | 4,118.4–8,248.0 | 0.262 / 4.194 / 8.389 | 1.95 | 3.17 |
+| TreeDB pgwire row | 2,937.6 | 2,299.3–3,570.8 | 0.524 / 8.389 / 8.389 | 1.54 | 2.33 |
+| TreeDB pgwire document | 14.8 | 11.5–16.1 | 268.435 / 536.871 / 536.871 | 64.32 | 65.80 |
+| TreeDB NativeWire | 461.1 | 397.6–473.1 | 0.131 / 134.218 / 268.435 | 1.02 | 4.67 |
+| TreeDB Embedded SQL | 7,098.7 | 4,633.3–7,792.8 | 0.033 / 4.194 / 8.389 | 0.58 | 1.26 |
+
+### Validation after the disk sampling fix
+
+With [harness be52b7b](precleanup-manifest.json) combining matrix 2ed0de3,
+YCSB dd70680 and integrations edf0f67 on the same 33faaf80 engine, the
+[192 smoke cells](precleanup-results.jsonl) again yielded 133 passing,
+57 unsupported and two failing banking cases. [Group coverage](precleanup-coverage.json)
+records the one-repetition checks. The client measured the private data
+directory before cleanup in all 72 YCSB cells. All samples were positive
+and matched the enclosing record. Each of four supported mixed cells
+verified six reads. Three COPY cells each verified three complete rows.
+Use this revision for the smoke disk check only. The short pilot tables
+above come from the earlier revision.
+
 ## Interim integration
 
 The [local merge](integration/merge.json) combines the transaction, view,
@@ -207,6 +257,7 @@ wrapper that sets the private library path inside the isolated environment.
 Follow the [matrix guide](../../../scripts/pg_matrix/README.md) to reproduce setup.
 The smoke used the default smoke preset. The pilot used the full preset filtered by
 `--suite ycsb --records 64000 --clients 4 --ops 4000 --timeout 240`.
-For the short pilot use the same filters with `--workload A --ops 400 --timeout 150`.
+For short pilots use `--ops 400 --timeout 150` and one of `--workload A`,
+`--workload B --workload C` or `--workload D --workload E`.
 Machine-specific scratch paths have been removed from failure records.
 Run `sha256sum -c SHA256SUMS` here to check the archived inputs.
