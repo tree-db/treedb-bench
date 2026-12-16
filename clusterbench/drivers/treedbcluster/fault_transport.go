@@ -432,7 +432,11 @@ func (s *scopedFaultTransport) Send(ctx context.Context, msg *raftpb.Message) er
 }
 
 // countingWALStore wraps a production *safekeeper.DiskWALStore so Driver
-// Telemetry reports accurate FSyncCount when FSync is enabled.
+// Telemetry reports logical WAL durability sync operations (Save, Compact, and
+// non-empty SaveCompactSnapshot) when FSync is enabled. Because DiskWALStore in
+// the pinned treedb-cluster module does not export an internal per-syscall
+// counter, this wrapper tracks logical WAL durability sync calls and remains 0
+// whenever FSync is disabled.
 type countingWALStore struct {
 	inner      *safekeeper.DiskWALStore
 	fsync      bool
@@ -458,7 +462,7 @@ func (w *countingWALStore) Load() (safekeeper.WALState, error) {
 
 func (w *countingWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
 	err := w.inner.SaveCompactSnapshot(hs, snap)
-	if err == nil && w.fsync && w.fsyncCount != nil {
+	if err == nil && w.fsync && w.fsyncCount != nil && snap != nil && (len(snap.Data) > 0 || snap.Metadata.Index > 0) {
 		w.fsyncCount.Add(1)
 	}
 	return err

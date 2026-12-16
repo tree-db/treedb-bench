@@ -279,18 +279,21 @@ func TestDrivers_PorcupineLinearizabilityUnderNemesisAndS3Faults(t *testing.T) {
 					Error503Rate: 0.2,
 					Seed:         99,
 				})
-				saw412 := false
+				sawAmbiguous := false
 				for i := 0; i < 15; i++ {
 					wctx, wcancel := context.WithTimeout(ctx, 2*time.Second)
 					perr := drv.Put(wctx, 1, []byte("k412"), []byte(fmt.Sprintf("v-%d", i)))
 					wcancel()
 					if errors.Is(perr, clusterbench.ErrPreconditionFail) {
-						saw412 = true
+						t.Fatalf("cold 412 burst must not return definite ErrPreconditionFail (risk of false :fail): %v", perr)
+					}
+					if errors.Is(perr, clusterbench.ErrAmbiguousWrite) {
+						sawAmbiguous = true
 					}
 				}
 				s3.ClearFaults()
-				if !saw412 {
-					t.Logf("note: 412 burst did not surface ErrPreconditionFail directly (412 count=%d)", s3.Stats().Conflict412Count)
+				if !sawAmbiguous {
+					t.Logf("note: 412 burst did not surface ErrAmbiguousWrite directly (412 count=%d)", s3.Stats().Conflict412Count)
 				}
 				// Verify immediate post-412 recovery and zero lost writes!
 				var recErr error
@@ -440,6 +443,15 @@ func TestDrivers_PorcupineLinearizabilityUnderNemesisAndS3Faults(t *testing.T) {
 				}()
 			}
 
+			actions := []clusterbench.NemesisAction{
+				clusterbench.NemesisPartitionOne,
+				clusterbench.NemesisPartitionMajoritiesRing,
+				clusterbench.NemesisKillLeader,
+				clusterbench.NemesisPauseNode,
+			}
+			if drvName != treedbcluster.DriverNameSelfHosted {
+				actions = append(actions, clusterbench.NemesisS3Fault)
+			}
 			nemSummary := clusterbench.RunNemesisSchedule(ctx, drv, s3, history, clusterbench.NemesisConfig{
 				Seed:           42,
 				Nodes:          3,
@@ -447,13 +459,7 @@ func TestDrivers_PorcupineLinearizabilityUnderNemesisAndS3Faults(t *testing.T) {
 				FaultDuration:  200 * time.Millisecond,
 				RecoveryWindow: 250 * time.Millisecond,
 				Steps:          5,
-				Actions: []clusterbench.NemesisAction{
-					clusterbench.NemesisPartitionOne,
-					clusterbench.NemesisPartitionMajoritiesRing,
-					clusterbench.NemesisKillLeader,
-					clusterbench.NemesisPauseNode,
-					clusterbench.NemesisS3Fault,
-				},
+				Actions:        actions,
 			})
 			close(stopCh)
 			wg.Wait()
@@ -1119,5 +1125,181 @@ func TestDrivers_ConcurrentCloseWithReadsAndFaults(t *testing.T) {
 			close(stopCh)
 			wg.Wait()
 		})
+	}
+}
+
+func TestDrivers_StartAfterCloseReturnsErrClosed(t *testing.T) {
+	for _, drvName := range allProductionDrivers {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			// 1. Close before Start, then attempt Start.
+			drv1, err := clusterbench.NewDriver(drvName)
+			if err != nil {
+				t.Fatalf("NewDriver(%s): %v", drvName, err)
+			}
+			if err := drv1.Close(); err != nil {
+				t.Fatalf("Close before Start: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := drv1.Start(ctx, clusterbench.ClusterConfig{
+				Nodes:      3,
+				Partitions: 1,
+				DataDir:    t.TempDir(),
+			}); !errors.Is(err, clusterbench.ErrClosed) {
+				t.Fatalf("Start after pre-Start Close = %v, want ErrClosed", err)
+			}
+
+			// 2. Start -> Close -> Start must return ErrClosed.
+			drv2, _ := startTestCluster(t, drvName, 3, 1, false)
+			if err := drv2.Close(); err != nil {
+				t.Fatalf("Close after Start: %v", err)
+			}
+			if err := drv2.Start(ctx, clusterbench.ClusterConfig{
+				Nodes:      3,
+				Partitions: 1,
+				DataDir:    t.TempDir(),
+			}); !errors.Is(err, clusterbench.ErrClosed) {
+				t.Fatalf("Start after Start+Close = %v, want ErrClosed", err)
+			}
+		})
+	}
+}
+
+func TestDrivers_SetS3FaultUnsupportedWithoutSimulator(t *testing.T) {
+	for _, drvName := range []string{
+		treedbcluster.DriverNameSelfHosted,
+		treedbcluster.DriverNameHot,
+	} {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, _ := startTestCluster(t, drvName, 3, 1, false)
+			s3d := drv.(clusterbench.S3FaultDriver)
+			if err := s3d.SetS3Fault(clusterbench.S3FaultConfig{Error503Rate: 0.5}); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("%s SetS3Fault without S3Sim = %v, want ErrUnsupported", drvName, err)
+			}
+			if err := s3d.ClearS3Fault(); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("%s ClearS3Fault without S3Sim = %v, want ErrUnsupported", drvName, err)
+			}
+		})
+	}
+
+	// SelfHosted must ALSO return ErrUnsupported even if ObjStoreURL is supplied
+	// in config (Mode A never uses S3).
+	t.Run("selfhosted-ignores-objstore-url", func(t *testing.T) {
+		drv, _ := startTestCluster(t, treedbcluster.DriverNameSelfHosted, 3, 1, true)
+		s3d := drv.(clusterbench.S3FaultDriver)
+		if err := s3d.SetS3Fault(clusterbench.S3FaultConfig{Error503Rate: 0.5}); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("selfhosted SetS3Fault = %v, want ErrUnsupported", err)
+		}
+		if err := s3d.ClearS3Fault(); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("selfhosted ClearS3Fault = %v, want ErrUnsupported", err)
+		}
+	})
+
+	// Cold with internal S3Sim supports SetS3Fault/ClearS3Fault cleanly.
+	t.Run("cold-internal-s3sim", func(t *testing.T) {
+		drv, _ := startTestCluster(t, treedbcluster.DriverNameCold, 3, 1, false)
+		s3d := drv.(clusterbench.S3FaultDriver)
+		if err := s3d.SetS3Fault(clusterbench.S3FaultConfig{Error503Rate: 0.25}); err != nil {
+			t.Fatalf("cold SetS3Fault: %v", err)
+		}
+		if err := s3d.ClearS3Fault(); err != nil {
+			t.Fatalf("cold ClearS3Fault: %v", err)
+		}
+	})
+}
+
+func TestSelfHosted_FailoverWithStandbyBehindCompactedWAL(t *testing.T) {
+	drv, _ := startTestCluster(t, treedbcluster.DriverNameSelfHosted, 3, 1, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pd := drv.(clusterbench.PauseableDriver)
+	rv := drv.(clusterbench.ReplicaVerifyDriver)
+
+	expected := make(map[string]string)
+	putRetry := func(k, v string) {
+		t.Helper()
+		var lastErr error
+		for attempt := 0; attempt < 25; attempt++ {
+			wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+			err := drv.Put(wctx, 1, []byte(k), []byte(v))
+			wcancel()
+			if err == nil {
+				expected[k] = v
+				return
+			}
+			lastErr = err
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("Put(%q) failed after retries: %v", k, lastErr)
+	}
+
+	// 1. Seed pre-compaction keys across all 3 nodes.
+	for i := 0; i < 12; i++ {
+		putRetry(fmt.Sprintf("pre-%02d", i), fmt.Sprintf("pre-v-%02d", i))
+	}
+
+	// 2. Pause follower node 2 so its open RoleFollower host stays strictly behind
+	//    the upcoming P2P snapshot + Safekeeper WAL compaction boundary.
+	if err := pd.PauseNode(2); err != nil {
+		t.Fatalf("PauseNode(2): %v", err)
+	}
+	for i := 0; i < 24; i++ {
+		putRetry(fmt.Sprintf("burst-%02d", i), fmt.Sprintf("burst-v-%02d", i))
+	}
+
+	// 3. Export P2P snapshot and compact Safekeeper WAL below the snapshot index.
+	//    Node 2's open standby is now behind the compacted WAL floor.
+	snapRes, err := drv.TriggerSnapshotAndRejoin(ctx, 1, 3)
+	if err != nil {
+		t.Fatalf("TriggerSnapshotAndRejoin: %v", err)
+	}
+	if snapRes.SnapshotBytes <= 0 {
+		t.Fatalf("expected SnapshotBytes > 0, got %+v", snapRes)
+	}
+
+	// 4. Immediately crash primary node 1 to force failover while node 2's standby
+	//    was behind compacted WAL, then crash node 3 after restarting node 1 so
+	//    every node (including node 2) must recover cleanly via P2P snapshot + tail.
+	if err := drv.KillNode(ctx, 1); err != nil {
+		t.Fatalf("KillNode(1): %v", err)
+	}
+	putRetry("post-1", "ok-1")
+	if err := drv.RestartNode(ctx, 1); err != nil {
+		t.Fatalf("RestartNode(1): %v", err)
+	}
+	if err := drv.KillNode(ctx, 3); err != nil {
+		t.Fatalf("KillNode(3): %v", err)
+	}
+	putRetry("post-2", "ok-2")
+	if err := drv.RestartNode(ctx, 3); err != nil {
+		t.Fatalf("RestartNode(3): %v", err)
+	}
+
+	// 5. Verify 100% of pre-, burst-, and post-compaction keys via linearizable
+	//    Get and direct GetFromNode on node 2 (the standby that fell behind WAL).
+	for k, want := range expected {
+		got, found, err := drv.Get(ctx, 1, []byte(k), clusterbench.ReadLinearizable)
+		if err != nil || !found || string(got) != want {
+			t.Fatalf("Linearizable Get(%q) = (%q,%v,%v), want (%q,true,nil)", k, got, found, err, want)
+		}
+		deadline := time.Now().Add(8 * time.Second)
+		var (
+			rgot   []byte
+			rfound bool
+			rerr   error
+		)
+		for time.Now().Before(deadline) {
+			rgot, rfound, rerr = rv.GetFromNode(ctx, 2, 1, []byte(k))
+			if rerr == nil && rfound && string(rgot) == want {
+				break
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		if rerr != nil || !rfound || string(rgot) != want {
+			t.Fatalf("GetFromNode(node=2, %q) = (%q,%v,%v), want (%q,true,nil)", k, rgot, rfound, rerr, want)
+		}
 	}
 }
