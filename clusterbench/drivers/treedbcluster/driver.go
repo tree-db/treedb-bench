@@ -152,20 +152,35 @@ type Driver struct {
 	fsyncCount atomic.Int64
 }
 
+// MeshDriver wraps *Driver for Safekeeper TCP mesh modes (treedb-cluster-hot
+// and treedb-cluster-selfhosted) and additionally implements LinkMatrixDriver.
+// treedb-cluster-cold returns *Driver directly without LinkMatrixDriver.
+type MeshDriver struct {
+	*Driver
+}
+
 var (
 	_ clusterbench.ClusterDriver       = (*Driver)(nil)
 	_ clusterbench.CASDriver           = (*Driver)(nil)
 	_ clusterbench.AppendTxnDriver     = (*Driver)(nil)
 	_ clusterbench.ReplicaVerifyDriver = (*Driver)(nil)
 	_ clusterbench.LeaderAwareDriver   = (*Driver)(nil)
-	_ clusterbench.LinkMatrixDriver    = (*Driver)(nil)
 	_ clusterbench.PauseableDriver     = (*Driver)(nil)
 	_ clusterbench.S3FaultDriver       = (*Driver)(nil)
+
+	_ clusterbench.ClusterDriver       = (*MeshDriver)(nil)
+	_ clusterbench.CASDriver           = (*MeshDriver)(nil)
+	_ clusterbench.AppendTxnDriver     = (*MeshDriver)(nil)
+	_ clusterbench.ReplicaVerifyDriver = (*MeshDriver)(nil)
+	_ clusterbench.LeaderAwareDriver   = (*MeshDriver)(nil)
+	_ clusterbench.LinkMatrixDriver    = (*MeshDriver)(nil)
+	_ clusterbench.PauseableDriver     = (*MeshDriver)(nil)
+	_ clusterbench.S3FaultDriver       = (*MeshDriver)(nil)
 )
 
 // NewHot constructs an unstarted treedb-cluster-hot driver.
-func NewHot() *Driver {
-	return &Driver{mode: modeHot, name: DriverNameHot}
+func NewHot() *MeshDriver {
+	return &MeshDriver{Driver: &Driver{mode: modeHot, name: DriverNameHot}}
 }
 
 // NewCold constructs an unstarted treedb-cluster-cold driver.
@@ -174,8 +189,8 @@ func NewCold() *Driver {
 }
 
 // NewSelfHosted constructs an unstarted treedb-cluster-selfhosted (Mode A, no S3) driver.
-func NewSelfHosted() *Driver {
-	return &Driver{mode: modeSelfHosted, name: DriverNameSelfHosted}
+func NewSelfHosted() *MeshDriver {
+	return &MeshDriver{Driver: &Driver{mode: modeSelfHosted, name: DriverNameSelfHosted}}
 }
 
 // Name returns the registered ClusterDriver name.
@@ -1296,14 +1311,23 @@ func (d *Driver) rebuildAndPromoteSafekeeperHost(
 		if installed && snapWM.Epoch > 0 {
 			baseEpoch = snapWM.Epoch
 		} else {
-			baseEpoch = d.minRetainedEpoch(ps)
+			baseEpoch = 1
 		}
-		if baseEpoch >= nextEpoch {
+		if nextEpoch == 1 {
 			h, err := virtuallog.OpenPartitionHost(ctx, d.hostConfig(ps, targetID, freshDir, nextLoglet))
 			if err != nil {
 				return nil, "", fmt.Errorf("%s: partition %d open rebuilt primary on node %d: %w", d.name, ps.partition, targetID, err)
 			}
 			return h, freshDir, nil
+		}
+		if baseEpoch >= nextEpoch {
+			return nil, "", fmt.Errorf("%s: partition %d cannot rebuild selfhosted primary at epoch %d: invalid base epoch %d", d.name, ps.partition, nextEpoch, baseEpoch)
+		}
+		ps.mu.RLock()
+		hasBase := ps.epochLoglets[baseEpoch] != nil
+		ps.mu.RUnlock()
+		if !hasBase {
+			return nil, "", fmt.Errorf("%s: partition %d cannot rebuild selfhosted primary at epoch %d: missing base loglet for epoch %d (snapshot installed=%v)", d.name, ps.partition, nextEpoch, baseEpoch, installed)
 		}
 
 		h, err := d.openAndReplaySafekeeperHost(ctx, ps, targetID, freshDir, baseEpoch, nextEpoch-1)
@@ -1326,12 +1350,15 @@ func (d *Driver) rebuildAndPromoteSafekeeperHost(
 	ps.mu.RUnlock()
 
 	freshDir := d.nextHostDBDir(ps, targetID, nextEpoch)
-	if baseEpoch >= nextEpoch || baseLoglet == nil {
+	if nextEpoch == 1 {
 		h, err := virtuallog.OpenPartitionHost(ctx, d.hostConfig(ps, targetID, freshDir, nextLoglet))
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: partition %d open rebuilt primary on node %d: %w", d.name, ps.partition, targetID, err)
 		}
 		return h, freshDir, nil
+	}
+	if baseEpoch >= nextEpoch || baseLoglet == nil {
+		return nil, "", fmt.Errorf("%s: partition %d cannot rebuild hot primary at epoch %d: missing retained base loglet for epoch %d", d.name, ps.partition, nextEpoch, baseEpoch)
 	}
 
 	h, err := d.openAndReplaySafekeeperHost(ctx, ps, targetID, freshDir, baseEpoch, nextEpoch-1)
@@ -1343,21 +1370,6 @@ func (d *Driver) rebuildAndPromoteSafekeeperHost(
 		return nil, "", fmt.Errorf("%s: partition %d rebuild promote epoch %d: %w", d.name, ps.partition, nextEpoch, err)
 	}
 	return h, freshDir, nil
-}
-
-func (d *Driver) minRetainedEpoch(ps *partState) uint64 {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
-	var minE uint64
-	for e := range ps.epochLoglets {
-		if minE == 0 || e < minE {
-			minE = e
-		}
-	}
-	if minE == 0 {
-		return 1
-	}
-	return minE
 }
 
 func (d *Driver) openAndReplaySafekeeperHost(
@@ -1623,12 +1635,12 @@ func (d *Driver) reopenReplicaHostLocked(ctx context.Context, ps *partState, nod
 			if snapErr != nil {
 				return snapErr
 			}
-			baseEpoch := d.minRetainedEpoch(ps)
+			baseEpoch := uint64(1)
 			if installed && snapWM.Epoch > 0 {
 				baseEpoch = snapWM.Epoch
 			}
 			if baseEpoch > curEpoch {
-				baseEpoch = curEpoch
+				return fmt.Errorf("%s: partition %d cannot reopen selfhosted host on node %d: snapshot epoch %d > current epoch %d", d.name, ps.partition, nodeID, baseEpoch, curEpoch)
 			}
 			h, err := d.openAndReplaySafekeeperHost(ctx, ps, nodeID, freshDir, baseEpoch, curEpoch)
 			if err != nil {
@@ -1644,10 +1656,10 @@ func (d *Driver) reopenReplicaHostLocked(ctx context.Context, ps *partState, nod
 		freshDir := d.nextHostDBDir(ps, nodeID, curEpoch)
 		baseEpoch := lastSnapEpoch
 		if baseEpoch < 1 {
-			baseEpoch = d.minRetainedEpoch(ps)
+			baseEpoch = 1
 		}
 		if baseEpoch > curEpoch {
-			baseEpoch = curEpoch
+			return fmt.Errorf("%s: partition %d cannot reopen hot host on node %d: snapshot epoch %d > current epoch %d", d.name, ps.partition, nodeID, baseEpoch, curEpoch)
 		}
 		h, err := d.openAndReplaySafekeeperHost(ctx, ps, nodeID, freshDir, baseEpoch, curEpoch)
 		if err != nil {
@@ -1746,7 +1758,8 @@ func (d *Driver) gcRetiredSafekeeperLogletsLocked(ps *partState) {
 		}
 	}
 	var toClose []virtuallog.Loglet
-	if allNodesPresent && minEpoch > 1 && ps.lastSnapEpoch > 1 {
+	hasRecoverableSnap := ps.lastSnapEpoch > 1 && (d.mode != modeSelfHosted || len(ps.p2pSnapshots) > 0)
+	if allNodesPresent && minEpoch > 1 && hasRecoverableSnap {
 		for e, l := range ps.epochLoglets {
 			// Retain all epochs >= ps.lastSnapEpoch so any future snapshot-based
 			// rebuild can replay from ps.lastSnapEpoch through ps.epoch without gaps.
@@ -1996,6 +2009,7 @@ func (d *Driver) syncHealthyStandbysForPartition(partition uint64) {
 	}
 	var targets []target
 	var missingIDs []int
+	var laggingEpochIDs []int
 	for id := 1; id <= nodes; id++ {
 		if id == primaryID {
 			continue
@@ -2007,30 +2021,60 @@ func (d *Driver) syncHealthyStandbysForPartition(partition uint64) {
 			}
 			continue
 		}
-		if ps.hostEpochs[id] != curEpoch {
+		if !mesh.CanBidirectionalReach(primaryID, id) {
 			continue
 		}
 		if h.Role() == virtuallog.RoleFollower {
-			if mesh.CanBidirectionalReach(primaryID, id) {
-				targets = append(targets, target{id: id, host: h})
+			if ps.hostEpochs[id] < curEpoch {
+				laggingEpochIDs = append(laggingEpochIDs, id)
+				continue
 			}
+			targets = append(targets, target{id: id, host: h})
 		}
 	}
 	ps.mu.RUnlock()
 
-	if len(missingIDs) > 0 {
+	if len(missingIDs) > 0 || len(laggingEpochIDs) > 0 {
+		needRetry := false
+		timer := time.NewTimer(150 * time.Millisecond)
 		select {
 		case ps.failoverSem <- struct{}{}:
+			timer.Stop()
 			for _, id := range missingIDs {
 				if d.baseCtx.Err() != nil {
 					break
 				}
 				rctx, rcancel := context.WithTimeout(d.baseCtx, 2*time.Second)
-				_ = d.reopenReplicaHostLocked(rctx, ps, id)
+				if err := d.reopenReplicaHostLocked(rctx, ps, id); err != nil {
+					needRetry = true
+				}
+				rcancel()
+			}
+			for _, id := range laggingEpochIDs {
+				if d.baseCtx.Err() != nil {
+					break
+				}
+				rctx, rcancel := context.WithTimeout(d.baseCtx, 2*time.Second)
+				if err := d.catchUpStandbyEpochLocked(rctx, ps, id); err != nil {
+					needRetry = true
+				}
 				rcancel()
 			}
 			<-ps.failoverSem
-		default:
+		case <-timer.C:
+			// Failover/rejoin currently owns failoverSem; schedule a delayed retry
+			// so recovered standbys advance once the transition finishes without spinning.
+			needRetry = true
+		case <-d.baseCtx.Done():
+			timer.Stop()
+			return
+		}
+		if needRetry && d.baseCtx.Err() == nil {
+			time.AfterFunc(150*time.Millisecond, func() {
+				if d.baseCtx.Err() == nil {
+					d.nudgeStandbySync(partition)
+				}
+			})
 		}
 	}
 
@@ -2045,6 +2089,66 @@ func (d *Driver) syncHealthyStandbysForPartition(partition uint64) {
 		_, _ = t.host.SyncOnce(sctx)
 		cancel()
 	}
+}
+
+// catchUpStandbyEpochLocked advances an existing RoleFollower host whose
+// hostEpochs[nodeID] < ps.epoch across all missed sealed epochs (falling back
+// to reopenReplicaHostLocked if any intervening epoch was compacted/unavailable).
+// Caller MUST hold ps.failoverSem.
+func (d *Driver) catchUpStandbyEpochLocked(ctx context.Context, ps *partState, nodeID int) error {
+	if d.mode == modeCold {
+		return nil
+	}
+	d.mu.RLock()
+	closed := d.closed
+	mesh := d.mesh
+	d.mu.RUnlock()
+	if closed || mesh == nil || mesh.IsNodeKilled(nodeID) || mesh.IsNodePaused(nodeID) {
+		return nil
+	}
+
+	ps.mu.RLock()
+	h := ps.hosts[nodeID]
+	hEpoch := ps.hostEpochs[nodeID]
+	curEpoch := ps.epoch
+	ps.mu.RUnlock()
+	if h == nil {
+		return d.reopenReplicaHostLocked(ctx, ps, nodeID)
+	}
+	if h.Role() != virtuallog.RoleFollower {
+		return nil
+	}
+
+	reopen := false
+	for e := hEpoch + 1; e <= curEpoch; e++ {
+		ps.mu.RLock()
+		eLog := ps.epochLoglets[e]
+		ps.mu.RUnlock()
+		if eLog == nil {
+			reopen = true
+			break
+		}
+		if err := h.FollowEpoch(ctx, eLog); err != nil {
+			reopen = true
+			break
+		}
+		ps.mu.Lock()
+		if ps.hosts[nodeID] == h {
+			ps.hostEpochs[nodeID] = e
+		}
+		ps.mu.Unlock()
+	}
+	if reopen {
+		ps.mu.Lock()
+		if ps.hosts[nodeID] == h {
+			ps.hosts[nodeID] = nil
+		}
+		ps.mu.Unlock()
+		_ = h.CloseLocalOnly()
+		return d.reopenReplicaHostLocked(ctx, ps, nodeID)
+	}
+	_, err := h.SyncOnce(ctx)
+	return err
 }
 
 // -----------------------------------------------------------------------------
@@ -2186,9 +2290,11 @@ func (d *Driver) restartSafekeeperMembersForPart(nodeID int, ps *partState) {
 	}
 }
 
-// reviveSafekeeperForRejoin revives nodeID without re-acquiring heldPS.failoverSem
-// (which the caller already holds during TriggerSnapshotAndRejoin).
-func (d *Driver) reviveSafekeeperForRejoin(ctx context.Context, nodeID int, heldPS *partState) error {
+// reviveSafekeeperForRejoin revives nodeID's transport and Safekeeper members
+// without acquiring ANY other partition's failoverSem (preventing cross-partition
+// deadlocks under concurrent TriggerSnapshotAndRejoin calls). Any nil replica
+// hosts on other partitions are reopened asynchronously by the standby worker.
+func (d *Driver) reviveSafekeeperForRejoin(nodeID int, heldPS *partState) error {
 	d.mu.RLock()
 	if !d.started || d.closed {
 		d.mu.RUnlock()
@@ -2203,17 +2309,8 @@ func (d *Driver) reviveSafekeeperForRejoin(ctx context.Context, nodeID int, held
 		if ps == heldPS {
 			continue
 		}
-		if !d.acquireFailoverSem(ctx, ps) {
-			if d.baseCtx.Err() != nil {
-				return clusterbench.ErrClosed
-			}
-			return ctx.Err()
-		}
 		d.restartSafekeeperMembersForPart(nodeID, ps)
-		rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = d.reopenReplicaHostLocked(rctx, ps, nodeID)
-		rcancel()
-		<-ps.failoverSem
+		d.nudgeStandbySync(ps.partition)
 	}
 	return nil
 }
@@ -2276,73 +2373,50 @@ func (d *Driver) SetLinkDelay(delay, jitter time.Duration) {
 	}
 }
 
-func (d *Driver) BlockLink(from, to int) error {
-	d.mu.RLock()
-	if !d.started || d.closed {
-		d.mu.RUnlock()
+func (m *MeshDriver) BlockLink(from, to int) error {
+	m.mu.RLock()
+	if !m.started || m.closed {
+		m.mu.RUnlock()
 		return clusterbench.ErrNotStarted
 	}
-	d.mu.RUnlock()
-	if d.mesh != nil {
-		d.mesh.BlockLink(from, to)
+	mesh := m.mesh
+	m.mu.RUnlock()
+	if mesh != nil {
+		mesh.BlockLink(from, to)
 	}
 	return nil
 }
 
-func (d *Driver) SetPartitionGroups(groups [][]int) error {
-	d.mu.RLock()
-	if !d.started || d.closed {
-		d.mu.RUnlock()
+func (m *MeshDriver) SetPartitionGroups(groups [][]int) error {
+	m.mu.RLock()
+	if !m.started || m.closed {
+		m.mu.RUnlock()
 		return clusterbench.ErrNotStarted
 	}
-	d.mu.RUnlock()
-	if d.mode == modeCold {
-		d.coldMu.Lock()
-		clear(d.coldIsolated)
-		// Isolate all groups except the largest group so S3CAS genuinely exercises
-		// failover when the previous primary is placed in the minority partition.
-		bestIdx := -1
-		bestLen := -1
-		for i, g := range groups {
-			if len(g) > bestLen {
-				bestLen = len(g)
-				bestIdx = i
-			}
-		}
-		for i, g := range groups {
-			if i == bestIdx {
-				continue
-			}
-			for _, id := range g {
-				d.coldIsolated[id] = true
-			}
-		}
-		d.coldMu.Unlock()
-		return nil
+	mesh := m.mesh
+	m.mu.RUnlock()
+	if mesh != nil {
+		mesh.SetPartitionGroups(groups)
 	}
-	d.mesh.SetPartitionGroups(groups)
 	return nil
 }
 
-func (d *Driver) SetMajoritiesRing() error {
-	d.mu.RLock()
-	if !d.started || d.closed {
-		d.mu.RUnlock()
+func (m *MeshDriver) SetMajoritiesRing() error {
+	m.mu.RLock()
+	if !m.started || m.closed {
+		m.mu.RUnlock()
 		return clusterbench.ErrNotStarted
 	}
-	nodes := d.cfg.Nodes
-	d.mu.RUnlock()
-	if d.mode == modeCold {
-		d.coldMu.Lock()
-		clear(d.coldIsolated)
-		d.coldMu.Unlock()
-		return nil
+	nodes := m.cfg.Nodes
+	mesh := m.mesh
+	m.mu.RUnlock()
+	if mesh != nil {
+		ids := make([]int, nodes)
+		for i := 0; i < nodes; i++ {
+			ids[i] = i + 1
+		}
+		mesh.SetMajoritiesRing(ids)
 	}
-	ids := make([]int, nodes)
-	for i := 0; i < nodes; i++ {
-		ids[i] = i + 1
-	}
-	d.mesh.SetMajoritiesRing(ids)
 	return nil
 }
 
@@ -2395,6 +2469,7 @@ func (d *Driver) ResumeNode(nodeID int) error {
 		if activeSK != nil {
 			activeSK.WakeAll()
 		}
+		d.nudgeStandbySync(ps.partition)
 	}
 	return nil
 }
@@ -2542,7 +2617,7 @@ func (d *Driver) rejoinHotLocked(
 	if err := d.HealNetwork(); err != nil {
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
-	if err := d.reviveSafekeeperForRejoin(ctx, laggingNodeID, ps); err != nil {
+	if err := d.reviveSafekeeperForRejoin(laggingNodeID, ps); err != nil {
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
 	if sk, ok := activeLoglet.(*safekeeper.Loglet); ok {
@@ -2559,16 +2634,11 @@ func (d *Driver) rejoinHotLocked(
 	}
 
 	// Ensure lagging replica catches up to current linearizable committed watermark.
-	if lwr, ok := activeLoglet.(virtuallog.LinearizableWatermarkReader); ok {
-		if targetWM, lerr := lwr.LinearizableWatermark(ctx); lerr == nil && targetWM.Index > 0 {
-			_ = newReplica.Read(ctx, virtuallog.ReadOptions{
-				Consistency: virtuallog.ReadSession,
-				MinEpoch:    targetWM.Epoch,
-				MinIndex:    targetWM.Index,
-			}, func(*treedb.DB) error { return nil })
-		}
+	postWM, err := d.catchUpReplicaForRejoin(ctx, newReplica, activeLoglet)
+	if err != nil {
+		_ = newReplica.CloseLocalOnly()
+		return clusterbench.SnapshotRejoinResult{}, err
 	}
-	postWM, _ := newReplica.Watermark()
 	var replayEntries uint64
 	if postWM.Epoch == snapWM.Epoch && postWM.Index > snapWM.Index {
 		replayEntries = postWM.Index - snapWM.Index
@@ -2662,16 +2732,11 @@ func (d *Driver) rejoinColdLocked(
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("%s: cold-mount lagging node %d: %w", d.name, laggingNodeID, err)
 	}
-	if lwr, ok := activeLoglet.(virtuallog.LinearizableWatermarkReader); ok {
-		if targetWM, lerr := lwr.LinearizableWatermark(ctx); lerr == nil && targetWM.Index > 0 {
-			_ = newReplica.Read(ctx, virtuallog.ReadOptions{
-				Consistency: virtuallog.ReadSession,
-				MinEpoch:    targetWM.Epoch,
-				MinIndex:    targetWM.Index,
-			}, func(*treedb.DB) error { return nil })
-		}
+	postWM, err := d.catchUpReplicaForRejoin(ctx, newReplica, activeLoglet)
+	if err != nil {
+		_ = newReplica.CloseLocalOnly()
+		return clusterbench.SnapshotRejoinResult{}, err
 	}
-	postWM, _ := newReplica.Watermark()
 	var replayEntries uint64
 	if postWM.Epoch == snapWM.Epoch && postWM.Index > snapWM.Index {
 		replayEntries = postWM.Index - snapWM.Index
@@ -2782,7 +2847,7 @@ func (d *Driver) rejoinSelfHostedLocked(
 	if err := d.HealNetwork(); err != nil {
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
-	if err := d.reviveSafekeeperForRejoin(ctx, laggingNodeID, ps); err != nil {
+	if err := d.reviveSafekeeperForRejoin(laggingNodeID, ps); err != nil {
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
 	if sk, ok := activeLoglet.(*safekeeper.Loglet); ok {
@@ -2809,16 +2874,11 @@ func (d *Driver) rejoinSelfHostedLocked(
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("%s: open p2p-restored replica on node %d: %w", d.name, laggingNodeID, err)
 	}
-	if lwr, ok := activeLoglet.(virtuallog.LinearizableWatermarkReader); ok {
-		if targetWM, lerr := lwr.LinearizableWatermark(ctx); lerr == nil && targetWM.Index > 0 {
-			_ = newReplica.Read(ctx, virtuallog.ReadOptions{
-				Consistency: virtuallog.ReadSession,
-				MinEpoch:    targetWM.Epoch,
-				MinIndex:    targetWM.Index,
-			}, func(*treedb.DB) error { return nil })
-		}
+	postWM, err := d.catchUpReplicaForRejoin(ctx, newReplica, activeLoglet)
+	if err != nil {
+		_ = newReplica.CloseLocalOnly()
+		return clusterbench.SnapshotRejoinResult{}, err
 	}
-	postWM, _ := newReplica.Watermark()
 	var replayEntries uint64
 	if postWM.Epoch == snapWM.Epoch && postWM.Index > snapWM.Index {
 		replayEntries = postWM.Index - snapWM.Index
@@ -2849,6 +2909,35 @@ func (d *Driver) rejoinSelfHostedLocked(
 	}, nil
 }
 
+func (d *Driver) catchUpReplicaForRejoin(
+	ctx context.Context,
+	replica *virtuallog.PartitionHost,
+	activeLoglet virtuallog.Loglet,
+) (replication.Watermark, error) {
+	lwr, ok := activeLoglet.(virtuallog.LinearizableWatermarkReader)
+	if !ok {
+		return replication.Watermark{}, fmt.Errorf("%s: active loglet does not implement LinearizableWatermarkReader", d.name)
+	}
+	targetWM, err := lwr.LinearizableWatermark(ctx)
+	if err != nil {
+		return replication.Watermark{}, fmt.Errorf("%s: read committed watermark for rejoin catch-up: %w", d.name, err)
+	}
+	if targetWM.Index > 0 {
+		if err := replica.Read(ctx, virtuallog.ReadOptions{
+			Consistency: virtuallog.ReadSession,
+			MinEpoch:    targetWM.Epoch,
+			MinIndex:    targetWM.Index,
+		}, func(*treedb.DB) error { return nil }); err != nil {
+			return replication.Watermark{}, fmt.Errorf("%s: catch up replica to epoch %d index %d: %w", d.name, targetWM.Epoch, targetWM.Index, err)
+		}
+	}
+	postWM, err := replica.Watermark()
+	if err != nil {
+		return replication.Watermark{}, fmt.Errorf("%s: read post-rejoin replica watermark: %w", d.name, err)
+	}
+	return postWM, nil
+}
+
 func snapshotManifestBytes(m *objstore.SnapshotManifest) int64 {
 	if m == nil {
 		return 0
@@ -2864,16 +2953,22 @@ func snapshotManifestBytes(m *objstore.SnapshotManifest) int64 {
 }
 
 func (d *Driver) totalWireBytes() int64 {
+	d.mu.RLock()
+	mesh := d.mesh
+	ownS3 := d.ownS3
+	s3Client := d.s3Client
+	d.mu.RUnlock()
+
 	var total int64
-	if d.mesh != nil {
-		total += d.mesh.WireBytesSent() + d.mesh.WireBytesRecv()
+	if mesh != nil {
+		total += mesh.WireBytesSent() + mesh.WireBytesRecv()
 	}
 	total += d.p2pBytesSent.Load() + d.p2pBytesRecv.Load()
-	if d.ownS3 != nil {
-		s := d.ownS3.Stats()
+	if ownS3 != nil {
+		s := ownS3.Stats()
 		total += s.BytesWritten + s.BytesRead
-	} else if d.s3Client != nil {
-		s := d.s3Client.Stats()
+	} else if s3Client != nil {
+		s := s3Client.Stats()
 		total += s.BytesSent + s.BytesRecv
 	}
 	return total

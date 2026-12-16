@@ -569,15 +569,17 @@ func TestDrivers_JepsenHTTPServerEndToEnd(t *testing.T) {
 				t.Fatalf("unmarshal health: %v", err)
 			}
 			wantS3Foreground := drvName == treedbcluster.DriverNameCold
+			wantLinkMatrix := drvName != treedbcluster.DriverNameCold
 			if !health.OK ||
 				health.Driver != drvName ||
 				!health.Capabilities.CAS ||
 				!health.Capabilities.AppendTxn ||
-				!health.Capabilities.LinkMatrix ||
+				health.Capabilities.LinkMatrix != wantLinkMatrix ||
 				!health.Capabilities.PauseNode ||
 				!health.Capabilities.LeaderAware ||
 				health.Capabilities.S3FaultForeground != wantS3Foreground {
-				t.Fatalf("unexpected health capabilities for %s: %+v (want S3FaultForeground=%v)", drvName, health.Capabilities, wantS3Foreground)
+				t.Fatalf("unexpected health capabilities for %s: %+v (want LinkMatrix=%v S3FaultForeground=%v)",
+					drvName, health.Capabilities, wantLinkMatrix, wantS3Foreground)
 			}
 
 			// 2. /v1/kv/cas
@@ -607,9 +609,18 @@ func TestDrivers_JepsenHTTPServerEndToEnd(t *testing.T) {
 				t.Fatalf("unexpected /v1/txn/append response: %s err=%v", raw, err)
 			}
 
-			// 4. /v1/admin/nemesis (zero 501 errors across link-matrix, pause, kill-leader, heal).
+			// 4. /v1/admin/nemesis: link-matrix returns 200 on mesh drivers and 501 on cold.
+			resp, raw = post("/v1/admin/nemesis", `{"action":"partition-majorities-ring"}`)
+			wantRingStatus := http.StatusOK
+			if !wantLinkMatrix {
+				wantRingStatus = http.StatusNotImplemented
+			}
+			if resp.StatusCode != wantRingStatus {
+				t.Fatalf("/v1/admin/nemesis partition-majorities-ring status=%d want=%d body=%s", resp.StatusCode, wantRingStatus, raw)
+			}
 			for _, body := range []string{
-				`{"action":"partition-majorities-ring"}`,
+				`{"action":"partition-one","node":3}`,
+				`{"action":"heal"}`,
 				`{"action":"pause-node","node":3}`,
 				`{"action":"heal"}`,
 				`{"action":"kill-leader"}`,
@@ -810,6 +821,219 @@ func TestDrivers_FollowerKillRestartReopensHostAndCatchesUp(t *testing.T) {
 				if aerr != nil || !af || string(ag) != afterVal {
 					t.Fatalf("cycle %d reopened standby node %d missed post-restart write %q: (%q,%v,%v)",
 						cycle, followerID, afterKey, ag, af, aerr)
+				}
+			}
+		})
+	}
+}
+
+func TestDrivers_LinkMatrixInterfaceContract(t *testing.T) {
+	cases := []struct {
+		name           string
+		wantLinkMatrix bool
+	}{
+		{name: treedbcluster.DriverNameHot, wantLinkMatrix: true},
+		{name: treedbcluster.DriverNameCold, wantLinkMatrix: false},
+		{name: treedbcluster.DriverNameSelfHosted, wantLinkMatrix: true},
+	}
+	for _, tc := range cases {
+		drv, err := clusterbench.NewDriver(tc.name)
+		if err != nil {
+			t.Fatalf("NewDriver(%s): %v", tc.name, err)
+		}
+		_, isLinkMatrix := drv.(clusterbench.LinkMatrixDriver)
+		if isLinkMatrix != tc.wantLinkMatrix {
+			t.Fatalf("%s implements LinkMatrixDriver=%v, want %v", tc.name, isLinkMatrix, tc.wantLinkMatrix)
+		}
+		if _, ok := drv.(clusterbench.CASDriver); !ok {
+			t.Fatalf("%s must implement CASDriver", tc.name)
+		}
+		if _, ok := drv.(clusterbench.AppendTxnDriver); !ok {
+			t.Fatalf("%s must implement AppendTxnDriver", tc.name)
+		}
+		if _, ok := drv.(clusterbench.ReplicaVerifyDriver); !ok {
+			t.Fatalf("%s must implement ReplicaVerifyDriver", tc.name)
+		}
+		if _, ok := drv.(clusterbench.LeaderAwareDriver); !ok {
+			t.Fatalf("%s must implement LeaderAwareDriver", tc.name)
+		}
+		if _, ok := drv.(clusterbench.PauseableDriver); !ok {
+			t.Fatalf("%s must implement PauseableDriver", tc.name)
+		}
+		if _, ok := drv.(clusterbench.S3FaultDriver); !ok {
+			t.Fatalf("%s must implement S3FaultDriver", tc.name)
+		}
+	}
+}
+
+func TestDrivers_RecoveredStandbyAdvancesThroughMissedEpochs(t *testing.T) {
+	for _, drvName := range []string{
+		treedbcluster.DriverNameHot,
+		treedbcluster.DriverNameSelfHosted,
+	} {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			// Use a 5-node cluster so a follower (node 5) can remain paused or
+			// partitioned while primary crashes force multiple epoch failovers
+			// with an active 3/5 quorum.
+			drv, _ := startTestCluster(t, drvName, 5, 1, true)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			pd := drv.(clusterbench.PauseableDriver)
+			rv := drv.(clusterbench.ReplicaVerifyDriver)
+
+			putRetry := func(k, v string) {
+				t.Helper()
+				var lastErr error
+				for attempt := 0; attempt < 25; attempt++ {
+					wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+					err := drv.Put(wctx, 1, []byte(k), []byte(v))
+					wcancel()
+					if err == nil {
+						return
+					}
+					lastErr = err
+					time.Sleep(50 * time.Millisecond)
+				}
+				t.Fatalf("Put(%q) failed after retries: %v", k, lastErr)
+			}
+
+			waitNodeKey := func(nodeID int, k, want string) {
+				t.Helper()
+				deadline := time.Now().Add(8 * time.Second)
+				var (
+					got   []byte
+					found bool
+					err   error
+				)
+				for time.Now().Before(deadline) {
+					rctx, rcancel := context.WithTimeout(ctx, 1*time.Second)
+					got, found, err = rv.GetFromNode(rctx, nodeID, 1, []byte(k))
+					rcancel()
+					if err == nil && found && string(got) == want {
+						return
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+				t.Fatalf("GetFromNode(node=%d, key=%q) = (%q,%v,%v), want (%q,true,nil)", nodeID, k, got, found, err, want)
+			}
+
+			// Epoch 1 baseline write.
+			putRetry("e1", "v1")
+			waitNodeKey(5, "e1", "v1")
+
+			// 1. Pause follower node 5 across TWO failovers (epoch 1 -> 2 -> 3).
+			if err := pd.PauseNode(5); err != nil {
+				t.Fatalf("PauseNode(5): %v", err)
+			}
+			if err := drv.KillNode(ctx, 1); err != nil {
+				t.Fatalf("KillNode(1): %v", err)
+			}
+			putRetry("e2", "v2")
+			if err := drv.RestartNode(ctx, 1); err != nil {
+				t.Fatalf("RestartNode(1): %v", err)
+			}
+			if err := drv.KillNode(ctx, 2); err != nil {
+				t.Fatalf("KillNode(2): %v", err)
+			}
+			putRetry("e3", "v3")
+			if err := drv.RestartNode(ctx, 2); err != nil {
+				t.Fatalf("RestartNode(2): %v", err)
+			}
+
+			// Resume node 5 with NO subsequent writes: standby worker must
+			// advance node 5 across missed epochs 2 and 3 and sync to v3.
+			if err := pd.ResumeNode(5); err != nil {
+				t.Fatalf("ResumeNode(5): %v", err)
+			}
+			waitNodeKey(5, "e2", "v2")
+			waitNodeKey(5, "e3", "v3")
+
+			// 2. Partition follower node 5 during another failover (primary is back on
+			//    node 1 after step 1), then HealNetwork with NO subsequent writes and
+			//    verify node 5 advances across the missed epoch and catches up.
+			if err := drv.PartitionNode(5); err != nil {
+				t.Fatalf("PartitionNode(5): %v", err)
+			}
+			if err := drv.KillNode(ctx, 1); err != nil {
+				t.Fatalf("KillNode(1): %v", err)
+			}
+			putRetry("e4", "v4")
+			if err := drv.RestartNode(ctx, 1); err != nil {
+				t.Fatalf("RestartNode(1): %v", err)
+			}
+			if err := drv.HealNetwork(); err != nil {
+				t.Fatalf("HealNetwork: %v", err)
+			}
+			waitNodeKey(5, "e4", "v4")
+		})
+	}
+}
+
+func TestDrivers_ConcurrentMultiPartitionSnapshotRejoin(t *testing.T) {
+	for _, drvName := range []string{
+		treedbcluster.DriverNameHot,
+		treedbcluster.DriverNameSelfHosted,
+	} {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, _ := startTestCluster(t, drvName, 3, 2, true)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			rv := drv.(clusterbench.ReplicaVerifyDriver)
+
+			for p := uint64(1); p <= 2; p++ {
+				for i := 0; i < 12; i++ {
+					if err := drv.Put(ctx, p, []byte(fmt.Sprintf("pre-%02d", i)), []byte(fmt.Sprintf("p%d-pre-%02d", p, i))); err != nil {
+						t.Fatalf("Put p%d pre-%02d: %v", p, i, err)
+					}
+				}
+			}
+
+			// Kill node 3 so both partitions need to revive Safekeeper members
+			// during concurrent TriggerSnapshotAndRejoin calls.
+			if err := drv.KillNode(ctx, 3); err != nil {
+				t.Fatalf("KillNode(3): %v", err)
+			}
+			for p := uint64(1); p <= 2; p++ {
+				for i := 0; i < 16; i++ {
+					if err := drv.Put(ctx, p, []byte(fmt.Sprintf("burst-%02d", i)), []byte(fmt.Sprintf("p%d-burst-%02d", p, i))); err != nil {
+						t.Fatalf("Put p%d burst-%02d: %v", p, i, err)
+					}
+				}
+			}
+
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			results := make([]clusterbench.SnapshotRejoinResult, 2)
+			for idx, p := range []uint64{1, 2} {
+				wg.Add(1)
+				go func(i int, part uint64) {
+					defer wg.Done()
+					results[i], errs[i] = drv.TriggerSnapshotAndRejoin(ctx, part, 3)
+				}(idx, p)
+			}
+			wg.Wait()
+
+			for idx, p := range []uint64{1, 2} {
+				if errs[idx] != nil {
+					t.Fatalf("concurrent TriggerSnapshotAndRejoin(p%d, node=3): %v", p, errs[idx])
+				}
+				if results[idx].SnapshotBytes <= 0 {
+					t.Fatalf("concurrent TriggerSnapshotAndRejoin(p%d) expected SnapshotBytes > 0, got %+v", p, results[idx])
+				}
+			}
+
+			for p := uint64(1); p <= 2; p++ {
+				for i := 0; i < 16; i++ {
+					k := fmt.Sprintf("burst-%02d", i)
+					want := fmt.Sprintf("p%d-burst-%02d", p, i)
+					got, found, err := rv.GetFromNode(ctx, 3, p, []byte(k))
+					if err != nil || !found || string(got) != want {
+						t.Fatalf("GetFromNode(node=3, p%d, %q) = (%q,%v,%v), want (%q,true,nil)", p, k, got, found, err, want)
+					}
 				}
 			}
 		})
