@@ -1,0 +1,87 @@
+# PostgreSQL and TreeDB comparison
+
+Use fresh, clean checkouts on a leased Linux host, Python 3.11+, Go 1.26,
+a C compiler, and a private, writable PostgreSQL 17 installation with
+server headers, pgbench, libpq, and its dependencies. The FDW build writes
+the extension into this prefix. Never point it at a system installation.
+Each measurement starts private services and a new data directory.
+
+| Arm | API and data model | Workloads |
+| --- | --- | --- |
+| postgres | PostgreSQL heap over TCP | All |
+| postgres-fdw | PostgreSQL over TCP to the TreeDB FDW with Unix IPC | YCSB and the three-column SQL replay |
+| pgwire-row | TreeDB pgwire over TCP, typed rows | All, with individual failures recorded |
+| pgwire-document | TreeDB pgwire over TCP, BSON documents | YCSB and direct queries with explicit typed projections |
+| nativewire | TreeDB NativeWire over TCP, BSON documents | YCSB |
+| embedded-sql | TreeDB Embedded SQL in the client process | YCSB |
+
+NativeWire carries document operations. It does not accept SQL. The libpq
+replay requires a server. Use the four-way postgres-fdw replay for separate
+in-process SQL timings. The FDW test store has a fixed schema incompatible
+with the stock banking tables. The document backend cannot provide the
+typed COPY and pgbench constraints. Its direct loads use typed inserts.
+
+## Build and run
+
+Set GO_P from the compute lease and use absolute paths. Set LIBPQ to the
+actual shared library path if required by the FDW harness. On a private
+Debian package extraction add the prefix's usr/include to CPATH and the
+libpq directory to LD_LIBRARY_PATH. Run from the benchmark checkout.
+
+```sh
+export ENGINE_DIR=/path/to/treedb
+export FDW_DIR=/path/to/treedb-integrations/postgres-fdw
+export PG_PRIVATE_PREFIX=/path/to/private-pg17
+export GOMAXPROCS="${GO_P:?use assigned Go parallelism}"
+export GOFLAGS="-p=$GO_P"
+work=$(mktemp -d)
+python3 -B -m unittest discover -s scripts/pg_matrix
+python3 -B scripts/pg_matrix/run.py --plan --preset full >"$work/plan.jsonl"
+bash scripts/pg_matrix/build.sh "$work/bin"
+python3 -B scripts/pg_matrix/run.py --preset smoke --bin "$work/bin" \
+  --sha "$(git -C "$ENGINE_DIR" rev-parse HEAD)" --fdw "$FDW_DIR" \
+  --prefix "$PG_PRIVATE_PREFIX" --work-dir "$work" --out "$work/smoke"
+```
+
+Smoke requests 1,000 records and 200 operations at one and four clients.
+Full requests 64,000, 1,000,000 and 10,000,000 records at 1, 4, 8, 16,
+32, 64 and 128 clients. It rotates arm order across three repetitions,
+with 100,000 requested operations per cell. Use `--preset full` with
+`--records`, `--clients`, `--rep`, `--suite`, `--workload` or `--arm` to
+split runs into bounded jobs. Use a new output directory per job. The
+default timeout is 600 seconds per cell, including setup. Size the job and
+`--timeout` for the data volume. The whole preset spans 6,048 cells,
+including explicit unsupported combinations. Reassemble across splits by
+the six fields in plan.jsonl before comparing. Never rank a partial group.
+
+## Reading results
+
+- manifest.json contains source and binary identities, hardware and settings.
+  The builder verifies the Go module workspace. The runner checks binary
+  digests, Go build IDs and benchmark and FDW revisions before launch.
+- results.jsonl keeps successes, failures and unsupported cells. coverage.json
+  checks required arms, matching parameters, positive completed work, errors
+  and verification. A failed cell makes the process exit nonzero. Check the
+  numbered directory for client logs. Treat raw logs and retained failed
+  databases as private. Verify cleanup and rerun infrastructure failures.
+- YCSB reports warmup and timed trace hashes, final readback checksums,
+  throughput and nanosecond latency percentiles. See ../../cmd/pg_ycsb for
+  client-specific durability and semantics. Never compare unlike traces.
+- Direct SQL uses BIGINT keys, bucket modulo 128 and 128-byte payloads.
+  The FDW replay owns deterministic read and update sequences. Query and
+  mixed read/write percentiles are in microseconds. Direct SQL and pgbench
+  round the requested operations down to a whole per-client count, minimum
+  one. Mixed uses one writer with half that count, minimum ten. COPY uses
+  single-stream text batches of up to 2,000 rows. Report its rows/s and
+  batch latency separately. Other writes use durable acknowledgment.
+- pgbench uses prepared stock select-only and tpcb-like scripts after
+  identical manual schema creation and text COPY. Stock initialization
+  uses unsupported multi-table operations and storage options. Report
+  account_rows and scale separately from the requested size. Minimum
+  scale one means 100,000 accounts. Check transaction counts, history and
+  balances. Keep aborted runs out of comparisons.
+- process_cpu_seconds covers the whole cell including setup and shutdown.
+  max_child_rss_kib is the largest child high-water mark, not a simultaneous
+  sum. Disk bytes are sampled after 250 ms before shutdown. These measures
+  cannot be attributed solely to timed operations. Allocation evidence
+  requires the separate focused Go benchmarks.
