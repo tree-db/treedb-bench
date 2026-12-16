@@ -3,8 +3,25 @@
 TreeDB is pre-alpha. This is an initial diagnostic capture on
 [33faaf80](https://github.com/tree-db/treedb/commit/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d).
 Final qualification stays open in [#32](https://github.com/tree-db/treedb-bench/issues/32).
-The branch measurements below must be rerun on the merged harness on the same hardware
-for the engine baseline and the final revision.
+The [six-path YCSB baseline](matched/README.md) uses the merged runner
+707cae7, PG17.12 and 64,000 records. All 108 short runs passed trace,
+readback, timing and resource checks. This establishes a baseline for
+a repeat on the same hardware after the engine changes.
+
+The most important difference is how a document is addressed. At four
+clients, a read-only workload delivered 196,836 operations/s via NativeWire
+by key, 51,496 via pgwire on typed rows, and 43.4 via pgwire on a BSON
+field. The [separate scan profile](bson/README.md) shows why a unique
+index alone did not give SQL a point lookup. PostgreSQL heap delivered
+82,429, PostgreSQL with the TreeDB FDW 61,195 and TreeDB Embedded SQL
+246,510. The embedded client has no network hop.
+
+With 206 updates in 400 operations, NativeWire delivered 630 operations/s.
+The [driver](https://github.com/tree-db/treedb-bench/blob/707cae794fb4834e710dddce86c47b9cccd27d72/cmd/pg_ycsb/native.go#L180)
+requests a synced acknowledgment for each update. That path includes a
+[flush and checkpoint](https://github.com/tree-db/treedb/blob/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d/protocol/nativewire/server_mutation.go#L977-L989).
+A write profile is needed to attribute the time. These 400-operation
+diagnostics cannot establish sustained rates or identical durability costs.
 
 ## Qualification coverage
 
@@ -15,7 +32,7 @@ on this path blocks the comparison even when every other path finishes.
 The [merged smoke run](merged-smoke-coverage.json) checks operation and
 result parity at a smaller scale. It cannot fill any full-plan cells.
 
-## Reading the six paths
+## Earlier host185 pilots without disk sampling
 
 The short YCSB pilots used the same seeded operations and verification
 across all six paths. Each entry is median operations per second over

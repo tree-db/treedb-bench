@@ -1,0 +1,7 @@
+goos: linux
+goarch: amd64
+pkg: treedb.dev/protocol/pgwire
+cpu: AMD Ryzen 7 9700X 8-Core Processor
+BenchmarkPGWire_BSONInt64RowGuard/Clients1-2         	   20000	     24718 ns/op	     40456 ops/s	     22220 p50-ns	     35310 p95-ns	     56890 p99-ns	         0 retries	   44024 B/op	     263 allocs/op
+BenchmarkPGWire_BSONInt64RowGuard/Clients4-2         	   20000	     15393 ns/op	     64966 ops/s	     52670 p50-ns	    106011 p95-ns	    178252 p99-ns	         0 retries	   44024 B/op	     262 allocs/op
+PASS
