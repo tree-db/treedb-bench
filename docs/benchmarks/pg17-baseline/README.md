@@ -72,6 +72,31 @@ Pgwire row throughput was lower in every 4,000-operation pair on A and D.
 The median changes were −6.0% and −14.3%. Their median p99 buckets
 doubled. The short D result had pointed in the opposite direction.
 
+### SQL writes at 100,000 operations
+
+The [SQL follow-up](write-check/README.md) repeated the five workloads
+with writes on PostgreSQL heap and TreeDB pgwire row. Both use the
+same fixed trace for a given workload. Each cell below summarizes six
+pairs. The change column uses the median of the six throughput ratios.
+It can differ from the change between the two column medians. The C row
+is the read-only control from the five-path test.
+
+| Workload | PostgreSQL ops/s after | pgwire ops/s before | pgwire ops/s after | pgwire paired change | pgwire change range | pgwire p99 µs before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 29,432.8 | 8,600.1 | 8,361.1 | -2.9% | -5.0% to -0.2% | 2,097.15 → 2,097.15 |
+| B | 77,165.0 | 38,792.6 | 38,682.2 | -0.1% | -2.8% to +3.5% | 524.29 → 524.29 |
+| C | 94,382.5 | 75,045.8 | 76,924.7 | +1.9% | +1.5% to +5.1% | 262.14 → 262.14 |
+| D | 77,788.4 | 38,664.0 | 38,890.5 | +1.0% | -1.7% to +2.9% | 524.29 → 524.29 |
+| E | 61,218.3 | 31,374.6 | 31,681.3 | +0.7% | -0.2% to +3.5% | 1,048.58 → 1,048.58 |
+| F | 28,946.5 | 7,587.5 | 7,730.5 | +1.9% | -0.5% to +4.4% | 2,097.15 → 2,097.15 |
+
+A remained slower across all six pairs. Its p99 difference did not
+persist. D changed by +1.0% with individual pairs on both sides of
+zero. The 4,000-operation decline on D did not recur at this length.
+Preserve the write results as open performance findings. A profile
+on the same durable path and a controlled comparison between intermediate
+commits are needed before attributing a difference to any particular patch.
+
 ## Qualification coverage
 
 The full plan contains 6,048 cells per engine revision. Of those, 4,275
@@ -118,6 +143,15 @@ at END. A two-session branch update reproduced the conflict without
 using the history table. The original smoke reader treated a pgbench
 failure marker as a latency. The corrected reader retains the failure
 and reports the transaction counts.
+
+### Why qualification is still open
+
+The report covers the selected [merged engine](https://github.com/tree-db/treedb/commit/851dacbfd3cc0ebbe702e71387bd839ff69d2574) and [baseline](https://github.com/tree-db/treedb/commit/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d). It preserves the original YCSB document predicate, the stock banking script, durability and the 600-second whole-cell deadline. Both builds timed out on the same full-length YCSB C document cell at the smallest record count. Four-client banking on the merged build committed only 114/200. These failures make full acceptance impossible on the pinned pair. The qualification ticket owns reporting and replay. Product changes to query execution or transaction conflicts require a new engine revision.
+
+- **Document SQL** · [The projection tests](https://github.com/tree-db/treedb/pull/394) reject a matching-only index probe. It can bypass invalid projections on other rows and scan-budget errors. The SQL and collections owners need a safe route with proven field semantics, visibility, scan accounting and fallback. Require equivalent rows and errors with and without the index, then verify the 100,000-read workload including checksums under the original deadline. Keep direct document access as its own path.
+- **Transactions** · [The timestamp fix](https://github.com/tree-db/treedb/pull/403) removes the command 9 error at one client. Two simultaneous updates to the same branch still conflict at commit. The transaction owner should compare concurrent UPDATE behavior under READ COMMITTED and verify the balance and history sums. The stock script must finish without silently retrying or dropping failures.
+- **Write throughput** · Profile the prepared row path through durable acknowledgment using the same trace. Hold the PG control, engine build, payload, worker limit and database size fixed except for the change being isolated. Compare alternating pairs on intermediate commits and reject a faster result if it changes readback or durable acknowledgment.
+- **Replay** · The benchmark owner retains the failed evidence and should repeat the complete comparison on repaired builds. Preserve the original baseline, label any new comparison separately and keep [#32](https://github.com/tree-db/treedb-bench/issues/32) open until every required path and every material change has a disposition.
 
 ## Earlier host185 pilots without disk sampling
 
