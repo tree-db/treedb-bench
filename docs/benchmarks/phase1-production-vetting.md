@@ -57,7 +57,16 @@ Key takeaway: Comparing `single-treedb-1db-sync` (`15,914 ops/s`, 22 FDs) vs `si
 
 ## 2. B1 Multi-Tenant Density Sweep (16 → 2,000 Partitions, Post-1.5)
 
-Command: `treedb-cluster-bench -cells=B1 -scale=smoke -partitions={16,64,500,2000} -duration=5s -fsync=false` on `host111` (`ulimit -n 1024`):
+Commands (one invocation per partition count because `-partitions` is a scalar integer flag) on `host111` (`ulimit -n 1024`):
+
+```sh
+for p in 16 64 500 2000; do
+  ./bin/treedb-cluster-bench \
+    -drivers=treedb-cluster-selfhosted,treedb-cluster-hot,treedb-cluster-cold \
+    -cells=B1 -scale=smoke -partitions="$p" -duration=5s -fsync=false \
+    -out-json="/tmp/b1_p${p}.json" -out-md="/tmp/b1_p${p}.md"
+done
+```
 
 | Driver | Partitions | RSS (MiB) | Goroutines | Open FDs | Idle CPU | Bg Wire (B/s) | Active / Quiescent | Storage Layout | Disk (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---:|
@@ -95,19 +104,21 @@ Command: `treedb-cluster-bench -cells=B1 -scale=smoke -partitions={16,64,500,200
 
 ### 3b. Durable Local Disk Sync (`fsync=true`, Single-Host 3-Node Shared NVMe)
 
+> **Durability Caveat for `s3cas` and `treedb-cluster-cold`:** `runB2OLTP3AZ` routes object-store operations to the in-process, in-memory `S3Sim` (`clusterbench/s3sim.go`, configured with 4 ms simulated PUT / 2 ms GET latency and zero local disk `fsync`). Their B2 rows below reflect simulated object-store RTT rather than persistent storage durability, and are therefore not apples-to-apples on local durability with the NVMe `fsync=true` Safekeeper drivers.
+
 | Driver | Write ops/s | Write p50 (ms) | Write p95 (ms) | Write p99 (ms) | LinRead p50 (ms) | LinRead p99 (ms) | EvRead p50 (ms) | Wire B / Logical MB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `safekeeper` (Phase 0 reference) | 576.6 | 59.37 | 74.27 | 74.87 | 2.17 | 2.89 | 0.00 | 2,229,625 |
-| `s3cas` (Phase 0 reference, S3-durable) | 3,231.6 | 9.85 | 11.10 | 12.31 | 2.15 | 2.22 | 0.00 | 1,059,759 |
-| **`treedb-cluster-cold` (Mode C, S3-durable)** | **2,306.9** | **11.32** | **20.05** | **68.99** | **2.19** | **2.36** | **0.00** | **7,040,064** |
-| **`treedb-cluster-hot` (Mode B)** | **405.4** | **66.93** | **155.38** | **248.84** | **2.18** | **4.43** | **0.00** | **2,330,940** |
-| **`treedb-cluster-selfhosted` (Mode A)** | **400.1** | **67.31** | **150.14** | **254.68** | **2.18** | **4.47** | **0.00** | **2,323,873** |
+| `safekeeper` (Phase 0 reference, local NVMe `fsync=true`) | 576.6 | 59.37 | 74.27 | 74.87 | 2.17 | 2.89 | 0.00 | 2,229,625 |
+| `s3cas` (Phase 0 reference, in-memory `S3Sim`, 0 local fsync) | 3,231.6 | 9.85 | 11.10 | 12.31 | 2.15 | 2.22 | 0.00 | 1,059,759 |
+| **`treedb-cluster-cold` (Mode C, in-memory `S3Sim`, 0 local fsync)** | **2,306.9** | **11.32** | **20.05** | **68.99** | **2.19** | **2.36** | **0.00** | **7,040,064** |
+| **`treedb-cluster-hot` (Mode B, local NVMe `fsync=true`)** | **405.4** | **66.93** | **155.38** | **248.84** | **2.18** | **4.43** | **0.00** | **2,330,940** |
+| **`treedb-cluster-selfhosted` (Mode A, local NVMe `fsync=true`)** | **400.1** | **67.31** | **150.14** | **254.68** | **2.18** | **4.47** | **0.00** | **2,323,873** |
 
 #### Transparent `fsync=true` Bottleneck Analysis & Follow-Up Target
-While Phase 1.5 cut `fsync` amplification by **12×** (`76,109` → `4,005` fsyncs, `11.83` → `0.99 fsyncs/write`), raw `fsync=true` throughput moved from `643 ops/s` (32 independent per-partition fsync goroutines) to `405 ops/s` (`p99 = 248 ms`). Root cause confirmed via `pprof` + `Engine`/`GroupWALStore` inspection:
-1. All 3 simulated nodes share **one physical NVMe ext4 journal** in the single-process benchmark, capping total host fsync throughput around `~400 fsyncs/sec` (`~133 fsyncs/sec/node`, `~7.5 ms` per barrier).
-2. Each `safekeeper.Engine` uses a bounded pool of `8` workers (`defaultEngineMaxWorkers = 8`) across 32 partitions (`4` partitions/worker). Inside `skWorker.flushDirty`, each worker calls `GroupWALStore.Save(...)` **synchronously per group**, blocking the other 3 dirty groups on that worker for the full `7.5 ms` fsync barrier. This limits group-commit fan-in to `~3 ops/fsync` instead of `~32 ops/fsync` and creates `3 × 7.5 ms × 2 hops` tail spikes (`p99 = 248 ms`).
-3. **Tracked Follow-Up Optimization (Phase 2.5):** Collect all dirty `Ready` frames across a worker's dirty set (or submit asynchronously into `GroupWALStore.SaveBatch`) before blocking on `f.Sync()`. That restores full 32-partition group-commit coalescing (expected **4–8× higher `fsync=true` throughput** on single-disk 3-node benches and **>10k ops/s** on 3 separate NVMe nodes) while preserving `O(1)` FDs and `O(1)` goroutines.
+While Phase 1.5 cut `fsync` amplification by **12×** (`76,109` → `4,005` fsyncs over 10s, i.e., `11.83` → `0.99 fsyncs/write`), raw `fsync=true` throughput moved from `643 ops/s` (32 independent per-partition WAL streams running `~7,611 fsyncs/s` total across separate files) to `405 ops/s` (`p50 = 66.9 ms`, `p99 = 248.8 ms`, observed completion rate `~400 fsyncs/s` across the 3 multiplexed `GroupWALStore` streams). Code inspection + `pprof` identifies the primary scheduling bottleneck:
+1. Each `safekeeper.Engine` uses a bounded pool of `8` workers (`defaultEngineMaxWorkers = 8`) across 32 partitions (`4` partitions/worker). Inside `skWorker.flushDirty`, each worker calls `GroupWALStore.Save(...)` **synchronously per group**, stalling the remaining dirty partitions assigned to that worker behind the active `GroupWALStore` flush/fsync turn.
+2. Because only one partition per worker can be inside `GroupWALStore.Save(...)` at a time and all 3 simulated nodes issue serialized `GroupWALStore` fsync barriers on the same host NVMe, per-flush batch fan-in stays low while head-of-line queueing accumulates across worker queues, leader/follower quorum hops, and `GroupWALStore` turn handoffs—producing the observed `~67 ms` p50 and `~249–255 ms` p99 tail latency.
+3. **Tracked Follow-Up Optimization (Phase 2.5):** Collect all dirty `Ready` frames across a worker's dirty set (or submit asynchronously into `GroupWALStore.SaveBatch`) before blocking on `f.Sync()`, then measure the resulting `fsync=true` throughput and p99 latency under profiler verification.
 
 ---
 
