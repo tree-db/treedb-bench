@@ -8,30 +8,37 @@ client exercises pass. SQLAlchemy reflection and Hindsight migration
 remain blocked. See the [nine differences](main/README.md#remaining-differences)
 for the type and error behavior that clients still need to handle.
 
-## Baseline
+## Six paths on the merged engine
 
-The first diagnostic capture ran on
-[33faaf80](https://github.com/tree-db/treedb/commit/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d).
-Final qualification stays open in [#32](https://github.com/tree-db/treedb-bench/issues/32).
-The [six-path YCSB baseline](matched/README.md) uses the merged runner
-707cae7, PG17.12 and 64,000 records. All 108 short runs passed trace,
-readback, timing and resource checks. This establishes a baseline for
-a repeat on the same hardware after the engine changes.
+The [matched YCSB runs](matched/README.md) cover A through F on 33faaf80
+and 851dacbf. All 216 short runs passed the trace, operation count and
+readback checks. Each used runner 707cae7, PostgreSQL 17.12 where applicable,
+64,000 records, four clients, 128-byte payloads and one Go worker per process
+on host171. These are medians of three 400-operation runs on 851dacbf.
+C reads 400 records. A reads 194 and updates 206. The p99 values are
+histogram bucket upper bounds in microseconds.
 
-The most important difference is how a document is addressed. At four
-clients, a read-only workload delivered 196,836 operations/s via NativeWire
-by key, 51,496 via pgwire on typed rows, and 43.4 via pgwire on a BSON
-field. The [separate scan profile](bson/README.md) shows why a unique
-index alone did not give SQL a point lookup. PostgreSQL heap delivered
-82,429, PostgreSQL with the TreeDB FDW 61,195 and TreeDB Embedded SQL
-246,510. The embedded client has no network hop.
+| Path | Access | C ops/s | C p99 µs | A ops/s | A p99 µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| PostgreSQL heap | SQL to PostgreSQL | 80,271.4 | 131.07 | 19,198.0 | 524.29 |
+| PostgreSQL + TreeDB FDW | SQL to PostgreSQL, then IPC | 76,173.1 | 131.07 | 7,654.7 | 4,194.30 |
+| TreeDB pgwire row | SQL on typed rows | 39,900.4 | 1,048.58 | 9,388.1 | 1,048.58 |
+| TreeDB pgwire document | SQL on BSON fields | 41.4 | 268,435.46 | 43.1 | 268,435.46 |
+| TreeDB NativeWire | Document API by key | 97,531.6 | 262.14 | 625.0 | 16,777.22 |
+| TreeDB Embedded SQL | SQL in process | 252,228.9 | 16.38 | 10,461.1 | 524.29 |
 
-With 206 updates in 400 operations, NativeWire delivered 630 operations/s.
-The [driver](https://github.com/tree-db/treedb-bench/blob/707cae794fb4834e710dddce86c47b9cccd27d72/cmd/pg_ycsb/native.go#L180)
-requests a synced acknowledgment for each update. That path includes a
-[flush and checkpoint](https://github.com/tree-db/treedb/blob/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d/protocol/nativewire/server_mutation.go#L977-L989).
-A write profile is needed to attribute the time. These 400-operation
-diagnostics cannot establish sustained rates or identical durability costs.
+NativeWire reads a document directly by key. The SQL document query
+filters on a projected BSON field. Even a unique index on that field
+left the [projected scan](bson/README.md) in place. Restricting projection
+to matching rows could hide errors in other rows or bypass the scan limit.
+TreeDB Embedded SQL avoids a network hop.
+
+On A the [NativeWire driver](https://github.com/tree-db/treedb-bench/blob/707cae794fb4834e710dddce86c47b9cccd27d72/cmd/pg_ycsb/native.go#L180)
+requests a synced acknowledgment on each update. That path includes a
+[flush and checkpoint](https://github.com/tree-db/treedb/blob/851dacbfd3cc0ebbe702e71387bd839ff69d2574/protocol/nativewire/server_mutation.go#L977-L989).
+A write profile is needed to attribute the time. Treat these short runs
+as diagnostics. Even the unchanged PostgreSQL control moved 24% on A.
+Each path has its own acknowledgment costs.
 
 ## Qualification coverage
 
@@ -39,32 +46,46 @@ The full plan contains 6,048 cells per engine revision. Of those, 4,275
 require a measurement and 1,773 have an explicit exclusion. The 810
 required pgwire document cells include all six YCSB mixes. A timeout
 on this path blocks the comparison even when every other path finishes.
-In a [100,000-read YCSB C attempt](full-read/README.md) at 64k records
-and four clients, five paths completed and verified the same trace. The
-pgwire document path timed out at 600.04 seconds after 605.07 CPU
-seconds. This single repetition remains outside the qualified comparison.
+The [100,000-read YCSB C runs](full-read/README.md) use the full
+operation count for one repetition at 64k records and four clients.
+On both builds, five paths verified the same trace. The pgwire document
+path exceeded the 600-second deadline on both attempts. No rate can be
+inferred from a timeout. Final qualification stays open in [#32](https://github.com/tree-db/treedb-bench/issues/32).
 
-The [merged smoke run](merged-smoke-coverage.json) checks operation and
-result parity at a smaller scale. It cannot fill any full-plan cells.
+The [smoke plan and SQL replay](checks-171/README.md) keep excluded
+paths and failed attempts visible. The smoke result changed from
+133 passes, 57 exclusions and two failures to 134 passes, 57 exclusions
+and one failure. On each build four SQL paths agreed on both update and
+mixed read/write traces in each of three repetitions with zero timed retries.
 
 ## Stock pgbench concurrency
 
-The select-only sweep covers 1, 4, 8, 16, 32, 64 and 128 clients. The
-[one-worker run](select-only/README.md) keeps the YCSB Go parallelism.
-A [separate run with three workers](select-concurrency/README.md)
-tests the same binaries with a larger Go execution budget. Each includes
-a fresh PostgreSQL control at each client count. PostgreSQL uses
-per-connection server processes. At 64 clients on 33faaf80, TreeDB
-pgwire reached 164,246 TPS with one Go worker and 418,378 with three.
-In the three-worker run PostgreSQL reached 672,791 TPS. TreeDB p99
-was 744 µs versus 172 µs on PostgreSQL. A single client exercises
-a different tradeoff. Compare results within each configuration.
+The select-only sweep covers 1, 4, 8, 16, 32, 64 and 128 clients.
+It uses prepared statements, scale one and 100,000 account rows.
+Each point below is a median of three runs at 64 clients. The worker
+limit applies to the Go server. PostgreSQL uses separate backend
+processes and was measured again for each configuration.
 
-[Stock banking](banking/README.md) uses three updates and one insert
-in a transaction. The timestamp fix allows the transaction to complete
-at one client. Four clients can still conflict on the same branch.
-The [SQL replay and smoke checks](checks-171/README.md) retain failed
-attempts alongside the results for the supported combinations.
+| Go workers | Engine | pgwire TPS | pgwire p99 µs | PostgreSQL TPS | PostgreSQL p99 µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [1](select-only/README.md) | 33faaf80 | 164,246 | 2,233 | 644,635 | 239 |
+| 1 | 851dacbf | 176,509 | 1,734 | 696,772 | 182 |
+| [3](select-concurrency/README.md) | 33faaf80 | 418,378 | 744 | 672,791 | 172 |
+| 3 | 851dacbf | 449,131 | 618 | 694,034 | 174 |
+
+On 851dacbf, one worker reached 176,399 TPS at four clients, then stayed
+between 173k and 179k through 128 clients while latency rose. With three
+workers pgwire reached 449,131 TPS at 64 clients and 442,375 at 128.
+These read-only results do not establish write scalability.
+
+[Stock banking](banking/README.md) now completes 200/200 transactions at
+one client. At four clients pgwire committed 114/200 and PostgreSQL
+committed 200/200. A separate verbose run on the reviewed timestamp
+change traced all 18 failures in 40 attempts to serialization conflicts
+at END. A two-session branch update reproduced the conflict without
+using the history table. The original smoke reader treated a pgbench
+failure marker as a latency. The corrected reader retains the failure
+and reports the transaction counts.
 
 ## Earlier host185 pilots without disk sampling
 
@@ -167,7 +188,7 @@ revisions. Concurrency and the changed harness prevent attribution to
 the engine. The older update path also used different mutation semantics.
 Keep these results separate from the read-path experiments below.
 
-## Six-path matrix
+## Earlier six-path matrix
 
 The [smoke manifest](smoke-manifest.json) pins the provisional validation merge and
 FDW revision. On host171, 1,000 records and 200 requested operations at one and four clients
@@ -188,14 +209,14 @@ The manifest lists the requested plan. Only the observations file records comple
 NativeWire uses BSON documents and synced acknowledgments. Pgwire document uses
 SQL against BSON with a unique id index. Each arm records its configured durability.
 
-### Merged harness checks
+### Merged harness checks on the baseline engine
 
 On host171 the [merged runner](https://github.com/tree-db/treedb-bench/commit/707cae794fb4834e710dddce86c47b9cccd27d72)
 used [the original engine and FDW](merged-smoke-manifest.json).
 [All 192 cells](merged-smoke-results.jsonl) reproduced the original counts
 under the stricter mixed and COPY verifiers. All 12 YCSB groups
-[matched](merged-smoke-coverage.json). Both stock banking runs still
-aborted at command 9 on pgwire row.
+[matched](merged-smoke-coverage.json). Both stock banking runs
+aborted at command 9 on pgwire row before the [timestamp change](banking/README.md).
 
 A [second run](replay-check-manifest.json) checked update and mixed
 read/write replay at 64,000 rows and four clients. The command used
@@ -408,7 +429,7 @@ p99 moved from 34.70 to 34.72 µs after an initial 5% increase.
 Both PRs include the commands and profile results. Compare within each
 experiment using the same iteration count, query, client count and API.
 
-## Interim integration
+## Interim integration before the final merges
 
 The [local merge](integration/merge.json) combines the transaction, view,
 array, recordset and secondary-index branches before the latest review fixes.
@@ -440,7 +461,9 @@ wrapper that sets the private library path inside the isolated environment.
 Follow the [matrix guide](../../../scripts/pg_matrix/README.md) to reproduce setup.
 The smoke used the default smoke preset. The pilot used the full preset filtered by
 `--suite ycsb --records 64000 --clients 4 --ops 4000 --timeout 240`.
-For short pilots use `--ops 400 --timeout 150` and one of `--workload A`,
-`--workload B --workload C` `--workload D --workload E` or `--workload F`.
+For the matched YCSB runs use `--preset full --suite ycsb --records 64000
+--clients 4 --ops 400 --timeout 150` in three jobs. Add `--workload A
+--workload F`, `--workload B --workload C` and `--workload D --workload E`
+to the respective jobs. Repeat with binaries built from each engine revision.
 Machine-specific scratch paths have been removed from failure records.
 Run `sha256sum -c SHA256SUMS` here to check the archived inputs.

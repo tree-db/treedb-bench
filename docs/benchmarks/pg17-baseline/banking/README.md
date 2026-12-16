@@ -18,5 +18,9 @@ The original 707cae7 runner attempted to parse failed transactions as latencies 
 | [3cc10c2c](3cc10c2c/counts.json) | 1 | pgwire-row | 200 | 200 | 0 |
 | [3cc10c2c](3cc10c2c/counts.json) | 4 | postgres | 200 | 200 | 0 |
 | [3cc10c2c](3cc10c2c/counts.json) | 4 | pgwire-row | 200 | 111 | 89 |
+| [851dacbf](851dacbf/counts.json) | 1 | postgres | 200 | 200 | 0 |
+| [851dacbf](851dacbf/counts.json) | 1 | pgwire-row | 200 | 200 | 0 |
+| [851dacbf](851dacbf/counts.json) | 4 | postgres | 200 | 200 | 0 |
+| [851dacbf](851dacbf/counts.json) | 4 | pgwire-row | 200 | 114 | 86 |
 
 The counts files include the same checks for select-only. In each transaction list, a number is the logged duration in microseconds and a failure marker is a transaction without a usable latency. The order groups records by log file. No failed cell contributes to throughput or percentiles.

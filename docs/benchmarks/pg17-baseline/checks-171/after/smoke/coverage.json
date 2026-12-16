@@ -1,0 +1,455 @@
+[
+  {
+    "suite": "ycsb",
+    "workload": "A",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "B",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "C",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "D",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "E",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "F",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "tpcb-like",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "point",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "range8",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "range128",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "secondary",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "secondary_keyonly",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "update",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "mixed_rw",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [],
+    "comparable": false
+  },
+  {
+    "suite": "sql",
+    "workload": "COPY",
+    "records": 1000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "A",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "B",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "C",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "D",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "E",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "F",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "tpcb-like",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": false
+  },
+  {
+    "suite": "sql",
+    "workload": "point",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "range8",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "range128",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "secondary",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "secondary_keyonly",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "update",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "mixed_rw",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "sql",
+    "workload": "COPY",
+    "records": 1000,
+    "clients": 4,
+    "rep": 1,
+    "required": [],
+    "comparable": false
+  }
+]

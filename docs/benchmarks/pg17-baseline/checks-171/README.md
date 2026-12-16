@@ -23,3 +23,22 @@ Go parallelism 1 · [Inputs](before/reps/manifest.json) · [Results](before/reps
 All four applicable paths matched the mixed_rw trace in each repetition. Total timed retries were 0.
 
 All four applicable paths matched the update trace in each repetition. Total timed retries were 0.
+
+## After · smoke on [851dacbf](https://github.com/tree-db/treedb/commit/851dacbfd3cc0ebbe702e71387bd839ff69d2574)
+
+Go parallelism 1 · [Inputs](after/smoke/manifest.json) · [Results](after/smoke/results.jsonl) · [Coverage](after/smoke/coverage.json)
+
+134 passed, 57 unsupported, 1 failed.
+
+- pgwire-row, tpcb-like, 4 client(s), repetition 1 failed with ValueError.
+
+## After · reps on [851dacbf](https://github.com/tree-db/treedb/commit/851dacbfd3cc0ebbe702e71387bd839ff69d2574)
+
+Go parallelism 1 · [Inputs](after/reps/manifest.json) · [Results](after/reps/results.jsonl) · [Coverage](after/reps/coverage.json)
+
+24 passed, 12 unsupported, 0 failed.
+
+
+All four applicable paths matched the mixed_rw trace in each repetition. Total timed retries were 0.
+
+All four applicable paths matched the update trace in each repetition. Total timed retries were 0.
