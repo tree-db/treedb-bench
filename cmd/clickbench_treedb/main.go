@@ -208,7 +208,7 @@ func effectiveIngestConfig(cfg runConfig, columnCount int) (workers, batchSize, 
 
 	eng := strings.ToLower(strings.TrimSpace(cfg.Engine))
 	switch eng {
-	case "column", "column_shredded", "hybrid":
+	case "hybrid":
 	default:
 		return workers, batchSize, targetBatchMB
 	}
