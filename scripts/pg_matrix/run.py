@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import ctypes
+import hashlib
 import importlib.util
 import json
 import math
@@ -107,6 +108,16 @@ def harness(args):
     return module
 
 
+def check_artifacts(root, stamp, names):
+    digests = {}
+    for name in names:
+        with (root / name).open("rb") as artifact:
+            digests[name] = hashlib.file_digest(artifact, "sha256").hexdigest()
+    if stamp.read_text() != "".join(f"{digest}  {name}\n" for name, digest in digests.items()):
+        raise ValueError("incomplete or mismatched build artifacts in " + stamp.name)
+    return digests
+
+
 def manifest(args, f):
     def revision(repo, filename):
         sha = command(["git", "-C", repo, "rev-parse", "HEAD"])
@@ -116,9 +127,15 @@ def manifest(args, f):
         return sha
     if not re.fullmatch("[0-9a-f]{40}", args.sha) or (args.bin / "engine.sha").read_text().strip() != args.sha:
         raise ValueError("engine revision mismatch")
-    command(["sha256sum", "-c", "binaries.sha256"], cwd=args.bin)
     binaries = {k: args.bin / k for k in ("pg_ycsb", "treedb-native-server", "owner", "treedb-pgwire", "native-sql-bench")}
-    return dict(engine_sha=args.sha, benchmark=revision(Path(__file__).parent, "bench.sha"),
+    binary_hashes = check_artifacts(args.bin, args.bin / "binaries.sha256",
+                                    ["pg_ycsb", "treedb-native-server", "treedb-pgwire", "native-sql-bench", "owner"])
+    extension_hashes = check_artifacts(args.prefix, args.bin / "extension.sha256",
+                                      ["usr/lib/postgresql/17/lib/treedb_ipc.so",
+                                       "usr/share/postgresql/17/extension/treedb_ipc.control",
+                                       "usr/share/postgresql/17/extension/treedb_ipc--0.1.sql"])
+    return dict(engine_sha=args.sha, sha256={**binary_hashes, **extension_hashes},
+                benchmark=revision(Path(__file__).parent, "bench.sha"),
                 integrations=revision(args.fdw, "fdw.sha"), binaries=f.build_metadata(binaries, args.sha),
                 postgres=command([args.pg_bindir / "postgres", "--version"]),
                 pgbench=command([args.pg_bindir / "pgbench", "--version"]),

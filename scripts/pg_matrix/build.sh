@@ -24,3 +24,5 @@ export GOWORK="$temp/go.work"
 git -C "$bench" rev-parse HEAD >"$bin/bench.sha"
 git -C "$FDW_DIR" rev-parse HEAD >"$bin/fdw.sha"
 (cd "$bin"; sha256sum pg_ycsb treedb-native-server treedb-pgwire native-sql-bench owner > binaries.sha256)
+(cd "$PG_PRIVATE_PREFIX"; sha256sum usr/lib/postgresql/17/lib/treedb_ipc.so \
+ usr/share/postgresql/17/extension/treedb_ipc{.control,--0.1.sql}) > "$bin/extension.sha256"

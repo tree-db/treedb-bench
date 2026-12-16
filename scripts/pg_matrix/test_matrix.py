@@ -9,6 +9,28 @@ class Matrix(unittest.TestCase):
                            completed=100, planned=100, errors=0, verified=True, qps=10,
                            warmup_trace="456", trace="123", checksum="verified")
 
+    def test_artifact_identity(self):
+        from hashlib import sha256
+        from pathlib import Path
+        import tempfile
+        import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = ["bin/server", "extension/helper.so"]
+            for name in files:
+                (root / name).parent.mkdir()
+                (root / name).write_bytes(b"known")
+            stamp = root / "stamp"
+            digest = sha256(b"known").hexdigest()
+            stamp.write_text("".join(f"{digest}  {name}\n" for name in files))
+            self.assertEqual(run.check_artifacts(root, stamp, files), dict.fromkeys(files, digest))
+            with self.assertRaises(ValueError):
+                run.check_artifacts(root, stamp, files[:1])
+            (root / files[1]).write_bytes(b"replaced")
+            with self.assertRaises(ValueError):
+                run.check_artifacts(root, stamp, files)
+
     def test_invalid_cell(self):
         validate(self.record)
         for k, v in (("completed", 0), ("errors", 1), ("verified", False), ("qps", 0),

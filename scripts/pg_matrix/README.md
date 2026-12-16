@@ -57,8 +57,9 @@ the six fields in plan.jsonl before comparing. Never rank a partial group.
 ## Reading results
 
 - manifest.json contains source and binary identities, hardware and settings.
-  The builder verifies the Go module workspace. The runner checks binary
-  digests, Go build IDs and benchmark and FDW revisions before launch.
+  The builder verifies the Go module workspace. The runner records and checks
+  digests of all five binaries and the installed FDW library, control and SQL
+  files. It also checks Go build IDs and benchmark and FDW revisions before launch.
 - results.jsonl keeps successes, failures and unsupported cells. coverage.json
   checks required arms, matching parameters, positive completed work, errors
   and verification. A failed cell makes the process exit nonzero. Check the
