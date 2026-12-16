@@ -222,8 +222,14 @@ def direct(args, f, cluster, c, out):
                     conn.query(f"CREATE TABLE {table} (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
                 conn.query(f"CREATE INDEX idx_bucket ON {table} (bucket, id)")
             t0 = time.monotonic()
-            f.seed(conn, table, c.records)
+            wire = f.Binary(conn)
+            # All four endpoints get the same explicit column list and packets.
+            for start in range(0, c.records, 2000):
+                wire.copy(table + " (id, bucket, payload)", range(start, min(c.records, start+2000)),
+                          128, lambda k: f.make_blob(k, 128))
             load_seconds = time.monotonic() - t0
+            if int(conn.scalar(f"SELECT count(*) FROM {table}")) != c.records:
+                raise ValueError("COPY cardinality mismatch")
         if c.workload == "COPY":
             return dict(status="passed", qps=c.records/load_seconds, unit="rows/s", completed=c.records,
                         planned=c.records, verified=True, errors=0, load_seconds=load_seconds)
@@ -249,7 +255,17 @@ def pgbench(args, cluster, c, env, out):
         if proc.returncode:
             raise RuntimeError("pgbench failed during " + name)
         return (out / name).read_text()
-    invoke(["-i", "-s", str(scale), "-I", "tgp"], "init.log")
+    # Precreate the stock schema on fresh databases. Neither multi-table DROP
+    # nor PostgreSQL's fillfactor storage option is portable to pgwire.
+    with cluster.connection() as conn:
+        for name, columns in (
+            ("branches", "bid int NOT NULL PRIMARY KEY, bbalance int, filler char(88)"),
+            ("tellers", "tid int NOT NULL PRIMARY KEY, bid int, tbalance int, filler char(84)"),
+            ("accounts", "aid int NOT NULL PRIMARY KEY, bid int, abalance int, filler char(84)"),
+            ("history", "tid int, bid int, aid int, delta int, mtime timestamp, filler char(22)"),
+        ):
+            conn.query(f"CREATE TABLE pgbench_{name} ({columns})")
+    invoke(["-i", "-s", str(scale), "-I", "g"], "init.log")
     with cluster.connection() as conn:
         records = int(conn.scalar("SELECT count(*) FROM pgbench_accounts"))
     if records != scale*100000:
