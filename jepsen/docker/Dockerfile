@@ -40,6 +40,7 @@ RUN apt-get update && \
       iputils-ping \
       openssh-server \
       procps \
+      psmisc \
       sudo && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /var/run/sshd /root/.ssh && \
