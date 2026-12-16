@@ -208,6 +208,13 @@ def ycsb(args, c, flags, env, out):
                 checksum=v.get("actual_checksum"), errors=sum(r[k]["errors"] for k in ("load", "warmup", "measurement")))
 
 
+def load_text(conn, table, columns, count, row):
+    from test_engines import copy_text
+    for start in range(0, count, 2000):
+        data = "".join(row(k) + "\n" for k in range(start, min(start+2000, count)))
+        copy_text(conn, f"COPY {table} ({columns}) FROM STDIN", data.encode())
+
+
 def direct(args, f, cluster, c, out):
     table = {"postgres": "heap_t", "postgres-fdw": "ipc_t"}.get(c.arm, "pgwire_t")
     state = {}
@@ -222,11 +229,9 @@ def direct(args, f, cluster, c, out):
                     conn.query(f"CREATE TABLE {table} (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
                 conn.query(f"CREATE INDEX idx_bucket ON {table} (bucket, id)")
             t0 = time.monotonic()
-            wire = f.Binary(conn)
-            # All four endpoints get the same explicit column list and packets.
-            for start in range(0, c.records, 2000):
-                wire.copy(table + " (id, bucket, payload)", range(start, min(c.records, start+2000)),
-                          128, lambda k: f.make_blob(k, 128))
+            # Use the same COPY text stream for row, BSON, FDW and heap.
+            load_text(conn, table, "id, bucket, payload", c.records,
+                      lambda k: f"{k}\t{k%128}\t\\\\x{f.make_blob(k,128).hex()}")
             load_seconds = time.monotonic() - t0
             if int(conn.scalar(f"SELECT count(*) FROM {table}")) != c.records:
                 raise ValueError("COPY cardinality mismatch")
@@ -265,7 +270,13 @@ def pgbench(args, cluster, c, env, out):
             ("history", "tid int, bid int, aid int, delta int, mtime timestamp, filler char(22)"),
         ):
             conn.query(f"CREATE TABLE pgbench_{name} ({columns})")
-    invoke(["-i", "-s", str(scale), "-I", "g"], "init.log")
+        # Stock pgbench -I g emits a multi-table TRUNCATE even on fresh DBs.
+        load_text(conn, "pgbench_branches", "bid, bbalance, filler", scale,
+                  lambda k: f"{k+1}\t0\t")
+        load_text(conn, "pgbench_tellers", "tid, bid, tbalance, filler", scale*10,
+                  lambda k: f"{k+1}\t{k//10+1}\t0\t")
+        load_text(conn, "pgbench_accounts", "aid, bid, abalance, filler", scale*100000,
+                  lambda k: f"{k+1}\t{k//100000+1}\t0\t")
     with cluster.connection() as conn:
         records = int(conn.scalar("SELECT count(*) FROM pgbench_accounts"))
     if records != scale*100000:
