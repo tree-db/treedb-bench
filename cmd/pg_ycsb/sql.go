@@ -30,6 +30,9 @@ func openBackend(ctx context.Context, cfg config) (backend, error) {
 }
 
 func openSQLBackend(ctx context.Context, cfg config) (b backend, err error) {
+	if cfg.Precreated && cfg.Arm == pgwireDoc {
+		return b, fmt.Errorf("%w: TreeDB pgwire cannot verify a precreated document table's id index field and value type; omit -precreated", errUnsupported)
+	}
 	var db *sql.DB
 	if cfg.Arm == embeddedSQL {
 		dir, err := makeDatabaseDir(cfg.Dir)
@@ -203,22 +206,18 @@ func validateSQLTarget(ctx context.Context, cfg config, c *sqlClient) error {
 		if !indexedID {
 			return errors.New("require a usable B-tree primary key on the PostgreSQL heap table's bigint id column")
 		}
-	case pgwireRow, pgwireDoc:
-		return validatePGWireTable(ctx, cfg, c.conn)
+	case pgwireRow:
+		return validatePGWireRowTable(ctx, cfg.Target, c.conn)
 	}
 	return nil
 }
 
-func validatePGWireTable(ctx context.Context, cfg config, conn *sql.Conn) error {
+func validatePGWireRowTable(ctx context.Context, target string, conn *sql.Conn) error {
 	rows, err := conn.QueryContext(ctx, "SHOW TABLES")
 	if err != nil {
 		return fmt.Errorf("identify TreeDB pgwire table: %w", err)
 	}
 	defer rows.Close()
-	wantEngine := "row"
-	if cfg.Arm == pgwireDoc {
-		wantEngine = "document"
-	}
 	for rows.Next() {
 		var name, engine, layout, format string
 		var sidecars bool
@@ -226,47 +225,18 @@ func validatePGWireTable(ctx context.Context, cfg config, conn *sql.Conn) error 
 		if err := rows.Scan(&name, &engine, &layout, &format, &sidecars, &indexes); err != nil {
 			return fmt.Errorf("identify TreeDB pgwire table: %w", err)
 		}
-		if name != cfg.Target {
+		if name != target {
 			continue
 		}
-		if engine != wantEngine {
-			return fmt.Errorf("require TreeDB engine %s, got %q", wantEngine, engine)
+		if engine != "row" {
+			return fmt.Errorf("require TreeDB engine row, got %q", engine)
 		}
-		if cfg.Arm == pgwireDoc && format != "bson" {
-			return fmt.Errorf("require TreeDB document_format=bson, got %q", format)
-		}
-		if cfg.Arm != pgwireDoc {
-			return nil
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		return validatePGWireDocumentIndex(ctx, cfg.Target, conn)
+		return rows.Close()
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("identify TreeDB pgwire table: %w", err)
 	}
-	return fmt.Errorf("TreeDB pgwire table %q does not exist", cfg.Target)
-}
-
-func validatePGWireDocumentIndex(ctx context.Context, table string, conn *sql.Conn) error {
-	// The TreeDB virtual catalog exposes uniqueness, arity, and the index
-	// name. The launcher supplies the id field and int64 index definition.
-	const query = `SELECT i.indnatts, i.indisunique, i.indisvalid
-		FROM pg_catalog.pg_index i
-		JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
-		JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid
-		WHERE t.relname = $1 AND ix.relname = $2 AND t.relnamespace = 2200`
-	var columns int
-	var unique, valid bool
-	err := conn.QueryRowContext(ctx, query, table, table+"_id_idx").Scan(&columns, &unique, &valid)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("identify TreeDB document id index: %w", err)
-	}
-	if columns != 1 || !unique || !valid {
-		return fmt.Errorf("require a valid, single-column unique TreeDB document index named %q", table+"_id_idx")
-	}
-	return nil
+	return fmt.Errorf("TreeDB pgwire table %q does not exist", target)
 }
 
 func (c *sqlClient) insert(ctx context.Context, rows []record) error {

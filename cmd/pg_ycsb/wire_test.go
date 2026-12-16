@@ -56,40 +56,35 @@ func TestWireSmoke(t *testing.T) {
 }
 
 func TestPrecreatedPGWire(t *testing.T) {
-	for _, arm := range []string{pgwireRow, pgwireDoc} {
-		t.Run(arm, func(t *testing.T) {
-			cfg := testConfig()
-			cfg.Arm = arm
-			cfg.DSN = startPGWireSmoke(t)
-			cfg.ServerDurability = "durable"
-			cfg.Precreated = true
-			db, err := sql.Open("postgres", cfg.DSN)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			statements := []string{
-				"CREATE TABLE ycsb (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA NOT NULL) ENGINE = row",
-			}
-			if arm == pgwireDoc {
-				statements = []string{
-					"CREATE TABLE ycsb (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')",
-					"CREATE UNIQUE INDEX ycsb_id_idx ON ycsb (id ASC) WITH (value_type='int64')",
-				}
-			}
-			for i, stmt := range statements {
-				if _, err := db.ExecContext(t.Context(), stmt); err != nil {
-					t.Fatal(err)
-				}
-				if arm == pgwireDoc && i == 0 {
-					r := runCell(t.Context(), cfg, openBackend)
-					if r.Status != "failed" || !strings.Contains(r.Reason, "unique TreeDB document index") {
-						t.Fatalf("accepted a precreated document target without its id index: %s %s", r.Status, r.Reason)
-					}
-				}
-			}
-			requirePass(t, runCell(t.Context(), cfg, openBackend))
-		})
+	cfg := testConfig()
+	cfg.Arm = pgwireRow
+	cfg.DSN = startPGWireSmoke(t)
+	cfg.ServerDurability = "durable"
+	cfg.Precreated = true
+	db, err := sql.Open("postgres", cfg.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, stmt := range []string{
+		"CREATE TABLE ycsb (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA NOT NULL) ENGINE = row",
+		"CREATE TABLE ycsb_doc (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')",
+		"CREATE UNIQUE INDEX ycsb_doc_id_idx ON ycsb_doc (id ASC) WITH (value_type='int64')",
+	} {
+		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requirePass(t, runCell(t.Context(), cfg, openBackend))
+
+	cfg.Arm, cfg.Target = pgwireDoc, "ycsb_doc"
+	r := runCell(t.Context(), cfg, openBackend)
+	if r.Status != "unsupported" || !strings.Contains(r.Reason, "cannot verify a precreated document table's id index") {
+		t.Fatalf("expected an unverifiable precreated document target to be unsupported: %s %s", r.Status, r.Reason)
+	}
+	var rows int
+	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM ycsb_doc").Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("precreated document table changed: rows=%d, err=%v", rows, err)
 	}
 }
 

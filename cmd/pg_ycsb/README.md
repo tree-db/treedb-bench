@@ -71,10 +71,10 @@ the runner creates and drops its destination unless `-precreated` is given.
 external target and reports the resulting name in `actual_target`. With
 `-precreated`, it uses the exact name. Precreated targets must be empty and
 isolated, and the caller removes them after the run. A precreated PostgreSQL
-heap table needs a usable B-tree primary key on `id`. For a precreated pgwire
-document table, the launcher must create `<target>_id_idx` as a unique int64
-index on `id`. The runner confirms the BSON format and the named index's
-uniqueness and arity through pgwire. The SQL columns are `id BIGINT`,
+heap table needs a usable B-tree primary key on `id`. The pgwire document arm
+requires a runner-created target because TreeDB pgwire metadata cannot verify
+the index field and value type of a caller-owned table. The runner creates a
+BSON table and a unique int64 index on `id`. The SQL columns are `id BIGINT`,
 `bucket BIGINT`, and `payload BYTEA`. NativeWire uses the equivalent BSON
 `int64` fields and generic BSON binary payload. `bucket` is `id % 128`.
 The pgwire and FDW owner durability flag records the launcher-verified profile.
