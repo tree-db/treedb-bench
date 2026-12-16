@@ -47,12 +47,20 @@ Smoke requests 1,000 records and 200 operations at one and four clients.
 Full requests 64,000, 1,000,000 and 10,000,000 records at 1, 4, 8, 16,
 32, 64 and 128 clients. It rotates arm order across three repetitions,
 with 100,000 requested operations per cell. Use `--preset full` with
-`--records`, `--clients`, `--rep`, `--suite`, `--workload` or `--arm` to
-split runs into bounded jobs. Use a new output directory per job. The
-default timeout is 600 seconds per cell, including setup. Size the job and
-`--timeout` for the data volume. The whole preset spans 6,048 cells,
-including explicit unsupported combinations. Reassemble across splits by
-the six fields in plan.jsonl before comparing. Never rank a partial group.
+`--records`, `--clients`, `--suite` or `--workload` to split jobs at complete
+workload, size and concurrency boundaries. Keep all three repetitions and
+every arm in plan order within each job so the arm order rotates. Reserve
+`--arm` and `--rep` for diagnostics. Use a new output directory per job.
+The default timeout is 600 seconds per cell, including setup. Size the job
+and `--timeout` for the data volume. The whole preset spans 6,048 cells,
+including explicit unsupported combinations.
+
+Recheck the raw rows against the full plan after reassembly. Reject duplicate,
+missing, out-of-order or failed required cells. Match host, settings, engine,
+harness and binary identities within each capture. Check operation counts,
+durability, seed, traces and checksums across arms and repetitions before
+computing medians. Separate coverage files cannot qualify a combined group.
+Never rank a partial group.
 
 ## Reading results
 
@@ -73,7 +81,11 @@ the six fields in plan.jsonl before comparing. Never rank a partial group.
   mixed read/write percentiles are in microseconds. Direct SQL and pgbench
   round the requested operations down to a whole per-client count, minimum
   one. Mixed uses one writer with half that count, minimum ten. COPY uses
-  single-stream text batches of up to 2,000 rows. Report its rows/s and
+  single-stream text batches of up to 2,000 rows. Check cardinality and
+  read back ID, bucket and payload at the first, middle and last keys.
+  Each mixed reader checks all 128 rows of query 0 and every 32nd query
+  thereafter, outside the timed request but inside overall throughput.
+  Report its rows/s and
   batch latency separately. Other writes use durable acknowledgment.
 - pgbench uses prepared stock select-only and tpcb-like scripts after
   identical manual schema creation and text COPY. Stock initialization

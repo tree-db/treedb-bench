@@ -91,3 +91,138 @@ class Matrix(unittest.TestCase):
     def test_quantiles(self):
         from run import percentiles
         self.assertEqual(percentiles(range(100,0,-1)), {"50":50,"95":95,"99":99})
+
+    def test_copy_bucket(self):
+        import run
+        from unittest.mock import MagicMock
+        import struct
+
+        f, cluster = MagicMock(), MagicMock()
+        f.I64 = struct.Struct("!q")
+        f.make_blob.return_value = b"a" * 128
+        wire = f.Binary.return_value
+        wire.timed_execute.side_effect = lambda name, params: (params[0], 0)
+        wire.pq.PQntuples.return_value = 1
+        wire.bytes_at.side_effect = lambda key, row, col: (key, f.I64.pack(0), f.make_blob())[col]
+        with self.assertRaisesRegex(ValueError, "mismatch at 500"):
+            run.verify_copy(f, cluster, "t", 1000)
+        self.assertEqual(wire.pq.PQclear.call_count, 2)
+        wire.bytes_at.side_effect = lambda key, row, col: (
+            key, f.I64.pack(f.I64.unpack(key)[0] % 128), f.make_blob())[col]
+        run.verify_copy(f, cluster, "t", 1000)
+
+    def test_mixed_verification(self):
+        import run
+        from unittest.mock import MagicMock, patch
+        import tempfile
+        f, cluster, args = MagicMock(), MagicMock(), MagicMock()
+        cluster.connection.return_value.__enter__.return_value.scalar.return_value = 1000
+        args.ops = 200
+        c = run.Cell("sql", "mixed_rw", 1000, 4, 1, "postgres")
+        r = dict(read_qps=5, write_qps=2, verified_updates=1, update_digest="digest", n=175)
+        with patch.object(run, "load_text"), tempfile.TemporaryDirectory() as tmp:
+            for count in (None, 5, 6):
+                f.mixed_cell.return_value = dict(r, verified_reads=count)
+                if count != 6:
+                    with self.assertRaisesRegex(ValueError, "mixed readback"):
+                        run.direct(args, f, cluster, c, run.Path(tmp))
+                else:
+                    self.assertTrue(run.direct(args, f, cluster, c, run.Path(tmp))["verified"])
+                self.assertTrue(f.mixed_cell.call_args.kwargs["verify_reads"])
+
+    @unittest.skipUnless(__import__("sys").platform == "linux", "Linux subreaper")
+    def test_worker_failure(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        # Use a dedicated coordinator, never adopt children of the test runner.
+        subprocess.run([sys.executable, "-B", "-c", """
+import os, signal, time, run
+from types import SimpleNamespace
+args = SimpleNamespace(timeout=1, sha="sha", seed=42)
+c = run.Cell("ycsb", "A", 1000, 1, 1, "postgres")
+signal.signal(signal.SIGALRM, run.expired)
+def fail(*_):
+    os._exit(7)
+def detach(*_):
+    r, w = os.pipe()
+    if not os.fork():
+        os.setsid()
+        os.close(r)
+        os.write(w, b"1")
+        time.sleep(30)
+        os._exit(1)
+    os.close(w)
+    assert os.read(r, 1)
+    os.close(r)
+    return dict(status="passed")
+def stall(*_):
+    time.sleep(30)
+for fn, reason in [(fail, "wait status"), (detach, "left live"), (stall, "deadline")]:
+    run.run_cell = fn
+    if fn == stall:
+        args.timeout = -149  # one-second coordinator deadline
+    row = run.isolated(args, None, c, None)
+    assert row["status"] == "failed" and reason in row["reason"], row
+    assert row.get("cleanup_complete", True)
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        continue
+    raise AssertionError("live or unreaped descendants")
+"""], cwd=Path(__file__).parent, check=True, timeout=20)
+
+    def test_read_evidence_is_mandatory(self):
+        for workload, proof in (("COPY", {"verified_copy_rows": 3}),
+                                ("mixed_rw", {"verified_reads": 6, "per_reader": 50})):
+            r = dict(self.record, suite="sql", workload=workload, clients=4,
+                     planned=175, completed=175)
+            with self.assertRaises(ValueError):
+                validate(r)
+            validate(dict(r, **proof))
+
+    def test_checkout_guards(self):
+        from pathlib import Path
+        import os
+        import subprocess
+        import tempfile
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ("engine", "bench", "fdw", "prefix", "stubs"):
+                (root / name).mkdir()
+            builder = root / "bench/build.sh"
+            shutil.copy(Path(__file__).with_name("build.sh"), builder)
+            (root / "fdw/build.sh").write_text('echo first > "$2/engine.sha"\n')
+            for name, code in {
+                "go": """
+case "$1" in
+  list) echo "$ENGINE_DIR" ;;
+  build) touch "$ROOT/moved" ;;
+esac
+""",
+                "git": """
+case "$3 $4" in
+  'rev-parse --show-toplevel') echo "$ROOT/bench" ;;
+  'rev-parse HEAD')
+    if [[ -f "$ROOT/moved" && "$2" == "$ROOT/$FAIL" ]]; then echo second; else echo first; fi ;;
+  'status --porcelain') if [[ "$FAIL" == status ]]; then exit 128; fi ;;
+  *) exit 75 ;;
+esac
+"""
+            }.items():
+                exe = root / "stubs" / name
+                exe.write_text("#!/bin/bash\n" + code)
+                exe.chmod(0o700)
+            env = dict(os.environ, ROOT=str(root), ENGINE_DIR=str(root / "engine"), FDW_DIR=str(root / "fdw"),
+                       PG_PRIVATE_PREFIX=str(root / "prefix"), GO_P="1",
+                       PATH=str(root / "stubs") + os.pathsep + os.environ["PATH"])
+            for failure in ("status", "engine", "fdw", "bench"):
+                (root / "moved").unlink(missing_ok=True)
+                out = root / ("out-" + failure)
+                result = subprocess.run(["bash", builder, out], env=dict(env, FAIL=failure), capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((root / "moved").exists(), failure != "status", result.stderr)
+                self.assertFalse((out / "bench.sha").exists(), (failure, result.stderr))
+                self.assertFalse((out / "fdw.sha").exists())
