@@ -124,7 +124,7 @@ def manifest(args, f):
                 pgbench=command([args.pg_bindir / "pgbench", "--version"]),
                 cpu=command(["lscpu"]), kernel=platform.release(), host=platform.node(),
                 ram=Path("/proc/meminfo").read_text().splitlines()[0], seed=args.seed,
-                settings=dict(preset=args.preset, payload_bytes=128, scan_length=8, load_batch=2000,
+                settings=dict(go_p=os.getenv("GOMAXPROCS"), preset=args.preset, payload_bytes=128, scan_length=8, load_batch=2000,
                               pgwire_bench_tuning=True, fdw_owner_max_connections=140, ops=args.ops, timeout=args.timeout))
 
 
@@ -215,9 +215,25 @@ def ycsb(args, c, flags, env, out):
 
 def load_text(conn, table, columns, count, row):
     from test_engines import copy_text
+    samples = []
     for start in range(0, count, 2000):
         data = "".join(row(k) + "\n" for k in range(start, min(start+2000, count)))
+        begin = time.monotonic_ns()
         copy_text(conn, f"COPY {table} ({columns}) FROM STDIN", data.encode())
+        samples.append((time.monotonic_ns() - begin) / 1000)
+    return samples
+
+
+def percentiles(samples):
+    times = sorted(samples)
+    return {str(p): times[math.ceil(len(times)*p/100)-1] for p in (50, 95, 99)}
+
+
+def sql_operations(workload, clients, per_client):
+    # FDW replay uses one writer doing half as many operations as a reader.
+    if workload == "mixed_rw":
+        return (clients-1) * per_client + max(10, per_client // 2)
+    return clients * per_client
 
 
 def document_plan(original):
@@ -258,13 +274,16 @@ def direct(args, f, cluster, c, out):
                             for k in range(start, min(c.records, start+2000)))
                     conn.query(f"INSERT INTO {table} (id,bucket,payload) VALUES " + ",".join(rows))
             else:
-                load_text(conn, table, "id, bucket, payload", c.records,
+                samples = load_text(conn, table, "id, bucket, payload", c.records,
                           lambda k: f"{k}\t{k%128}\t\\\\x{f.make_blob(k,128).hex()}")
             load_seconds = time.monotonic() - t0
             if int(conn.scalar(f"SELECT count(*) FROM {table}")) != c.records:
                 raise ValueError("COPY cardinality mismatch")
         if c.workload == "COPY":
-            return dict(status="passed", qps=c.records/load_seconds, unit="rows/s", completed=c.records,
+            expected = {k: (f.I64.pack(k), f.make_blob(k,128)) for k in (0, c.records//2, c.records-1)}
+            f.verify_updates(cluster, table, expected)
+            return dict(status="passed", batch_latency_us=percentiles(samples), batches=len(samples),
+                        qps=c.records/load_seconds, unit="rows/s", completed=c.records,
                         planned=c.records, verified=True, errors=0, load_seconds=load_seconds)
         if c.workload == "mixed_rw":
             r = f.mixed_cell(cluster, table, c.records, n, c.rep, write_state=state, clients=c.clients)
@@ -275,7 +294,7 @@ def direct(args, f, cluster, c, out):
         if c.workload in ("update", "mixed_rw") and not (r.get("verified_updates") and r.get("update_digest")):
             raise ValueError("missing write evidence")
         return dict(status="passed", raw=r, qps=qps, errors=0, verified=True, trace=r.get("update_digest"),
-                    completed=r["n"], planned=c.clients*n, load_seconds=load_seconds)
+                    completed=r["n"], planned=sql_operations(c.workload, c.clients, n), load_seconds=load_seconds)
 
 
 def pgbench(args, cluster, c, env, out):
@@ -336,7 +355,7 @@ def pgbench(args, cluster, c, env, out):
                 raise ValueError("account totals disagree")
     return dict(status="passed", account_rows=records, scale=scale, qps=qps, verified=True,
                 planned=c.clients*n, completed=len(times), errors=errors,
-                latency_us={str(p): times[math.ceil(len(times)*p/100)-1] for p in (50, 95, 99)})
+                latency_us=percentiles(times))
 
 
 def usage():
@@ -346,6 +365,8 @@ def usage():
 
 def run_cell(args, f, c, out):
     r = dict(**c._asdict(), engine_sha=args.sha, profile="durable", seed=args.seed if c.suite != "sql" else None)
+    r["durability_setting"] = {"postgres": "fsync+synchronous_commit+full_page_writes",
+                              "pgwire-document": "durable"}.get(c.arm, "command-wal-durable")
     reason = unsupported(c)
     if reason:
         return dict(r, status="unsupported", reason=reason)

@@ -44,3 +44,28 @@ class Matrix(unittest.TestCase):
             row = dict(self.record, suite=suite, workload=workload, trace=None)
             with self.assertRaises(ValueError):
                 validate(row)
+
+    def test_document_type_casts(self):
+        from run import document_plan
+        sql = "select id,bucket,payload from pgwire_t where id>=$1 and id<$2 order by id"
+        fn = document_plan(lambda *_: (sql, 2))
+        self.assertEqual(fn("pgwire_t", "range8"),
+                         ("select id::bigint,bucket::bigint,payload::bytea from pgwire_t where id>=$1 and id<$2 order by id", 2))
+        with self.assertRaises(ValueError):
+            document_plan(lambda *_: ("select * from t", 0))("t", "point")
+
+    def test_mixed_writer_count(self):
+        from run import sql_operations
+        self.assertEqual(sql_operations("mixed_rw", 4, 50), 175)
+        self.assertEqual(sql_operations("mixed_rw", 8, 5), 45)
+        self.assertEqual(sql_operations("update", 4, 50), 200)
+
+    def test_complete_coverage(self):
+        from run import groups
+        rows = [dict(self.record, arm=a) for a in ARMS]
+        self.assertTrue(list(groups(rows))[0]["comparable"])
+        self.assertFalse(list(groups(rows[1:]))[0]["comparable"])
+
+    def test_quantiles(self):
+        from run import percentiles
+        self.assertEqual(percentiles(range(100,0,-1)), {"50":50,"95":95,"99":99})
