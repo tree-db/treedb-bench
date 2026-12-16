@@ -2,14 +2,23 @@
 // storage, replication, and consensus engine into clusterbench as three
 // first-class ClusterDrivers:
 //
-//   - treedb-cluster-hot: Production loglet/safekeeper (DiskWALStore + framed
-//     TCPTransport wrapped with FaultTCPMesh) + virtuallog.PartitionHost primary
-//   - warm standbys + objstore.HTTPBackend (S3Sim) or MemoryBackend.
-//   - treedb-cluster-cold: Production loglet/s3cas + virtuallog.PartitionHost
-//     over objstore.HTTPBackend (S3Sim) + s3cas.PruneWALBefore on snapshot rejoin.
-//   - treedb-cluster-selfhosted: Production Mode A (zero S3!) with DiskWALStore +
-//     TCPTransport wrapped with FaultTCPMesh + P2PSnapshotServer/Client +
-//     virtuallog.PartitionHost primary + warm standbys.
+//   - treedb-cluster-hot: Production loglet/safekeeper (shared per-node
+//     GroupWALStore + shared Engine + framed TCPTransport wrapped with
+//     FaultTCPMesh) + virtuallog.PartitionHost primary + warm standbys +
+//     objstore.HTTPBackend (S3Sim) or MemoryBackend.
+//   - treedb-cluster-cold: Production loglet/s3cas (with AutoCompactSegments) +
+//     virtuallog.PartitionHost over objstore.HTTPBackend (S3Sim) +
+//     s3cas.PruneWALBefore on snapshot rejoin.
+//   - treedb-cluster-selfhosted: Production Mode A (zero S3!) with shared
+//     per-node GroupWALStore + shared Engine + TCPTransport wrapped with
+//     FaultTCPMesh + P2PSnapshotServer/Client + virtuallog.PartitionHost
+//     primary + warm standbys.
+//
+// Dense clusters (Partitions > 4) automatically mount all partitions onto one
+// shared *treedb.DB per node via PartitionHostConfig.SharedDB with disjoint
+// per-partition ApplierOpts.KeyPrefix and shared.PartitionKey namespaces (O(1)
+// DB FDs regardless of partition count), while small clusters (Partitions <= 4)
+// keep dedicated per-partition DB directories for whole-DBDir snapshot cuts.
 package treedbcluster
 
 import (
@@ -21,6 +30,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,11 +54,14 @@ const (
 	DriverNameCold       = "treedb-cluster-cold"
 	DriverNameSelfHosted = "treedb-cluster-selfhosted"
 
-	defaultColdBatchWindow = 2 * time.Millisecond
-	safekeeperTickInterval = 10 * time.Millisecond
-	safekeeperElectionTick = 15
-	safekeeperHeartTick    = 2
-	safekeeperQuiesceTicks = 30
+	defaultColdBatchWindow     = 2 * time.Millisecond
+	defaultColdAutoCompactSegs = 16
+	defaultColdMaxCompactBytes = 8 << 20 // 8 MiB
+	sharedDBPartitionThreshold = 4
+	safekeeperTickInterval     = 10 * time.Millisecond
+	safekeeperElectionTick     = 15
+	safekeeperHeartTick        = 2
+	safekeeperQuiesceTicks     = 30
 )
 
 func init() {
@@ -104,7 +117,6 @@ type partState struct {
 	localSnapETag     string
 	lastSnapEpoch     uint64
 	p2pSnapshots      []p2pSnapshotRef
-	walAttemptSeq     uint64
 	dirAttemptSeq     uint64
 	p2pSnapCounter    uint64
 }
@@ -124,9 +136,15 @@ type Driver struct {
 	cfg         clusterbench.ClusterConfig
 	ownDataDir  string
 	batchWindow time.Duration
+	useSharedDB bool
 
-	// Hot & SelfHosted transport mesh.
-	mesh *FaultTCPMesh
+	// Hot & SelfHosted shared per-node transport mesh, GroupWALStore, and Engine.
+	mesh      *FaultTCPMesh
+	groupWALs map[int]*safekeeper.GroupWALStore
+	engines   map[uint64]*safekeeper.Engine
+
+	// Shared per-node *treedb.DB instances when cfg.Partitions > sharedDBPartitionThreshold.
+	sharedDBs map[int]*treedb.DB
 
 	// Hot & Cold object store.
 	ownS3      *clusterbench.S3Sim
@@ -156,8 +174,8 @@ type Driver struct {
 	standbyWakeCh      chan struct{}
 	syncWG             sync.WaitGroup
 
-	opSeq      atomic.Uint64
-	fsyncCount atomic.Int64
+	opSeq            atomic.Uint64
+	closedFsyncCount atomic.Int64
 }
 
 // MeshDriver wraps *Driver for Safekeeper TCP mesh modes (treedb-cluster-selfhosted
@@ -289,20 +307,56 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	d.cfg = cfg
 	d.ownDataDir = ownDataDir
 	d.batchWindow = batchWin
+	d.useSharedDB = cfg.Partitions > sharedDBPartitionThreshold
 	d.baseCtx, d.baseCancel = context.WithCancel(context.Background())
 	d.parts = make(map[uint64]*partState, cfg.Partitions)
 
-	switch d.mode {
-	case modeHot:
+	abortStart := func(err error) error {
+		d.started = true
+		d.mu.Unlock()
+		_ = d.Close()
+		return err
+	}
+
+	openSafekeeperNodeInfra := func() error {
 		mesh, err := NewFaultTCPMesh(cfg.Nodes, cfg.LinkDelay, cfg.LinkJitter)
 		if err != nil {
-			d.mu.Unlock()
-			if ownDataDir != "" {
-				_ = os.RemoveAll(ownDataDir)
-			}
 			return err
 		}
 		d.mesh = mesh
+		d.groupWALs = make(map[int]*safekeeper.GroupWALStore, cfg.Nodes)
+		d.engines = make(map[uint64]*safekeeper.Engine, cfg.Nodes)
+		workers := safekeeperEngineWorkers(cfg.Partitions)
+		for id := 1; id <= cfg.Nodes; id++ {
+			walDir := filepath.Join(cfg.DataDir, fmt.Sprintf("n%d", id), "groupwal")
+			gw, err := safekeeper.OpenGroupWALStore(walDir, safekeeper.DiskWALOptions{
+				DisableSync: !cfg.FSync,
+			})
+			if err != nil {
+				return fmt.Errorf("%s: open node %d group wal %q: %w", d.name, id, walDir, err)
+			}
+			d.groupWALs[id] = gw
+
+			eng, err := safekeeper.NewEngine(safekeeper.EngineConfig{
+				LocalNodeID:  uint64(id),
+				Workers:      workers,
+				TickInterval: safekeeperTickInterval,
+				WALStore:     gw,
+				Transport:    mesh.NodeTransport(id),
+			})
+			if err != nil {
+				return fmt.Errorf("%s: start node %d safekeeper engine: %w", d.name, id, err)
+			}
+			d.engines[uint64(id)] = eng
+		}
+		return nil
+	}
+
+	switch d.mode {
+	case modeHot:
+		if err := openSafekeeperNodeInfra(); err != nil {
+			return abortStart(err)
+		}
 		if cfg.ObjStoreURL != "" {
 			d.s3Client = clusterbench.NewS3Client(cfg.ObjStoreURL)
 			d.objBackend = objstore.NewHTTPBackend(cfg.ObjStoreURL, d.s3Client.HTTP, nil)
@@ -318,11 +372,7 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 				GetLatency: cfg.S3GetLatency,
 			})
 			if err != nil {
-				d.mu.Unlock()
-				if ownDataDir != "" {
-					_ = os.RemoveAll(ownDataDir)
-				}
-				return err
+				return abortStart(err)
 			}
 			d.ownS3 = s3
 			objURL = s3.URL()
@@ -334,39 +384,46 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 		d.coldIsolated = make(map[int]bool)
 
 	case modeSelfHosted:
-		mesh, err := NewFaultTCPMesh(cfg.Nodes, cfg.LinkDelay, cfg.LinkJitter)
-		if err != nil {
-			d.mu.Unlock()
-			if ownDataDir != "" {
-				_ = os.RemoveAll(ownDataDir)
-			}
-			return err
+		if err := openSafekeeperNodeInfra(); err != nil {
+			return abortStart(err)
 		}
-		d.mesh = mesh
-		d.p2pBackends = make(map[int]*objstore.FSBackend, cfg.Nodes)
-		d.p2pServers = make(map[int]*tcp.P2PSnapshotServer, cfg.Nodes)
+		if !d.useSharedDB {
+			d.p2pBackends = make(map[int]*objstore.FSBackend, cfg.Nodes)
+			d.p2pServers = make(map[int]*tcp.P2PSnapshotServer, cfg.Nodes)
+			for id := 1; id <= cfg.Nodes; id++ {
+				snapDir := filepath.Join(cfg.DataDir, fmt.Sprintf("n%d", id), "p2p_snaps")
+				fsBackend, err := objstore.NewFSBackend(snapDir)
+				if err != nil {
+					return abortStart(fmt.Errorf("%s: open node %d p2p fsbackend: %w", d.name, id, err))
+				}
+				srv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+					ListenAddr:  "127.0.0.1:0",
+					Backend:     fsBackend,
+					AllowWrites: false,
+				})
+				if err != nil {
+					return abortStart(fmt.Errorf("%s: start node %d p2p snapshot server: %w", d.name, id, err))
+				}
+				d.p2pBackends[id] = fsBackend
+				d.p2pServers[id] = srv
+			}
+		}
+	}
+
+	if d.useSharedDB {
+		d.sharedDBs = make(map[int]*treedb.DB, cfg.Nodes)
 		for id := 1; id <= cfg.Nodes; id++ {
-			snapDir := filepath.Join(cfg.DataDir, fmt.Sprintf("n%d", id), "p2p_snaps")
-			fsBackend, err := objstore.NewFSBackend(snapDir)
-			if err != nil {
-				d.started = true
-				d.mu.Unlock()
-				_ = d.Close()
-				return fmt.Errorf("%s: open node %d p2p fsbackend: %w", d.name, id, err)
+			sharedDir := filepath.Join(cfg.DataDir, fmt.Sprintf("n%d", id), "shared_db")
+			if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+				return abortStart(fmt.Errorf("%s: mkdir node %d shared_db: %w", d.name, id, err))
 			}
-			srv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
-				ListenAddr:  "127.0.0.1:0",
-				Backend:     fsBackend,
-				AllowWrites: false,
-			})
+			opts := *d.compactDBOptions()
+			opts.Dir = sharedDir
+			db, err := treedb.Open(opts)
 			if err != nil {
-				d.started = true
-				d.mu.Unlock()
-				_ = d.Close()
-				return fmt.Errorf("%s: start node %d p2p snapshot server: %w", d.name, id, err)
+				return abortStart(fmt.Errorf("%s: open node %d shared_db %q: %w", d.name, id, sharedDir, err))
 			}
-			d.p2pBackends[id] = fsBackend
-			d.p2pServers[id] = srv
+			d.sharedDBs[id] = db
 		}
 	}
 
@@ -381,16 +438,65 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	d.started = true
 	d.mu.Unlock()
 
-	// Initialize partitions 1..cfg.Partitions.
-	for p := uint64(1); p <= uint64(cfg.Partitions); p++ {
-		ps, err := d.initPartition(ctx, p, initialLeader)
-		if err != nil {
-			_ = d.Close()
-			return err
+	// Initialize partitions 1..cfg.Partitions (bounded parallelism for dense clusters
+	// so Raft elections and GroupWALStore bootstrap fsyncs coalesce cleanly).
+	if cfg.Partitions <= sharedDBPartitionThreshold {
+		for p := uint64(1); p <= uint64(cfg.Partitions); p++ {
+			ps, err := d.initPartition(ctx, p, initialLeader)
+			if err != nil {
+				_ = d.Close()
+				return err
+			}
+			d.mu.Lock()
+			d.parts[p] = ps
+			d.mu.Unlock()
 		}
-		d.mu.Lock()
-		d.parts[p] = ps
-		d.mu.Unlock()
+	} else {
+		concurrency := 16
+		if cfg.Partitions < concurrency {
+			concurrency = cfg.Partitions
+		}
+		initCtx, initCancel := context.WithCancel(ctx)
+		sem := make(chan struct{}, concurrency)
+		var (
+			initWG  sync.WaitGroup
+			errOnce sync.Once
+			initErr error
+		)
+	initLoop:
+		for p := uint64(1); p <= uint64(cfg.Partitions); p++ {
+			p := p
+			select {
+			case sem <- struct{}{}:
+			case <-initCtx.Done():
+				errOnce.Do(func() { initErr = initCtx.Err() })
+				break initLoop
+			}
+			initWG.Add(1)
+			go func() {
+				defer func() {
+					<-sem
+					initWG.Done()
+				}()
+				ps, err := d.initPartition(initCtx, p, initialLeader)
+				if err != nil {
+					errOnce.Do(func() {
+						initErr = err
+						initCancel()
+					})
+					return
+				}
+				d.mu.Lock()
+				d.parts[p] = ps
+				d.mu.Unlock()
+			}()
+		}
+		initWG.Wait()
+		initCancel()
+		if initErr != nil {
+			_ = d.Close()
+			return initErr
+		}
 	}
 
 	if d.mode == modeHot || d.mode == modeSelfHosted {
@@ -428,7 +534,10 @@ func (d *Driver) initPartition(ctx context.Context, partition uint64, initialLea
 		ps.epochLoglets[1] = sk
 
 		// Open primary PartitionHost on initialLeader.
-		pDir := d.nextHostDBDir(ps, initialLeader, 1)
+		var pDir string
+		if !d.useSharedDB {
+			pDir = d.nextHostDBDir(ps, initialLeader, 1)
+		}
 		pHost, err := virtuallog.OpenPartitionHost(ctx, d.hostConfig(ps, initialLeader, pDir, sk))
 		if err != nil {
 			_ = sk.Close()
@@ -444,7 +553,10 @@ func (d *Driver) initPartition(ctx context.Context, partition uint64, initialLea
 			if id == initialLeader {
 				continue
 			}
-			rDir := d.nextHostDBDir(ps, id, 1)
+			var rDir string
+			if !d.useSharedDB {
+				rDir = d.nextHostDBDir(ps, id, 1)
+			}
 			rHost, err := virtuallog.OpenReplicaHost(ctx, d.hostConfig(ps, id, rDir, sk), virtuallog.ReplicaOptions{
 				AutoStartTailing: false,
 			})
@@ -468,7 +580,10 @@ func (d *Driver) initPartition(ctx context.Context, partition uint64, initialLea
 		ps.activeLoglet = s3log
 		ps.epochLoglets[1] = s3log
 
-		pDir := d.nextHostDBDir(ps, initialLeader, 1)
+		var pDir string
+		if !d.useSharedDB {
+			pDir = d.nextHostDBDir(ps, initialLeader, 1)
+		}
 		pHost, err := virtuallog.OpenPartitionHost(ctx, d.hostConfig(ps, initialLeader, pDir, s3log))
 		if err != nil {
 			_ = s3log.Close()
@@ -499,15 +614,41 @@ func (d *Driver) compactDBOptions() *treedb.Options {
 	return &opts
 }
 
+func safekeeperEngineWorkers(partitions int) int {
+	maxW := runtime.GOMAXPROCS(0)
+	if maxW < 2 {
+		maxW = 2
+	}
+	if maxW > 8 {
+		maxW = 8
+	}
+	if partitions > 0 && partitions < maxW {
+		return partitions
+	}
+	return maxW
+}
+
+func sharedApplierKeyPrefix(partition uint64) string {
+	return fmt.Sprintf("__p%06d/", partition)
+}
+
 func (d *Driver) hostConfig(ps *partState, nodeID int, dbDir string, loglet virtuallog.Loglet) virtuallog.PartitionHostConfig {
 	cfg := virtuallog.PartitionHostConfig{
 		PartitionID:      ps.partID,
 		OwnerID:          fmt.Sprintf("node-%d", nodeID),
-		DBDir:            dbDir,
 		Loglet:           loglet,
 		ApplyFuncFactory: newKVApplyFuncFactory(),
-		DBOptions:        d.compactDBOptions(),
 	}
+	if d.useSharedDB {
+		d.mu.RLock()
+		sharedDB := d.sharedDBs[nodeID]
+		d.mu.RUnlock()
+		cfg.SharedDB = sharedDB
+		cfg.ApplierOpts.KeyPrefix = sharedApplierKeyPrefix(ps.partition)
+		return cfg
+	}
+	cfg.DBDir = dbDir
+	cfg.DBOptions = d.compactDBOptions()
 	if d.mode == modeSelfHosted {
 		cfg.AllowNoSnapshotBackend = true
 	} else {
@@ -518,11 +659,6 @@ func (d *Driver) hostConfig(ps *partState, nodeID int, dbDir string, loglet virt
 }
 
 func (d *Driver) openSafekeeperLoglet(ctx context.Context, ps *partState, epoch uint64, preferredLeader int) (*safekeeper.Loglet, error) {
-	ps.mu.Lock()
-	ps.walAttemptSeq++
-	attempt := ps.walAttemptSeq
-	ps.mu.Unlock()
-
 	nodeIDs := make([]uint64, 0, d.cfg.Nodes)
 	if preferredLeader >= 1 && preferredLeader <= d.cfg.Nodes {
 		nodeIDs = append(nodeIDs, uint64(preferredLeader))
@@ -534,57 +670,32 @@ func (d *Driver) openSafekeeperLoglet(ctx context.Context, ps *partState, epoch 
 		nodeIDs = append(nodeIDs, uint64(id))
 	}
 
-	wals := make(map[uint64]safekeeper.WALStore, d.cfg.Nodes)
-	closeWals := func() {
-		for _, w := range wals {
-			_ = w.Close()
-		}
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, clusterbench.ErrClosed
 	}
-	for _, id := range nodeIDs {
-		walDir := filepath.Join(
-			d.cfg.DataDir,
-			fmt.Sprintf("n%d", id),
-			"wal",
-			fmt.Sprintf("p%d", ps.partition),
-			fmt.Sprintf("e%d-%d", epoch, attempt),
-		)
-		diskWAL, err := safekeeper.OpenDiskWALStore(walDir, safekeeper.DiskWALOptions{
-			DisableSync: !d.cfg.FSync,
-		})
-		if err != nil {
-			closeWals()
-			return nil, fmt.Errorf("open disk wal %q: %w", walDir, err)
-		}
-		wals[id] = &countingWALStore{
-			inner:      diskWAL,
-			fsync:      d.cfg.FSync,
-			fsyncCount: &d.fsyncCount,
-		}
+	mesh := d.mesh
+	engines := make(map[uint64]*safekeeper.Engine, len(d.engines))
+	for id, eng := range d.engines {
+		engines[id] = eng
 	}
-
-	mesh := d.getMesh()
-	if mesh == nil {
-		closeWals()
+	d.mu.RUnlock()
+	if mesh == nil || len(engines) == 0 {
 		return nil, clusterbench.ErrClosed
 	}
 
-	groupKey := fmt.Sprintf("p%d/e%d/%d", ps.partition, epoch, attempt)
 	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
 		PartitionID:      ps.partID,
 		Epoch:            epoch,
 		NodeIDs:          nodeIDs,
-		WorkerCount:      1,
 		TickInterval:     safekeeperTickInterval,
 		ElectionTick:     safekeeperElectionTick,
 		HeartbeatTick:    safekeeperHeartTick,
 		QuiesceIdleTicks: safekeeperQuiesceTicks,
-		Transport:        mesh.ScopedTransport(groupKey),
-		WALFactory: func(nodeID uint64) safekeeper.WALStore {
-			return wals[nodeID]
-		},
+		Engines:          engines,
 	})
 	if err != nil {
-		closeWals()
 		return nil, err
 	}
 
@@ -595,7 +706,11 @@ func (d *Driver) openSafekeeperLoglet(ctx context.Context, ps *partState, epoch 
 		}
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	waitTimeout := 5 * time.Second
+	if d.useSharedDB {
+		waitTimeout = 10 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 	_, err = sk.WaitLeader(waitCtx)
 	cancel()
 	if err != nil {
@@ -607,15 +722,17 @@ func (d *Driver) openSafekeeperLoglet(ctx context.Context, ps *partState, epoch 
 
 func (d *Driver) openS3CASLoglet(ctx context.Context, ps *partState, epoch uint64, ownerNodeID int, readOnly bool) (*s3cas.Loglet, error) {
 	return s3cas.Open(ctx, s3cas.Config{
-		PartitionID:  ps.partID,
-		Epoch:        epoch,
-		OwnerID:      fmt.Sprintf("node-%d-e%d", ownerNodeID, epoch),
-		Prefix:       ps.snapPrefix,
-		Backend:      d.objBackend,
-		ReadOnly:     readOnly,
-		BatchWindow:  d.batchWindow,
-		MaxRetries:   4,
-		RetryBackoff: 5 * time.Millisecond,
+		PartitionID:              ps.partID,
+		Epoch:                    epoch,
+		OwnerID:                  fmt.Sprintf("node-%d-e%d", ownerNodeID, epoch),
+		Prefix:                   ps.snapPrefix,
+		Backend:                  d.objBackend,
+		ReadOnly:                 readOnly,
+		BatchWindow:              d.batchWindow,
+		AutoCompactSegments:      defaultColdAutoCompactSegs,
+		MaxCompactedSegmentBytes: defaultColdMaxCompactBytes,
+		MaxRetries:               4,
+		RetryBackoff:             5 * time.Millisecond,
 	})
 }
 
@@ -1431,6 +1548,31 @@ func (d *Driver) rebuildAndPromoteSafekeeperHost(
 	nextLoglet *safekeeper.Loglet,
 ) (*virtuallog.PartitionHost, string, error) {
 	nextEpoch := nextLoglet.Epoch()
+	if d.useSharedDB {
+		d.mu.RLock()
+		sharedDB := d.sharedDBs[targetID]
+		d.mu.RUnlock()
+		baseEpoch := uint64(1)
+		if localWM, ok := readSharedDBWatermark(sharedDB, ps.partID, sharedApplierKeyPrefix(ps.partition)); ok && localWM.Epoch >= 1 && localWM.Epoch < nextEpoch {
+			baseEpoch = localWM.Epoch
+		}
+		if nextEpoch == 1 {
+			h, err := virtuallog.OpenPartitionHost(ctx, d.hostConfig(ps, targetID, "", nextLoglet))
+			if err != nil {
+				return nil, "", fmt.Errorf("%s: partition %d open rebuilt shared primary on node %d: %w", d.name, ps.partition, targetID, err)
+			}
+			return h, "", nil
+		}
+		h, err := d.openAndReplaySafekeeperHost(ctx, ps, targetID, "", baseEpoch, nextEpoch-1)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := h.PromoteToPrimary(ctx, nextLoglet); err != nil {
+			_ = h.CloseLocalOnly()
+			return nil, "", fmt.Errorf("%s: partition %d rebuild promote epoch %d: %w", d.name, ps.partition, nextEpoch, err)
+		}
+		return h, "", nil
+	}
 	if d.mode == modeSelfHosted {
 		// 1. Prefer reusing targetID's valid on-disk DB directory if it is not
 		//    currently open and its persisted watermark covers any compacted WAL floor.
@@ -1557,6 +1699,23 @@ func (d *Driver) openAndReplaySafekeeperHost(
 		}
 	}
 	return h, nil
+}
+
+func readSharedDBWatermark(db *treedb.DB, partID, keyPrefix string) (replication.Watermark, bool) {
+	if db == nil {
+		return replication.Watermark{}, false
+	}
+	applier, err := replication.NewStateApplier(db, replication.Options{
+		KeyPrefix: keyPrefix,
+	})
+	if err != nil {
+		return replication.Watermark{}, false
+	}
+	wm, err := applier.AppliedWatermark(partID)
+	if err != nil || wm.Epoch == 0 {
+		return replication.Watermark{}, false
+	}
+	return wm, true
 }
 
 func readLocalDBWatermark(dir, partID string) (replication.Watermark, bool) {
@@ -1769,7 +1928,22 @@ func (d *Driver) reopenReplicaHostLocked(ctx context.Context, ps *partState, nod
 		openErr   error
 	)
 
-	if d.mode == modeSelfHosted {
+	if d.useSharedDB {
+		d.mu.RLock()
+		sharedDB := d.sharedDBs[nodeID]
+		d.mu.RUnlock()
+		baseEpoch := uint64(1)
+		if localWM, ok := readSharedDBWatermark(sharedDB, ps.partID, sharedApplierKeyPrefix(ps.partition)); ok && localWM.Epoch >= 1 && localWM.Epoch <= curEpoch {
+			baseEpoch = localWM.Epoch
+		}
+		h, err := d.openAndReplaySafekeeperHost(ctx, ps, nodeID, "", baseEpoch, curEpoch)
+		if err != nil {
+			openErr = err
+		} else {
+			newHost = h
+			chosenDir = ""
+		}
+	} else if d.mode == modeSelfHosted {
 		// 1. Try reusing nodeID's persisted local DB directory first.
 		if existingDir != "" {
 			if localWM, ok := readLocalDBWatermark(existingDir, ps.partID); ok && localWM.Epoch >= 1 && localWM.Epoch <= curEpoch {
@@ -2018,15 +2192,27 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 	// Detect snapshot base epoch so we restore snapshot + replay all sealed epochs
 	// from baseEpoch..nextEpoch-1 without losing any uncompacted writes.
 	baseEpoch := uint64(1)
-	manifestKey := path.Join(ps.snapPrefix, objstore.DefaultManifestFileName)
-	if raw, gerr := d.objBackend.Get(ctx, manifestKey); gerr == nil {
-		var sm objstore.SnapshotManifest
-		if json.Unmarshal(raw, &sm) == nil && sm.ConsensusEpoch > 0 {
-			baseEpoch = sm.ConsensusEpoch
+	if d.useSharedDB {
+		d.mu.RLock()
+		sharedDB := d.sharedDBs[targetID]
+		d.mu.RUnlock()
+		if localWM, ok := readSharedDBWatermark(sharedDB, ps.partID, sharedApplierKeyPrefix(ps.partition)); ok && localWM.Epoch >= 1 && localWM.Epoch < nextEpoch {
+			baseEpoch = localWM.Epoch
+		}
+	} else {
+		manifestKey := path.Join(ps.snapPrefix, objstore.DefaultManifestFileName)
+		if raw, gerr := d.objBackend.Get(ctx, manifestKey); gerr == nil {
+			var sm objstore.SnapshotManifest
+			if json.Unmarshal(raw, &sm) == nil && sm.ConsensusEpoch > 0 {
+				baseEpoch = sm.ConsensusEpoch
+			}
 		}
 	}
 
-	freshDir := d.nextHostDBDir(ps, targetID, nextEpoch)
+	var freshDir string
+	if !d.useSharedDB {
+		freshDir = d.nextHostDBDir(ps, targetID, nextEpoch)
+	}
 	var newHost *virtuallog.PartitionHost
 	if baseEpoch < nextEpoch {
 		baseArch, aerr := openArchivedS3CASLoglet(ctx, d.objBackend, ps.snapPrefix, ps.partID, baseEpoch)
@@ -2867,6 +3053,10 @@ func (d *Driver) TriggerSnapshotAndRejoin(ctx context.Context, partition uint64,
 	if laggingNodeID < 1 || laggingNodeID > d.cfg.Nodes {
 		return clusterbench.SnapshotRejoinResult{}, clusterbench.ErrInvalidNode
 	}
+	if d.useSharedDB {
+		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("%w: %s: whole-DB snapshot rejoin requires dedicated per-partition DBs (partitions <= %d)",
+			errors.ErrUnsupported, d.name, sharedDBPartitionThreshold)
+	}
 
 	// Ensure a healthy primary exists BEFORE acquiring failoverSem (avoid deadlock).
 	primary, err := d.ensureHealthyPrimary(ctx, ps)
@@ -3050,6 +3240,7 @@ func (d *Driver) rejoinColdLocked(
 		}
 		if s3log, ok := activeLoglet.(*s3cas.Loglet); ok {
 			s3log.NotifySnapshotCut(snapWM.Index)
+			s3log.NotePrunedBefore(snapWM)
 		}
 	}
 
@@ -3323,18 +3514,37 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 	dataDir := d.cfg.DataDir
 	nodes := d.cfg.Nodes
 	totalParts := d.cfg.Partitions
+	useSharedDB := d.useSharedDB
 	ownS3 := d.ownS3
 	s3Client := d.s3Client
 	mesh := d.mesh
+	groupWALs := make([]*safekeeper.GroupWALStore, 0, len(d.groupWALs))
+	for _, gw := range d.groupWALs {
+		groupWALs = append(groupWALs, gw)
+	}
 	parts := d.snapshotPartsLocked()
 	d.mu.RUnlock()
 
 	t.DiskBytes = clusterbench.DirSizeBytes(dataDir)
-	t.FSyncCount = d.fsyncCount.Load()
+	if len(groupWALs) > 0 {
+		var totalFsyncs int64
+		for _, gw := range groupWALs {
+			if gw != nil {
+				totalFsyncs += gw.FsyncCount()
+			}
+		}
+		t.FSyncCount = totalFsyncs
+	} else {
+		t.FSyncCount = d.closedFsyncCount.Load()
+	}
 
 	switch d.mode {
 	case modeHot:
-		t.StorageLayout = "treedb-cluster-hot:safekeeper-diskwal-tcp+partitionhost+objstore"
+		if useSharedDB {
+			t.StorageLayout = "shared-prefixed-treedb+groupwal"
+		} else {
+			t.StorageLayout = "dedicated-per-partition-treedb+groupwal"
+		}
 		if mesh != nil {
 			t.WireBytesSent = mesh.WireBytesSent()
 			t.WireBytesRecv = mesh.WireBytesRecv()
@@ -3365,7 +3575,11 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 		}
 
 	case modeSelfHosted:
-		t.StorageLayout = "treedb-cluster-selfhosted:safekeeper-diskwal-tcp+partitionhost+p2p-snapshot"
+		if useSharedDB {
+			t.StorageLayout = "shared-prefixed-treedb+groupwal"
+		} else {
+			t.StorageLayout = "dedicated-per-partition-treedb+groupwal"
+		}
 		if mesh != nil {
 			t.WireBytesSent = mesh.WireBytesSent()
 			t.WireBytesRecv = mesh.WireBytesRecv()
@@ -3387,7 +3601,11 @@ func (d *Driver) Telemetry(ctx context.Context) (clusterbench.ClusterTelemetry, 
 		}
 
 	case modeCold:
-		t.StorageLayout = "treedb-cluster-cold:s3cas-loglet+partitionhost+objstore"
+		if useSharedDB {
+			t.StorageLayout = "shared-prefixed-treedb+s3cas"
+		} else {
+			t.StorageLayout = "dedicated-per-partition-treedb+s3cas"
+		}
 		active := 0
 		for _, ps := range parts {
 			ps.mu.RLock()
@@ -3445,6 +3663,30 @@ func (d *Driver) Close() error {
 	cancel := d.baseCancel
 	parts := d.snapshotPartsLocked()
 	clear(d.parts)
+	engines := make([]*safekeeper.Engine, 0, len(d.engines))
+	for _, eng := range d.engines {
+		if eng != nil {
+			engines = append(engines, eng)
+		}
+	}
+	clear(d.engines)
+	groupWALs := make([]*safekeeper.GroupWALStore, 0, len(d.groupWALs))
+	var preCloseFsyncs int64
+	for _, gw := range d.groupWALs {
+		if gw != nil {
+			preCloseFsyncs += gw.FsyncCount()
+			groupWALs = append(groupWALs, gw)
+		}
+	}
+	d.closedFsyncCount.Store(preCloseFsyncs)
+	clear(d.groupWALs)
+	sharedDBs := make([]*treedb.DB, 0, len(d.sharedDBs))
+	for _, sdb := range d.sharedDBs {
+		if sdb != nil {
+			sharedDBs = append(sharedDBs, sdb)
+		}
+	}
+	clear(d.sharedDBs)
 	ownS3 := d.ownS3
 	d.ownS3 = nil
 	p2pSrvs := make([]*tcp.P2PSnapshotServer, 0, len(d.p2pServers))
@@ -3502,6 +3744,21 @@ func (d *Driver) Close() error {
 		delete(d.standbyRetryTimers, p)
 	}
 	d.standbyMu.Unlock()
+
+	for _, eng := range engines {
+		_ = eng.Close()
+	}
+	var postCloseFsyncs int64
+	for _, gw := range groupWALs {
+		_ = gw.Close()
+		postCloseFsyncs += gw.FsyncCount()
+	}
+	if len(groupWALs) > 0 {
+		d.closedFsyncCount.Store(postCloseFsyncs)
+	}
+	for _, sdb := range sharedDBs {
+		_ = sdb.Close()
+	}
 
 	d.mu.RLock()
 	mesh := d.mesh

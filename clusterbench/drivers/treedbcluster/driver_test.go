@@ -1305,3 +1305,174 @@ func TestSelfHosted_FailoverWithStandbyBehindCompactedWAL(t *testing.T) {
 		}
 	}
 }
+
+func TestDrivers_Dense64PartitionsSharedDBAndGroupWAL(t *testing.T) {
+	const (
+		numNodes      = 3
+		numPartitions = 64
+	)
+
+	drivers := []struct {
+		name       string
+		wantLayout string
+	}{
+		{name: treedbcluster.DriverNameSelfHosted, wantLayout: "shared-prefixed-treedb+groupwal"},
+		{name: treedbcluster.DriverNameHot, wantLayout: "shared-prefixed-treedb+groupwal"},
+		{name: treedbcluster.DriverNameCold, wantLayout: "shared-prefixed-treedb+s3cas"},
+	}
+
+	for _, tc := range drivers {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var objURL string
+			if tc.name == treedbcluster.DriverNameCold {
+				s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+					PutLatency: 200 * time.Microsecond,
+					GetLatency: 100 * time.Microsecond,
+				})
+				if err != nil {
+					t.Fatalf("NewS3Sim: %v", err)
+				}
+				defer func() { _ = s3.Close() }()
+				objURL = s3.URL()
+			}
+
+			drv, err := clusterbench.NewDriver(tc.name)
+			if err != nil {
+				t.Fatalf("NewDriver(%q): %v", tc.name, err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			if err := drv.Start(ctx, clusterbench.ClusterConfig{
+				Nodes:        numNodes,
+				Partitions:   numPartitions,
+				DataDir:      t.TempDir(),
+				FSync:        false,
+				ObjStoreURL:  objURL,
+				S3PutLatency: 200 * time.Microsecond,
+				S3GetLatency: 100 * time.Microsecond,
+				Extra: map[string]string{
+					"initial_leader": "1",
+					"batch_window":   "1ms",
+				},
+			}); err != nil {
+				t.Fatalf("Start(%q, 64 partitions): %v", tc.name, err)
+			}
+
+			// Write distinct values for the EXACT SAME user key "shared-key" across all
+			// 64 partitions concurrently to verify SharedDB key isolation under -race.
+			const sharedKey = "shared-key"
+			var wg sync.WaitGroup
+			errCh := make(chan error, numPartitions)
+			for p := uint64(1); p <= numPartitions; p++ {
+				p := p
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					val := fmt.Sprintf("part-%03d-isolated-value", p)
+					if err := drv.Put(ctx, p, []byte(sharedKey), []byte(val)); err != nil {
+						errCh <- fmt.Errorf("Put(p%d): %w", p, err)
+					}
+				}()
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+
+			// Verify 100% partition key isolation via linearizable Get AND GetFromNode.
+			ld := drv.(clusterbench.LeaderAwareDriver)
+			rv := drv.(clusterbench.ReplicaVerifyDriver)
+			for p := uint64(1); p <= numPartitions; p++ {
+				want := fmt.Sprintf("part-%03d-isolated-value", p)
+				got, found, err := drv.Get(ctx, p, []byte(sharedKey), clusterbench.ReadLinearizable)
+				if err != nil || !found || string(got) != want {
+					t.Fatalf("%s: Linearizable Get(p%d, %q) = (%q,%v,%v), want (%q,true,nil)",
+						tc.name, p, sharedKey, got, found, err, want)
+				}
+				leaderID, ok := ld.LeaderNode(p)
+				if !ok || leaderID < 1 || leaderID > numNodes {
+					t.Fatalf("%s: LeaderNode(p%d) = (%d,%v)", tc.name, p, leaderID, ok)
+				}
+				rgot, rfound, rerr := rv.GetFromNode(ctx, leaderID, p, []byte(sharedKey))
+				if rerr != nil || !rfound || string(rgot) != want {
+					t.Fatalf("%s: GetFromNode(node=%d, p%d, %q) = (%q,%v,%v), want (%q,true,nil)",
+						tc.name, leaderID, p, sharedKey, rgot, rfound, rerr, want)
+				}
+			}
+
+			// Verify O(1) FD & bounded goroutine ceilings plus accurate StorageLayout.
+			tel, err := drv.Telemetry(ctx)
+			if err != nil {
+				t.Fatalf("%s: Telemetry: %v", tc.name, err)
+			}
+			t.Logf("%s (64 partitions): layout=%s open_fds=%d goroutines=%d disk_bytes=%d",
+				tc.name, tel.StorageLayout, tel.OpenFDs, tel.Goroutines, tel.DiskBytes)
+			if tel.StorageLayout != tc.wantLayout {
+				t.Fatalf("%s: StorageLayout = %q, want %q", tc.name, tel.StorageLayout, tc.wantLayout)
+			}
+			if tel.OpenFDs <= 0 || tel.OpenFDs >= 250 {
+				t.Fatalf("%s: OpenFDs = %d, want in (0, 250) across 64 partitions", tc.name, tel.OpenFDs)
+			}
+			if tel.Goroutines <= 0 || tel.Goroutines >= 400 {
+				t.Fatalf("%s: Goroutines = %d, want in (0, 400) across 64 partitions", tc.name, tel.Goroutines)
+			}
+
+			// Whole-DB snapshot rejoin must fail closed with ErrUnsupported in SharedDB mode.
+			if _, err := drv.TriggerSnapshotAndRejoin(ctx, 1, 3); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("%s: TriggerSnapshotAndRejoin in SharedDB mode = %v, want ErrUnsupported", tc.name, err)
+			}
+
+			if err := drv.Close(); err != nil {
+				t.Fatalf("%s: Close: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDrivers_GroupWALFsyncCountTelemetry(t *testing.T) {
+	for _, drvName := range []string{
+		treedbcluster.DriverNameSelfHosted,
+		treedbcluster.DriverNameHot,
+	} {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, err := clusterbench.NewDriver(drvName)
+			if err != nil {
+				t.Fatalf("NewDriver(%q): %v", drvName, err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			if err := drv.Start(ctx, clusterbench.ClusterConfig{
+				Nodes:      3,
+				Partitions: 2,
+				DataDir:    t.TempDir(),
+				FSync:      true,
+				Extra:      map[string]string{"initial_leader": "1"},
+			}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer func() { _ = drv.Close() }()
+
+			for i := 0; i < 4; i++ {
+				if err := drv.Put(ctx, uint64(i%2+1), []byte(fmt.Sprintf("k-%d", i)), []byte("v")); err != nil {
+					t.Fatalf("Put %d: %v", i, err)
+				}
+			}
+
+			tel, err := drv.Telemetry(ctx)
+			if err != nil {
+				t.Fatalf("Telemetry: %v", err)
+			}
+			if tel.FSyncCount <= 0 {
+				t.Fatalf("%s: expected FSyncCount > 0 with FSync=true, got %d", drvName, tel.FSyncCount)
+			}
+			if tel.StorageLayout != "dedicated-per-partition-treedb+groupwal" {
+				t.Fatalf("%s: StorageLayout = %q, want dedicated-per-partition-treedb+groupwal", drvName, tel.StorageLayout)
+			}
+		})
+	}
+}
