@@ -1,0 +1,39 @@
+{
+  "generated_at": "2026-12-16T06:31:28Z",
+  "db_dir": "/data/treedb_hits",
+  "engine": "column",
+  "omit_primary_key_index": true,
+  "profile": "durable",
+  "compression": "minlz",
+  "effective_workers": 16,
+  "effective_batch_size": 256000,
+  "effective_target_batch_mb": 1024,
+  "rows_inserted": 99997497,
+  "files_processed": 1,
+  "load_seconds": 1722.394639474,
+  "checkpoint_seconds": 0.176514898,
+  "compacted": true,
+  "compaction_seconds": 1313.658457278,
+  "parts_before_compact": 969,
+  "parts_after_compact": 227,
+  "disk_before_compact_wal_excl_bytes": 12691684330,
+  "disk_total_bytes": 10098502318,
+  "disk_wal_excl_bytes": 9960085157,
+  "queries_passed": 1,
+  "queries_failed": 0,
+  "queries": [
+    {
+      "index": 0,
+      "name": "Q0",
+      "sql": "SELECT COUNT(*) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.037494011
+      ],
+      "first_sec": 0.037494011,
+      "best_sec": 0.037494011,
+      "median_sec": 0.037494011
+    }
+  ]
+}

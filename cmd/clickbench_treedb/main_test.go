@@ -239,8 +239,8 @@ func TestEffectiveIngestConfigScaling(t *testing.T) {
 	colCfg := base
 	colCfg.Engine = "column"
 	cw, cbs, cmb := effectiveIngestConfig(colCfg, 105)
-	if cw > 4 || cbs > 8192 || cmb > 12 {
-		t.Fatalf("column 105-col should be tightly capped: got w=%d bs=%d mb=%d", cw, cbs, cmb)
+	if cw != 16 || cbs != 256000 || cmb != 64 {
+		t.Fatalf("column engine should honor caller limits (bounded by IngestFiles global byte budget): got w=%d bs=%d mb=%d", cw, cbs, cmb)
 	}
 
 	hybCfg := base
@@ -248,9 +248,6 @@ func TestEffectiveIngestConfigScaling(t *testing.T) {
 	hw, hbs, hmb := effectiveIngestConfig(hybCfg, 25)
 	if hw > 4 || hbs > 20000 || hmb > 16 {
 		t.Fatalf("hybrid 25-col should be memory-bounded: got w=%d bs=%d mb=%d", hw, hbs, hmb)
-	}
-	if hbs <= cbs {
-		t.Fatalf("hybrid 25-col batch size (%d) should exceed column 105-col (%d)", hbs, cbs)
 	}
 
 	smallCfg := runConfig{
