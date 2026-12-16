@@ -162,7 +162,7 @@ func NewFaultTCPMesh(nodes int, delay, jitter time.Duration) (*FaultTCPMesh, err
 	for id := 1; id <= nodes; id++ {
 		tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
 			ListenAddr:    "127.0.0.1:0",
-			SendQueueSize: 512,
+			SendQueueSize: 2048,
 			DialTimeout:   500 * time.Millisecond,
 			WriteTimeout:  2 * time.Second,
 		})
@@ -191,6 +191,26 @@ func NewFaultTCPMesh(nodes int, delay, jitter time.Duration) (*FaultTCPMesh, err
 	}, nil
 }
 
+var (
+	_ safekeeper.Transport               = (*FaultTCPMesh)(nil)
+	_ safekeeper.ScopedTransportProvider = (*FaultTCPMesh)(nil)
+)
+
+// Register binds nodeID to handler on the default (unscoped) group.
+func (m *FaultTCPMesh) Register(nodeID uint64, handler safekeeper.MessageHandler) {
+	m.ScopedTransport("").Register(nodeID, handler)
+}
+
+// Unregister removes nodeID from routing on the default (unscoped) group.
+func (m *FaultTCPMesh) Unregister(nodeID uint64) {
+	m.ScopedTransport("").Unregister(nodeID)
+}
+
+// Send routes msg on the default (unscoped) group through the fault mesh.
+func (m *FaultTCPMesh) Send(ctx context.Context, msg *raftpb.Message) error {
+	return m.ScopedTransport("").Send(ctx, msg)
+}
+
 // ScopedTransport returns a safekeeper.Transport multiplexed under groupKey
 // over the fault-injecting TCPTransport mesh.
 func (m *FaultTCPMesh) ScopedTransport(groupKey string) safekeeper.Transport {
@@ -198,6 +218,42 @@ func (m *FaultTCPMesh) ScopedTransport(groupKey string) safekeeper.Transport {
 		mesh:     m,
 		groupKey: groupKey,
 	}
+}
+
+// NodeTransport returns a per-node safekeeper.Transport that implements
+// safekeeper.ScopedTransportProvider for safekeeper.NewEngine, isolating every
+// groupKey over this fault-injecting TCPTransport mesh.
+func (m *FaultTCPMesh) NodeTransport(nodeID int) safekeeper.Transport {
+	return &nodeFaultTransport{
+		mesh:   m,
+		nodeID: uint64(nodeID),
+	}
+}
+
+type nodeFaultTransport struct {
+	mesh   *FaultTCPMesh
+	nodeID uint64
+}
+
+var (
+	_ safekeeper.Transport               = (*nodeFaultTransport)(nil)
+	_ safekeeper.ScopedTransportProvider = (*nodeFaultTransport)(nil)
+)
+
+func (n *nodeFaultTransport) ScopedTransport(groupKey string) safekeeper.Transport {
+	return n.mesh.ScopedTransport(groupKey)
+}
+
+func (n *nodeFaultTransport) Register(nodeID uint64, handler safekeeper.MessageHandler) {
+	n.mesh.Register(nodeID, handler)
+}
+
+func (n *nodeFaultTransport) Unregister(nodeID uint64) {
+	n.mesh.Unregister(nodeID)
+}
+
+func (n *nodeFaultTransport) Send(ctx context.Context, msg *raftpb.Message) error {
+	return n.mesh.Send(ctx, msg)
 }
 
 func (m *FaultTCPMesh) WireBytesSent() int64 { return m.wireBytesSent.Load() }
@@ -429,57 +485,6 @@ func (s *scopedFaultTransport) Send(ctx context.Context, msg *raftpb.Message) er
 		return s.mesh.sendImmediate(ctx, s.groupKey, from, to, msg)
 	}
 	return s.mesh.sendDelayed(s.groupKey, from, to, msg, delay)
-}
-
-// countingWALStore wraps a production *safekeeper.DiskWALStore so Driver
-// Telemetry reports logical WAL durability sync operations (Save, Compact, and
-// non-empty SaveCompactSnapshot) when FSync is enabled. Because DiskWALStore in
-// the pinned treedb-cluster module does not export an internal per-syscall
-// counter, this wrapper tracks logical WAL durability sync calls and remains 0
-// whenever FSync is disabled.
-type countingWALStore struct {
-	inner      *safekeeper.DiskWALStore
-	fsync      bool
-	fsyncCount *atomic.Int64
-}
-
-var (
-	_ safekeeper.WALStore            = (*countingWALStore)(nil)
-	_ safekeeper.CompactableWALStore = (*countingWALStore)(nil)
-)
-
-func (w *countingWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
-	err := w.inner.Save(hs, snap, entries)
-	if err == nil && w.fsync && w.fsyncCount != nil {
-		w.fsyncCount.Add(1)
-	}
-	return err
-}
-
-func (w *countingWALStore) Load() (safekeeper.WALState, error) {
-	return w.inner.Load()
-}
-
-func (w *countingWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
-	err := w.inner.SaveCompactSnapshot(hs, snap)
-	hasSnap := snap != nil && (len(snap.GetData()) > 0 || snap.GetMetadata().GetIndex() > 0)
-	hasHS := hs != nil && (hs.GetTerm() > 0 || hs.GetVote() > 0 || hs.GetCommit() > 0)
-	if err == nil && w.fsync && w.fsyncCount != nil && (hasSnap || hasHS) {
-		w.fsyncCount.Add(1)
-	}
-	return err
-}
-
-func (w *countingWALStore) Compact(upToIndex uint64) error {
-	err := w.inner.Compact(upToIndex)
-	if err == nil && w.fsync && w.fsyncCount != nil {
-		w.fsyncCount.Add(1)
-	}
-	return err
-}
-
-func (w *countingWALStore) Close() error {
-	return w.inner.Close()
 }
 
 // p2pCountingReadCloser accounts HTTP body bytes transferred over P2P snapshots.
