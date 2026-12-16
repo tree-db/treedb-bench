@@ -89,21 +89,23 @@ type partState struct {
 	// concurrent Propose calls so persisted watermark matches ExportSnapshotCut.
 	snapExportMu sync.RWMutex
 
-	mu             sync.RWMutex
-	epoch          uint64
-	primaryNodeID  int
-	activeLoglet   virtuallog.Loglet
-	epochLoglets   map[uint64]virtuallog.Loglet
-	hosts          map[int]*virtuallog.PartitionHost
-	hostDirs       map[int]string
-	hostEpochs     map[int]uint64
-	needFailover   bool
-	localSnapETag  string
-	lastSnapEpoch  uint64
-	p2pSnapshots   []p2pSnapshotRef
-	walAttemptSeq  uint64
-	dirAttemptSeq  uint64
-	p2pSnapCounter uint64
+	mu                sync.RWMutex
+	epoch             uint64
+	primaryNodeID     int
+	activeLoglet      virtuallog.Loglet
+	epochLoglets      map[uint64]virtuallog.Loglet
+	coldClaimedEpoch  uint64
+	coldClaimedLoglet *s3cas.Loglet
+	hosts             map[int]*virtuallog.PartitionHost
+	hostDirs          map[int]string
+	hostEpochs        map[int]uint64
+	needFailover      bool
+	localSnapETag     string
+	lastSnapEpoch     uint64
+	p2pSnapshots      []p2pSnapshotRef
+	walAttemptSeq     uint64
+	dirAttemptSeq     uint64
+	p2pSnapCounter    uint64
 }
 
 // Driver implements ClusterDriver, CASDriver, AppendTxnDriver,
@@ -145,8 +147,10 @@ type Driver struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	syncNudgeCh chan uint64
-	syncWG      sync.WaitGroup
+	standbyMu      sync.Mutex
+	standbyPending map[uint64]struct{}
+	standbyWakeCh  chan struct{}
+	syncWG         sync.WaitGroup
 
 	opSeq      atomic.Uint64
 	fsyncCount atomic.Int64
@@ -328,6 +332,13 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 		}
 	}
 
+	if d.mode == modeHot || d.mode == modeSelfHosted {
+		d.standbyMu.Lock()
+		d.standbyPending = make(map[uint64]struct{}, cfg.Partitions)
+		d.standbyWakeCh = make(chan struct{}, 1)
+		d.standbyMu.Unlock()
+	}
+
 	d.started = true
 	d.mu.Unlock()
 
@@ -344,7 +355,6 @@ func (d *Driver) Start(ctx context.Context, cfg clusterbench.ClusterConfig) erro
 	}
 
 	if d.mode == modeHot || d.mode == modeSelfHosted {
-		d.syncNudgeCh = make(chan uint64, 256)
 		d.syncWG.Add(1)
 		go d.runStandbySyncLoop()
 	}
@@ -513,6 +523,12 @@ func (d *Driver) openSafekeeperLoglet(ctx context.Context, ps *partState, epoch 
 		}
 	}
 
+	mesh := d.getMesh()
+	if mesh == nil {
+		closeWals()
+		return nil, clusterbench.ErrClosed
+	}
+
 	groupKey := fmt.Sprintf("p%d/e%d/%d", ps.partition, epoch, attempt)
 	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
 		PartitionID:      ps.partID,
@@ -523,7 +539,7 @@ func (d *Driver) openSafekeeperLoglet(ctx context.Context, ps *partState, epoch 
 		ElectionTick:     safekeeperElectionTick,
 		HeartbeatTick:    safekeeperHeartTick,
 		QuiesceIdleTicks: safekeeperQuiesceTicks,
-		Transport:        d.mesh.ScopedTransport(groupKey),
+		Transport:        mesh.ScopedTransport(groupKey),
 		WALFactory: func(nodeID uint64) safekeeper.WALStore {
 			return wals[nodeID]
 		},
@@ -535,7 +551,7 @@ func (d *Driver) openSafekeeperLoglet(ctx context.Context, ps *partState, epoch 
 
 	// Preserve current killed-node fault state on the newly created epoch Loglet.
 	for id := 1; id <= d.cfg.Nodes; id++ {
-		if d.mesh.IsNodeKilled(id) {
+		if mesh.IsNodeKilled(id) {
 			_ = sk.KillNode(uint64(id))
 		}
 	}
@@ -956,6 +972,17 @@ func (d *Driver) markNeedFailover(ps *partState) {
 	ps.mu.Unlock()
 }
 
+func (d *Driver) getMesh() *FaultTCPMesh {
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return nil
+	}
+	mesh := d.mesh
+	d.mu.RUnlock()
+	return mesh
+}
+
 func (d *Driver) isNodeKilledOrPaused(nodeID int) bool {
 	if d.mode == modeCold {
 		d.coldMu.RLock()
@@ -963,7 +990,11 @@ func (d *Driver) isNodeKilledOrPaused(nodeID int) bool {
 		d.coldMu.RUnlock()
 		return res
 	}
-	return d.mesh.IsNodeKilled(nodeID) || d.mesh.IsNodePaused(nodeID)
+	mesh := d.getMesh()
+	if mesh == nil {
+		return true
+	}
+	return mesh.IsNodeKilled(nodeID) || mesh.IsNodePaused(nodeID)
 }
 
 func (d *Driver) isNodeHealthyCold(nodeID int) bool {
@@ -974,13 +1005,14 @@ func (d *Driver) isNodeHealthyCold(nodeID int) bool {
 }
 
 func (d *Driver) reachesMajority(nodeID int) bool {
-	if d.mesh.IsNodeKilled(nodeID) || d.mesh.IsNodePaused(nodeID) {
+	mesh := d.getMesh()
+	if mesh == nil || mesh.IsNodeKilled(nodeID) || mesh.IsNodePaused(nodeID) {
 		return false
 	}
 	majority := d.cfg.Nodes/2 + 1
 	reachable := 0
 	for id := 1; id <= d.cfg.Nodes; id++ {
-		if d.mesh.CanBidirectionalReach(nodeID, id) {
+		if mesh.CanBidirectionalReach(nodeID, id) {
 			reachable++
 		}
 	}
@@ -1000,7 +1032,8 @@ func (d *Driver) isPrimaryHealthy(ps *partState, nodeID int, activeLoglet virtua
 		}
 		return true
 	}
-	if d.mesh.IsNodeKilled(nodeID) || d.mesh.IsNodePaused(nodeID) {
+	mesh := d.getMesh()
+	if mesh == nil || mesh.IsNodeKilled(nodeID) || mesh.IsNodePaused(nodeID) {
 		return false
 	}
 	if !d.reachesMajority(nodeID) {
@@ -1008,7 +1041,7 @@ func (d *Driver) isPrimaryHealthy(ps *partState, nodeID int, activeLoglet virtua
 	}
 	if sk, ok := activeLoglet.(*safekeeper.Loglet); ok {
 		if lid := int(sk.LeaderID()); lid > 0 && lid <= d.cfg.Nodes {
-			if !d.mesh.CanBidirectionalReach(nodeID, lid) {
+			if !mesh.CanBidirectionalReach(nodeID, lid) {
 				return false
 			}
 		}
@@ -1026,6 +1059,11 @@ func (d *Driver) pickFailoverTarget(ps *partState, activeLoglet virtuallog.Logle
 		return 0
 	}
 
+	mesh := d.getMesh()
+	if mesh == nil {
+		return 0
+	}
+
 	var leaderID int
 	if sk, ok := activeLoglet.(*safekeeper.Loglet); ok {
 		leaderID = int(sk.LeaderID())
@@ -1034,14 +1072,14 @@ func (d *Driver) pickFailoverTarget(ps *partState, activeLoglet virtuallog.Logle
 		if leaderID == 0 {
 			return true
 		}
-		return d.mesh.CanBidirectionalReach(id, leaderID)
+		return mesh.CanBidirectionalReach(id, leaderID)
 	}
 
 	// Prefer: (1) unpartitioned node reaching leader + majority,
 	// (2) any live node reaching leader + majority (e.g. majorities-ring pivot),
 	// (3) any live node reaching majority.
 	for id := 1; id <= d.cfg.Nodes; id++ {
-		if !d.mesh.IsNodePartitioned(id) && reachesLeader(id) && d.reachesMajority(id) {
+		if !mesh.IsNodePartitioned(id) && reachesLeader(id) && d.reachesMajority(id) {
 			return id
 		}
 	}
@@ -1109,10 +1147,20 @@ func (d *Driver) ensureHealthyPrimary(ctx context.Context, ps *partState) (*virt
 		host *virtuallog.PartitionHost
 		err  error
 	}
+	foBudget := 10 * time.Second
+	if d.mode == modeCold {
+		foBudget = 30 * time.Second
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > foBudget {
+			foBudget = rem
+		}
+	}
+
 	resCh := make(chan foOutcome, 1)
 	go func() {
 		defer func() { <-ps.failoverSem }()
-		foCtx, foCancel := context.WithTimeout(d.baseCtx, 4*time.Second)
+		foCtx, foCancel := context.WithTimeout(d.baseCtx, foBudget)
 		defer foCancel()
 		var (
 			h   *virtuallog.PartitionHost
@@ -1250,9 +1298,11 @@ func (d *Driver) failoverSafekeeperLocked(ctx context.Context, ps *partState) (*
 	ps.hostEpochs[targetID] = nextEpoch
 	ps.needFailover = false
 	var killedIDs []int
-	for id := 1; id <= d.cfg.Nodes; id++ {
-		if d.mesh.IsNodeKilled(id) {
-			killedIDs = append(killedIDs, id)
+	if mesh := d.getMesh(); mesh != nil {
+		for id := 1; id <= d.cfg.Nodes; id++ {
+			if mesh.IsNodeKilled(id) {
+				killedIDs = append(killedIDs, id)
+			}
 		}
 	}
 	ps.mu.Unlock()
@@ -1710,11 +1760,15 @@ func (d *Driver) reopenReplicaHostLocked(ctx context.Context, ps *partState, nod
 }
 
 func (d *Driver) advanceHealthyStandbysLocked(ctx context.Context, ps *partState, primaryID int, curEpoch uint64, curLoglet virtuallog.Loglet) {
+	mesh := d.getMesh()
+	if mesh == nil {
+		return
+	}
 	for id := 1; id <= d.cfg.Nodes; id++ {
 		if id == primaryID {
 			continue
 		}
-		if d.mesh.IsNodeKilled(id) || d.mesh.IsNodePaused(id) || !d.mesh.CanBidirectionalReach(primaryID, id) {
+		if mesh.IsNodeKilled(id) || mesh.IsNodePaused(id) || !mesh.CanBidirectionalReach(primaryID, id) {
 			continue
 		}
 		ps.mu.RLock()
@@ -1784,6 +1838,8 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 	curEpoch := ps.epoch
 	oldPrimaryID := ps.primaryNodeID
 	oldLoglet := ps.activeLoglet
+	claimedEpoch := ps.coldClaimedEpoch
+	claimedLoglet := ps.coldClaimedLoglet
 	targetID := d.pickFailoverTarget(ps, oldLoglet)
 	ps.mu.RUnlock()
 
@@ -1809,27 +1865,56 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 			}
 		}
 	}
-	nextEpoch := remoteEpoch + 1
 
-	// Open writable nextEpoch S3CAS Loglet. This atomically updates
-	// epoch_manifest.json via PutIfMatch and archives the superseded epoch into
-	// sealed_epoch_<prev>.json (fencing any previous owner immediately!).
-	nextLoglet, err := d.openS3CASLoglet(ctx, ps, nextEpoch, targetID, false)
-	if err != nil {
-		return nil, fmt.Errorf("%s: partition %d claim cold epoch %d: %w", d.name, ps.partition, nextEpoch, err)
+	// If a prior failover attempt already claimed an epoch on S3CAS before
+	// failing during replay, resume that claimed epoch instead of claiming yet
+	// another epoch and compounding replay depth.
+	var (
+		nextEpoch  uint64
+		prevEpoch  uint64
+		nextLoglet *s3cas.Loglet
+	)
+	if claimedLoglet != nil && claimedEpoch > curEpoch && claimedEpoch >= remoteEpoch && claimedLoglet.IsWriteEligible() {
+		nextEpoch = claimedEpoch
+		prevEpoch = claimedEpoch - 1
+		nextLoglet = claimedLoglet
+	} else {
+		if claimedLoglet != nil {
+			ps.mu.Lock()
+			if ps.coldClaimedLoglet == claimedLoglet {
+				ps.coldClaimedEpoch = 0
+				ps.coldClaimedLoglet = nil
+			}
+			ps.mu.Unlock()
+			_ = claimedLoglet.Close()
+		}
+		nextEpoch = remoteEpoch + 1
+		prevEpoch = remoteEpoch
+
+		// Open writable nextEpoch S3CAS Loglet. This atomically updates
+		// epoch_manifest.json via PutIfMatch and archives the superseded epoch into
+		// sealed_epoch_<prev>.json (fencing any previous owner immediately!).
+		var err error
+		nextLoglet, err = d.openS3CASLoglet(ctx, ps, nextEpoch, targetID, false)
+		if err != nil {
+			return nil, fmt.Errorf("%s: partition %d claim cold epoch %d: %w", d.name, ps.partition, nextEpoch, err)
+		}
+		ps.mu.Lock()
+		ps.coldClaimedEpoch = nextEpoch
+		ps.coldClaimedLoglet = nextLoglet
+		ps.mu.Unlock()
 	}
 
-	// Verify sealed_epoch_<remoteEpoch>.json actually landed (heal from
+	// Verify sealed_epoch_<prevEpoch>.json actually landed (heal from
 	// epoch_manifest.json's PrevSealed if a synthetic S3Sim 412 tricked PutIfAbsent).
-	if remoteEpoch > 0 {
-		sealedKey := s3cas.SealedEpochManifestKey(ps.snapPrefix, remoteEpoch)
+	if prevEpoch > 0 {
+		sealedKey := s3cas.SealedEpochManifestKey(ps.snapPrefix, prevEpoch)
 		if _, statErr := d.objBackend.Stat(ctx, sealedKey); errors.Is(statErr, objstore.ErrNotFound) {
 			if raw, gerr := d.objBackend.Get(ctx, s3cas.EpochManifestKey(ps.snapPrefix)); gerr == nil {
 				var cur s3cas.EpochManifest
-				if json.Unmarshal(raw, &cur) == nil && cur.PrevSealed != nil && cur.PrevSealed.Epoch == remoteEpoch && cur.PrevSealed.Sealed {
+				if json.Unmarshal(raw, &cur) == nil && cur.PrevSealed != nil && cur.PrevSealed.Epoch == prevEpoch && cur.PrevSealed.Sealed {
 					if herr := d.ensureSealedManifestPersisted(ctx, ps.snapPrefix, *cur.PrevSealed); herr != nil {
-						_ = nextLoglet.Close()
-						return nil, fmt.Errorf("%s: partition %d persist sealed epoch %d: %w", d.name, ps.partition, remoteEpoch, herr)
+						return nil, fmt.Errorf("%s: partition %d persist sealed epoch %d: %w", d.name, ps.partition, prevEpoch, herr)
 					}
 				}
 			}
@@ -1852,7 +1937,6 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 	if baseEpoch < nextEpoch {
 		baseArch, aerr := openArchivedS3CASLoglet(ctx, d.objBackend, ps.snapPrefix, ps.partID, baseEpoch)
 		if aerr != nil {
-			_ = nextLoglet.Close()
 			return nil, fmt.Errorf("%s: partition %d open archived base epoch %d: %w", d.name, ps.partition, baseEpoch, aerr)
 		}
 		h, herr := virtuallog.OpenReplicaHost(ctx, d.hostConfig(ps, targetID, freshDir, baseArch), virtuallog.ReplicaOptions{
@@ -1860,7 +1944,6 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 		})
 		if herr != nil {
 			_ = baseArch.Close()
-			_ = nextLoglet.Close()
 			return nil, fmt.Errorf("%s: partition %d open cold base host epoch %d: %w", d.name, ps.partition, baseEpoch, herr)
 		}
 		archClosers := []virtuallog.Loglet{baseArch}
@@ -1874,21 +1957,18 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 			if aerr != nil {
 				_ = h.CloseLocalOnly()
 				closeArches()
-				_ = nextLoglet.Close()
 				return nil, fmt.Errorf("%s: partition %d open archived epoch %d: %w", d.name, ps.partition, e, aerr)
 			}
 			archClosers = append(archClosers, arch)
 			if ferr := h.FollowEpoch(ctx, arch); ferr != nil {
 				_ = h.CloseLocalOnly()
 				closeArches()
-				_ = nextLoglet.Close()
 				return nil, fmt.Errorf("%s: partition %d follow archived epoch %d: %w", d.name, ps.partition, e, ferr)
 			}
 		}
 		if perr := h.PromoteToPrimary(ctx, nextLoglet); perr != nil {
 			_ = h.CloseLocalOnly()
 			closeArches()
-			_ = nextLoglet.Close()
 			return nil, fmt.Errorf("%s: partition %d promote cold host to epoch %d: %w", d.name, ps.partition, nextEpoch, perr)
 		}
 		closeArches()
@@ -1896,7 +1976,6 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 	} else {
 		h, herr := virtuallog.OpenPartitionHost(ctx, d.hostConfig(ps, targetID, freshDir, nextLoglet))
 		if herr != nil {
-			_ = nextLoglet.Close()
 			return nil, fmt.Errorf("%s: partition %d open cold primary epoch %d: %w", d.name, ps.partition, nextEpoch, herr)
 		}
 		newHost = h
@@ -1911,6 +1990,8 @@ func (d *Driver) failoverColdLocked(ctx context.Context, ps *partState) (*virtua
 	ps.epoch = nextEpoch
 	ps.activeLoglet = nextLoglet
 	ps.epochLoglets[nextEpoch] = nextLoglet
+	ps.coldClaimedEpoch = 0
+	ps.coldClaimedLoglet = nil
 	ps.primaryNodeID = targetID
 	ps.hosts[targetID] = newHost
 	ps.hostDirs[targetID] = freshDir
@@ -1966,11 +2047,17 @@ func (d *Driver) ensureSealedManifestPersisted(ctx context.Context, prefix strin
 // -----------------------------------------------------------------------------
 
 func (d *Driver) nudgeStandbySync(partition uint64) {
-	if d.syncNudgeCh == nil {
+	d.standbyMu.Lock()
+	if d.standbyPending == nil || d.standbyWakeCh == nil {
+		d.standbyMu.Unlock()
 		return
 	}
+	d.standbyPending[partition] = struct{}{}
+	wakeCh := d.standbyWakeCh
+	d.standbyMu.Unlock()
+
 	select {
-	case d.syncNudgeCh <- partition:
+	case wakeCh <- struct{}{}:
 	default:
 	}
 }
@@ -1981,8 +2068,30 @@ func (d *Driver) runStandbySyncLoop() {
 		select {
 		case <-d.baseCtx.Done():
 			return
-		case p := <-d.syncNudgeCh:
-			d.syncHealthyStandbysForPartition(p)
+		case <-d.standbyWakeCh:
+			for {
+				if d.baseCtx.Err() != nil {
+					return
+				}
+				d.standbyMu.Lock()
+				if len(d.standbyPending) == 0 {
+					d.standbyMu.Unlock()
+					break
+				}
+				dirty := make([]uint64, 0, len(d.standbyPending))
+				for p := range d.standbyPending {
+					dirty = append(dirty, p)
+					delete(d.standbyPending, p)
+				}
+				d.standbyMu.Unlock()
+
+				for _, p := range dirty {
+					if d.baseCtx.Err() != nil {
+						return
+					}
+					d.syncHealthyStandbysForPartition(p)
+				}
+			}
 		}
 	}
 }
@@ -2166,6 +2275,7 @@ func (d *Driver) KillNode(ctx context.Context, nodeID int) error {
 		return clusterbench.ErrInvalidNode
 	}
 	parts := d.snapshotPartsLocked()
+	mesh := d.mesh
 	d.mu.RUnlock()
 
 	if d.mode == modeCold {
@@ -2187,7 +2297,10 @@ func (d *Driver) KillNode(ctx context.Context, nodeID int) error {
 		return nil
 	}
 
-	d.mesh.SeverNode(nodeID)
+	if mesh == nil {
+		return clusterbench.ErrClosed
+	}
+	mesh.SeverNode(nodeID)
 	for _, ps := range parts {
 		ps.mu.Lock()
 		old := ps.hosts[nodeID]
@@ -2231,6 +2344,7 @@ func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
 		return clusterbench.ErrInvalidNode
 	}
 	parts := d.snapshotPartsLocked()
+	mesh := d.mesh
 	d.mu.RUnlock()
 
 	if d.mode == modeCold {
@@ -2241,7 +2355,10 @@ func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
 		return nil
 	}
 
-	d.mesh.ReviveNode(nodeID)
+	if mesh == nil {
+		return clusterbench.ErrClosed
+	}
+	mesh.ReviveNode(nodeID)
 	for _, ps := range parts {
 		if !d.acquireFailoverSem(ctx, ps) {
 			if d.baseCtx.Err() != nil {
@@ -2259,7 +2376,7 @@ func (d *Driver) RestartNode(ctx context.Context, nodeID int) error {
 				toReopen = append(toReopen, nodeID)
 			}
 			for id := 1; id <= d.cfg.Nodes; id++ {
-				if id != nodeID && ps.hosts[id] == nil && !d.mesh.IsNodeKilled(id) && !d.mesh.IsNodePaused(id) && d.reachesMajority(id) {
+				if id != nodeID && ps.hosts[id] == nil && !mesh.IsNodeKilled(id) && !mesh.IsNodePaused(id) && d.reachesMajority(id) {
 					toReopen = append(toReopen, id)
 				}
 			}
@@ -2301,9 +2418,13 @@ func (d *Driver) reviveSafekeeperForRejoin(nodeID int, heldPS *partState) error 
 		return clusterbench.ErrNotStarted
 	}
 	parts := d.snapshotPartsLocked()
+	mesh := d.mesh
 	d.mu.RUnlock()
 
-	d.mesh.ReviveNode(nodeID)
+	if mesh == nil {
+		return clusterbench.ErrClosed
+	}
+	mesh.ReviveNode(nodeID)
 	d.restartSafekeeperMembersForPart(nodeID, heldPS)
 	for _, ps := range parts {
 		if ps == heldPS {
@@ -2325,6 +2446,7 @@ func (d *Driver) PartitionNode(nodeID int) error {
 		d.mu.RUnlock()
 		return clusterbench.ErrInvalidNode
 	}
+	mesh := d.mesh
 	d.mu.RUnlock()
 
 	if d.mode == modeCold {
@@ -2333,7 +2455,10 @@ func (d *Driver) PartitionNode(nodeID int) error {
 		d.coldMu.Unlock()
 		return nil
 	}
-	d.mesh.PartitionNode(nodeID)
+	if mesh == nil {
+		return clusterbench.ErrClosed
+	}
+	mesh.PartitionNode(nodeID)
 	return nil
 }
 
@@ -2344,6 +2469,7 @@ func (d *Driver) HealNetwork() error {
 		return clusterbench.ErrNotStarted
 	}
 	parts := d.snapshotPartsLocked()
+	mesh := d.mesh
 	d.mu.RUnlock()
 
 	if d.mode == modeCold {
@@ -2354,7 +2480,10 @@ func (d *Driver) HealNetwork() error {
 		return nil
 	}
 
-	d.mesh.HealAll()
+	if mesh == nil {
+		return clusterbench.ErrClosed
+	}
+	mesh.HealAll()
 	for _, ps := range parts {
 		ps.mu.RLock()
 		activeSK, _ := ps.activeLoglet.(*safekeeper.Loglet)
@@ -2368,8 +2497,8 @@ func (d *Driver) HealNetwork() error {
 }
 
 func (d *Driver) SetLinkDelay(delay, jitter time.Duration) {
-	if d.mesh != nil {
-		d.mesh.SetLinkDelay(delay, jitter)
+	if mesh := d.getMesh(); mesh != nil {
+		mesh.SetLinkDelay(delay, jitter)
 	}
 }
 
@@ -2430,6 +2559,7 @@ func (d *Driver) PauseNode(nodeID int) error {
 		d.mu.RUnlock()
 		return clusterbench.ErrInvalidNode
 	}
+	mesh := d.mesh
 	d.mu.RUnlock()
 
 	if d.mode == modeCold {
@@ -2438,7 +2568,10 @@ func (d *Driver) PauseNode(nodeID int) error {
 		d.coldMu.Unlock()
 		return nil
 	}
-	d.mesh.PauseNode(nodeID)
+	if mesh == nil {
+		return clusterbench.ErrClosed
+	}
+	mesh.PauseNode(nodeID)
 	return nil
 }
 
@@ -2453,6 +2586,7 @@ func (d *Driver) ResumeNode(nodeID int) error {
 		return clusterbench.ErrInvalidNode
 	}
 	parts := d.snapshotPartsLocked()
+	mesh := d.mesh
 	d.mu.RUnlock()
 
 	if d.mode == modeCold {
@@ -2461,7 +2595,10 @@ func (d *Driver) ResumeNode(nodeID int) error {
 		d.coldMu.Unlock()
 		return nil
 	}
-	d.mesh.ResumeNode(nodeID)
+	if mesh == nil {
+		return clusterbench.ErrClosed
+	}
+	mesh.ResumeNode(nodeID)
 	for _, ps := range parts {
 		ps.mu.RLock()
 		activeSK, _ := ps.activeLoglet.(*safekeeper.Loglet)
@@ -3135,12 +3272,17 @@ func (d *Driver) Close() error {
 			}
 			delete(ps.hosts, id)
 		}
-		loglets := make([]virtuallog.Loglet, 0, len(ps.epochLoglets))
+		loglets := make([]virtuallog.Loglet, 0, len(ps.epochLoglets)+1)
 		for e, l := range ps.epochLoglets {
 			if l != nil {
 				loglets = append(loglets, l)
 			}
 			delete(ps.epochLoglets, e)
+		}
+		if ps.coldClaimedLoglet != nil {
+			loglets = append(loglets, ps.coldClaimedLoglet)
+			ps.coldClaimedLoglet = nil
+			ps.coldClaimedEpoch = 0
 		}
 		ps.activeLoglet = nil
 		ps.mu.Unlock()
@@ -3154,10 +3296,9 @@ func (d *Driver) Close() error {
 		}
 	}
 
-	d.mu.Lock()
+	d.mu.RLock()
 	mesh := d.mesh
-	d.mesh = nil
-	d.mu.Unlock()
+	d.mu.RUnlock()
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	for _, srv := range p2pSrvs {
@@ -3168,6 +3309,9 @@ func (d *Driver) Close() error {
 	if mesh != nil {
 		_ = mesh.Close()
 	}
+	d.mu.Lock()
+	d.mesh = nil
+	d.mu.Unlock()
 	if ownS3 != nil {
 		_ = ownS3.Close()
 	}

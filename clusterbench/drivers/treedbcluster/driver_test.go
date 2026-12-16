@@ -1039,3 +1039,85 @@ func TestDrivers_ConcurrentMultiPartitionSnapshotRejoin(t *testing.T) {
 		})
 	}
 }
+
+func TestDrivers_ConcurrentCloseWithReadsAndFaults(t *testing.T) {
+	for _, drvName := range []string{
+		treedbcluster.DriverNameHot,
+		treedbcluster.DriverNameSelfHosted,
+	} {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, _ := startTestCluster(t, drvName, 3, 1, false)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			if err := drv.Put(ctx, 1, []byte("k"), []byte("v")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+
+			rv := drv.(clusterbench.ReplicaVerifyDriver)
+			pd := drv.(clusterbench.PauseableDriver)
+			lm := drv.(clusterbench.LinkMatrixDriver)
+
+			stopCh := make(chan struct{})
+			var wg sync.WaitGroup
+
+			// Concurrent GetFromNode readers across all nodes.
+			for nodeID := 1; nodeID <= 3; nodeID++ {
+				nodeID := nodeID
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-stopCh:
+							return
+						default:
+							rctx, rcancel := context.WithTimeout(ctx, 200*time.Millisecond)
+							_, _, _ = rv.GetFromNode(rctx, nodeID, 1, []byte("k"))
+							rcancel()
+						}
+					}
+				}()
+			}
+
+			// Concurrent fault handlers overlapping with Close().
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; ; i++ {
+					select {
+					case <-stopCh:
+						return
+					default:
+						switch i % 6 {
+						case 0:
+							_ = drv.PartitionNode(3)
+						case 1:
+							_ = drv.HealNetwork()
+						case 2:
+							_ = pd.PauseNode(3)
+						case 3:
+							_ = pd.ResumeNode(3)
+						case 4:
+							_ = lm.BlockLink(1, 3)
+						case 5:
+							drv.SetLinkDelay(time.Millisecond, 0)
+							_, _ = drv.Telemetry()
+						}
+					}
+				}
+			}()
+
+			time.Sleep(40 * time.Millisecond)
+			if err := drv.Close(); err != nil {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("Close: %v", err)
+			}
+			time.Sleep(25 * time.Millisecond)
+			close(stopCh)
+			wg.Wait()
+		})
+	}
+}
