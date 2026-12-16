@@ -111,10 +111,14 @@ refresh, `treedb v0.1.10` (`3df8e13cc`) adds Wave 10 (`#303`–`#306`,
   to **1,945,147 docs/s** (**3.78×** SQLite Native
   `514,403`), and TreeDB JSON rose **+7.5%** to **1,546,790 docs/s**
   (**3.24×** SQLite JSON `477,327`).
-- **Raw TreeDB engine (`unified-bench`, 800k keys):** `Batch Write` jumped
-  **+35.8%** on `wal_on_fast` (**10,762,205** / **10,463,799 ops/s** vs. Dec 15
-  `7,924,791`), `Batch Random` rose **+29.5%** (**6,538,548** / **6,450,845**),
-  and `Prefix Scan` reached **5,286,767 ops/s**.
+- **Raw TreeDB engine (`unified-bench`, 800k keys):** on `wal_on_fast`,
+  `Batch Write` jumped **+35.8%** with checkpoint between tests
+  (**10,762,205** vs. Dec 15 `7,924,791`) and **+39.4%** without checkpoint
+  (**10,463,799** vs. Dec 15 `7,506,376`); `Batch Random` rose **+29.5%**
+  checkpoint (**6,538,548** vs. `5,047,380`) and **+27.7%** no-checkpoint
+  (**6,450,845** vs. `5,053,336`); and `Prefix Scan` reached **5,286,767**
+  checkpoint (`+4.9%` vs. `5,041,952`) and **5,244,437** no-checkpoint
+  (`+7.3%` vs. `4,886,810`).
 
 ## Repeating durable inserts
 
