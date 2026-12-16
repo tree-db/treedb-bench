@@ -109,7 +109,10 @@ Never rank a partial group.
   uses unsupported multi-table operations and storage options. Report
   account_rows and scale separately from the requested size. Minimum
   scale one means 100,000 accounts. Check transaction counts, history and
-  balances. Keep aborted runs out of comparisons.
+  balances. A zero exit can include failed transactions. The runner checks
+  completed, planned and failed counts before parsing latencies. See the
+  failed cell's reason and its pgbench.log and pgbench_log.* files. Keep
+  aborted or incomplete runs out of comparisons.
 - process_cpu_seconds covers the whole cell including setup and shutdown.
   max_child_rss_kib is the largest child high-water mark, not a simultaneous
   sum. Disk bytes include the private cluster or service data directories,
