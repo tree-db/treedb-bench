@@ -542,15 +542,31 @@
               (catch Throwable _ nil)))
           urls)))
 
+(def ^:private ancestor-safe-pkill-script
+  (str "anc=\" \"; pid=$$; "
+       "while [ -n \"$pid\" ] && [ \"$pid\" -gt 1 ]; do "
+       "anc=\"${anc}${pid} \"; "
+       "pid=$(ps -o ppid= -p \"$pid\" 2>/dev/null | tr -d '[:space:]'); "
+       "done; "
+       "pids=$(pgrep -f -- \"$1\") || exit $?; "
+       "matched=0; "
+       "for p in $pids; do "
+       "case \"$anc\" in *\" $p \"*) continue ;; esac; "
+       "if kill -9 \"$p\" 2>/dev/null; then matched=1; fi; "
+       "done; "
+       "[ \"$matched\" -eq 1 ]"))
+
 (defn kill-process-cmd-args
-  "Builds pkill arguments for os-kill-process-nemesis that cannot self-match
-  Jepsen's own SSH `bash -c \"... pkill ...\"` wrapper process.
-  - For simple executable names fitting Linux TASK_COMM_LEN (<= 15 UTF-8 bytes,
-    matching `jepsen.nemesis/hammer-time`'s `killall`), uses exact comm matching
-    (`pkill -9 -x <name>`).
-  - For longer names or full-cmdline patterns, uses `pkill -9 -f` and wraps a
-    plain leading character in a single-char bracket class (`[x]rest`) so the
-    pattern never matches its own command line."
+  "Builds process-kill command arguments for os-kill-process-nemesis that cannot
+  self-match Jepsen's own SSH `sudo bash -c` wrapper process while preserving
+  full POSIX ERE regex semantics:
+  - For simple executable names fitting Linux TASK_COMM_LEN (<= 15 UTF-8 bytes
+    with no regex metacharacters, matching `jepsen.nemesis/hammer-time`'s
+    `killall`), uses exact comm matching (`pkill -9 -x <name>`).
+  - For longer names, full paths, or regex patterns (e.g. `.*treedb-node`,
+    `.+/treedb-controlplane`), runs `pgrep -f -- \"$1\"` and walks the ancestor
+    PID chain (`$$` -> `bash` -> `sudo` -> `sshd`) so wrapper processes are
+    excluded without rewriting the caller's regex."
   [proc-pattern]
   (let [p (str/trim (str proc-pattern))]
     (cond
@@ -558,17 +574,12 @@
       (throw (ex-info "os-container --process-name must be non-blank"
                       {:process-name proc-pattern}))
 
-      (and (re-matches #"[A-Za-z0-9._-]+" p)
+      (and (re-matches #"[A-Za-z0-9_-]+" p)
            (<= (count (.getBytes p "UTF-8")) 15))
       [:pkill :-9 :-x p]
 
-      (re-matches #"[A-Za-z0-9._/\-]" (subs p 0 1))
-      (let [first-ch (subs p 0 1)
-            rest-str (subs p 1)]
-        [:pkill :-9 :-f (str "[" first-ch "]" rest-str)])
-
       :else
-      [:pkill :-9 :-f p])))
+      [:sh :-c ancestor-safe-pkill-script "_" p])))
 
 (defn os-kill-process-nemesis
   "Phase 1 OS-level SIGKILL nemesis for standalone treedb-cluster containers.
@@ -581,7 +592,9 @@
   [proc-pattern restart-cmd]
   (let [killed-atom (atom #{})
         kill-args (kill-process-cmd-args proc-pattern)
-        kill-desc (str/join " " (map #(if (keyword? %) (name %) (str %)) kill-args))]
+        kill-desc (if (= :pkill (first kill-args))
+                    (str/join " " (map #(if (keyword? %) (name %) (str %)) kill-args))
+                    (str "pgrep/kill -9 -f " (pr-str proc-pattern)))]
     (reify nemesis/Nemesis
       (setup! [this _test] this)
       (invoke! [_ test op]
