@@ -35,3 +35,19 @@ class ClientTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "original"):
                 asyncio.run(probe.asyncpg_probe())
         conn.close.assert_awaited_once_with(timeout=5)
+
+    def test_verify_changes_before_undo(self):
+        import os
+        with patch.dict(os.environ, PROBE_TABLE="test", PROBE_DSN="unused", INJECT="0"):
+            import probe
+            steps = list(probe.statements())
+        for i, (name, _, _) in enumerate(steps):
+            if name in ("restore", "rollback"):
+                self.assertEqual(steps[i-1][1:], (probe.select, "temporary" if name == "restore" else "uncommitted"))
+
+    def test_readback_error_is_not_calibration(self):
+        failure = run.parse('{"status":"failed","stage":"readback","sqlstate":null}', 1)
+        self.assertFalse(run.calibrated(failure))
+        injected = run.parse('{"status":"failed","stage":"readback","reason":"injected"}', 1)
+        self.assertTrue(run.calibrated(injected))
+        self.assertFalse(run.calibrated(dict(injected, sqlstate="08006")))

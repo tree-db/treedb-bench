@@ -14,6 +14,10 @@ upsert = f"INSERT INTO {table} VALUES (1, %s) ON CONFLICT (id) DO UPDATE SET lab
 select = f"SELECT label FROM {table} WHERE id=1"
 
 
+class InjectedMismatch(ValueError):
+    pass
+
+
 def check(value, expected):
     if value != expected:
         raise ValueError("unexpected value")
@@ -23,11 +27,13 @@ def statements():
     yield "begin", "BEGIN", None
     yield "savepoint", "SAVEPOINT s", None
     yield "update", f"UPDATE {table} SET label='temporary' WHERE id=1 RETURNING label", "temporary"
+    yield "before_restore", select, "temporary"
     yield "restore", "ROLLBACK TO SAVEPOINT s", None
     yield "check", select, "committed"
     yield "update", f"UPDATE {table} SET label='uncommitted' WHERE id=1 RETURNING label", "uncommitted"
+    yield "before_rollback", select, "uncommitted"
     yield "rollback", "ROLLBACK", None
-    yield "readback", select, "wrong" if os.environ["INJECT"] == "1" else "committed"
+    yield "readback", select, "committed"
 
 
 def psycopg_probe():
@@ -46,7 +52,10 @@ def psycopg_probe():
         for stage, sql, expected in statements():
             cur = conn.execute(sql)
             if expected is not None:
-                check(cur.fetchall(), [(expected,)])
+                values = cur.fetchall()
+                check(values, [(expected,)])
+                if stage == "readback" and os.environ["INJECT"] == "1" and values != [("wrong",)]:
+                    raise InjectedMismatch()
 
 
 async def asyncpg_probe():
@@ -123,5 +132,5 @@ if __name__ == "__main__":
         error = getattr(exc, "orig", exc)
         statement = getattr(exc, "statement", None) if stage == "introspect" else None
         print(json.dumps(dict(status="failed", stage=stage, sqlstate=getattr(error, "sqlstate", None),
-                              statement=statement)))
+                              statement=statement, reason="injected" if isinstance(exc, InjectedMismatch) else None)))
         sys.exit(1)

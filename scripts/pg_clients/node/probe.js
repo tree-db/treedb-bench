@@ -23,6 +23,8 @@ async function run(db) {
       await tx.exec("SAVEPOINT s");
       stage = "update";
       assert.equal((await tx.rows(`UPDATE ${table} SET label='temporary' WHERE id=1 RETURNING label`))[0].label, "temporary");
+      stage = "before_restore";
+      assert.deepEqual((await tx.rows(select)).map(row => row.label), ["temporary"]);
       stage = "restore";
       await tx.exec("ROLLBACK TO SAVEPOINT s");
       stage = "check";

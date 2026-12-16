@@ -98,9 +98,11 @@ func check(table string, exec execute, get query) error {
 		{"begin", "BEGIN", "", nil},
 		{"savepoint", "SAVEPOINT s", "", nil},
 		{"update", "UPDATE " + table + " SET label='temporary' WHERE id=1 RETURNING label", "temporary", nil},
+		{"before_restore", read, "temporary", nil},
 		{"restore", "ROLLBACK TO SAVEPOINT s", "", nil},
 		{"check", read, "committed", nil},
 		{"update", "UPDATE " + table + " SET label='uncommitted' WHERE id=1 RETURNING label", "uncommitted", nil},
+		{"before_rollback", read, "uncommitted", nil},
 		{"rollback", "ROLLBACK", "", nil},
 		{"readback", read, "committed", nil},
 	} {

@@ -1,10 +1,11 @@
 {
-  "reference_version": 170005,
+  "reference_version": 170012,
   "engine_sha": "33faaf8080000c48a9c1f9d7a6ef5d4689ce388d",
   "negative": {
     "status": "failed",
     "stage": "readback",
-    "sqlstate": null
+    "sqlstate": null,
+    "reason": "injected"
   },
   "clients": {
     "psycopg": {

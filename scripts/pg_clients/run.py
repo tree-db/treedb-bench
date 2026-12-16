@@ -12,7 +12,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 CLIENTS = ("psycopg", "asyncpg", "sqlalchemy", "pgx", "gorm", "prisma", "drizzle")
 STAGES = ("setup", "connect", "migrate", "introspect", "insert", "upsert", "begin",
-          "savepoint", "update", "restore", "check", "update_before_rollback", "rollback", "readback", "close")
+          "savepoint", "update", "before_restore", "before_rollback", "restore", "check", "update_before_rollback", "rollback", "readback", "close")
 
 
 def parse(stdout, code):
@@ -30,7 +30,10 @@ def parse(stdout, code):
         state = obj.get("sqlstate") or ""
         state = state if re.fullmatch("[A-Z0-9]{5}", str(state)) else None
         status = "setup" if stage == "setup" else "unsupported" if state == "0A000" else "failed"
-        return dict(status=status, stage=stage, sqlstate=state)
+        result = dict(status=status, stage=stage, sqlstate=state)
+        if obj.get("reason") == "injected":
+            result["reason"] = "injected"
+        return result
     return {"status": "setup"}
 
 
@@ -65,6 +68,10 @@ def probe(client, dsn, inject=False):
     return result
 
 
+def calibrated(negative):
+    return negative == dict(status="failed", stage="readback", sqlstate=None, reason="injected")
+
+
 def pair(client, reference, target):
     control = probe(client, reference)
     candidate = probe(client, target) if control["status"] == "passed" else {"status": "blocked"}
@@ -87,7 +94,7 @@ def main():
             parser.error("use PostgreSQL 17 as reference")
     with args.out.open("x") as f:
         negative = probe("psycopg", ref, inject=True)
-        valid = negative == dict(status="failed", stage="readback", sqlstate=None)
+        valid = calibrated(negative)
         matrix = {c: pair(c, ref, target) for c in args.client or CLIENTS} if valid else {}
         versions = {k: importlib.metadata.version(k) for k in ("psycopg", "asyncpg", "SQLAlchemy", "alembic")}
         for pkg in ("@prisma/client", "drizzle-orm", "pg"):
