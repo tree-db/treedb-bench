@@ -269,6 +269,38 @@ YCSB F 194 reads · 206 read-modify-writes
 | TreeDB NativeWire | 48.2 | 45.8–51.7 | 67.109 / 268.435 / 268.435 | 1.60 | 12.26 |
 | TreeDB Embedded SQL | 1,068.4 | 1,068.3–1,079.9 | 4.194 / 8.389 / 16.777 | 0.59 | 1.62 |
 
+## Read-path changes
+
+Two narrower experiments isolate work inside the server. Both ran on the same
+Ryzen 7 9700X Linux host with Go 1.26.3, 64,000 rows, 128-byte payloads and
+the fast storage profile. The table shows four-client medians from
+[416 measurements including controls](read-paths.tsv). The pgwire client uses
+prepared binary messages over loopback. Embedded SQL runs in process.
+These experiments exclude durable update and cross-host costs.
+
+| Query | API | Before → after, queries/s | Before → after, p99 µs |
+| --- | --- | ---: | ---: |
+| Secondary, key only | pgwire | 39,333 → 170,114 | 317.0 → 56.7 |
+| Secondary, payload | pgwire | 38,012 → 143,418 | 327.4 → 68.7 |
+| Secondary, key only | Embedded SQL | 40,950 → 224,844 | 622.1 → 64.8 |
+| Secondary, payload | Embedded SQL | 39,408 → 192,076 | 650.8 → 30.0 |
+| Primary, 128 rows | pgwire | 77,888 → 89,035 | 124.9 → 107.7 |
+
+[Secondary reads](https://github.com/tree-db/treedb/pull/361) compare
+cda71d6 with 7b8096c over four visits of 12,000 queries per source and case.
+The covered projection eliminated two document fetches. Payloads still come
+from the same snapshot. A tail increase for Embedded SQL point reads did
+not recur over six CPU-pinned visits of 50,000 queries per source and case.
+
+[Range streaming](https://github.com/tree-db/treedb/pull/386) compares
+1e4316d with 53191f3 over six visits of 22,000 queries per source and case.
+Both sides use the same updated benchmark reader. Allocations fell from
+155 to 28 per 128-row query. In the longer 100,000-query controls,
+secondary throughput fell 0.1–0.7% and p99 rose 0.5–3.0%. Four-client point
+p99 moved from 34.70 to 34.72 µs after an initial 5% increase.
+Both PRs include the commands and profile results. Compare within each
+experiment using the same iteration count, query, client count and API.
+
 ## Interim integration
 
 The [local merge](integration/merge.json) combines the transaction, view,
@@ -302,6 +334,6 @@ Follow the [matrix guide](../../../scripts/pg_matrix/README.md) to reproduce set
 The smoke used the default smoke preset. The pilot used the full preset filtered by
 `--suite ycsb --records 64000 --clients 4 --ops 4000 --timeout 240`.
 For short pilots use `--ops 400 --timeout 150` and one of `--workload A`,
-`--workload B --workload C` or `--workload D --workload E`.
+`--workload B --workload C` `--workload D --workload E` or `--workload F`.
 Machine-specific scratch paths have been removed from failure records.
 Run `sha256sum -c SHA256SUMS` here to check the archived inputs.
