@@ -17,6 +17,18 @@ import (
 
 const nativeIDIndex = "ycsb_id"
 
+// ErrUnsupportedFeature is code 3 in the pinned NativeWire protocol. The
+// engine's declaration is internal, but WireError exposes the decoded code.
+const nativeUnsupportedFeatureCode = 3
+
+func classifyNativeError(err error) error {
+	var remote *nativewire.WireError
+	if errors.As(err, &remote) && remote.Code == nativeUnsupportedFeatureCode {
+		return errors.Join(errUnsupported, err)
+	}
+	return err
+}
+
 type nativeClient struct {
 	wire   *nativewire.Client
 	handle nativewire.CollectionHandle
@@ -26,7 +38,7 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 	b := backend{ackEvidence: "NativeWire AckSynced on every insert batch and update"}
 	admin, err := nativewire.DialContext(ctx, "tcp", cfg.NativeAddr)
 	if err != nil {
-		return b, err
+		return b, classifyNativeError(err)
 	}
 	var createAttempted, createAcknowledged bool
 	b.cleanup = func(ctx context.Context) error {
@@ -37,13 +49,13 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 		// Use a fresh client in case the benchmark connection timed out.
 		drop, dropErr := nativewire.DialContext(ctx, "tcp", cfg.NativeAddr)
 		if dropErr != nil {
-			return errors.Join(err, dropErr)
+			return errors.Join(err, classifyNativeError(dropErr))
 		}
 		dropped, dropErr := drop.DropCollection(nativeMetadataContext(ctx), cfg.Target)
 		if dropErr == nil && !dropped && !createAcknowledged {
 			dropErr = fmt.Errorf("NativeWire collection %q may still be created after teardown; reconcile the target", cfg.Target)
 		}
-		return errors.Join(err, dropErr, closeNativeClient(drop))
+		return errors.Join(err, classifyNativeError(dropErr), closeNativeClient(drop))
 	}
 
 	index := collections.IndexDefinition{
@@ -52,7 +64,7 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 	if cfg.Precreated {
 		list, err := admin.ListCollections(ctx)
 		if err != nil {
-			return b, err
+			return b, classifyNativeError(err)
 		}
 		var existing *collections.CollectionMeta
 		for i := range list {
@@ -87,23 +99,27 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 			Indexes: []collections.IndexDefinition{index},
 		})
 		if err != nil {
+			err = classifyNativeError(err)
+			if errors.Is(err, errUnsupported) {
+				createAttempted = false
+			}
 			return b, err
 		}
 		createAcknowledged = true
 	}
 	handle, err := admin.OpenCollection(ctx, cfg.Target)
 	if err != nil {
-		return b, err
+		return b, classifyNativeError(err)
 	}
 	b.admin = &nativeClient{admin, handle}
 	b.connect = func(ctx context.Context) (client, error) {
 		wire, err := nativewire.DialContext(ctx, "tcp", cfg.NativeAddr)
 		if err != nil {
-			return nil, err
+			return nil, classifyNativeError(err)
 		}
 		handle, err := wire.OpenCollection(ctx, cfg.Target)
 		if err != nil {
-			return nil, errors.Join(err, closeNativeClient(wire))
+			return nil, errors.Join(classifyNativeError(err), closeNativeClient(wire))
 		}
 		return &nativeClient{wire, handle}, nil
 	}
@@ -142,7 +158,7 @@ func (c *nativeClient) insert(ctx context.Context, rows []record) error {
 	}
 	got, err := c.wire.InsertBatchHandle(ctx, c.handle, collections.DocumentFormatBSON, ids, docs, nativewire.AckSynced)
 	if err != nil {
-		return err
+		return classifyNativeError(err)
 	}
 	if len(got) != len(rows) {
 		return fmt.Errorf("insert returned %d IDs, expected %d", len(got), len(rows))
@@ -163,7 +179,7 @@ func (c *nativeClient) update(ctx context.Context, row record) error {
 	fields := []collections.BSONSetField{{Key: "payload", Value: bson.RawValue{Type: typ, Value: value}}}
 	matched, modified, err := c.wire.UpdateBSONSetHandle(ctx, c.handle, nativeID(row.ID), fields, nativewire.AckSynced)
 	if err != nil {
-		return err
+		return classifyNativeError(err)
 	}
 	if matched != 1 || modified != 1 {
 		return fmt.Errorf("update matched %d and modified %d rows, expected 1 each", matched, modified)
@@ -174,7 +190,7 @@ func (c *nativeClient) update(ctx context.Context, row record) error {
 func (c *nativeClient) read(ctx context.Context, id int64) (record, error) {
 	docs, present, err := c.wire.GetManyHandle(ctx, c.handle, [][]byte{nativeID(id)})
 	if err != nil {
-		return record{}, err
+		return record{}, classifyNativeError(err)
 	}
 	if len(docs) != 1 || len(present) != 1 {
 		return record{}, errors.New("point read returned invalid batch shape")
@@ -195,7 +211,7 @@ func (c *nativeClient) scan(ctx context.Context, first, last int64) ([]record, e
 		Limit:          int(last-first) + 2,
 	})
 	if err != nil {
-		return nil, err
+		return nil, classifyNativeError(err)
 	}
 	if result.Truncated || len(result.IDs) != len(result.Docs) {
 		return nil, errors.New("ordered NativeWire range returned truncated or invalid results")
@@ -228,7 +244,7 @@ func decodeNative(doc []byte) (record, error) {
 
 func (c *nativeClient) count(ctx context.Context) (int64, error) {
 	result, err := c.wire.CountDocuments(ctx, nativewire.CollectionHandleRef(c.handle), collections.DocumentFilter{}, collections.CountOptions{})
-	return result.Count, err
+	return result.Count, classifyNativeError(err)
 }
 
 func (c *nativeClient) close() error {

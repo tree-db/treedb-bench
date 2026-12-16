@@ -479,7 +479,57 @@ func testSQLWireDeadline(t *testing.T, stage string) {
 	}
 }
 
+type noNativeSmokeMutations struct{}
+
+func (noNativeSmokeMutations) SubmitCommandEntryV1(context.Context, []byte, nativewire.ClusterRequestMetadata) (nativewire.ClusterSubmitResult, error) {
+	return nativewire.ClusterSubmitResult{}, errors.New("unexpected mutation submission")
+}
+
+func TestNativeUnsupportedCount(t *testing.T) {
+	addr, manager := startNativeSmokeWithSubmitter(t, noNativeSmokeMutations{})
+	const target = "unsupported_count"
+	_, err := manager.CreateCollection(&collections.CollectionMeta{
+		Name:    target,
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{Name: nativeIDIndex, Field: "id", ValueType: collections.IndexValueInt64, Unique: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	cfg.Arm, cfg.NativeAddr, cfg.Target, cfg.Precreated = nativeWire, addr, target, true
+	b, err := openNativeBackend(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := b.cleanup(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	})
+	_, err = b.admin.count(t.Context())
+	var remote *nativewire.WireError
+	if !errors.Is(err, errUnsupported) || !errors.As(err, &remote) || !strings.Contains(remote.Message, "local-only command") {
+		t.Fatalf("count error = %v, want unsupported status with the remote error", err)
+	}
+	previousSHA := engineBuildSHA
+	engineBuildSHA = strings.Repeat("a", 40)
+	t.Cleanup(func() { engineBuildSHA = previousSHA })
+	var stdout, stderr bytes.Buffer
+	code := cli(t.Context(), []string{"-arm", nativeWire, "-native-addr", addr, "-target", target, "-precreated"}, &stdout, &stderr)
+	if code != 2 || !strings.Contains(stdout.String(), `"status":"unsupported"`) ||
+		!strings.Contains(stdout.String(), "local-only command") || stderr.Len() != 0 {
+		t.Fatalf("CLI status = %d, stdout = %s, stderr = %s", code, stdout.String(), stderr.String())
+	}
+}
+
 func startNativeSmoke(t *testing.T) string {
+	t.Helper()
+	addr, _ := startNativeSmokeWithSubmitter(t, nil)
+	return addr
+}
+
+func startNativeSmokeWithSubmitter(t *testing.T, submitter nativewire.ClusterSubmitter) (string, *collections.CollectionManager) {
 	t.Helper()
 	engine, err := backenddb.Open(treedb.Options{Dir: t.TempDir(), Durability: treedb.DurabilityDurable})
 	if err != nil {
@@ -491,7 +541,7 @@ func startNativeSmoke(t *testing.T) string {
 		}
 	})
 	manager := collections.NewCollectionManager(engine)
-	server := nativewire.NewServer(nativewire.ServerOptions{Collections: manager, Backend: engine})
+	server := nativewire.NewServer(nativewire.ServerOptions{Collections: manager, Backend: engine, ClusterSubmitter: submitter})
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -509,7 +559,7 @@ func startNativeSmoke(t *testing.T) string {
 			t.Error(err)
 		}
 	})
-	return listener.Addr().String()
+	return listener.Addr().String(), manager
 }
 
 func startPGWireSmoke(t *testing.T) string {

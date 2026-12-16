@@ -170,6 +170,9 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 		err = finishOperation(connectCtx, done, err)
 		if err != nil {
 			r.Reason = fmt.Sprintf("connect worker %d: %v", i, err)
+			if errors.Is(err, errUnsupported) {
+				r.Status = "unsupported"
+			}
 			return r
 		}
 		workers[i].versions = make(map[int64]uint64)
