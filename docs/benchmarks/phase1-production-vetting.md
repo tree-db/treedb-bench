@@ -135,7 +135,9 @@ While Phase 1.5 cut `fsync` amplification by **12×** (`76,109` → `4,005` fsyn
 
 ## 5. Live Official `jepsen-io/jepsen` Verification Receipts (`host111`, Docker `treedb-jepsen-control:local`)
 
-Settings for all 12 runs: `nodes=3`, `partitions=4`, `concurrency=4`, `rate=20`, `time-limit=36s`, `nemesis=all`, `nemesis-interval=2s`, official `jepsen 0.3.8` / `knossos 0.3.12` (linearizable CAS register) + `elle 0.2.2` (strict-serializable `list-append`).
+Settings for all 12 runs: `nodes=3`, `partitions=4`, `fsync=false`, `nemesis-mode=http-bridge`, `concurrency=4`, `rate=20`, `time-limit=36s`, `nemesis=all`, `nemesis-interval=2s`, official `jepsen 0.3.8` / `knossos 0.3.12` (linearizable CAS register) + `elle 0.2.2` (strict-serializable `list-append`).
+
+> **Storage Configuration Scope:** In `clusterbench/drivers/treedbcluster/driver.go`, `sharedDBPartitionThreshold` is `4`, so `partitions=4` qualifies the **dedicated per-partition TreeDB** path combined with the Phase 1.5 `GroupWALStore`, shared `safekeeper.Engine`, pipelined `PartitionHost.Propose`, O(limit) `readCommittedRecords`, and `s3cas` zero-reflection manifest encoder. The `SharedDB` (`Partitions > 4`) prefix-isolation path is covered by Go `-race` tests (`TestDrivers_Dense64PartitionsSharedDBAndGroupWAL`) and requires a `partitions > 4` Jepsen run before claiming Jepsen qualification of `SharedDB` specifically.
 
 ### Post-Phase 1.5 Re-Qualification (`tree-db/treedb-cluster@45f8eb08` / `tree-db/treedb-bench@41ab3e25`, 6/6 PASS)
 
