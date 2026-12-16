@@ -623,3 +623,195 @@ func TestDrivers_JepsenHTTPServerEndToEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestSelfHosted_CompactedWALRollingPrimaryCrashesAndRebuild(t *testing.T) {
+	drv, s3 := startTestCluster(t, treedbcluster.DriverNameSelfHosted, 3, 1, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	expected := make(map[string]string)
+	putKey := func(k, v string) {
+		t.Helper()
+		var lastErr error
+		for attempt := 0; attempt < 20; attempt++ {
+			wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+			err := drv.Put(wctx, 1, []byte(k), []byte(v))
+			wcancel()
+			if err == nil {
+				expected[k] = v
+				return
+			}
+			lastErr = err
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("Put(%q) failed after retries: %v", k, lastErr)
+	}
+
+	// 1. Write pre-compaction keys while all 3 nodes are healthy.
+	for i := 0; i < 24; i++ {
+		putKey(fmt.Sprintf("pre-%02d", i), fmt.Sprintf("pre-val-%02d", i))
+	}
+
+	// 2. Kill node 2 BEFORE burst writes + snapshot compaction so node 2's local
+	//    DB directory falls strictly behind the compacted Safekeeper WAL floor.
+	if err := drv.KillNode(ctx, 2); err != nil {
+		t.Fatalf("KillNode(2): %v", err)
+	}
+
+	// 3. Write burst keys and run TriggerSnapshotAndRejoin(1, 3), exporting a P2P
+	//    snapshot on node 1 and compacting Safekeeper WAL below the snapshot index.
+	for i := 0; i < 32; i++ {
+		putKey(fmt.Sprintf("burst-%02d", i), fmt.Sprintf("burst-val-%02d", i))
+	}
+	snapRes, err := drv.TriggerSnapshotAndRejoin(ctx, 1, 3)
+	if err != nil {
+		t.Fatalf("TriggerSnapshotAndRejoin: %v", err)
+	}
+	if snapRes.SnapshotBytes <= 0 {
+		t.Fatalf("expected SnapshotBytes > 0, got %+v", snapRes)
+	}
+
+	// 4. Write post-compaction keys.
+	for i := 0; i < 16; i++ {
+		putKey(fmt.Sprintf("post-%02d", i), fmt.Sprintf("post-val-%02d", i))
+	}
+
+	// 5. Restart node 2 (its old local dir is behind compacted WAL, forcing P2P
+	//    snapshot restore + WAL tail replay), then run rolling primary crashes
+	//    across ALL 3 nodes so every node takes over primary after compaction.
+	if err := drv.RestartNode(ctx, 2); err != nil {
+		t.Fatalf("RestartNode(2): %v", err)
+	}
+
+	for round, crashNode := range []int{1, 2, 3, 1} {
+		if err := drv.KillNode(ctx, crashNode); err != nil {
+			t.Fatalf("round %d KillNode(%d): %v", round, crashNode, err)
+		}
+		putKey(fmt.Sprintf("roll-%d-n%d", round, crashNode), fmt.Sprintf("ok-%d", round))
+		if err := drv.RestartNode(ctx, crashNode); err != nil {
+			t.Fatalf("round %d RestartNode(%d): %v", round, crashNode, err)
+		}
+	}
+
+	// 6. Verify 100% of pre-, burst-, post-, and rolling-crash keys via
+	//    linearizable Get AND direct GetFromNode on every node (1..3).
+	rv := drv.(clusterbench.ReplicaVerifyDriver)
+	for k, want := range expected {
+		got, found, err := drv.Get(ctx, 1, []byte(k), clusterbench.ReadLinearizable)
+		if err != nil || !found || string(got) != want {
+			t.Fatalf("Linearizable Get(%q) = (%q,%v,%v), want (%q,true,nil)", k, got, found, err, want)
+		}
+		for nodeID := 1; nodeID <= 3; nodeID++ {
+			deadline := time.Now().Add(5 * time.Second)
+			var (
+				rgot   []byte
+				rfound bool
+				rerr   error
+			)
+			for time.Now().Before(deadline) {
+				rgot, rfound, rerr = rv.GetFromNode(ctx, nodeID, 1, []byte(k))
+				if rerr == nil && rfound && string(rgot) == want {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if rerr != nil || !rfound || string(rgot) != want {
+				t.Fatalf("GetFromNode(node=%d, key=%q) = (%q,%v,%v), want (%q,true,nil)", nodeID, k, rgot, rfound, rerr, want)
+			}
+		}
+	}
+
+	// 7. Verify Mode A selfhosted never touched S3.
+	st := s3.Stats()
+	if st.PutCount != 0 || st.GetCount != 0 || st.BytesWritten != 0 || st.BytesRead != 0 {
+		t.Fatalf("selfhosted touched S3 during compacted rebuild: %+v", st)
+	}
+}
+
+func TestDrivers_FollowerKillRestartReopensHostAndCatchesUp(t *testing.T) {
+	for _, drvName := range []string{
+		treedbcluster.DriverNameHot,
+		treedbcluster.DriverNameSelfHosted,
+	} {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, _ := startTestCluster(t, drvName, 3, 2, true)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			ld := drv.(clusterbench.LeaderAwareDriver)
+			rv := drv.(clusterbench.ReplicaVerifyDriver)
+
+			// Seed keys across both partitions.
+			for p := uint64(1); p <= 2; p++ {
+				if err := drv.Put(ctx, p, []byte("seed"), []byte(fmt.Sprintf("v0-p%d", p))); err != nil {
+					t.Fatalf("Put seed p%d: %v", p, err)
+				}
+			}
+
+			leader1, ok := ld.LeaderNode(1)
+			if !ok {
+				t.Fatalf("LeaderNode(1) not found")
+			}
+			followerID := 3
+			if followerID == leader1 {
+				followerID = 2
+			}
+
+			// Run two full kill -> write -> restart -> verify cycles on followerID.
+			for cycle := 1; cycle <= 2; cycle++ {
+				if err := drv.KillNode(ctx, followerID); err != nil {
+					t.Fatalf("cycle %d KillNode(%d): %v", cycle, followerID, err)
+				}
+				if _, _, err := rv.GetFromNode(ctx, followerID, 1, []byte("seed")); err == nil {
+					t.Fatalf("cycle %d expected GetFromNode to fail while node %d is killed", cycle, followerID)
+				}
+
+				k := fmt.Sprintf("while-down-%d", cycle)
+				v := fmt.Sprintf("val-%d", cycle)
+				for p := uint64(1); p <= 2; p++ {
+					if err := drv.Put(ctx, p, []byte(k), []byte(v)); err != nil {
+						t.Fatalf("cycle %d Put p%d/%s: %v", cycle, p, k, err)
+					}
+				}
+
+				if err := drv.RestartNode(ctx, followerID); err != nil {
+					t.Fatalf("cycle %d RestartNode(%d): %v", cycle, followerID, err)
+				}
+
+				// Host MUST be reopened and caught up immediately after RestartNode.
+				for p := uint64(1); p <= 2; p++ {
+					got, found, err := rv.GetFromNode(ctx, followerID, p, []byte(k))
+					if err != nil || !found || string(got) != v {
+						t.Fatalf("cycle %d GetFromNode(node=%d, p%d, %q) = (%q,%v,%v), want (%q,true,nil)",
+							cycle, followerID, p, k, got, found, err, v)
+					}
+				}
+
+				// Subsequent writes must continue replicating to the reopened standby.
+				afterKey := fmt.Sprintf("after-restart-%d", cycle)
+				afterVal := fmt.Sprintf("after-val-%d", cycle)
+				if err := drv.Put(ctx, 1, []byte(afterKey), []byte(afterVal)); err != nil {
+					t.Fatalf("cycle %d Put %s: %v", cycle, afterKey, err)
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				var (
+					ag   []byte
+					af   bool
+					aerr error
+				)
+				for time.Now().Before(deadline) {
+					ag, af, aerr = rv.GetFromNode(ctx, followerID, 1, []byte(afterKey))
+					if aerr == nil && af && string(ag) == afterVal {
+						break
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+				if aerr != nil || !af || string(ag) != afterVal {
+					t.Fatalf("cycle %d reopened standby node %d missed post-restart write %q: (%q,%v,%v)",
+						cycle, followerID, afterKey, ag, af, aerr)
+				}
+			}
+		})
+	}
+}
