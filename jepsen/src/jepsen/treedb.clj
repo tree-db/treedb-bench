@@ -542,15 +542,59 @@
               (catch Throwable _ nil)))
           urls)))
 
+(def ^:private ancestor-safe-pkill-script
+  (str "anc=\" \"; pid=$$; "
+       "while [ -n \"$pid\" ] && [ \"$pid\" -gt 1 ]; do "
+       "anc=\"${anc}${pid} \"; "
+       "pid=$(ps -o ppid= -p \"$pid\" 2>/dev/null | tr -d '[:space:]'); "
+       "done; "
+       "pids=$(pgrep -f -- \"$1\") || exit $?; "
+       "matched=0; "
+       "for p in $pids; do "
+       "case \"$anc\" in *\" $p \"*) continue ;; esac; "
+       "if kill -9 \"$p\" 2>/dev/null; then matched=1; fi; "
+       "done; "
+       "[ \"$matched\" -eq 1 ]"))
+
+(defn kill-process-cmd-args
+  "Builds process-kill command arguments for os-kill-process-nemesis that cannot
+  self-match Jepsen's own SSH `sudo bash -c` wrapper process while preserving
+  full POSIX ERE regex semantics:
+  - For simple executable names fitting Linux TASK_COMM_LEN (<= 15 UTF-8 bytes
+    with no regex metacharacters, matching `jepsen.nemesis/hammer-time`'s
+    `killall`), uses exact comm matching (`pkill -9 -x <name>`).
+  - For longer names, full paths, or regex patterns (e.g. `.*treedb-node`,
+    `.+/treedb-controlplane`), runs `pgrep -f -- \"$1\"` and walks the ancestor
+    PID chain (`$$` -> `bash` -> `sudo` -> `sshd`) so wrapper processes are
+    excluded without rewriting the caller's regex."
+  [proc-pattern]
+  (let [p (if (some? proc-pattern) (str proc-pattern) "")]
+    (cond
+      (str/blank? p)
+      (throw (ex-info "os-container --process-name must be non-blank"
+                      {:process-name proc-pattern}))
+
+      (and (re-matches #"[A-Za-z0-9_-]+" p)
+           (<= (count (.getBytes p "UTF-8")) 15))
+      [:pkill :-9 :-x p]
+
+      :else
+      [:sh :-c ancestor-safe-pkill-script "_" p])))
+
 (defn os-kill-process-nemesis
   "Phase 1 OS-level SIGKILL nemesis for standalone treedb-cluster containers.
   - Fails closed if `pkill` exits non-zero (never masks missing process via `|| true`).
+  - Avoids `pkill -f` self-killing Jepsen's SSH `bash -c` wrapper.
   - For :kill-leader, queries /v1/health to target the actual leader and fails
     honestly rather than killing a random follower if no leader is identifiable.
   - On :restart-node with no tracked killed nodes, returns a clean no-op instead
     of restarting healthy nodes."
   [proc-pattern restart-cmd]
-  (let [killed-atom (atom #{})]
+  (let [killed-atom (atom #{})
+        kill-args (kill-process-cmd-args proc-pattern)
+        kill-desc (if (= :pkill (first kill-args))
+                    (str/join " " (map #(if (keyword? %) (name %) (str %)) kill-args))
+                    (str "pgrep/kill -9 -f " (pr-str proc-pattern)))]
     (reify nemesis/Nemesis
       (setup! [this _test] this)
       (invoke! [_ test op]
@@ -564,13 +608,13 @@
                 (try
                   (c/on-nodes test [target]
                               (fn [_ _]
-                                (c/su (c/exec :pkill :-9 :-f proc-pattern))))
+                                (c/su (apply c/exec kill-args))))
                   (assoc op :value {:ok true :action "kill-node" :killed target})
                   (catch Throwable e
                     (assoc op :value {:ok false
                                       :action "kill-node"
                                       :target target
-                                      :error (str "pkill -9 -f " proc-pattern " failed on " target ": " (.getMessage e))})))))
+                                      :error (str kill-desc " failed on " target ": " (.getMessage e))})))))
 
             :kill-leader
             (if-let [leader-node (discover-leader-node test)]
@@ -579,13 +623,13 @@
                 (try
                   (c/on-nodes test [leader-node]
                               (fn [_ _]
-                                (c/su (c/exec :pkill :-9 :-f proc-pattern))))
+                                (c/su (apply c/exec kill-args))))
                   (assoc op :value {:ok true :action "kill-leader" :killed leader-node})
                   (catch Throwable e
                     (assoc op :value {:ok false
                                       :action "kill-leader"
                                       :target leader-node
-                                      :error (str "pkill -9 -f " proc-pattern " failed on leader " leader-node ": " (.getMessage e))}))))
+                                      :error (str kill-desc " failed on leader " leader-node ": " (.getMessage e))}))))
               (assoc op :value {:ok false
                                 :action "kill-leader"
                                 :error "kill-leader failed: unable to identify active leader from /v1/health"}))
