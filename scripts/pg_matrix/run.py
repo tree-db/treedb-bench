@@ -14,6 +14,7 @@ import secrets
 import select
 import signal
 import subprocess
+import struct
 import sys
 import tempfile
 import shutil
@@ -89,7 +90,7 @@ def unsupported(c):
     if c.workload == "mixed_rw" and c.clients == 1:
         return "mixed requires a writer and at least one reader"
     if c.workload == "COPY" and c.clients != 1:
-        return "binary COPY loader is single stream"
+        return "text COPY loader is single stream"
     return None
 
 
@@ -219,8 +220,25 @@ def load_text(conn, table, columns, count, row):
         copy_text(conn, f"COPY {table} ({columns}) FROM STDIN", data.encode())
 
 
+def document_plan(original):
+    # One private replay module per fork. Keep predicates, parameter types
+    # and column order untouched. Document projections default to text OIDs.
+    def plan(table, op, payload_bytes=128):
+        sql, arity = original(table, op, payload_bytes)
+        if op == "update":
+            return sql, arity
+        columns = "id,bucket" + ("" if op == "secondary_keyonly" else ",payload")
+        typed = "id::bigint,bucket::bigint" + ("" if op == "secondary_keyonly" else ",payload::bytea")
+        if not sql.startswith("select " + columns + " from "):
+            raise ValueError("unrecognized replay projection")
+        return sql.replace(columns, typed, 1), arity
+    return plan
+
+
 def direct(args, f, cluster, c, out):
     table = {"postgres": "heap_t", "postgres-fdw": "ipc_t"}.get(c.arm, "pgwire_t")
+    if c.arm == "pgwire-document":
+        f.qplan = document_plan(f.qplan)
     state = {}
     n = max(1, args.ops // c.clients)
     with (out / "replay.jsonl").open("w") as log, contextlib.redirect_stdout(log):
@@ -268,7 +286,8 @@ def pgbench(args, cluster, c, env, out):
             proc = subprocess.run([*cmd, *params, "postgres"], cwd=out, stdout=log, stderr=subprocess.STDOUT,
                                   timeout=args.timeout, env={**os.environ, **env, "PGSSLMODE": "disable", "LC_ALL": "C"})
         if proc.returncode:
-            raise RuntimeError("pgbench failed during " + name)
+            message = next((line for line in (out / name).read_text().splitlines() if "ERROR:" in line), "")
+            raise RuntimeError("pgbench failed during " + name + " " + message)
         return (out / name).read_text()
     # Precreate the stock schema on fresh databases. Neither multi-table DROP
     # nor PostgreSQL's fillfactor storage option is portable to pgwire.
@@ -301,6 +320,12 @@ def pgbench(args, cluster, c, env, out):
     if len(times) != c.clients*n or errors:
         raise ValueError("incomplete pgbench transaction logs")
     with cluster.connection() as conn:
+        if c.workload == "select-only":
+            for aid in (1, records // 2, records):
+                if int(conn.scalar(f"SELECT abalance FROM pgbench_accounts WHERE aid={aid}")) != 0:
+                    raise ValueError("incorrect select-only balance")
+            if int(conn.scalar("SELECT count(*) FROM pgbench_history")) != 0:
+                raise ValueError("unexpected writes in select-only workload")
         if c.workload == "tpcb-like":
             history = int(conn.scalar("SELECT count(*) FROM pgbench_history"))
             if history != len(times):
@@ -354,7 +379,7 @@ def run_cell(args, f, c, out):
         signal.alarm(0)
         r.update(status="failed", exception=type(exc).__name__, preserved_area=str(area))
         # Exception messages and environment values can include the PG password.
-        if isinstance(exc, (ValueError, RuntimeError, TimeoutError)) and not re.search(
+        if isinstance(exc, (ValueError, RuntimeError, TimeoutError, AssertionError, struct.error)) and not re.search(
                 "postgres:|postgresql:|password|secret|dsn", str(exc), re.I):
             r.update(reason=str(exc)[:400])
     finally:
