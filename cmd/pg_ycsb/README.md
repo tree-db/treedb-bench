@@ -71,6 +71,8 @@ isolated TreeDB pgwire listener above, use a passwordless loopback URL such as
 PostgreSQL with password authentication, configure certificate and hostname
 verification with `sslmode=verify-full` and the appropriate root certificate.
 The runner creates and drops its external destination unless `-precreated` is given.
+If the SQL server does not acknowledge CREATE or report a definite rejection,
+the failed cell reports a cleanup error with `actual_target` for reconciliation.
 `-target` defaults to `ycsb`. The runner uses it as a prefix for a unique
 external target and reports the resulting name in `actual_target`. With
 `-precreated`, it uses the exact name. Precreated targets must be empty and
@@ -142,11 +144,16 @@ or a backend-reported `unsupported` cell. Invalid invocation is on stderr
 and valid unsupported cells emit JSON. Do not compare the throughput of failed
 or different-semantics cells.
 
-The runner accepts up to 128 workers, 10 million initial records, and 100
-million operations per phase. It uses 16–4096 byte payloads, 1–2000 rows per
-load acknowledgment, and 1–1024 rows per scan. Choose a load batch that fits
+The runner accepts 1–128 workers and requires at least one initial record and
+one measured operation per worker. It accepts up to 10 million initial records
+and 100 million operations per phase. Warmup may have zero operations. It uses
+16–4096 byte payloads, 1–2000 rows per load acknowledgment, and 1–1024 rows per
+scan. Workload E requires the scan length to fit within the initial records.
+Choose a load batch that fits
 the target's configured protocol frame limits. Verification scans all seeded
 rows and reads all acknowledged inserts, so reserve cell time for this pass.
-`-timeout` bounds the cell and `-op-timeout` bounds operations and subsequent
-cleanup. A backend acknowledgment that arrives after the load deadline is
+`-timeout` sets the cell deadline and `-op-timeout` sets operation and cleanup
+deadlines. Cleanup waits for synchronous close and Embedded SQL directory
+removal to finish, then reports a deadline error if they took too long. A
+successful backend acknowledgment that is available after the load deadline is
 counted in the load report alongside the deadline error and a failed cell.

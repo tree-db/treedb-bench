@@ -62,19 +62,18 @@ func openSQLBackend(ctx context.Context, cfg config) (b backend, err error) {
 	db.SetMaxIdleConns(cfg.Clients + 1)
 	table := pq.QuoteIdentifier(cfg.Target)
 	var admin *sqlClient
-	var createAttempted bool
+	var created, createUncertain bool
 	cleanDir := b.cleanup
 	b.cleanup = func(ctx context.Context) error {
 		var err error
 		if admin != nil {
-			if createAttempted && cfg.Arm != embeddedSQL {
-				// The original connection may have been canceled. Return it
-				// before requesting a connection to remove the owned table.
-				err = admin.close()
+			err = admin.close()
+			switch {
+			case created && cfg.Arm != embeddedSQL:
 				_, dropErr := db.ExecContext(ctx, "DROP TABLE IF EXISTS "+table)
 				err = errors.Join(err, dropErr)
-			} else {
-				err = admin.close()
+			case createUncertain && cfg.Arm != embeddedSQL:
+				err = errors.Join(err, fmt.Errorf("CREATE outcome unknown for %q; reconcile the target after the server finishes", cfg.Target))
 			}
 		}
 		err = errors.Join(err, db.Close())
@@ -135,15 +134,24 @@ func openSQLBackend(ctx context.Context, cfg config) (b backend, err error) {
 	case pgwireDoc:
 		ddl = "CREATE TABLE " + table + " (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')"
 	}
-	createAttempted = true
 	if _, err := admin.conn.ExecContext(ctx, ddl); err != nil {
+		createUncertain = !sqlCreateRejected(err)
 		return b, classifySQL(err)
 	}
+	created = true
 	if cfg.Arm == pgwireDoc {
 		index := pq.QuoteIdentifier(cfg.Target + "_id_idx")
 		_, err = admin.conn.ExecContext(ctx, "CREATE UNIQUE INDEX "+index+" ON "+table+" (id ASC) WITH (value_type='int64')")
 	}
 	return b, classifySQL(err)
+}
+
+func sqlCreateRejected(err error) bool {
+	var pgErr *pq.Error
+	if !errors.As(err, &pgErr) || pgErr.Severity != "ERROR" {
+		return false
+	}
+	return pgErr.Code != "40003" && pgErr.Code.Class() != "08"
 }
 
 func makeDatabaseDir(path string) (string, error) {

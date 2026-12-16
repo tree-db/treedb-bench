@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -282,6 +283,125 @@ func TestSQLWireDeadline(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			testSQLWireDeadline(t, stage)
 		})
+	}
+}
+
+type lateExecDriver struct {
+	driver.Conn
+	cancel context.CancelFunc
+}
+
+func (d lateExecDriver) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	d.cancel()
+	return driver.RowsAffected(2), nil
+}
+
+func TestSQLWireRetainsLateAcknowledgment(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	wire, peer := net.Pipe()
+	defer wire.Close()
+	defer peer.Close()
+	conn := pqDeadlineConn{Conn: lateExecDriver{cancel: cancel}, wire: wire}
+	res, err := conn.ExecContext(ctx, "INSERT", nil)
+	if err := checkAffected(res, err, 2); err != nil {
+		t.Fatalf("expected acknowledged insert: %v", err)
+	}
+	if err := finishOperation(ctx, cancel, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled operation: %v", err)
+	}
+	if !conn.canceled {
+		t.Fatal("canceled connection remained reusable")
+	}
+}
+
+func TestPostgresOwnedTargetCreate(t *testing.T) {
+	dsn := os.Getenv("PG_YCSB_TEST_PG17_DSN")
+	if dsn == "" {
+		t.Skip("requires an isolated PostgreSQL 17 test cluster")
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := testConfig()
+	cfg.Arm, cfg.DSN = postgres, dsn
+	cfg.Target = "owned_" + strings.ToLower(rand.Text())
+	first, err := openBackend(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := first.cleanup(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	table := pq.QuoteIdentifier(cfg.Target)
+	exec("INSERT INTO " + table + " VALUES (1, 2, decode('a1', 'hex'))")
+	duplicate, err := openBackend(ctx, cfg)
+	var pgErr *pq.Error
+	if !errors.As(err, &pgErr) || pgErr.Code != "42P07" {
+		t.Fatalf("duplicate create error: %v", err)
+	}
+	if err := duplicate.cleanup(ctx); err != nil {
+		t.Fatalf("definitely rejected CREATE needs no reconciliation: %v", err)
+	}
+	var bucket int
+	if err := db.QueryRowContext(ctx, "SELECT bucket FROM "+table+" WHERE id=1").Scan(&bucket); err != nil || bucket != 2 {
+		t.Fatalf("duplicate create affected existing table: bucket=%d err=%v", bucket, err)
+	}
+
+	// Hold an advisory lock at the end of CREATE, before its transaction
+	// commits. The runner's CREATE times out without knowing its outcome.
+	exec(`CREATE FUNCTION ycsb_delayed_create() RETURNS event_trigger AS $$
+		BEGIN PERFORM pg_advisory_xact_lock(2486274); END; $$ LANGUAGE plpgsql`)
+	defer exec("DROP FUNCTION ycsb_delayed_create()")
+	exec(`CREATE EVENT TRIGGER ycsb_delayed_create ON ddl_command_end
+		WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION ycsb_delayed_create()`)
+	defer exec("DROP EVENT TRIGGER ycsb_delayed_create")
+	guard, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	if _, err := guard.ExecContext(ctx, "SELECT pg_advisory_lock(2486274)"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = guard.ExecContext(ctx, "SELECT pg_advisory_unlock_all()") }()
+	cfg.Target = "delayed_" + strings.ToLower(rand.Text())
+	cfg.OpTimeout = 250 * time.Millisecond
+	r := runCell(ctx, cfg, openBackend)
+	if r.Status != "failed" || !strings.Contains(r.Reason, "deadline exceeded") ||
+		!strings.Contains(r.CleanupError, "CREATE outcome unknown") || !strings.Contains(r.CleanupError, r.ActualTarget) {
+		t.Fatalf("unacknowledged CREATE must report the target for reconciliation: %+v", r)
+	}
+	var blockedCreate bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_stat_activity WHERE wait_event = 'advisory'
+		AND query LIKE '%' || $1 || '%')`, r.ActualTarget).Scan(&blockedCreate); err != nil || !blockedCreate {
+		t.Fatalf("expected an in-flight CREATE after disconnect: blocked=%v err=%v", blockedCreate, err)
+	}
+	if _, err := guard.ExecContext(ctx, "SELECT pg_advisory_unlock(2486274)"); err != nil {
+		t.Fatal(err)
+	}
+	finishCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := guard.ExecContext(finishCtx, "SELECT pg_advisory_lock(2486274)"); err != nil {
+		t.Fatalf("timed-out CREATE did not finish: %v", err)
+	}
+	defer exec("DROP TABLE IF EXISTS " + pq.QuoteIdentifier(r.ActualTarget))
+	var present bool
+	if err := db.QueryRowContext(ctx, "SELECT to_regclass($1) IS NOT NULL", r.ActualTarget).Scan(&present); err != nil || !present {
+		t.Fatalf("the CREATE was expected to commit during reconciliation: present=%v err=%v", present, err)
 	}
 }
 

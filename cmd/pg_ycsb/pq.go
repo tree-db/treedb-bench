@@ -89,7 +89,9 @@ func (c *pqDeadlineConn) ExecContext(ctx context.Context, query string, args []d
 	// Interrupt original wire I/O directly. pq's separate cancel request can
 	// itself stall and does not guarantee that the original read unblocks.
 	r, err := c.Conn.(driver.ExecerContext).ExecContext(context.WithoutCancel(ctx), query, args)
-	if ctx.Err() != nil {
+	// A successful result carries the affected count. The caller records
+	// the acknowledgment before rejecting an expired operation.
+	if err != nil && ctx.Err() != nil {
 		return nil, errors.Join(err, ctx.Err())
 	}
 	return r, err
