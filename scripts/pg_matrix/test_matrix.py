@@ -9,6 +9,15 @@ class Matrix(unittest.TestCase):
                            completed=100, planned=100, errors=0, verified=True, qps=10,
                            warmup_trace="456", trace="123", checksum="verified")
 
+    def test_disk_sample_precedes_client_cleanup(self):
+        from run import ycsb_disk
+        self.assertEqual(ycsb_disk({"disk_bytes_before_cleanup": 137}), 137)
+        for value in (None, True, -1, 0, 123.4, "123"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                ycsb_disk({"disk_bytes_before_cleanup": value})
+        with self.assertRaises(ValueError):
+            ycsb_disk({"disk_bytes_after_cell": 137})
+
     def test_artifact_identity(self):
         from hashlib import sha256
         from pathlib import Path

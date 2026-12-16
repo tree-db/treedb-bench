@@ -204,12 +204,19 @@ def endpoint(args, f, c, area, out):
         yield cluster, flags, {"PG_YCSB_DSN": dsn, "PGPASSWORD": cluster.password}
 
 
-def ycsb(args, c, flags, env, out):
+def ycsb_disk(raw):
+    size = raw.get("disk_bytes_before_cleanup")
+    if type(size) is not int or size <= 0:
+        raise ValueError("missing or invalid YCSB disk usage before cleanup")
+    return size
+
+
+def ycsb(args, c, flags, env, out, area):
     cmd = [args.bin / "pg_ycsb", "-engine-sha", args.sha, "-arm", c.arm, "-workload", c.workload,
            "-records", str(c.records), "-clients", str(c.clients), "-ops", str(args.ops),
            "-warmup-ops", str(max(c.clients, args.ops // 10)), "-seed", str(args.seed),
            "-payload-bytes", "128", "-scan-length", "8", "-load-batch", "2000",
-           "-timeout", str(args.timeout) + "s", *flags]
+           "-measure-dir", str(area.resolve()), "-timeout", str(args.timeout) + "s", *flags]
     with (out / "client.log").open("wb") as log:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=log, env={**os.environ, **env}, timeout=args.timeout+10)
     (out / "client.json").write_bytes(proc.stdout)
@@ -426,15 +433,19 @@ def run_cell(args, f, c, out):
         signal.alarm(args.timeout)
         with endpoint(args, f, c, area, out) as (cluster, flags, env):
             if c.suite == "ycsb":
-                r.update(ycsb(args, c, flags, env, out))
+                r.update(ycsb(args, c, flags, env, out, area))
             elif c.suite == "pgbench":
                 r.update(pgbench(args, cluster, c, env, out))
             else:
                 r.update(direct(args, f, cluster, c, out))
             if r["status"] == "passed":
                 validate(r)
-            time.sleep(0.25)
-            r["disk_bytes_after_cell"] = f.dir_bytes(area)
+                if c.suite == "ycsb":
+                    # The client owns cleanup, even for in-process Embedded SQL.
+                    r["disk_bytes_after_cell"] = ycsb_disk(r["raw"])
+                else:
+                    time.sleep(0.25)
+                    r["disk_bytes_after_cell"] = f.dir_bytes(area)
         signal.alarm(0)
         with contextlib.suppress(ChildProcessError):
             while True:
@@ -590,7 +601,7 @@ def main():
     metadata["cells"] = [c._asdict() for c in cells]
     (args.out / "manifest.json").write_text(json.dumps(metadata, indent=2))
     signal.signal(signal.SIGALRM, expired)
-    signal.signal(signal.SIGTERM, f.terminate_run)
+    f.install_run_signal_handlers()
     failed = False
     summary = []
     with (args.out / "results.jsonl").open("x") as results:

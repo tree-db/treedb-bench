@@ -95,6 +95,11 @@ Never rank a partial group.
   balances. Keep aborted runs out of comparisons.
 - process_cpu_seconds covers the whole cell including setup and shutdown.
   max_child_rss_kib is the largest child high-water mark, not a simultaneous
-  sum. Disk bytes are sampled after 250 ms before shutdown. These measures
+  sum. Disk bytes include the private cluster or service data directories,
+  including WAL, after a 250 ms settling period. For YCSB, the client
+  samples the whole cell directory via `-measure-dir` after verification
+  and before it drops the table or collection or deletes the database.
+  A missing or zero pre-cleanup sample fails the cell. For SQL and
+  pgbench the runner measures before server shutdown. These measures
   cannot be attributed solely to timed operations. Allocation evidence
   requires the separate focused Go benchmarks.
