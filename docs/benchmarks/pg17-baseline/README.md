@@ -37,6 +37,25 @@ seconds. This single repetition remains outside the qualified comparison.
 The [merged smoke run](merged-smoke-coverage.json) checks operation and
 result parity at a smaller scale. It cannot fill any full-plan cells.
 
+## Stock pgbench concurrency
+
+The select-only sweep covers 1, 4, 8, 16, 32, 64 and 128 clients. The
+[one-worker run](select-only/README.md) keeps the YCSB Go parallelism.
+A [separate run with three workers](select-concurrency/README.md)
+tests the same binaries with a larger Go execution budget. Each includes
+a fresh PostgreSQL control at each client count. PostgreSQL uses
+per-connection server processes. At 64 clients on 33faaf80, TreeDB
+pgwire reached 164,246 TPS with one Go worker and 418,378 with three.
+In the three-worker run PostgreSQL reached 672,791 TPS. TreeDB p99
+was 744 µs versus 172 µs on PostgreSQL. A single client exercises
+a different tradeoff. Compare results within each configuration.
+
+[Stock banking](banking/README.md) uses three updates and one insert
+in a transaction. The timestamp fix allows the transaction to complete
+at one client. Four clients can still conflict on the same branch.
+The [SQL replay and smoke checks](checks-171/README.md) retain failed
+attempts alongside the results for the supported combinations.
+
 ## Earlier host185 pilots without disk sampling
 
 The short YCSB pilots used the same seeded operations and verification
@@ -89,7 +108,7 @@ exercise SQL and transactions through their public clients.
 The [upstream schedule](upstream.json) completed all 229 files with no missing inputs
 or panics. Three files matched the expected output byte for byte. The 7,502 result sets
 and 28,108 error diagnostic lines count output volume. Many upstream cases deliberately
-exercise errors. The [earlier run](https://github.com/snissn/gomap/actions/runs/48199617273)
+exercise errors. The [Wave 7 run](https://github.com/snissn/gomap/actions/runs/48199617273)
 also had three matches and 7,502 result sets. Counting 26 echoed comments restores its
 28,134 error-line count. The curated comparison uses its own denominator.
 
@@ -120,8 +139,23 @@ Embedded SQL runs in process. The network paths include request and response cos
 Embedded SQL had the highest point throughput. PostgreSQL led on 128-row ranges
 at both client counts. At four clients, pgwire row was close to PostgreSQL on
 updates but took over six times as long at p99 for 128-row ranges.
-The [historical four-way comparison](https://github.com/tree-db/treedb-integrations/tree/d9d1893b/postgres-fdw/results)
-uses different update behavior. Keep its timings separate.
+### Historical Wave 5
+
+The [archived TCP run](https://github.com/tree-db/treedb-integrations/blob/d9d1893b86b3e7ea2176b326526ed2fac333e39c/postgres-fdw/results/four_way_sql_wave5.jsonl)
+used gomap eba396b63 on host185 with four Go workers per process.
+The replay above used one. Both sampled 64,000 rows with three
+repetitions. These are the earlier four-client medians in queries/s.
+
+| Query | PostgreSQL | FDW | pgwire row | Embedded SQL |
+| --- | ---: | ---: | ---: | ---: |
+| Point | 89,011 | 50,030 | 81,589 | 547,985 |
+| Range of 128 | 32,106 | 19,600 | 26,937 | 52,355 |
+
+All eight medians were lower in the replay. The large Embedded SQL
+gap warrants a repeat at four Go workers with the same harness on both
+revisions. Concurrency and the changed harness prevent attribution to
+the engine. The older update path also used different mutation semantics.
+Keep these results separate from the read-path experiments below.
 
 ## Six-path matrix
 
