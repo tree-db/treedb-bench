@@ -65,8 +65,18 @@ including explicit unsupported combinations.
 Recheck the raw rows against the full plan after reassembly. Reject duplicate,
 missing, out-of-order or failed required cells. Match host, settings, engine,
 harness and binary identities within each capture. Check operation counts,
-durability, seed, traces and checksums across arms and repetitions before
-computing medians. Separate coverage files cannot qualify a combined group.
+durability, seed, traces and checksums across arms **within each repetition**.
+Pair engine revisions by the same repetition. Require all three matched
+repetitions before computing full-preset medians.
+
+SQL replay deliberately samples new keys each repetition. The pinned harness
+uses client index `i` and repetition `rep` to seed ordinary replay with
+`23 + 17*i + 71*rep`, mixed readers with `101 + 19*i + 73*rep` and the
+mixed writer with `101 + 73*rep`. The runner checks the returned repetition
+and compares write digests within that repetition. Digests may differ
+between repetitions. COPY uses deterministic input. The CLI seed applies
+to YCSB and pgbench, and SQL records have a null seed.
+Separate coverage files cannot qualify a combined group.
 Never rank a partial group.
 
 ## Reading results

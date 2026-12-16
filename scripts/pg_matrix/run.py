@@ -360,6 +360,8 @@ def direct(args, f, cluster, c, out):
         else:
             r = f.cell(cluster, table, c.workload, c.clients, c.records, n, c.rep, write_state=state)
             qps = r["qps"]
+        if r.get("rep") != c.rep:
+            raise ValueError("SQL replay repetition mismatch")
         if c.workload in ("update", "mixed_rw") and not (r.get("verified_updates") and r.get("update_digest")):
             raise ValueError("missing write evidence")
         return dict(status="passed", raw=r, qps=qps, errors=0, verified=True, trace=r.get("update_digest"),

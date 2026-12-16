@@ -120,6 +120,26 @@ class Matrix(unittest.TestCase):
             key, f.I64.pack(f.I64.unpack(key)[0] % 128), f.make_blob())[col]
         run.verify_copy(f, cluster, "t", 1000)
 
+    def test_replay_repetition(self):
+        import run
+        from unittest.mock import MagicMock, patch
+        import tempfile
+        f, cluster, args = MagicMock(), MagicMock(), MagicMock()
+        cluster.connection.return_value.__enter__.return_value.scalar.return_value = 1000
+        args.ops = 200
+        with patch.object(run, "load_text"), tempfile.TemporaryDirectory() as tmp:
+            for workload, method in (("update", f.cell), ("mixed_rw", f.mixed_cell)):
+                for rep in (1, 2, 3):
+                    c = run.Cell("sql", workload, 1000, 4, rep, "postgres")
+                    method.return_value = dict(rep=rep, qps=2, read_qps=5, write_qps=2,
+                                               verified_updates=1, verified_reads=6,
+                                               update_digest=str(rep), n=175)
+                    self.assertEqual(run.direct(args, f, cluster, c, run.Path(tmp))["trace"], str(rep))
+                    self.assertEqual(method.call_args.args[-1], rep)
+                    method.return_value["rep"] = rep + 1
+                    with self.assertRaisesRegex(ValueError, "repetition mismatch"):
+                        run.direct(args, f, cluster, c, run.Path(tmp))
+
     def test_mixed_verification(self):
         import run
         from unittest.mock import MagicMock, patch
@@ -128,7 +148,7 @@ class Matrix(unittest.TestCase):
         cluster.connection.return_value.__enter__.return_value.scalar.return_value = 1000
         args.ops = 200
         c = run.Cell("sql", "mixed_rw", 1000, 4, 1, "postgres")
-        r = dict(read_qps=5, write_qps=2, verified_updates=1, update_digest="digest", n=175)
+        r = dict(rep=1, read_qps=5, write_qps=2, verified_updates=1, update_digest="digest", n=175)
         with patch.object(run, "load_text"), tempfile.TemporaryDirectory() as tmp:
             for count in (None, 5, 6):
                 f.mixed_cell.return_value = dict(r, verified_reads=count)
