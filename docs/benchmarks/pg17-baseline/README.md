@@ -40,6 +40,38 @@ A write profile is needed to attribute the time. Treat these short runs
 as diagnostics. Even the unchanged PostgreSQL control moved 24% on A.
 Each path has its own acknowledgment costs.
 
+## What held up in longer runs
+
+The [longer test](longer/README.md) alternated build order over six
+pairs. It covers the five paths that completed the separate 100,000-read
+attempt. Both builds hit the 600-second deadline on pgwire document.
+Keep that timeout visible when comparing the following results.
+All 360 observations in the rerun passed. Another 35 from an earlier
+attempt with mismatched worker counts were excluded as a group.
+
+The table gives median operations per second on 851dacbf. Each run
+used 64,000 rows and four clients. C used 100,000 operations, the
+other workloads used 4,000. A and F each wrote roughly half the time.
+E included eight-row scans. See the [paired changes](longer/README.md)
+for before and after p99 latency, CPU, observed ranges and the exact mixes.
+
+| Path | A | B | C | D | E | F |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL heap | 29,540.1 | 74,235.0 | 94,382.5 | 76,292.6 | 58,079.3 | 27,556.1 |
+| PostgreSQL + TreeDB FDW | 11,862.8 | 39,427.9 | 95,160.3 | 35,102.2 | 30,171.4 | 11,327.7 |
+| TreeDB pgwire row | 8,662.6 | 30,679.3 | 76,924.7 | 34,257.2 | 28,511.4 | 7,917.4 |
+| TreeDB NativeWire | 630.4 | 6,077.3 | 163,344.4 | 6,362.3 | 6,996.0 | 629.6 |
+| TreeDB Embedded SQL | 11,297.2 | 61,806.2 | 194,682.9 | 68,207.6 | 36,807.9 | 11,311.7 |
+
+The apparent 50.5% drop for NativeWire C in the short runs did not
+recur. In the longer runs the median paired change was +2.8% with a
+range of −26.6% to +42.2%. Pgwire row C was 1.5% to 5.1% faster in
+all six pairs. The PostgreSQL control varied even with unchanged software.
+
+Pgwire row throughput was lower in every 4,000-operation pair on A and D.
+The median changes were −6.0% and −14.3%. Their median p99 buckets
+doubled. The short D result had pointed in the opposite direction.
+
 ## Qualification coverage
 
 The full plan contains 6,048 cells per engine revision. Of those, 4,275
