@@ -866,8 +866,9 @@ func TestDrivers_LinkMatrixInterfaceContract(t *testing.T) {
 		if _, ok := drv.(clusterbench.PauseableDriver); !ok {
 			t.Fatalf("%s must implement PauseableDriver", tc.name)
 		}
-		if _, ok := drv.(clusterbench.S3FaultDriver); !ok {
-			t.Fatalf("%s must implement S3FaultDriver", tc.name)
+		wantS3Fault := tc.name != treedbcluster.DriverNameSelfHosted
+		if _, ok := drv.(clusterbench.S3FaultDriver); ok != wantS3Fault {
+			t.Fatalf("%s implements S3FaultDriver=%v, want %v", tc.name, ok, wantS3Fault)
 		}
 	}
 }
