@@ -136,6 +136,33 @@ without a bigint cast, and a bounded ID range all showed
 `parallel_projected_scan` with no selected index. Check the parameterized
 execution path separately. The plan does not explain NativeWire waiting.
 
+## Interim integration
+
+The [local merge](integration/merge.json) combines the transaction, view,
+array, recordset and secondary-index branches before the latest review fixes.
+To reconstruct the tree, check out the listed base and merge each listed
+commit in order with a merge commit, retaining both quickstart sections.
+Verify the resulting Git tree hash. This checkpoint is separate from final
+qualification on main.
+
+On host171, PostgreSQL 17.12 again [matched all 41](integration/pg-control.json)
+and the [injected control](integration/pg-injected.json) differed once.
+[TreeDB matched 30](integration/semantics.json), up from 23. Both isolation
+checks, the view definition, all three array casts and the invalid scalar
+cast now match. All previous matches held. Seven cases still return integer
+keys as text. One more reports a different integer width. Division by zero
+still returns NULL. Both record population cases now return 42704 when
+the fixture uses an isolated schema. [SQLAlchemy](integration/clients.json)
+and [Hindsight](integration/hindsight.json) remained blocked at the same steps.
+
+[Upstream regression](integration/upstream.json) returned exactly the same
+three matching files out of 229. It emitted 7,533 result sets and 28,056
+diagnostic lines, with no missing inputs or panics. These counts depend on
+earlier statements and do not measure a percentage of SQL support. All
+[229 client exits](integration/upstream.tsv) were zero. The [first attempt](integration/invalid-client.tsv)
+could not load libpq and was discarded. The retry used the baseline psql
+wrapper that sets the private library path inside the isolated environment.
+
 ## Reproduction
 
 Follow the [matrix guide](../../../scripts/pg_matrix/README.md) to reproduce setup.
