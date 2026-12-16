@@ -110,6 +110,32 @@ The manifest lists the requested plan. Only the observations file records comple
 NativeWire uses BSON documents and synced acknowledgments. Pgwire document uses
 SQL against BSON with a unique id index. Each arm records its configured durability.
 
+### Merged harness checks
+
+On host171 the [merged runner](https://github.com/tree-db/treedb-bench/commit/707cae794fb4834e710dddce86c47b9cccd27d72)
+used [the original engine and FDW](merged-smoke-manifest.json).
+[All 192 cells](merged-smoke-results.jsonl) reproduced the original counts
+under the stricter mixed and COPY verifiers. All 12 YCSB groups
+[matched](merged-smoke-coverage.json). Both stock banking runs still
+aborted at command 9 on pgwire row.
+
+A [second run](replay-check-manifest.json) checked update and mixed
+read/write replay at 64,000 rows and four clients. The command used
+`--preset full --suite sql --records 64000 --clients 4 --workload mixed_rw
+--workload update --ops 40 --timeout 160` to validate pairing at low cost.
+[All 24 applicable cells](replay-check-results.jsonl) returned the planned
+repetition. Each of the [six groups](replay-check-coverage.json) had one
+write digest shared across the four SQL servers. Each workload had three
+distinct digests across repetitions. The other 12 cells have no libpq
+endpoint. The low operation count rules out a performance conclusion.
+
+A separate [full-sized point attempt](deadline-manifest.json) at runner
+765c3de used 100,000 operations, 64,000 rows and one client. The first
+pgwire document cell hit the 600-second whole-cell deadline after 599.48
+CPU seconds. The job ended during the next repetition. The [eight recorded
+outcomes](deadline-results.jsonl) include the first timeout and exclude
+the interrupted cell. No median or ranking is available for that job.
+
 ### Timeout diagnostics
 
 The single incomplete repetition below is for troubleshooting. Do not rank
