@@ -1103,7 +1103,7 @@ func TestDrivers_ConcurrentCloseWithReadsAndFaults(t *testing.T) {
 							_ = lm.BlockLink(1, 3)
 						case 5:
 							drv.SetLinkDelay(time.Millisecond, 0)
-							_, _ = drv.Telemetry()
+							_, _ = drv.Telemetry(context.Background())
 						}
 					}
 				}
