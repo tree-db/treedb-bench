@@ -279,7 +279,8 @@ func TestCellDiskMeasurementErrors(t *testing.T) {
 			t.Fatalf("unexpected disk measurement result for %s: %+v", path, r)
 		}
 	}
-	r := runCell(t.Context(), cfg, controlBackend("dropped update"))
+	cfg.Workload = "C"
+	r := runCell(t.Context(), cfg, controlBackend("wrong field"))
 	if r.Status != "failed" || r.Verification.Passed || r.DiskBytesBeforeCleanup != nil ||
 		!strings.Contains(r.Reason, "verification") {
 		t.Fatalf("unexpected result for failed verification: %+v", r)
