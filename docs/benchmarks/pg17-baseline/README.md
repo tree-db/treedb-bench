@@ -1,6 +1,16 @@
-# PostgreSQL 17 compatibility and performance baseline
+# PostgreSQL 17 compatibility and performance
 
-TreeDB is pre-alpha. This is an initial diagnostic capture on
+TreeDB is pre-alpha. The [merged compatibility replay](main/README.md)
+on [851dacbf](https://github.com/tree-db/treedb/commit/851dacbfd3cc0ebbe702e71387bd839ff69d2574)
+matched 32 of 41 statements, up from 23, without losing any previous
+matches. Three of 229 upstream files still match exactly. Six of seven
+client exercises pass. SQLAlchemy reflection and Hindsight migration
+remain blocked. See the [nine differences](main/README.md#remaining-differences)
+for the type and error behavior that clients still need to handle.
+
+## Baseline
+
+The first diagnostic capture ran on
 [33faaf80](https://github.com/tree-db/treedb/commit/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d).
 Final qualification stays open in [#32](https://github.com/tree-db/treedb-bench/issues/32).
 The [six-path YCSB baseline](matched/README.md) uses the merged runner
@@ -87,7 +97,7 @@ ops/s on C to 584 on B. Each update requested a synced acknowledgment.
 Separating the cost of that acknowledgment from other write work requires
 a profile. The pgwire row path uses a typed primary key.
 
-## Compatibility
+## Baseline compatibility
 
 | Check | PostgreSQL 17.12 | TreeDB | What failed |
 | --- | --- | --- | --- |
