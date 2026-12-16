@@ -6,6 +6,15 @@ Final qualification stays open in [#32](https://github.com/tree-db/treedb-bench/
 The branch measurements below must be rerun on the merged harness on the same hardware
 for the engine baseline and the final revision.
 
+## Qualification coverage
+
+The full plan contains 6,048 cells per engine revision. Of those, 4,275
+require a measurement and 1,773 have an explicit exclusion. The 810
+required pgwire document cells include all six YCSB mixes. A timeout
+on this path blocks the comparison even when every other path finishes.
+The [merged smoke run](merged-smoke-coverage.json) checks operation and
+result parity at a smaller scale. It cannot fill any full-plan cells.
+
 ## Reading the six paths
 
 The short YCSB pilots used the same seeded operations and verification
@@ -13,6 +22,9 @@ across all six paths. Each entry is median operations per second over
 three repetitions of 400 operations on 64,000 records with four clients
 and one Go worker per process. The runs are too short to establish a
 ranking. The tables below give the spread and p99 for each path.
+All 108 client records passed the identity, operation count, warmup and
+checksum checks. These pilots predate measurement of disk usage before
+cleanup. The qualification reader rejects them for that reason.
 
 | Path | API and storage | A | B | C | D | E | F |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -185,12 +197,15 @@ paths leads or predict higher concurrency.
 
 A separate [EXPLAIN probe](document-plan.log) on the same engine with
 psql 17.5 created the same document table and unique int64 ID index, with
-64,000 rows and a constant 128-byte payload. Literal ID lookups, with and
+64,000 rows and an input literal intended to encode a 128-byte payload.
+The psql display did not establish the length of the stored bytes. These
+probes provide plan evidence only. Literal ID lookups, with and
 without a bigint cast, and a bounded ID range all showed
 `parallel_projected_scan` with no selected index. The [bound-parameter probe](document-bound.log)
 repeated the plans with psql `\bind`, including the adapter's explicit
 bigint casts. It also found no selected index. The point query took
-45 ms and the eight-row scan 78 ms in this single probe.
+45 ms and the eight-row scan 78 ms in this single probe. The archived
+bound output omits trailing display padding.
 
 NativeWire accesses BSON by document ID. For single updates the client
 requests `AckSynced`. On [the tested server](https://github.com/tree-db/treedb/blob/33faaf8080000c48a9c1f9d7a6ef5d4689ce388d/protocol/nativewire/server_mutation.go#L965-L989),

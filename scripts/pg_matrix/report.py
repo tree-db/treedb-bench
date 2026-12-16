@@ -17,8 +17,38 @@ def identity(m):
                                     "postgres", "pgbench", "seed", "settings"))
 
 
+def check_client_identity(row):
+    """Cross-check the client response against the stored result before aggregation."""
+    raw = row["raw"]
+    if (raw.get("status") != "passed" or raw.get("cleanup_error")
+            or raw.get("durability") != row["profile"]
+            or any(raw.get(k) != row[k] for k in ("engine_sha", "arm", "workload"))):
+        raise ValueError("YCSB client identity or status differs from result")
+    warmup_ops = max(row["clients"], row["planned"] // 10)
+    expected = dict(records=row["records"], clients=row["clients"], seed=row["seed"],
+                    ops=row["planned"], warmup_ops=warmup_ops, payload_bytes=128, scan_length=8, load_batch=2000)
+    if any(raw.get("config", {}).get(k) != v for k, v in expected.items()):
+        raise ValueError("YCSB client configuration differs from result")
+    load_sample = raw.get("load", {})
+    if (load_sample.get("errors") != 0 or load_sample.get("attempted_rows") != row["records"]
+            or load_sample.get("acknowledged_rows") != row["records"]):
+        raise ValueError("YCSB load did not acknowledge all records")
+    for phase, count in (("warmup", warmup_ops), ("measurement", row["planned"])):
+        part = raw.get(phase, {})
+        if (part.get("errors") != 0 or part.get("timeouts") != 0
+                or any(part.get(k) != count for k in ("planned", "attempted", "completed"))):
+            raise ValueError(f"YCSB {phase} did not complete cleanly")
+    verify = raw.get("verification", {})
+    if (raw["warmup"].get("trace_checksum") != row["warmup_trace"] or verify.get("passed") is not True
+            or verify.get("actual_rows", 0) < row["records"]
+            or not verify.get("checked_rows") == verify.get("expected_rows") == verify["actual_rows"]
+            or not verify.get("actual_checksum") == verify.get("expected_checksum") == row["checksum"]):
+        raise ValueError("YCSB trace, row count or checksum differs from client verification")
+
+
 def check_client_sample(row):
     """Recompute the rate and percentile buckets independently of pg_ycsb."""
+    check_client_identity(row)
     raw = row["raw"]
     if ycsb_disk(raw) != row["disk_bytes_after_cell"]:
         raise ValueError("YCSB disk sample differs from client readback")

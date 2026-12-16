@@ -18,8 +18,18 @@ def cells(sha, measurements=(22, 19, 23)):
                                                  "pgwire-document": "durable"}.get(arm,"command-wal-durable"),
                              profile="durable", errors=0, planned=100, completed=100, verified=True,
                              trace="measurement", warmup_trace="warm", checksum="verified",
-                             raw=dict(disk_bytes_before_cleanup=1234, load=dict(seconds=.5),
-                                      measurement=dict(seconds=100/qps, completed=100, conflicts=0,
+                             raw=dict(disk_bytes_before_cleanup=1234, engine_sha=sha, arm=arm, workload="B",
+                                      status="passed", durability="durable",
+                                      config=dict(records=64000, clients=4, ops=100, warmup_ops=10, seed=42,
+                                                  payload_bytes=128, scan_length=8, load_batch=2000),
+                                      load=dict(seconds=.5, attempted_rows=64000, acknowledged_rows=64000, errors=0),
+                                      warmup=dict(planned=10, attempted=10, completed=10, timeouts=0, errors=0,
+                                                  trace_checksum="warm"),
+                                      verification=dict(passed=True, checked_rows=64000, actual_rows=64000,
+                                                        expected_rows=64000, actual_checksum="verified",
+                                                        expected_checksum="verified"),
+                                      measurement=dict(seconds=100/qps, planned=100, attempted=100, completed=100,
+                                                       timeouts=0, errors=0, conflicts=0,
                                                        ops_per_second=qps, trace_checksum="measurement",
                                                        latency_ns={"p50":1023, "p95":2047, "p99":4095,
                                                                    "log2_histogram":[0]*10+[50,45,5]+[0]*51})),
@@ -95,6 +105,30 @@ class Report(unittest.TestCase):
                     sample["trace_checksum"] = "different"
                 (folder / "results.jsonl").write_text(encode(rows))
                 with self.subTest(change=change), self.assertRaises(ValueError):
+                    load([folder])
+
+    def test_raw_ycsb_identity_and_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "manifest.json").write_text(json.dumps(capture(cells("a"))))
+            for field, wrong in [
+                ("engine_sha", "stale"), ("arm", "wrong"), ("workload", "E"),
+                ("cleanup_error", "teardown"), ("durability", "fast"), ("status", "failed"),
+                ("config.clients", 1), ("config.records", 1), ("config.seed", 1),
+                ("config.payload_bytes", 64), ("load.acknowledged_rows", 1),
+                ("warmup.trace_checksum", "other"), ("warmup.errors", 1),
+                ("measurement.timeouts", 1), ("measurement.attempted", 101),
+                ("verification.actual_checksum", "other"), ("verification.checked_rows", 1),
+                ("verification.passed", False),
+            ]:
+                rows = cells("a")
+                target = next(iter(rows.values()))["raw"]
+                keys = field.split(".")
+                for key in keys[:-1]:
+                    target = target[key]
+                target[keys[-1]] = wrong
+                (folder / "results.jsonl").write_text(encode(rows))
+                with self.subTest(field=field), self.assertRaises(ValueError):
                     load([folder])
 
     def test_exact_medians(self):

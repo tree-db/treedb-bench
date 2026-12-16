@@ -143,6 +143,9 @@ SHA-256 digests for every program and installed FDW file. Results include the
 median, minimum and maximum of the three repetitions. The range describes
 run-to-run variation. Each p99 summary is the median of three reported
 p99 values. YCSB latency estimates use histogram bucket upper bounds.
+The reader checks the raw YCSB engine, client, workload, durability, load
+acknowledgments, warmup trace, verification counts and checksums against
+each passing record. It rejects failed cleanup, errors and timeouts.
 The report recomputes YCSB throughput and p50, p95 and p99 from the
 client's elapsed time, completed operations and log2 histogram. It checks
 that disk usage agrees with the positive sample taken before cleanup.
