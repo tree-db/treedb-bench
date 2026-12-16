@@ -100,7 +100,7 @@ done
 | **`treedb-cluster-cold` (Mode C)** | **2,430.3** | **11.22** | **19.10** | **60.96** | **2.18** | **2.37** | **0.00** | **0.02** | **5,565,603** |
 
 - `treedb-cluster-hot` (`11,775 ops/s`) and `treedb-cluster-selfhosted` (`11,697 ops/s`) achieve **92% of bare Raft `safekeeper`** and **73.6% of single-node TreeDB** across 3 simulated AZs (1.5 ms RTT) while performing full TreeDB WAL/index application and asynchronous catch-up on 2 warm standbys!
-- Linearizable reads (`LinRead p50 = 2.17 ms`) sit within `0.67 ms` of the 1.5 ms quorum `ReadIndex` RTT; local follower/primary eventually consistent reads (`EvRead p50 = 0.01 ms`, `p99 = 0.02 ms`) match single-node TreeDB!
+- Linearizable reads (`LinRead p50 = 2.17 ms`) sit within `0.67 ms` of the 1.5 ms quorum `ReadIndex` RTT; post-write eventual reads from the primary (`EvRead p50 = 0.01 ms`, `p99 = 0.02 ms`, sampled by B2 after writers drain via `ReadEventual` on the healthy primary) match local TreeDB read latency (follower read latency via `GetFromNode` is not exercised by B2).
 
 ### 3b. Durable Local Disk Sync (`fsync=true`, Single-Host 3-Node Shared NVMe)
 
