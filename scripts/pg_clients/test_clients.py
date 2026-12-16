@@ -74,3 +74,17 @@ class ClientTests(unittest.TestCase):
         error = RuntimeError()
         error.statement = "SELECT pg_catalog.test"
         self.assertEqual(probe.failure_sql("sqlalchemy", "introspect", error), error.statement)
+
+    def test_negative_control_must_detect_a_real_mismatch(self):
+        import os
+        with patch.dict(os.environ, PROBE_TABLE="fixture", PROBE_DSN="unused"):
+            import probe
+        good = [("committed",)]
+        with self.assertRaises(probe.InjectedMismatch):
+            probe.check_rows(good, "committed", True)
+        for values in ([], good * 2, good + [("stale",)], [("stale",)]):
+            for inject in (True, False):
+                with self.assertRaisesRegex(ValueError, "unexpected value"):
+                    probe.check_rows(values, "committed", inject)
+        with patch.object(probe, "check", return_value=None):
+            probe.check_rows(good, "committed", True)  # no false calibration

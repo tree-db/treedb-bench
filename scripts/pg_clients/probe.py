@@ -23,6 +23,16 @@ def check(value, expected):
         raise ValueError("unexpected value")
 
 
+def check_rows(values, expected, inject=False):
+    # Exercise the same equality check for positive and negative controls.
+    try:
+        check(values, [("wrong" if inject else expected,)])
+    except ValueError as err:
+        if inject and values == [(expected,)]:
+            raise InjectedMismatch() from err
+        raise
+
+
 def statements():
     yield "begin", "BEGIN", None
     yield "savepoint", "SAVEPOINT s", None
@@ -65,10 +75,7 @@ def psycopg_probe():
         for stage, sql, expected in statements():
             cur = conn.execute(sql)
             if expected is not None:
-                values = cur.fetchall()
-                check(values, [(expected,)])
-                if stage == "readback" and os.environ["INJECT"] == "1" and values != [("wrong",)]:
-                    raise InjectedMismatch()
+                check_rows(cur.fetchall(), expected, stage == "readback" and os.environ["INJECT"] == "1")
 
 
 async def asyncpg_probe():
@@ -85,12 +92,12 @@ async def asyncpg_probe():
         await conn.execute(insert)
         stage = "upsert"
         stmt = await conn.prepare(upsert.replace("%s", "$1"))
-        check(await stmt.fetchval("committed"), "committed")
+        check_rows([tuple(row) for row in await stmt.fetch("committed")], "committed")
         for stage, sql, expected in statements():
             if expected is None:
                 await conn.execute(sql)
             else:
-                check(await conn.fetchval(sql), expected)
+                check_rows([tuple(row) for row in await conn.fetch(sql)], expected)
     except BaseException:
         try:
             await conn.close(timeout=5)

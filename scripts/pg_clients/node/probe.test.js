@@ -26,3 +26,15 @@ test("prove a change before testing outer rollback", async () => {
     await assert.rejects(run(fake(rows)), { code: "ERR_ASSERTION" });
   }
 });
+
+test("reject duplicate rows after rollback", async () => {
+  const db = fake([{ label: "uncommitted" }]);
+  const tx = db.tx.bind(db);
+  db.tx = async callback => {
+    try { await tx(callback); } finally {
+      db.rows = async () => [{ label: "committed" }, { label: "uncommitted" }];
+    }
+  };
+  await assert.rejects(run(db), { code: "ERR_ASSERTION" });
+  assert.equal(observation().stage, "readback");
+});

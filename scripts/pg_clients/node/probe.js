@@ -17,17 +17,17 @@ async function run(db) {
   assert.deepEqual(columns.map(row => row.column_name), ["id", "label"]);
   await db.exec(mark("insert", `INSERT INTO ${table} VALUES (1,'initial')`));
   mark("upsert", `INSERT INTO ${db.quoted ? '"' + table + '"' : table} VALUES (1,$1) ON CONFLICT (id) DO UPDATE SET label=excluded.label RETURNING label`);
-  assert.equal((await db.upsert("committed"))[0].label, "committed");
+  assert.deepEqual((await db.upsert("committed")).map(row => row.label), ["committed"]);
   const select = `SELECT label FROM ${table} WHERE id=1`;
   mark("begin", "BEGIN");
   const rollback = new Error("expected rollback");
   try {
     await db.tx(async tx => {
       await tx.exec(mark("savepoint", "SAVEPOINT s"));
-      assert.equal((await tx.rows(mark("update", `UPDATE ${table} SET label='temporary' WHERE id=1 RETURNING label`)))[0].label, "temporary");
+      assert.deepEqual((await tx.rows(mark("update", `UPDATE ${table} SET label='temporary' WHERE id=1 RETURNING label`))).map(row => row.label), ["temporary"]);
       assert.deepEqual((await tx.rows(mark("before_restore", select))).map(row => row.label), ["temporary"]);
       await tx.exec(mark("restore", "ROLLBACK TO SAVEPOINT s"));
-      assert.equal((await tx.rows(mark("check", select)))[0].label, "committed");
+      assert.deepEqual((await tx.rows(mark("check", select))).map(row => row.label), ["committed"]);
       const changed = await tx.rows(mark("update_before_rollback", `UPDATE ${table} SET label='uncommitted' WHERE id=1 RETURNING label`));
       assert.deepEqual(changed.map(row => row.label), ["uncommitted"]);
       assert.deepEqual((await tx.rows(mark("before_rollback", select))).map(row => row.label), ["uncommitted"]);
@@ -38,7 +38,7 @@ async function run(db) {
   } catch (error) {
     if (error !== rollback) throw error;
   }
-  assert.equal((await db.rows(mark("readback", select)))[0].label, "committed");
+  assert.deepEqual((await db.rows(mark("readback", select))).map(row => row.label), ["committed"]);
 }
 
 async function prisma() {

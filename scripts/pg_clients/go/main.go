@@ -54,6 +54,29 @@ func main() {
 type execute func(string, ...any) error
 type query func(string, ...any) (string, error)
 
+type resultRows interface {
+	Next() bool
+	Scan(...any) error
+	Err() error
+}
+
+func exactlyOne(rows resultRows) (string, error) {
+	var value string
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
+		return "", errors.New("missing row")
+	}
+	if err := rows.Scan(&value); err != nil {
+		return "", err
+	}
+	if rows.Next() {
+		return "", errors.New("duplicate row")
+	}
+	return value, rows.Err()
+}
+
 func run(ctx context.Context, client, dsn, table string) error {
 	if client == "gorm" {
 		db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: migrationLogger{logger.Discard}, PrepareStmt: true})
@@ -72,9 +95,12 @@ func run(ctx context.Context, client, dsn, table string) error {
 			}
 			exec := func(q string, args ...any) error { return c.Exec(q, args...).Error }
 			get := func(q string, args ...any) (string, error) {
-				var val string
-				err := c.Raw(strings.ReplaceAll(q, "$1", "?"), args...).Row().Scan(&val)
-				return val, err
+				rows, err := c.Raw(strings.ReplaceAll(q, "$1", "?"), args...).Rows()
+				if err != nil {
+					return "", err
+				}
+				defer rows.Close()
+				return exactlyOne(rows)
 			}
 			return check(table, exec, get)
 		})
@@ -86,9 +112,12 @@ func run(ctx context.Context, client, dsn, table string) error {
 	defer c.Close(ctx)
 	exec := func(q string, args ...any) error { _, err := c.Exec(ctx, q, args...); return err }
 	get := func(q string, args ...any) (string, error) {
-		var val string
-		err := c.QueryRow(ctx, q, args...).Scan(&val)
-		return val, err
+		rows, err := c.Query(ctx, q, args...)
+		if err != nil {
+			return "", err
+		}
+		defer rows.Close()
+		return exactlyOne(rows)
 	}
 	stage = "migrate"
 	statement = "CREATE TABLE " + table + " (id integer PRIMARY KEY, label text NOT NULL)"
