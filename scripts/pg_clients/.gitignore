@@ -1,0 +1,4 @@
+/node/node_modules/
+/go/probe
+/.venv/
+__pycache__/
