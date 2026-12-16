@@ -216,8 +216,8 @@ def direct(args, f, cluster, c, out):
         with cluster.connection() as conn:
             if table != "ipc_t":
                 if c.arm == "pgwire-document":
-                    conn.query(f"CREATE TABLE {table} (id bigint NOT NULL, bucket bigint NOT NULL, payload bytea NOT NULL) ENGINE = document")
-                    conn.query(f"CREATE UNIQUE INDEX idx_id ON {table} (id)")
+                    conn.query(f"CREATE TABLE {table} (id bigint, bucket bigint, payload bytea) ENGINE = document WITH (document_format='bson')")
+                    conn.query(f"CREATE UNIQUE INDEX idx_id ON {table} (id ASC) WITH (value_type='int64')")
                 else:
                     conn.query(f"CREATE TABLE {table} (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
                 conn.query(f"CREATE INDEX idx_bucket ON {table} (bucket, id)")
@@ -249,7 +249,7 @@ def pgbench(args, cluster, c, env, out):
         if proc.returncode:
             raise RuntimeError("pgbench failed during " + name)
         return (out / name).read_text()
-    invoke(["-i", "-s", str(scale), "-I", "dtgp"], "init.log")
+    invoke(["-i", "-s", str(scale), "-I", "tgp"], "init.log")
     with cluster.connection() as conn:
         records = int(conn.scalar("SELECT count(*) FROM pgbench_accounts"))
     if records != scale*100000:
