@@ -26,9 +26,11 @@ type runConfig struct {
 	Engine            string
 	HybridColumns     string
 	OmitPKIndex       bool
-	Compact           bool
-	CompactTargetRows int
-	Profile           string
+	Compact            bool
+	CompactTargetRows  int
+	CompactCompression string
+	CompactAutoProfile string
+	Profile            string
 	Compression       string
 	Workers           int
 	BatchSize         int
@@ -95,6 +97,8 @@ func main() {
 	flag.BoolVar(&cfg.OmitPKIndex, "omit-pk-index", false, "Set omit_primary_key_index=true on -engine column / column_shredded (append-only analytical mode)")
 	flag.BoolVar(&cfg.Compact, "compact", false, "Run global sort-merged L0->L1 column compaction and GC after load (or with -skip-load)")
 	flag.IntVar(&cfg.CompactTargetRows, "compact-target-rows", 0, "Target rows per globally-sorted L1 part during -compact (0 = auto target ~96 parts)")
+	flag.StringVar(&cfg.CompactCompression, "compact-compression", "", "Optional typed-column compression override during -compact: '', none, minlz, zstd, or auto")
+	flag.StringVar(&cfg.CompactAutoProfile, "compact-auto-profile", "", "Optional AutoCodec profile during -compact when -compact-compression=auto: '', balanced, speed, or density")
 	flag.StringVar(&cfg.Profile, "profile", "fast", "TreeDB profile: fast or durable")
 	flag.StringVar(&cfg.Compression, "compression", "minlz", "Value-log compression: minlz, zstd, or auto")
 	flag.IntVar(&cfg.Workers, "workers", runtime.GOMAXPROCS(0), "Parallel IngestFiles workers")
@@ -404,11 +408,28 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			targetRows = autoCompactTargetRows(totalRows)
 		}
 		tCompact := time.Now()
-		cStats, err := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+		compactOpts := collections.ColumnStoreCompactOptions{
 			MergeInsertOnlyParts: true,
 			GlobalSortMerge:      true,
 			TargetMergedPartRows: targetRows,
-		})
+		}
+		switch strings.ToLower(strings.TrimSpace(cfg.CompactCompression)) {
+		case "":
+		case "none":
+			compactOpts.TypedColumnCompression = collections.ColumnStoreTypedColumnCompressionNone
+		case "minlz":
+			compactOpts.TypedColumnCompression = collections.TypedColumnCompressionMinLZ
+		case "zstd":
+			compactOpts.TypedColumnCompression = collections.ColumnStoreTypedColumnCompressionZSTD
+		case "auto":
+			compactOpts.TypedColumnCompression = collections.ColumnStoreTypedColumnCompressionAuto
+		default:
+			return rep, fmt.Errorf("invalid -compact-compression %q (expected '', none, minlz, zstd, or auto)", cfg.CompactCompression)
+		}
+		if p := strings.ToLower(strings.TrimSpace(cfg.CompactAutoProfile)); p != "" {
+			compactOpts.AutoCodecProfile = p
+		}
+		cStats, err := col.ColumnStoreCompact(ctx, compactOpts)
 		if err != nil {
 			return rep, fmt.Errorf("global sort-merged compaction: %w", err)
 		}

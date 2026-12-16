@@ -1,0 +1,39 @@
+{
+  "generated_at": "2026-12-16T18:37:41Z",
+  "db_dir": "/home/ubuntu/clickbench/db_w18_balanced",
+  "engine": "column",
+  "omit_primary_key_index": true,
+  "profile": "durable",
+  "compression": "minlz",
+  "effective_workers": 16,
+  "effective_batch_size": 500000,
+  "effective_target_batch_mb": 128,
+  "rows_inserted": 99997497,
+  "files_processed": 1,
+  "load_seconds": 489.75634688,
+  "checkpoint_seconds": 0.00000273,
+  "compacted": true,
+  "compaction_seconds": 741.346679581,
+  "parts_before_compact": 1189,
+  "parts_after_compact": 222,
+  "disk_before_compact_wal_excl_bytes": 10143428468,
+  "disk_total_bytes": 9051899201,
+  "disk_wal_excl_bytes": 9043500344,
+  "queries_passed": 1,
+  "queries_failed": 0,
+  "queries": [
+    {
+      "index": 0,
+      "name": "Q0",
+      "sql": "SELECT COUNT(*) FROM hits",
+      "status": "ok",
+      "result_rows": 1,
+      "times_sec": [
+        0.015733633
+      ],
+      "first_sec": 0.015733633,
+      "best_sec": 0.015733633,
+      "median_sec": 0.015733633
+    }
+  ]
+}
