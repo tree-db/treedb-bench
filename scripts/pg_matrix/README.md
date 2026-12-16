@@ -86,3 +86,30 @@ the six fields in plan.jsonl before comparing. Never rank a partial group.
   sum. Disk bytes are sampled after 250 ms before shutdown. These measures
   cannot be attributed solely to timed operations. Allocation evidence
   requires the separate focused Go benchmarks.
+
+## Comparing engine revisions
+
+Use fresh output directories for both revisions. Supply all shards of one
+revision together. Keep failed attempts separately and document the reason
+for any replacement run. The [diagnostic baseline](../../docs/benchmarks/pg17-baseline/README.md)
+illustrates the difference between compatibility and throughput evidence.
+
+```sh
+python3 -B scripts/pg_matrix/report.py --before "$work"/baseline-* \
+  --after "$work"/candidate-* >"$work/comparison.json"
+```
+
+The tool requires distinct engine revisions and the same harness, host,
+settings and cell keys. It rejects duplicate cells and mixing builds within
+one revision. The final report requires matching Go build stamps and recorded
+SHA-256 digests for every program and installed FDW file. Results include the
+median, minimum and maximum of the three repetitions. The range describes
+run-to-run variation. Each p99 summary is the median of three reported
+p99 values. YCSB latency estimates use histogram bucket upper bounds.
+Use the emitted raw records for operation counts, trace hashes and errors.
+
+Exit status zero requires both full plans, 100,000 requested operations,
+and all applicable cells passing. Incomplete captures produce a nonzero
+status. An unmatched group has no performance ratios. The before and after
+exclusion lists include unsupported cells and failures. Never use a
+partial set of arms or substitute timings from another host.
