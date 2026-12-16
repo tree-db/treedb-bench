@@ -2,8 +2,15 @@
 
 Use fresh, clean checkouts on a leased Linux host, Python 3.11+, Go 1.26,
 a C compiler, and a private, writable PostgreSQL 17 installation with
-server headers, pgbench, libpq, and its dependencies. The FDW build writes
-the extension into this prefix. Never point it at a system installation.
+server headers, pgbench, libpq, and its dependencies. Use an extracted Debian PG17 tree containing
+`usr/lib/postgresql/17/{bin,lib}`, `usr/include/postgresql/17/server`,
+and `usr/share/postgresql/17/extension`. Build as a non-root user.
+The builder copies this private tree into a fresh `bin/pg17` and installs
+the extension there. Keep the output outside the source prefix. Use only
+that copy with the matching binaries. Never use a system installation.
+Use treedb-integrations 81f9a0d or a compatible successor with the run
+signal handlers and sampled mixed-read API. Cancellation during teardown
+is deferred until the coordinator finishes reaping services.
 Each measurement starts private services and a new data directory.
 
 | Arm | API and data model | Workloads |
@@ -40,7 +47,7 @@ python3 -B scripts/pg_matrix/run.py --plan --preset full >"$work/plan.jsonl"
 bash scripts/pg_matrix/build.sh "$work/bin"
 python3 -B scripts/pg_matrix/run.py --preset smoke --bin "$work/bin" \
   --sha "$(git -C "$ENGINE_DIR" rev-parse HEAD)" --fdw "$FDW_DIR" \
-  --prefix "$PG_PRIVATE_PREFIX" --work-dir "$work" --out "$work/smoke"
+  --prefix "$work/bin/pg17" --work-dir "$work" --out "$work/smoke"
 ```
 
 Smoke requests 1,000 records and 200 operations at one and four clients.

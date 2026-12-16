@@ -8,6 +8,11 @@ check_clean() {
   status=$(git -C "$repo" status --porcelain)
   [[ -z "$status" ]] || { echo "dirty checkout $repo" >&2; exit 1; }
 }
+ENGINE_DIR=$(cd -- "$ENGINE_DIR" && pwd -P)
+PG_PRIVATE_PREFIX=$(cd -- "$PG_PRIVATE_PREFIX" && pwd -P)
+[[ "$PG_PRIVATE_PREFIX" != / && -O "$PG_PRIVATE_PREFIX" && -w "$PG_PRIVATE_PREFIX" ]] ||
+  { echo "use a private PostgreSQL tree" >&2; exit 1; }
+export ENGINE_DIR
 sha=$(git -C "$ENGINE_DIR" rev-parse HEAD)
 bench_sha=$(git -C "$bench" rev-parse HEAD)
 fdw_sha=$(git -C "$FDW_DIR" rev-parse HEAD)
@@ -18,13 +23,19 @@ mkdir "${1:?fresh binary directory required}"
 bin=$(cd "$1"; pwd -P)
 export GOFLAGS="-p=$GO_P" GOMAXPROCS="$GO_P"
 export GOWORK=off
+# A different build can install a different extension in its own copy.
+# Keep this copy private through hashing and every subsequent replay.
+[[ "$bin/" != "$PG_PRIVATE_PREFIX/"* ]] || { echo "output inside source prefix" >&2; exit 1; }
+cp -a -- "$PG_PRIVATE_PREFIX" "$bin/pg17"
+export PG_PRIVATE_PREFIX="$bin/pg17"
 FOUR_WAY=1 bash "$FDW_DIR/build.sh" "$PG_PRIVATE_PREFIX" "$bin"
 test "$(cat "$bin/engine.sha")" = "$sha"
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
 (cd "$temp"; go work init "$bench" "$ENGINE_DIR")
 export GOWORK="$temp/go.work"
-(cd "$bench"; test "$(go list -m -f '{{.Dir}}' treedb.dev)" = "$ENGINE_DIR"
+(cd "$bench"; resolved=$(go list -m -f '{{.Dir}}' treedb.dev)
+ test "$resolved" -ef "$ENGINE_DIR"
  go build -trimpath -ldflags "-X main.engineBuildSHA=$sha -buildid=treedb-engine-$sha/pg_ycsb" -o "$bin/pg_ycsb" ./cmd/pg_ycsb)
 (cd "$ENGINE_DIR"; go build -trimpath -ldflags "-buildid=treedb-engine-$sha/treedb-native-server" -o "$bin/treedb-native-server" ./cmd/treedb-native-server)
 for repo in "$ENGINE_DIR" "$FDW_DIR" "$bench"; do
