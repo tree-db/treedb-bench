@@ -1,23 +1,40 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/protocol/nativewire"
 	"treedb.dev/protocol/pgwire"
 )
+
+func TestInvalidSQLDSNArtifact(t *testing.T) {
+	previousSHA := engineBuildSHA
+	engineBuildSHA = strings.Repeat("a", 40)
+	t.Cleanup(func() { engineBuildSHA = previousSHA })
+	var stdout, stderr bytes.Buffer
+	const secret = "synthetic-test-password"
+	code := cli(t.Context(), []string{"-arm", "postgres", "-dsn", "postgres://benchmark:" + secret + "@127.0.0.1/db%xx"}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stdout.String(), `"reason":"setup: invalid SQL DSN"`) ||
+		strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+		t.Fatal("malformed DSN must fail with a credential-free JSON result")
+	}
+}
 
 func TestWireSmoke(t *testing.T) {
 	for _, arm := range []string{nativeWire, pgwireRow, pgwireDoc} {
@@ -55,51 +72,177 @@ func TestWireSmoke(t *testing.T) {
 	}
 }
 
-func TestPrecreatedPGWire(t *testing.T) {
-	cfg := testConfig()
-	cfg.DSN = startPGWireSmoke(t)
-	cfg.ServerDurability = "durable"
-	cfg.Precreated = true
-	db, err := sql.Open("postgres", cfg.DSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+func TestPrecreatedTargetSchema(t *testing.T) {
+	pgwireDSN := startPGWireSmoke(t)
+	nativeAddr := startNativeSmoke(t)
+	pgDSN := os.Getenv("PG_YCSB_TEST_PG17_DSN")
+	fdwServer := os.Getenv("PG_YCSB_TEST_FDW_SERVER")
+
+	const (
+		heapColumns    = "id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA NOT NULL"
+		foreignColumns = "id BIGINT NOT NULL, bucket BIGINT NOT NULL, payload BYTEA NOT NULL"
+		document       = "CREATE TABLE @target (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')"
+		heap           = "CREATE TABLE @target (" + heapColumns + ") USING heap"
+		foreign        = "CREATE FOREIGN TABLE @target (" + foreignColumns + ") SERVER @server OPTIONS (store 'bench')"
+		heapKey        = "usable B-tree primary key"
+		heapFields     = "require bigint id, bigint bucket, and bytea payload"
+		foreignFields  = "require exactly three FDW columns in order"
+	)
+	normalIndex := collections.IndexDefinition{Name: nativeIDIndex, Field: "id", ValueType: collections.IndexValueInt64, Unique: true}
+	wrongField := normalIndex
+	wrongField.Field = "bucket"
+	wrongCodec := normalIndex
+	wrongCodec.ValueType = collections.IndexValueBSONOrderedV2
+	sparseIndex := normalIndex
+	sparseIndex.Sparse = true
+
 	for _, test := range []struct {
-		arm, table, ddl, index, reason string
+		name, arm, want, reason string
+		ddl                     []string
+		index                   *collections.IndexDefinition
+		format                  collections.DocumentFormat
+		initialRows             int
 	}{
-		{
-			arm: pgwireRow, table: "ycsb_row",
-			ddl:    "CREATE TABLE ycsb_row (id BIGINT NOT NULL, bucket BIGINT PRIMARY KEY, payload BYTEA NOT NULL) ENGINE = row",
-			reason: "cannot verify a precreated row table's bigint id primary key",
-		},
-		{
-			arm: pgwireDoc, table: "ycsb_doc",
-			ddl:    "CREATE TABLE ycsb_doc (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')",
-			index:  "CREATE UNIQUE INDEX ycsb_doc_id_idx ON ycsb_doc (id ASC) WITH (value_type='int64')",
-			reason: "cannot verify a precreated document table's id index",
-		},
+		{name: "native canonical", arm: nativeWire, want: "passed", index: &normalIndex},
+		{name: "native JSON collection", arm: nativeWire, want: "failed", reason: "require a BSON document collection", index: &normalIndex, format: collections.DocumentFormatJSON},
+		{name: "native wrong field", arm: nativeWire, want: "unsupported", reason: "requires an unfiltered unique ascending int64 id index", index: &wrongField},
+		{name: "native wrong codec", arm: nativeWire, want: "unsupported", reason: "requires an unfiltered unique ascending int64 id index", index: &wrongCodec},
+		{name: "native sparse", arm: nativeWire, want: "unsupported", reason: "requires an unfiltered unique ascending int64 id index", index: &sparseIndex},
+		{name: "row canonical", arm: pgwireRow, want: "unsupported", reason: "cannot verify a precreated row", ddl: []string{"CREATE TABLE @target (" + heapColumns + ") ENGINE = row"}},
+		{name: "row wrong key", arm: pgwireRow, want: "unsupported", reason: "cannot verify a precreated row", ddl: []string{"CREATE TABLE @target (id BIGINT, bucket BIGINT PRIMARY KEY, payload BYTEA) ENGINE = row"}},
+		{name: "document canonical", arm: pgwireDoc, want: "unsupported", reason: "cannot verify a precreated document", ddl: []string{
+			document,
+			"CREATE UNIQUE INDEX @index ON @target (id ASC) WITH (value_type='int64')",
+		}},
+		{name: "document wrong key", arm: pgwireDoc, want: "unsupported", reason: "cannot verify a precreated document", ddl: []string{
+			document,
+			"CREATE UNIQUE INDEX @index ON @target (bucket ASC) WITH (value_type='int64')",
+		}},
+		{name: "heap canonical", arm: postgres, want: "passed", ddl: []string{heap}},
+		{name: "heap missing key", arm: postgres, want: "failed", reason: heapKey, ddl: []string{"CREATE TABLE @target (" + foreignColumns + ")", "CREATE UNIQUE INDEX @index ON @target (id) WHERE id > 0"}},
+		{name: "heap wrong key", arm: postgres, want: "failed", reason: heapKey, ddl: []string{"CREATE TABLE @target (id BIGINT, bucket BIGINT PRIMARY KEY, payload BYTEA)"}},
+		{name: "heap wrong id type", arm: postgres, want: "failed", reason: heapKey, ddl: []string{"CREATE TABLE @target (id INT PRIMARY KEY, bucket BIGINT, payload BYTEA)"}},
+		{name: "heap wrong bucket type", arm: postgres, want: "failed", reason: heapFields, ddl: []string{"CREATE TABLE @target (id BIGINT PRIMARY KEY, bucket INT, payload BYTEA)"}},
+		{name: "heap wrong payload type", arm: postgres, want: "failed", reason: heapFields, ddl: []string{"CREATE TABLE @target (id BIGINT PRIMARY KEY, bucket BIGINT, payload TEXT)"}},
+		{name: "heap unlogged", arm: postgres, want: "failed", reason: "require a logged PostgreSQL heap table", ddl: []string{"CREATE UNLOGGED TABLE @target (" + heapColumns + ")"}},
+		{name: "heap nonempty", arm: postgres, want: "failed", reason: "expected an empty target", ddl: []string{heap, "INSERT INTO @target VALUES (1, 5, decode('1234', 'hex'))"}, initialRows: 1},
+		{name: "FDW canonical", arm: postgresFDW, want: "passed", ddl: []string{foreign}},
+		{name: "FDW echo", arm: postgresFDW, want: "failed", reason: "require a persistent treedb_ipc foreign table", ddl: []string{
+			"CREATE FOREIGN TABLE @target (" + foreignColumns + ") SERVER @server OPTIONS (store 'echo')",
+		}},
+		{name: "FDW wrong id type", arm: postgresFDW, want: "failed", reason: foreignFields, ddl: []string{
+			"CREATE FOREIGN TABLE @target (id INT, bucket BIGINT, payload BYTEA) SERVER @server OPTIONS (store 'bench')",
+		}},
+		{name: "FDW wrong bucket type", arm: postgresFDW, want: "failed", reason: foreignFields, ddl: []string{
+			"CREATE FOREIGN TABLE @target (id BIGINT, bucket INT, payload BYTEA) SERVER @server OPTIONS (store 'bench')",
+		}},
+		{name: "FDW wrong payload type", arm: postgresFDW, want: "failed", reason: foreignFields, ddl: []string{
+			"CREATE FOREIGN TABLE @target (id BIGINT, bucket BIGINT, payload TEXT) SERVER @server OPTIONS (store 'bench')",
+		}},
+		{name: "FDW wrong order", arm: postgresFDW, want: "failed", reason: foreignFields, ddl: []string{
+			"CREATE FOREIGN TABLE @target (bucket BIGINT, id BIGINT, payload BYTEA) SERVER @server OPTIONS (store 'bench')",
+		}},
+		{name: "FDW extra column", arm: postgresFDW, want: "failed", reason: foreignFields, ddl: []string{
+			"CREATE FOREIGN TABLE @target (id BIGINT, bucket BIGINT, payload BYTEA, extra TEXT) SERVER @server OPTIONS (store 'bench')",
+		}},
 	} {
-		t.Run(test.arm, func(t *testing.T) {
-			if _, err := db.ExecContext(t.Context(), test.ddl); err != nil {
-				t.Fatal(err)
-			}
-			if test.index != "" {
-				if _, err := db.ExecContext(t.Context(), test.index); err != nil {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Arm, cfg.Precreated = test.arm, true
+			cfg.Workload, cfg.Records, cfg.Clients, cfg.WarmupOps, cfg.Ops, cfg.LoadBatch = "C", 16, 1, 0, 16, 16
+			cfg.Target = "schema_" + strings.ToLower(rand.Text())
+			if test.arm == nativeWire {
+				cfg.NativeAddr = nativeAddr
+				wire, err := nativewire.DialContext(t.Context(), "tcp", nativeAddr)
+				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { _ = wire.Close() })
+				format := test.format
+				if format == "" {
+					format = collections.DocumentFormatBSON
+				}
+				meta := collections.CollectionMeta{
+					Name:    cfg.Target,
+					Options: collections.CollectionOptions{DocumentFormat: format},
+					Indexes: []collections.IndexDefinition{*test.index},
+				}
+				if _, err := wire.CreateCollection(nativeMetadataContext(t.Context()), meta); err != nil {
+					t.Fatal(err)
+				}
+				checkPrecreatedResult(t, runCell(t.Context(), cfg, openBackend), test.want, test.reason, cfg.Records)
+				if _, err := wire.OpenCollection(t.Context(), cfg.Target); err != nil {
+					t.Fatalf("precreated collection became inaccessible: %v", err)
+				}
+				return
 			}
-			cfg := cfg
-			cfg.Arm, cfg.Target = test.arm, test.table
-			r := runCell(t.Context(), cfg, openBackend)
-			if r.Status != "unsupported" || !strings.Contains(r.Reason, test.reason) {
-				t.Fatalf("expected an unverifiable precreated target to be unsupported, got %s %s", r.Status, r.Reason)
+
+			cfg.DSN = pgwireDSN
+			cfg.ServerDurability = "durable"
+			if test.arm == postgres || test.arm == postgresFDW {
+				if pgDSN == "" || (test.arm == postgresFDW && fdwServer == "") {
+					t.Skip("requires an isolated PostgreSQL 17 test cluster and, for FDW cases, a private durable TreeDB owner")
+				}
+				cfg.DSN = pgDSN
+				cfg.ServerDurability = ""
+				if test.arm == postgresFDW {
+					cfg.ServerDurability = "command-wal-durable"
+				}
+			}
+			db, err := sql.Open("postgres", cfg.DSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			target := pq.QuoteIdentifier(cfg.Target)
+			expand := strings.NewReplacer("@target", target, "@index", pq.QuoteIdentifier(cfg.Target+"_idx"), "@server", pq.QuoteIdentifier(fdwServer))
+			for i, statement := range test.ddl {
+				if _, err := db.ExecContext(t.Context(), expand.Replace(statement)); err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 && (test.arm == postgres || test.arm == postgresFDW) {
+					t.Cleanup(func() {
+						ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), cfg.OpTimeout)
+						defer cancel()
+						drop := "DROP TABLE "
+						if test.arm == postgresFDW {
+							drop = "DROP FOREIGN TABLE "
+						}
+						if _, err := db.ExecContext(ctx, drop+target); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+			}
+			checkPrecreatedResult(t, runCell(t.Context(), cfg, openBackend), test.want, test.reason, cfg.Records)
+			if test.arm == postgresFDW && test.want != "passed" {
+				// The FDW itself refuses DML on these fixture layouts.
+				return
+			}
+			expectedRows := test.initialRows
+			if test.want == "passed" {
+				expectedRows = cfg.Records
 			}
 			var rows int
-			if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+test.table).Scan(&rows); err != nil || rows != 0 {
-				t.Fatalf("precreated table changed, got %d rows and error %v", rows, err)
+			if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+target).Scan(&rows); err != nil || rows != expectedRows {
+				t.Fatalf("precreated table has %d rows and error %v, want %d rows", rows, err, expectedRows)
 			}
 		})
+	}
+}
+
+func checkPrecreatedResult(t *testing.T, r result, status, reason string, records int) {
+	t.Helper()
+	if r.Status != status || !strings.Contains(r.Reason, reason) || r.CleanupError != "" {
+		t.Fatalf("precreated target got %s, reason %q, cleanup %q", r.Status, r.Reason, r.CleanupError)
+	}
+	if status == "passed" {
+		requirePass(t, r)
+		if r.Load.AcknowledgedRows != records {
+			t.Fatalf("load acknowledged %d rows, want %d", r.Load.AcknowledgedRows, records)
+		}
+	} else if r.Load.AttemptedRows != 0 {
+		t.Fatalf("precreated target rejected after attempting to load %d rows", r.Load.AttemptedRows)
 	}
 }
 
@@ -211,7 +354,7 @@ func testSQLWireDeadline(t *testing.T, stage string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatalf("wire %s did not reach the accepting listener", stage)
 	}
 }

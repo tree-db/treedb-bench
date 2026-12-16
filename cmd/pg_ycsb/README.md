@@ -65,13 +65,19 @@ connection and profile arguments for each cell.
 | `postgres` | `-dsn URL` for PostgreSQL. Uses a logged heap table with a primary key on `id`. Requires `fsync=on` and `synchronous_commit=on`. |
 | `postgres-fdw` | `-dsn URL -precreated -server-durability command-wal-durable` for PostgreSQL with the durable TreeDB owner. Requires a freshly created `treedb_ipc` foreign table backed by a persistent TreeDB store and the same PostgreSQL settings. Record the FDW engine and owner options in the matrix manifest. |
 
-Set `PG_YCSB_DSN` to supply the DSN through the environment. For external arms
-the runner creates and drops its destination unless `-precreated` is given.
+Set `PG_YCSB_DSN` to supply the DSN through the environment. For either
+isolated TreeDB pgwire listener above, use a passwordless loopback URL such as
+`postgres://benchmark@127.0.0.1:PORT/postgres?sslmode=disable`. For remote
+PostgreSQL with password authentication, configure certificate and hostname
+verification with `sslmode=verify-full` and the appropriate root certificate.
+The runner creates and drops its external destination unless `-precreated` is given.
 `-target` defaults to `ycsb`. The runner uses it as a prefix for a unique
 external target and reports the resulting name in `actual_target`. With
 `-precreated`, it uses the exact name. Precreated targets must be empty and
-isolated, and the caller removes them after the run. A precreated PostgreSQL
-heap table needs a usable B-tree primary key on `id`. Both TreeDB pgwire arms
+isolated, and the caller removes them after the run. Precreated PostgreSQL heap
+and foreign tables need `BIGINT` `id`, `BIGINT` `bucket`, and `BYTEA` `payload`
+columns. The heap table needs a usable B-tree primary key on `id`. The FDW
+requires exactly those three columns in that order. Both TreeDB pgwire arms
 require runner-created targets because the catalog cannot verify the key on
 `id` for caller-owned tables. The row arm creates a `BIGINT` primary key on
 `id`. The document arm creates a BSON table with a unique int64 index on `id`.
@@ -133,4 +139,5 @@ load acknowledgment, and 1–1024 rows per scan. Choose a load batch that fits
 the target's configured protocol frame limits. Verification scans all seeded
 rows and reads all acknowledged inserts, so reserve cell time for this pass.
 `-timeout` bounds the cell and `-op-timeout` bounds operations and subsequent
-cleanup.
+cleanup. A backend acknowledgment that arrives after the load deadline is
+counted in the load report alongside the deadline error and a failed cell.

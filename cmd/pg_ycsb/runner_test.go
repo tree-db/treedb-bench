@@ -128,8 +128,8 @@ func TestCellRejectsLateAcknowledgements(t *testing.T) {
 			if r.Status != "failed" || !strings.Contains(r.Reason, "deadline exceeded") {
 				t.Fatalf("accepted late acknowledgement: status=%s reason=%s", r.Status, r.Reason)
 			}
-			if fault == "late load" && (r.Load.AcknowledgedRows != 0 || r.Load.Errors != 1) {
-				t.Fatalf("late load accounted as success: %+v", r.Load)
+			if fault == "late load" && (r.Load.AcknowledgedRows != cfg.LoadBatch || r.Load.AcknowledgedBatch != 1 || r.Load.Errors != 1) {
+				t.Fatalf("late load did not retain its acknowledgment and deadline error: %+v", r.Load)
 			}
 			if fault == "late verification scan" && (r.Verification.Passed || r.Verification.CheckedRows != 0) {
 				t.Fatalf("late scan accounted as verified: %+v", r.Verification)
@@ -139,9 +139,19 @@ func TestCellRejectsLateAcknowledgements(t *testing.T) {
 }
 
 func (s *controlStore) count(context.Context) (int64, error) {
+	if s.fault == "unsupported count" {
+		return 0, errUnsupported
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return int64(len(s.rows)), nil
+}
+
+func TestCellReportsUnsupportedInitialCount(t *testing.T) {
+	r := runCell(t.Context(), testConfig(), controlBackend("unsupported count"))
+	if r.Status != "unsupported" || r.Load.AttemptedRows != 0 {
+		t.Fatalf("initial count result: status=%s load=%+v", r.Status, r.Load)
+	}
 }
 
 func (s *controlStore) close() error { return nil }

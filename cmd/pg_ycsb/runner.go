@@ -143,6 +143,9 @@ func runCell(ctx context.Context, cfg config, open func(context.Context, config)
 	err = finishOperation(emptyCtx, emptyDone, err)
 	if err != nil || initialRows != 0 {
 		r.Reason = fmt.Sprintf("expected an empty target, got %d rows (error: %v)", initialRows, err)
+		if errors.Is(err, errUnsupported) {
+			r.Status = "unsupported"
+		}
 		return r
 	}
 
@@ -221,13 +224,16 @@ func loadRecords(ctx context.Context, cfg config, c client) (r loadReport, err e
 		r.AttemptedRows += len(rows)
 		r.AttemptedBatches++
 		opCtx, cancel := context.WithTimeout(ctx, cfg.OpTimeout)
-		err := finishOperation(opCtx, cancel, c.insert(opCtx, rows))
+		insertErr := c.insert(opCtx, rows)
+		if insertErr == nil {
+			r.AcknowledgedRows += len(rows)
+			r.AcknowledgedBatch++
+		}
+		err := finishOperation(opCtx, cancel, insertErr)
 		if err != nil {
 			r.Errors++
 			return r, fmt.Errorf("batch starting at %d: %w", first, err)
 		}
-		r.AcknowledgedRows += len(rows)
-		r.AcknowledgedBatch++
 	}
 	return r, nil
 }

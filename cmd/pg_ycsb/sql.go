@@ -54,7 +54,7 @@ func openSQLBackend(ctx context.Context, cfg config) (b backend, err error) {
 	} else {
 		connector, err := pq.NewConnector(cfg.DSN)
 		if err != nil {
-			return b, err
+			return b, errors.New("invalid SQL DSN")
 		}
 		db = sql.OpenDB(pqDeadlineConnector{Connector: connector, timeout: cfg.OpTimeout})
 	}
@@ -211,6 +211,29 @@ func validateSQLTarget(ctx context.Context, cfg config, c *sqlClient) error {
 		if !indexedID {
 			return errors.New("require a usable B-tree primary key on the PostgreSQL heap table's bigint id column")
 		}
+	default:
+		return nil
+	}
+	return validatePostgresFields(ctx, c, cfg.Arm == postgresFDW)
+}
+
+func validatePostgresFields(ctx context.Context, c *sqlClient, foreign bool) error {
+	// The FDW replay ABI reads exactly three columns in physical order.
+	const query = `SELECT COUNT(*) FILTER (WHERE NOT attisdropped AND (
+			(attname = 'id' AND atttypid = 'bigint'::regtype AND (NOT $2::bool OR attnum = 1))
+			OR (attname = 'bucket' AND atttypid = 'bigint'::regtype AND (NOT $2::bool OR attnum = 2))
+			OR (attname = 'payload' AND atttypid = 'bytea'::regtype AND (NOT $2::bool OR attnum = 3)))) = 3
+			AND (NOT $2::bool OR COUNT(*) = 3)
+		FROM pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0`
+	var matches bool
+	if err := c.conn.QueryRowContext(ctx, query, c.table, foreign).Scan(&matches); err != nil {
+		return fmt.Errorf("identify benchmark columns: %w", err)
+	}
+	if !matches {
+		if foreign {
+			return errors.New("require exactly three FDW columns in order: bigint id, bigint bucket, bytea payload")
+		}
+		return errors.New("require bigint id, bigint bucket, and bytea payload columns on the PostgreSQL target")
 	}
 	return nil
 }

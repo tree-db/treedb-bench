@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
@@ -27,9 +28,9 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 	if err != nil {
 		return b, err
 	}
-	var createAttempted bool
+	var createAttempted, createAcknowledged bool
 	b.cleanup = func(ctx context.Context) error {
-		err := admin.Close()
+		err := closeNativeClient(admin)
 		if !createAttempted {
 			return err
 		}
@@ -38,8 +39,11 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 		if dropErr != nil {
 			return errors.Join(err, dropErr)
 		}
-		_, dropErr = drop.DropCollection(nativeMetadataContext(ctx), cfg.Target)
-		return errors.Join(err, dropErr, drop.Close())
+		dropped, dropErr := drop.DropCollection(nativeMetadataContext(ctx), cfg.Target)
+		if dropErr == nil && !dropped && !createAcknowledged {
+			dropErr = fmt.Errorf("NativeWire collection %q may still be created after teardown; reconcile the target", cfg.Target)
+		}
+		return errors.Join(err, dropErr, closeNativeClient(drop))
 	}
 
 	index := collections.IndexDefinition{
@@ -65,13 +69,15 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 		}
 		indexFound := false
 		for _, got := range existing.Indexes {
-			if got.Name == index.Name && got.Field == index.Field && got.ValueType == index.ValueType && got.Unique {
+			// A native int64 index has one ascending component by definition.
+			if got.Name == index.Name && got.Field == index.Field && got.ValueType == index.ValueType &&
+				got.Unique && !got.MultiKey && !got.Sparse && got.PartialFilter == nil {
 				indexFound = true
 				break
 			}
 		}
 		if !indexFound {
-			return b, fmt.Errorf("%w: precreated collection requires a unique ascending int64 id index named %s", errUnsupported, nativeIDIndex)
+			return b, fmt.Errorf("%w: precreated collection requires an unfiltered unique ascending int64 id index named %s", errUnsupported, nativeIDIndex)
 		}
 	} else {
 		createAttempted = true
@@ -83,6 +89,7 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 		if err != nil {
 			return b, err
 		}
+		createAcknowledged = true
 	}
 	handle, err := admin.OpenCollection(ctx, cfg.Target)
 	if err != nil {
@@ -96,11 +103,19 @@ func openNativeBackend(ctx context.Context, cfg config) (backend, error) {
 		}
 		handle, err := wire.OpenCollection(ctx, cfg.Target)
 		if err != nil {
-			return nil, errors.Join(err, wire.Close())
+			return nil, errors.Join(err, closeNativeClient(wire))
 		}
 		return &nativeClient{wire, handle}, nil
 	}
 	return b, nil
+}
+
+func closeNativeClient(wire *nativewire.Client) error {
+	err := wire.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 // Supply separate keys for separate DDL operations, including when a new
@@ -217,5 +232,5 @@ func (c *nativeClient) count(ctx context.Context) (int64, error) {
 }
 
 func (c *nativeClient) close() error {
-	return c.wire.Close()
+	return closeNativeClient(c.wire)
 }
