@@ -3,16 +3,23 @@
 set -euo pipefail
 : "${ENGINE_DIR:?}" "${FDW_DIR:?}" "${PG_PRIVATE_PREFIX:?}" "${GO_P:?}"
 bench=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+check_clean() {
+  local repo=$1 status
+  status=$(git -C "$repo" status --porcelain)
+  [[ -z "$status" ]] || { echo "dirty checkout $repo" >&2; exit 1; }
+}
+sha=$(git -C "$ENGINE_DIR" rev-parse HEAD)
+bench_sha=$(git -C "$bench" rev-parse HEAD)
+fdw_sha=$(git -C "$FDW_DIR" rev-parse HEAD)
 for repo in "$ENGINE_DIR" "$FDW_DIR" "$bench"; do
-  [[ -z $(git -C "$repo" status --porcelain) ]] || { echo "dirty checkout $repo" >&2; exit 1; }
+  check_clean "$repo"
 done
 mkdir "${1:?fresh binary directory required}"
 bin=$(cd "$1"; pwd -P)
 export GOFLAGS="-p=$GO_P" GOMAXPROCS="$GO_P"
 export GOWORK=off
-sha=$(git -C "$ENGINE_DIR" rev-parse HEAD)
 FOUR_WAY=1 bash "$FDW_DIR/build.sh" "$PG_PRIVATE_PREFIX" "$bin"
-[[ $(cat "$bin/engine.sha") == "$sha" ]]
+test "$(cat "$bin/engine.sha")" = "$sha"
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
 (cd "$temp"; go work init "$bench" "$ENGINE_DIR")
@@ -20,9 +27,14 @@ export GOWORK="$temp/go.work"
 (cd "$bench"; test "$(go list -m -f '{{.Dir}}' treedb.dev)" = "$ENGINE_DIR"
  go build -trimpath -ldflags "-X main.engineBuildSHA=$sha -buildid=treedb-engine-$sha/pg_ycsb" -o "$bin/pg_ycsb" ./cmd/pg_ycsb)
 (cd "$ENGINE_DIR"; go build -trimpath -ldflags "-buildid=treedb-engine-$sha/treedb-native-server" -o "$bin/treedb-native-server" ./cmd/treedb-native-server)
-[[ $(git -C "$ENGINE_DIR" rev-parse HEAD) == "$sha" && -z $(git -C "$ENGINE_DIR" status --porcelain) ]]
-git -C "$bench" rev-parse HEAD >"$bin/bench.sha"
-git -C "$FDW_DIR" rev-parse HEAD >"$bin/fdw.sha"
+for repo in "$ENGINE_DIR" "$FDW_DIR" "$bench"; do
+  check_clean "$repo"
+done
+test "$(git -C "$ENGINE_DIR" rev-parse HEAD)" = "$sha"
+test "$(git -C "$bench" rev-parse HEAD)" = "$bench_sha"
+test "$(git -C "$FDW_DIR" rev-parse HEAD)" = "$fdw_sha"
+printf '%s\n' "$bench_sha" >"$bin/bench.sha"
+printf '%s\n' "$fdw_sha" >"$bin/fdw.sha"
 (cd "$bin"; sha256sum pg_ycsb treedb-native-server treedb-pgwire native-sql-bench owner > binaries.sha256)
 (cd "$PG_PRIVATE_PREFIX"; sha256sum usr/lib/postgresql/17/lib/treedb_ipc.so \
  usr/share/postgresql/17/extension/treedb_ipc{.control,--0.1.sql}) > "$bin/extension.sha256"

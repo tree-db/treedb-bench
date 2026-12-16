@@ -56,6 +56,13 @@ def validate(r):
         raise ValueError("unqualified cell")
     if r["suite"] == "sql" and r["workload"] in ("update", "mixed_rw") and not r.get("trace"):
         raise ValueError("missing SQL write digest")
+    if r["suite"] == "sql" and r["workload"] == "mixed_rw":
+        n = r.get("per_reader", 0)
+        if (n <= 0 or r["clients"] < 2 or sql_operations("mixed_rw", r["clients"], n) != r["planned"]
+                or r.get("verified_reads") != (r["clients"] - 1) * ((n + 31) // 32)):
+            raise ValueError("missing mixed read evidence")
+    if r["suite"] == "sql" and r["workload"] == "COPY" and r.get("verified_copy_rows") != 3:
+        raise ValueError("missing COPY evidence")
     if r["suite"] == "ycsb" and (not r["trace"] or not r["warmup_trace"] or not r["checksum"]):
         raise ValueError("missing YCSB trace or readback")
 
@@ -268,6 +275,22 @@ def document_plan(original):
     return plan
 
 
+def verify_copy(f, cluster, table, count):
+    with cluster.connection() as conn:
+        wire = f.Binary(conn)
+        f.prep(wire, "verify_copy", f"select id,bucket,payload from {table} where id=$1", 1)
+        for k in (0, count // 2, count - 1):
+            key = f.I64.pack(k)
+            res, _ = wire.timed_execute("verify_copy", (key,))
+            try:
+                wire.check(res, 2)
+                expected = (key, f.I64.pack(k % 128), f.make_blob(k, 128))
+                if wire.pq.PQntuples(res) != 1 or tuple(wire.bytes_at(res, 0, i) for i in range(3)) != expected:
+                    raise ValueError(f"COPY readback mismatch at {k}")
+            finally:
+                wire.pq.PQclear(res)
+
+
 def direct(args, f, cluster, c, out):
     table = {"postgres": "heap_t", "postgres-fdw": "ipc_t"}.get(c.arm, "pgwire_t")
     if c.arm == "pgwire-document":
@@ -297,13 +320,17 @@ def direct(args, f, cluster, c, out):
             if int(conn.scalar(f"SELECT count(*) FROM {table}")) != c.records:
                 raise ValueError("COPY cardinality mismatch")
         if c.workload == "COPY":
-            expected = {k: (f.I64.pack(k), f.make_blob(k,128)) for k in (0, c.records//2, c.records-1)}
-            f.verify_updates(cluster, table, expected)
+            verify_copy(f, cluster, table, c.records)
             return dict(status="passed", batch_latency_us=percentiles(samples), batches=len(samples),
                         qps=c.records/load_seconds, unit="rows/s", completed=c.records,
-                        planned=c.records, verified=True, errors=0, load_seconds=load_seconds)
+                        planned=c.records, verified=True, verified_copy_rows=3, errors=0, load_seconds=load_seconds)
+        evidence = {}
         if c.workload == "mixed_rw":
-            r = f.mixed_cell(cluster, table, c.records, n, c.rep, write_state=state, clients=c.clients)
+            r = f.mixed_cell(cluster, table, c.records, n, c.rep, write_state=state,
+                             clients=c.clients, verify_reads=True)
+            if r.get("verified_reads") != (c.clients - 1) * ((n + 31) // 32):
+                raise ValueError("incomplete mixed readback")
+            evidence.update(per_reader=n, verified_reads=r["verified_reads"])
             qps = r["read_qps"] + r["write_qps"]
         else:
             r = f.cell(cluster, table, c.workload, c.clients, c.records, n, c.rep, write_state=state)
@@ -311,7 +338,8 @@ def direct(args, f, cluster, c, out):
         if c.workload in ("update", "mixed_rw") and not (r.get("verified_updates") and r.get("update_digest")):
             raise ValueError("missing write evidence")
         return dict(status="passed", raw=r, qps=qps, errors=0, verified=True, trace=r.get("update_digest"),
-                    completed=r["n"], planned=sql_operations(c.workload, c.clients, n), load_seconds=load_seconds)
+                    completed=r["n"], planned=sql_operations(c.workload, c.clients, n), load_seconds=load_seconds,
+                    **evidence)
 
 
 def pgbench(args, cluster, c, env, out):
@@ -427,9 +455,45 @@ def run_cell(args, f, c, out):
     return r
 
 
+def drain_children(grace=5):
+    """Reap adopted services, including postmasters detached from the worker session.
+
+    Only the dedicated, single-threaded coordinator calls this, between cells.
+    A child cannot recycle its PID until this process has waited for it.
+    """
+    pid = os.getpid()
+    children = Path(f"/proc/self/task/{pid}/children")
+    stray = False
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        until = time.monotonic() + grace
+        sent = set()
+        while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                return stray, True
+            stray = True
+            for child in map(int, children.read_text().split()):
+                if child not in sent:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(child, sig)
+                    sent.add(child)
+            if time.monotonic() >= until:
+                break
+            time.sleep(0.05)
+    return stray, False
+
+
 def isolated(args, f, c, out):
     if unsupported(c):
         return run_cell(args, f, c, out)
+    # Also adopt grandchildren if the worker crashes or times out during teardown.
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+        raise RuntimeError("requires Linux child subreaper support")
+    failed = dict(**c._asdict(), engine_sha=args.sha, profile="durable",
+                  seed=args.seed if c.suite != "sql" else None,
+                  status="failed", errors=1, verified=False)
     with tempfile.TemporaryFile() as result:
         pid = os.fork()
         if not pid:
@@ -444,24 +508,28 @@ def isolated(args, f, c, out):
         try:
             signal.alarm(args.timeout + 150)
             _, status = os.waitpid(pid, 0)
-        except BaseException:
             signal.alarm(0)
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM)
-            try:
-                signal.alarm(100)
-                os.waitpid(pid, 0)
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-            raise
+        except TimeoutError:
+            row = dict(failed, reason="worker deadline exceeded")
+        else:
+            if status:
+                row = dict(failed, reason=f"worker wait status {status}")
+            else:
+                result.seek(0)
+                try:
+                    row = json.load(result)
+                except (ValueError, UnicodeError):
+                    row = dict(failed, reason="invalid worker result")
         finally:
             signal.alarm(0)
-        if status:
-            raise RuntimeError(f"cell {c} exited with status {status}, check private logs")
-        result.seek(0)
-        return json.load(result)
+            try:
+                stray, clean = drain_children()
+            except OSError:
+                stray, clean = True, False
+        if stray:
+            row.update(status="failed", verified=False, errors=1, cleanup_complete=clean)
+            row.setdefault("reason", "worker left live services")
+        return row
 
 
 def groups(records):
@@ -532,6 +600,9 @@ def main():
             print(index, c, record["status"], record.get("qps"), flush=True)
             summary.append({k: v for k, v in record.items() if k != "raw"})
             failed |= record["status"] == "failed"
+            if record.get("cleanup_complete") is False:
+                print("uncertain service cleanup, stopping matrix", file=sys.stderr)
+                break
     groups_out = list(groups(summary))
     (args.out / "coverage.json").write_text(json.dumps(groups_out, indent=2))
     return int(failed)
