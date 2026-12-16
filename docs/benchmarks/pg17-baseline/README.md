@@ -29,6 +29,11 @@ The full plan contains 6,048 cells per engine revision. Of those, 4,275
 require a measurement and 1,773 have an explicit exclusion. The 810
 required pgwire document cells include all six YCSB mixes. A timeout
 on this path blocks the comparison even when every other path finishes.
+In a [100,000-read YCSB C attempt](full-read/README.md) at 64k records
+and four clients, five paths completed and verified the same trace. The
+pgwire document path timed out at 600.04 seconds after 605.07 CPU
+seconds. This single repetition remains outside the qualified comparison.
+
 The [merged smoke run](merged-smoke-coverage.json) checks operation and
 result parity at a smaller scale. It cannot fill any full-plan cells.
 
