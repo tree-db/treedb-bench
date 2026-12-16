@@ -6,6 +6,34 @@ Final qualification stays open in [#32](https://github.com/tree-db/treedb-bench/
 The branch measurements below must be rerun on the merged harness on the same hardware
 for the engine baseline and the final revision.
 
+## Reading the six paths
+
+The short YCSB pilots used the same seeded operations and verification
+across all six paths. Each entry is median operations per second over
+three repetitions of 400 operations on 64,000 records with four clients
+and one Go worker per process. The runs are too short to establish a
+ranking. The tables below give the spread and p99 for each path.
+
+| Path | API and storage | A | B | C | D | E | F |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL heap | SQL over TCP | 1,025 | 10,468 | 35,185 | 8,311 | 7,096 | 947 |
+| PostgreSQL + TreeDB FDW | SQL over TCP + IPC | 982 | 9,538 | 26,614 | 7,527 | 6,959 | 1,006 |
+| TreeDB pgwire row | SQL on typed rows | 555 | 4,890 | 30,646 | 8,583 | 2,938 | 788 |
+| TreeDB pgwire document | SQL on BSON | 20.3 | 21.1 | 18.6 | 20.2 | 14.8 | 12.2 |
+| TreeDB NativeWire | Document API on BSON | 47.6 | 584 | 55,231 | 507 | 461 | 48.2 |
+| TreeDB Embedded SQL | In-process SQL | 1,081 | 7,420 | 97,335 | 6,510 | 7,099 | 1,068 |
+
+A mixes reads and updates. B is read-heavy. C reads only. D reads
+recent keys and inserts new ones. E scans short ranges and inserts.
+F mixes reads and read-modify-write operations.
+
+The BSON paths answer different questions. NativeWire reads documents by
+key. The observed pgwire document query scanned for the SQL id even with
+a unique index present. On NativeWire the median dropped from 55,231
+ops/s on C to 584 on B. Each update requested a synced acknowledgment.
+Separating the cost of that acknowledgment from other write work requires
+a profile. The pgwire row path uses a typed primary key.
+
 ## Compatibility
 
 | Check | PostgreSQL 17.12 | TreeDB | What failed |
@@ -224,6 +252,22 @@ and matched the enclosing record. Each of four supported mixed cells
 verified six reads. Three COPY cells each verified three complete rows.
 Use this revision for the smoke disk check only. The short pilot tables
 above come from the earlier revision.
+
+### Short YCSB F pilot
+
+The [manifest](short-f-manifest.json), [raw cells](short-f-results.jsonl) and [coverage](short-f-coverage.json)
+use the same configuration and units as short A. All 18 cells passed.
+
+YCSB F 194 reads · 206 read-modify-writes
+
+| Path | Median ops/s | Min–max ops/s | p50 / p95 / p99 (ms) | Cell CPU (s) | Cell wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 946.8 | 943.5–1,016.2 | 8.389 / 8.389 / 16.777 | 1.38 | 2.72 |
+| PostgreSQL + TreeDB FDW | 1,005.6 | 953.2–1,024.1 | 8.389 / 8.389 / 16.777 | 1.92 | 3.42 |
+| TreeDB pgwire row | 788.2 | 525.7–1,230.6 | 8.389 / 16.777 / 16.777 | 1.24 | 2.50 |
+| TreeDB pgwire document | 12.2 | 9.2–12.8 | 536.871 / 536.871 / 1073.742 | 78.63 | 87.45 |
+| TreeDB NativeWire | 48.2 | 45.8–51.7 | 67.109 / 268.435 / 268.435 | 1.60 | 12.26 |
+| TreeDB Embedded SQL | 1,068.4 | 1,068.3–1,079.9 | 4.194 / 8.389 / 16.777 | 0.59 | 1.62 |
 
 ## Interim integration
 
