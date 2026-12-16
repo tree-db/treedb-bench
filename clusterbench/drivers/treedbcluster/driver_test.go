@@ -1,0 +1,625 @@
+package treedbcluster_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-bench/clusterbench"
+	"github.com/tree-db/treedb-bench/clusterbench/drivers/treedbcluster"
+	"github.com/tree-db/treedb-bench/clusterbench/jepsenhttp"
+)
+
+var allProductionDrivers = []string{
+	treedbcluster.DriverNameHot,
+	treedbcluster.DriverNameCold,
+	treedbcluster.DriverNameSelfHosted,
+}
+
+func startTestCluster(
+	t *testing.T,
+	drvName string,
+	nodes, partitions int,
+	withS3 bool,
+) (clusterbench.ClusterDriver, *clusterbench.S3Sim) {
+	t.Helper()
+	var s3 *clusterbench.S3Sim
+	var objURL string
+	if withS3 {
+		var err error
+		s3, err = clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+			PutLatency: 1 * time.Millisecond,
+			GetLatency: 500 * time.Microsecond,
+		})
+		if err != nil {
+			t.Fatalf("NewS3Sim: %v", err)
+		}
+		t.Cleanup(func() { _ = s3.Close() })
+		objURL = s3.URL()
+	}
+
+	drv, err := clusterbench.NewDriver(drvName)
+	if err != nil {
+		t.Fatalf("NewDriver(%q): %v", drvName, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err = drv.Start(ctx, clusterbench.ClusterConfig{
+		Nodes:        nodes,
+		Partitions:   partitions,
+		DataDir:      t.TempDir(),
+		LinkDelay:    500 * time.Microsecond,
+		LinkJitter:   100 * time.Microsecond,
+		FSync:        false,
+		ObjStoreURL:  objURL,
+		S3PutLatency: 1 * time.Millisecond,
+		S3GetLatency: 500 * time.Microsecond,
+		Extra: map[string]string{
+			"initial_leader": "1",
+			"batch_window":   "1ms",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start(%q): %v", drvName, err)
+	}
+	t.Cleanup(func() { _ = drv.Close() })
+	return drv, s3
+}
+
+func TestDrivers_CoreCRUDCASTxnAppendAndTelemetry(t *testing.T) {
+	for _, drvName := range allProductionDrivers {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, _ := startTestCluster(t, drvName, 3, 2, true)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			// Put + Linearizable Get + Eventual Get + Delete across partitions 1..2.
+			for p := uint64(1); p <= 2; p++ {
+				key := []byte(fmt.Sprintf("k-p%d", p))
+				val := []byte(fmt.Sprintf("v-p%d", p))
+				if err := drv.Put(ctx, p, key, val); err != nil {
+					t.Fatalf("Put p%d: %v", p, err)
+				}
+				got, found, err := drv.Get(ctx, p, key, clusterbench.ReadLinearizable)
+				if err != nil || !found || !bytes.Equal(got, val) {
+					t.Fatalf("Linearizable Get p%d: got=(%q,%v,%v) want=(%q,true,nil)", p, got, found, err, val)
+				}
+				gotEv, foundEv, err := drv.Get(ctx, p, key, clusterbench.ReadEventual)
+				if err != nil || !foundEv || !bytes.Equal(gotEv, val) {
+					t.Fatalf("Eventual Get p%d: got=(%q,%v,%v) want=(%q,true,nil)", p, gotEv, foundEv, err, val)
+				}
+
+				// LeaderAwareDriver & ReplicaVerifyDriver.
+				ld := drv.(clusterbench.LeaderAwareDriver)
+				leaderID, ok := ld.LeaderNode(p)
+				if !ok || leaderID < 1 || leaderID > 3 {
+					t.Fatalf("LeaderNode(p%d) = (%d,%v)", p, leaderID, ok)
+				}
+				rv := drv.(clusterbench.ReplicaVerifyDriver)
+				rvVal, rvFound, err := rv.GetFromNode(ctx, leaderID, p, key)
+				if err != nil || !rvFound || !bytes.Equal(rvVal, val) {
+					t.Fatalf("GetFromNode(node=%d, p%d) = (%q,%v,%v)", leaderID, p, rvVal, rvFound, err)
+				}
+
+				if err := drv.Delete(ctx, p, key); err != nil {
+					t.Fatalf("Delete p%d: %v", p, err)
+				}
+				_, found, err = drv.Get(ctx, p, key, clusterbench.ReadLinearizable)
+				if err != nil || found {
+					t.Fatalf("Get after Delete p%d: found=%v err=%v", p, found, err)
+				}
+			}
+
+			// Atomic CASDriver tests.
+			casDrv := drv.(clusterbench.CASDriver)
+			swapped, actualVal, actualExists, err := casDrv.CAS(ctx, 1, []byte("reg"), false, nil, []byte("v1"))
+			if err != nil || !swapped || !actualExists || string(actualVal) != "v1" {
+				t.Fatalf("CAS create: swapped=%v exists=%v val=%q err=%v", swapped, actualExists, actualVal, err)
+			}
+			swapped, actualVal, actualExists, err = casDrv.CAS(ctx, 1, []byte("reg"), true, []byte("wrong"), []byte("v2"))
+			if err != nil || swapped || !actualExists || string(actualVal) != "v1" {
+				t.Fatalf("CAS mismatch: swapped=%v exists=%v val=%q err=%v", swapped, actualExists, actualVal, err)
+			}
+			swapped, actualVal, actualExists, err = casDrv.CAS(ctx, 1, []byte("reg"), true, []byte("v1"), []byte("v2"))
+			if err != nil || !swapped || !actualExists || string(actualVal) != "v2" {
+				t.Fatalf("CAS swap: swapped=%v exists=%v val=%q err=%v", swapped, actualExists, actualVal, err)
+			}
+
+			// Atomic Elle AppendTxnDriver tests (read-your-own-writes + multi-key).
+			txnDrv := drv.(clusterbench.AppendTxnDriver)
+			res1, err := txnDrv.TxnAppend(ctx, 1, []clusterbench.TxnAppendOp{
+				{Kind: clusterbench.TxnOpRead, Key: "a"},
+				{Kind: clusterbench.TxnOpAppend, Key: "a", Value: 1},
+				{Kind: clusterbench.TxnOpAppend, Key: "b", Value: 10},
+				{Kind: clusterbench.TxnOpRead, Key: "a"},
+			})
+			if err != nil {
+				t.Fatalf("TxnAppend 1: %v", err)
+			}
+			if len(res1) != 4 || len(res1[0].Result) != 0 || len(res1[3].Result) != 1 || res1[3].Result[0] != 1 {
+				t.Fatalf("unexpected TxnAppend 1 result: %+v", res1)
+			}
+			res2, err := txnDrv.TxnAppend(ctx, 1, []clusterbench.TxnAppendOp{
+				{Kind: clusterbench.TxnOpAppend, Key: "a", Value: 2},
+				{Kind: clusterbench.TxnOpRead, Key: "a"},
+				{Kind: clusterbench.TxnOpRead, Key: "b"},
+			})
+			if err != nil {
+				t.Fatalf("TxnAppend 2: %v", err)
+			}
+			if len(res2) != 3 || len(res2[1].Result) != 2 || res2[1].Result[0] != 1 || res2[1].Result[1] != 2 || len(res2[2].Result) != 1 || res2[2].Result[0] != 10 {
+				t.Fatalf("unexpected TxnAppend 2 result: %+v", res2)
+			}
+
+			// Telemetry checks.
+			tel, err := drv.Telemetry(ctx)
+			if err != nil {
+				t.Fatalf("Telemetry: %v", err)
+			}
+			if tel.DiskBytes <= 0 || tel.StorageLayout == "" {
+				t.Fatalf("expected non-empty telemetry DiskBytes and StorageLayout: %+v", tel)
+			}
+			switch drvName {
+			case treedbcluster.DriverNameSelfHosted:
+				if tel.S3PutCount != 0 || tel.S3GetCount != 0 || tel.S3BytesWritten != 0 || tel.S3BytesRead != 0 {
+					t.Fatalf("selfhosted must have zero S3 calls: %+v", tel)
+				}
+				if tel.WireBytesSent <= 0 || tel.WireBytesRecv <= 0 {
+					t.Fatalf("selfhosted expected non-zero TCP Raft wire bytes: %+v", tel)
+				}
+			case treedbcluster.DriverNameHot:
+				if tel.WireBytesSent <= 0 || tel.WireBytesRecv <= 0 {
+					t.Fatalf("hot expected non-zero TCP Raft wire bytes: %+v", tel)
+				}
+			case treedbcluster.DriverNameCold:
+				if tel.S3PutCount <= 0 || tel.S3BytesWritten <= 0 {
+					t.Fatalf("cold expected non-zero S3 PUT telemetry: %+v", tel)
+				}
+			}
+		})
+	}
+}
+
+func TestDrivers_SnapshotAndRejoin(t *testing.T) {
+	for _, drvName := range allProductionDrivers {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, s3 := startTestCluster(t, drvName, 3, 1, true)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			if err := drv.Put(ctx, 1, []byte("init"), []byte("ok")); err != nil {
+				t.Fatalf("init Put: %v", err)
+			}
+
+			laggingNode := 3
+			if ld, ok := drv.(clusterbench.LeaderAwareDriver); ok {
+				if lid, found := ld.LeaderNode(1); found && lid == laggingNode {
+					laggingNode = 2
+				}
+			}
+			if err := drv.PartitionNode(laggingNode); err != nil {
+				t.Fatalf("PartitionNode(%d): %v", laggingNode, err)
+			}
+
+			const burstKeys = 64
+			payload := bytes.Repeat([]byte("Z"), 2048)
+			for i := 0; i < burstKeys; i++ {
+				k := []byte(fmt.Sprintf("burst-%04d", i))
+				if err := drv.Put(ctx, 1, k, payload); err != nil {
+					t.Fatalf("burst Put %d: %v", i, err)
+				}
+			}
+
+			snapRes, err := drv.TriggerSnapshotAndRejoin(ctx, 1, laggingNode)
+			if err != nil {
+				t.Fatalf("TriggerSnapshotAndRejoin: %v", err)
+			}
+			if snapRes.SnapshotBytes <= 0 {
+				t.Fatalf("expected SnapshotBytes > 0, got %+v", snapRes)
+			}
+			if snapRes.WireBytes < snapRes.SnapshotBytes {
+				t.Fatalf("expected WireBytes (%d) >= SnapshotBytes (%d)", snapRes.WireBytes, snapRes.SnapshotBytes)
+			}
+
+			rv := drv.(clusterbench.ReplicaVerifyDriver)
+			for i := 0; i < burstKeys; i++ {
+				k := []byte(fmt.Sprintf("burst-%04d", i))
+				got, found, err := rv.GetFromNode(ctx, laggingNode, 1, k)
+				if err != nil || !found || !bytes.Equal(got, payload) {
+					t.Fatalf("GetFromNode(node=%d, key=%q) failed: found=%v len=%d err=%v", laggingNode, k, found, len(got), err)
+				}
+			}
+
+			if drvName == treedbcluster.DriverNameSelfHosted {
+				st := s3.Stats()
+				if st.PutCount != 0 || st.GetCount != 0 || st.BytesWritten != 0 || st.BytesRead != 0 {
+					t.Fatalf("selfhosted must not touch S3 during P2P snapshot rejoin, got S3 stats=%+v", st)
+				}
+			} else {
+				tel, err := drv.Telemetry(ctx)
+				if err != nil {
+					t.Fatalf("Telemetry: %v", err)
+				}
+				if tel.S3PutCount == 0 || tel.S3GetCount == 0 {
+					t.Fatalf("expected non-zero S3 Put/Get counts for %s, got %+v", drvName, tel)
+				}
+			}
+		})
+	}
+}
+
+func TestDrivers_PorcupineLinearizabilityUnderNemesisAndS3Faults(t *testing.T) {
+	for _, drvName := range allProductionDrivers {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, s3 := startTestCluster(t, drvName, 3, 2, true)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			// Verify S3 412 fault injection explicitly on cold mode too by running a
+			// dedicated 412 burst + recovery before the full nemesis schedule.
+			if drvName == treedbcluster.DriverNameCold {
+				if err := drv.Put(ctx, 1, []byte("pre412"), []byte("v0")); err != nil {
+					t.Fatalf("pre412 Put: %v", err)
+				}
+				s3.SetFaultInjection(clusterbench.S3FaultConfig{
+					Error412Rate: 0.45,
+					Error503Rate: 0.2,
+					Seed:         99,
+				})
+				saw412 := false
+				for i := 0; i < 15; i++ {
+					wctx, wcancel := context.WithTimeout(ctx, 2*time.Second)
+					perr := drv.Put(wctx, 1, []byte("k412"), []byte(fmt.Sprintf("v-%d", i)))
+					wcancel()
+					if errors.Is(perr, clusterbench.ErrPreconditionFail) {
+						saw412 = true
+					}
+				}
+				s3.ClearFaults()
+				if !saw412 {
+					t.Logf("note: 412 burst did not surface ErrPreconditionFail directly (412 count=%d)", s3.Stats().Conflict412Count)
+				}
+				// Verify immediate post-412 recovery and zero lost writes!
+				var recErr error
+				for attempt := 0; attempt < 10; attempt++ {
+					wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+					recErr = drv.Put(wctx, 1, []byte("post412"), []byte("recovered"))
+					wcancel()
+					if recErr == nil {
+						break
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				if recErr != nil {
+					t.Fatalf("cold driver failed to recover after S3 412 burst: %v", recErr)
+				}
+				got, found, err := drv.Get(ctx, 1, []byte("pre412"), clusterbench.ReadLinearizable)
+				if err != nil || !found || string(got) != "v0" {
+					t.Fatalf("cold driver lost pre412 key after 412 failover: got=(%q,%v,%v)", got, found, err)
+				}
+			}
+
+			history := clusterbench.NewHistoryRecorder(512)
+			casDrv := drv.(clusterbench.CASDriver)
+
+			type pKey struct {
+				part uint64
+				key  string
+			}
+			var (
+				touchedMu sync.Mutex
+				touched   = make(map[pKey]struct{})
+				stopCh    = make(chan struct{})
+				wg        sync.WaitGroup
+			)
+
+			classifyWrite := func(err error) clusterbench.OpOutcome {
+				if err == nil {
+					return clusterbench.OutcomeOK
+				}
+				if errors.Is(err, clusterbench.ErrPreconditionFail) {
+					return clusterbench.OutcomeErr
+				}
+				return clusterbench.OutcomeAmbiguous
+			}
+
+			// 4 concurrent clients issuing Put, CAS, Linearizable Get under faults.
+			for c := 0; c < 4; c++ {
+				cid := c
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					rng := rand.New(rand.NewSource(int64(101 + cid*31)))
+					seq := 0
+					lastSeen := make(map[pKey]string)
+					for {
+						select {
+						case <-stopCh:
+							return
+						case <-ctx.Done():
+							return
+						default:
+						}
+						part := uint64(rng.Intn(2) + 1)
+						key := fmt.Sprintf("rk%d", rng.Intn(3))
+						pk := pKey{part: part, key: key}
+						touchedMu.Lock()
+						touched[pk] = struct{}{}
+						touchedMu.Unlock()
+
+						opCtx, opCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+						switch rng.Intn(3) {
+						case 0:
+							val := fmt.Sprintf("c%d-v%d", cid, seq)
+							seq++
+							sNS := time.Now().UnixNano()
+							err := drv.Put(opCtx, part, []byte(key), []byte(val))
+							eNS := time.Now().UnixNano()
+							if err == nil {
+								lastSeen[pk] = val
+							}
+							history.Record(clusterbench.OpRecord{
+								ClientID:  cid,
+								Partition: part,
+								Key:       key,
+								Kind:      clusterbench.OpPut,
+								InVal:     val,
+								StartNS:   sNS,
+								EndNS:     eNS,
+								Outcome:   classifyWrite(err),
+							})
+						case 1:
+							expVal, expFound := lastSeen[pk]
+							newVal := fmt.Sprintf("c%d-cas%d", cid, seq)
+							seq++
+							sNS := time.Now().UnixNano()
+							swapped, actVal, actFound, err := casDrv.CAS(opCtx, part, []byte(key), expFound, []byte(expVal), []byte(newVal))
+							eNS := time.Now().UnixNano()
+							if err == nil {
+								if actFound {
+									lastSeen[pk] = string(actVal)
+								} else {
+									delete(lastSeen, pk)
+								}
+							}
+							history.Record(clusterbench.OpRecord{
+								ClientID:      cid,
+								Partition:     part,
+								Key:           key,
+								Kind:          clusterbench.OpCAS,
+								InVal:         newVal,
+								ExpectedFound: expFound,
+								ExpectedVal:   expVal,
+								CASOK:         swapped,
+								OutVal:        string(actVal),
+								OutFound:      actFound,
+								StartNS:       sNS,
+								EndNS:         eNS,
+								Outcome:       classifyWrite(err),
+							})
+						default:
+							sNS := time.Now().UnixNano()
+							val, found, err := drv.Get(opCtx, part, []byte(key), clusterbench.ReadLinearizable)
+							eNS := time.Now().UnixNano()
+							outcome := clusterbench.OutcomeErr
+							if err == nil {
+								outcome = clusterbench.OutcomeOK
+								if found {
+									lastSeen[pk] = string(val)
+								} else {
+									delete(lastSeen, pk)
+								}
+							}
+							history.Record(clusterbench.OpRecord{
+								ClientID:  cid,
+								Partition: part,
+								Key:       key,
+								Kind:      clusterbench.OpGet,
+								OutVal:    string(val),
+								OutFound:  found,
+								StartNS:   sNS,
+								EndNS:     eNS,
+								Outcome:   outcome,
+							})
+						}
+						opCancel()
+					}
+				}()
+			}
+
+			nemSummary := clusterbench.RunNemesisSchedule(ctx, drv, s3, history, clusterbench.NemesisConfig{
+				Seed:           42,
+				Nodes:          3,
+				Partitions:     2,
+				FaultDuration:  200 * time.Millisecond,
+				RecoveryWindow: 250 * time.Millisecond,
+				Steps:          5,
+				Actions: []clusterbench.NemesisAction{
+					clusterbench.NemesisPartitionOne,
+					clusterbench.NemesisPartitionMajoritiesRing,
+					clusterbench.NemesisKillLeader,
+					clusterbench.NemesisPauseNode,
+					clusterbench.NemesisS3Fault,
+				},
+			})
+			close(stopCh)
+			wg.Wait()
+
+			if len(nemSummary.Errors) > 0 {
+				t.Fatalf("nemesis errors: %v", nemSummary.Errors)
+			}
+
+			// Final linearizable read sweep on every touched key.
+			touchedMu.Lock()
+			keys := make([]pKey, 0, len(touched))
+			for pk := range touched {
+				keys = append(keys, pk)
+			}
+			touchedMu.Unlock()
+
+			for _, pk := range keys {
+				var (
+					val   []byte
+					found bool
+					gerr  error
+					sNS   int64
+					eNS   int64
+				)
+				deadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(deadline) {
+					gctx, gcancel := context.WithTimeout(ctx, 2*time.Second)
+					sNS = time.Now().UnixNano()
+					val, found, gerr = drv.Get(gctx, pk.part, []byte(pk.key), clusterbench.ReadLinearizable)
+					eNS = time.Now().UnixNano()
+					gcancel()
+					if gerr == nil {
+						break
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+				if gerr != nil {
+					t.Fatalf("final linearizable read p%d/%s failed: %v", pk.part, pk.key, gerr)
+				}
+				history.Record(clusterbench.OpRecord{
+					ClientID:  99,
+					Partition: pk.part,
+					Key:       pk.key,
+					Kind:      clusterbench.OpGet,
+					OutVal:    string(val),
+					OutFound:  found,
+					StartNS:   sNS,
+					EndNS:     eNS,
+					Outcome:   clusterbench.OutcomeOK,
+				})
+			}
+
+			linRes := clusterbench.VerifyLinearizabilityWithOptions(history.Snapshot(), clusterbench.VerifyOptions{
+				Timeout: 20 * time.Second,
+				Label:   drvName,
+			})
+			if !linRes.Passed || linRes.PorcupineStatus != "ok" || linRes.CommittedWritesLost != 0 {
+				t.Fatalf("%s failed Porcupine linearizability check: %+v", drvName, linRes)
+			}
+			if linRes.CommittedWrites == 0 {
+				t.Fatalf("%s expected > 0 committed writes in history, got %+v", drvName, linRes)
+			}
+		})
+	}
+}
+
+func TestDrivers_JepsenHTTPServerEndToEnd(t *testing.T) {
+	for _, drvName := range allProductionDrivers {
+		drvName := drvName
+		t.Run(drvName, func(t *testing.T) {
+			drv, s3 := startTestCluster(t, drvName, 3, 2, true)
+			srv, err := jepsenhttp.NewServer(jepsenhttp.Config{
+				Driver:         drv,
+				DriverName:     drvName,
+				S3Sim:          s3,
+				Nodes:          3,
+				Partitions:     2,
+				DefaultTimeout: 5 * time.Second,
+				Seed:           7,
+			})
+			if err != nil {
+				t.Fatalf("jepsenhttp.NewServer: %v", err)
+			}
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+
+			post := func(path, body string) (*http.Response, []byte) {
+				t.Helper()
+				resp, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+				if err != nil {
+					t.Fatalf("POST %s: %v", path, err)
+				}
+				raw, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil {
+					t.Fatalf("ReadAll %s: %v", path, err)
+				}
+				return resp, raw
+			}
+
+			// 1. /v1/health capabilities verification.
+			resp, err := http.Get(ts.URL + "/v1/health")
+			if err != nil {
+				t.Fatalf("GET /v1/health: %v", err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("/v1/health status=%d body=%s", resp.StatusCode, raw)
+			}
+			var health jepsenhttp.HealthResponse
+			if err := json.Unmarshal(raw, &health); err != nil {
+				t.Fatalf("unmarshal health: %v", err)
+			}
+			wantS3Foreground := drvName == treedbcluster.DriverNameCold
+			if !health.OK ||
+				health.Driver != drvName ||
+				!health.Capabilities.CAS ||
+				!health.Capabilities.AppendTxn ||
+				!health.Capabilities.LinkMatrix ||
+				!health.Capabilities.PauseNode ||
+				!health.Capabilities.LeaderAware ||
+				health.Capabilities.S3FaultForeground != wantS3Foreground {
+				t.Fatalf("unexpected health capabilities for %s: %+v (want S3FaultForeground=%v)", drvName, health.Capabilities, wantS3Foreground)
+			}
+
+			// 2. /v1/kv/cas
+			resp, raw = post("/v1/kv/cas", `{"partition":1,"key":"x","expected_exists":false,"new_value":"init"}`)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("/v1/kv/cas create status=%d body=%s", resp.StatusCode, raw)
+			}
+			var cr jepsenhttp.CASResponse
+			if err := json.Unmarshal(raw, &cr); err != nil || !cr.Swapped || !cr.ActualExists || cr.ActualValue != "init" {
+				t.Fatalf("unexpected /v1/kv/cas create response: %s err=%v", raw, err)
+			}
+			resp, raw = post("/v1/kv/cas", `{"partition":1,"key":"x","expected_exists":true,"expected_value":"init","new_value":"next"}`)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("/v1/kv/cas swap status=%d body=%s", resp.StatusCode, raw)
+			}
+			if err := json.Unmarshal(raw, &cr); err != nil || !cr.Swapped || cr.ActualValue != "next" {
+				t.Fatalf("unexpected /v1/kv/cas swap response: %s err=%v", raw, err)
+			}
+
+			// 3. /v1/txn/append
+			resp, raw = post("/v1/txn/append", `{"partition":2,"ops":[{"type":"append","key":"list1","value":7},{"type":"append","key":"list1","value":9},{"type":"r","key":"list1"}]}`)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("/v1/txn/append status=%d body=%s", resp.StatusCode, raw)
+			}
+			var tr jepsenhttp.TxnAppendResponse
+			if err := json.Unmarshal(raw, &tr); err != nil || len(tr.Ops) != 3 || tr.Ops[2].Result == nil || len(*tr.Ops[2].Result) != 2 || (*tr.Ops[2].Result)[0] != 7 || (*tr.Ops[2].Result)[1] != 9 {
+				t.Fatalf("unexpected /v1/txn/append response: %s err=%v", raw, err)
+			}
+
+			// 4. /v1/admin/nemesis (zero 501 errors across link-matrix, pause, kill-leader, heal).
+			for _, body := range []string{
+				`{"action":"partition-majorities-ring"}`,
+				`{"action":"pause-node","node":3}`,
+				`{"action":"heal"}`,
+				`{"action":"kill-leader"}`,
+				`{"action":"heal"}`,
+			} {
+				resp, raw = post("/v1/admin/nemesis", body)
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("/v1/admin/nemesis %s status=%d body=%s", body, resp.StatusCode, raw)
+				}
+			}
+		})
+	}
+}

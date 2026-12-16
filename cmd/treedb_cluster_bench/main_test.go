@@ -43,9 +43,15 @@ func TestCLI_SmokeAllDriversB6EDNAndJSONOutput(t *testing.T) {
 		filepath.Join(ednDir, "etcd-multiraft.b6.edn"),
 		filepath.Join(ednDir, "safekeeper.b6.edn"),
 		filepath.Join(ednDir, "s3cas.b6.edn"),
+		filepath.Join(ednDir, "treedb-cluster-hot.b6.edn"),
+		filepath.Join(ednDir, "treedb-cluster-cold.b6.edn"),
+		filepath.Join(ednDir, "treedb-cluster-selfhosted.b6.edn"),
 		filepath.Join(vizDir, "etcd-multiraft.b6.html"),
 		filepath.Join(vizDir, "safekeeper.b6.html"),
 		filepath.Join(vizDir, "s3cas.b6.html"),
+		filepath.Join(vizDir, "treedb-cluster-hot.b6.html"),
+		filepath.Join(vizDir, "treedb-cluster-cold.b6.html"),
+		filepath.Join(vizDir, "treedb-cluster-selfhosted.b6.html"),
 	} {
 		info, err := os.Stat(p)
 		if err != nil || info.Size() == 0 {
@@ -75,19 +81,25 @@ func TestCLI_SmokeAllDriversB5ReportsNonZeroS3Telemetry(t *testing.T) {
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		t.Fatalf("unmarshal B5 report: %v", err)
 	}
-	if !rep.Passed || len(rep.Results) != 3 {
-		t.Fatalf("expected 3 passing B5 results, got passed=%v len=%d", rep.Passed, len(rep.Results))
+	if !rep.Passed || len(rep.Results) != 6 {
+		t.Fatalf("expected 6 passing B5 results, got passed=%v len=%d", rep.Passed, len(rep.Results))
 	}
 	for _, r := range rep.Results {
 		if !r.Passed {
 			t.Fatalf("driver %s B5 failed: %s", r.Driver, r.Error)
 		}
 		tel := r.Telemetry
-		if tel.S3PutCount == 0 || tel.S3GetCount == 0 || tel.S3BytesWritten == 0 || tel.S3BytesRead == 0 {
-			t.Fatalf("driver %s B5 reported zero S3 telemetry against suite-owned ObjStoreURL: %+v", r.Driver, tel)
+		if r.Driver == "treedb-cluster-selfhosted" {
+			if tel.S3PutCount != 0 || tel.S3GetCount != 0 || tel.S3BytesWritten != 0 || tel.S3BytesRead != 0 {
+				t.Fatalf("driver %s B5 must not touch S3 in Mode A selfhosted: %+v", r.Driver, tel)
+			}
+		} else {
+			if tel.S3PutCount == 0 || tel.S3GetCount == 0 || tel.S3BytesWritten == 0 || tel.S3BytesRead == 0 {
+				t.Fatalf("driver %s B5 reported zero S3 telemetry against suite-owned ObjStoreURL: %+v", r.Driver, tel)
+			}
 		}
 		if r.B5 == nil || r.B5.SnapshotBytes <= 0 || r.B5.WireBytes < r.B5.SnapshotBytes {
-			t.Fatalf("driver %s B5 WireBytes must include object-store transfer (>= SnapshotBytes): b5=%+v", r.Driver, r.B5)
+			t.Fatalf("driver %s B5 WireBytes must include snapshot transfer (>= SnapshotBytes): b5=%+v", r.Driver, r.B5)
 		}
 	}
 }

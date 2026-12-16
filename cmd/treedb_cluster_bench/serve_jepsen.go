@@ -18,7 +18,7 @@ func runServeJepsen(ctx context.Context, args []string, onReady func(addr string
 	fs := flag.NewFlagSet("treedb-cluster-bench serve-jepsen", flag.ContinueOnError)
 	var (
 		listenAddr     = fs.String("listen", "127.0.0.1:18080", "HTTP listen address (host:port; port 0 selects an ephemeral port)")
-		driverName     = fs.String("driver", "etcd-multiraft", "ClusterDriver name (etcd-multiraft, safekeeper, s3cas, ...)")
+		driverName     = fs.String("driver", "etcd-multiraft", "ClusterDriver name (etcd-multiraft, safekeeper, s3cas, treedb-cluster-hot, treedb-cluster-cold, treedb-cluster-selfhosted)")
 		nodes          = fs.Int("nodes", 3, "Number of cluster nodes (>= 1)")
 		partitions     = fs.Int("partitions", 4, "Number of KV partitions (>= 1)")
 		rtt            = fs.Duration("rtt", 1500*time.Microsecond, "Simulated cross-AZ round-trip link delay")
