@@ -80,6 +80,10 @@ def unsupported(c):
         return "document protocol has no SQL execution"
     if c.arm == "embedded-sql":
         return "in-process SQL has no libpq endpoint; see standalone FDW replay for embedded subset"
+    if c.arm == "pgwire-document" and c.workload == "COPY":
+        return "document COPY text stores strings, binary COPY requires typed row schema"
+    if c.arm == "pgwire-document" and c.suite == "pgbench":
+        return "stock pgbench requires typed primary keys and NOT NULL, unsupported on BSON documents"
     if c.suite == "pgbench" and c.arm == "postgres-fdw":
         return "treedb_ipc exposes the fixed three-column store, not pgbench's four-table schema"
     if c.workload == "mixed_rw" and c.clients == 1:
@@ -229,9 +233,15 @@ def direct(args, f, cluster, c, out):
                     conn.query(f"CREATE TABLE {table} (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
                 conn.query(f"CREATE INDEX idx_bucket ON {table} (bucket, id)")
             t0 = time.monotonic()
-            # Use the same COPY text stream for row, BSON, FDW and heap.
-            load_text(conn, table, "id, bucket, payload", c.records,
-                      lambda k: f"{k}\t{k%128}\t\\\\x{f.make_blob(k,128).hex()}")
+            if c.arm == "pgwire-document":
+                # COPY into schemaless collections cannot preserve typed numbers.
+                for start in range(0, c.records, 2000):
+                    rows = (f"({k}::bigint,{k%128}::bigint,'\\x{f.make_blob(k,128).hex()}'::bytea)"
+                            for k in range(start, min(c.records, start+2000)))
+                    conn.query(f"INSERT INTO {table} (id,bucket,payload) VALUES " + ",".join(rows))
+            else:
+                load_text(conn, table, "id, bucket, payload", c.records,
+                          lambda k: f"{k}\t{k%128}\t\\\\x{f.make_blob(k,128).hex()}")
             load_seconds = time.monotonic() - t0
             if int(conn.scalar(f"SELECT count(*) FROM {table}")) != c.records:
                 raise ValueError("COPY cardinality mismatch")
@@ -269,7 +279,8 @@ def pgbench(args, cluster, c, env, out):
             ("accounts", "aid int NOT NULL PRIMARY KEY, bid int, abalance int, filler char(84)"),
             ("history", "tid int, bid int, aid int, delta int, mtime timestamp, filler char(22)"),
         ):
-            conn.query(f"CREATE TABLE pgbench_{name} ({columns})")
+            suffix = " ENGINE = row" if c.arm == "pgwire-row" else ""
+            conn.query(f"CREATE TABLE pgbench_{name} ({columns})" + suffix)
         # Stock pgbench -I g emits a multi-table TRUNCATE even on fresh DBs.
         load_text(conn, "pgbench_branches", "bid, bbalance, filler", scale,
                   lambda k: f"{k+1}\t0\t")
