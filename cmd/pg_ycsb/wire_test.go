@@ -57,7 +57,6 @@ func TestWireSmoke(t *testing.T) {
 
 func TestPrecreatedPGWire(t *testing.T) {
 	cfg := testConfig()
-	cfg.Arm = pgwireRow
 	cfg.DSN = startPGWireSmoke(t)
 	cfg.ServerDurability = "durable"
 	cfg.Precreated = true
@@ -66,25 +65,72 @@ func TestPrecreatedPGWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, stmt := range []string{
-		"CREATE TABLE ycsb (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA NOT NULL) ENGINE = row",
-		"CREATE TABLE ycsb_doc (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')",
-		"CREATE UNIQUE INDEX ycsb_doc_id_idx ON ycsb_doc (id ASC) WITH (value_type='int64')",
+	for _, test := range []struct {
+		arm, table, ddl, index, reason string
+	}{
+		{
+			arm: pgwireRow, table: "ycsb_row",
+			ddl:    "CREATE TABLE ycsb_row (id BIGINT NOT NULL, bucket BIGINT PRIMARY KEY, payload BYTEA NOT NULL) ENGINE = row",
+			reason: "cannot verify a precreated row table's bigint id primary key",
+		},
+		{
+			arm: pgwireDoc, table: "ycsb_doc",
+			ddl:    "CREATE TABLE ycsb_doc (id BIGINT, bucket BIGINT, payload BYTEA) ENGINE = document WITH (document_format = 'bson')",
+			index:  "CREATE UNIQUE INDEX ycsb_doc_id_idx ON ycsb_doc (id ASC) WITH (value_type='int64')",
+			reason: "cannot verify a precreated document table's id index",
+		},
 	} {
-		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
-			t.Fatal(err)
-		}
+		t.Run(test.arm, func(t *testing.T) {
+			if _, err := db.ExecContext(t.Context(), test.ddl); err != nil {
+				t.Fatal(err)
+			}
+			if test.index != "" {
+				if _, err := db.ExecContext(t.Context(), test.index); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := cfg
+			cfg.Arm, cfg.Target = test.arm, test.table
+			r := runCell(t.Context(), cfg, openBackend)
+			if r.Status != "unsupported" || !strings.Contains(r.Reason, test.reason) {
+				t.Fatalf("expected an unverifiable precreated target to be unsupported, got %s %s", r.Status, r.Reason)
+			}
+			var rows int
+			if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+test.table).Scan(&rows); err != nil || rows != 0 {
+				t.Fatalf("precreated table changed, got %d rows and error %v", rows, err)
+			}
+		})
 	}
-	requirePass(t, runCell(t.Context(), cfg, openBackend))
+}
 
-	cfg.Arm, cfg.Target = pgwireDoc, "ycsb_doc"
-	r := runCell(t.Context(), cfg, openBackend)
-	if r.Status != "unsupported" || !strings.Contains(r.Reason, "cannot verify a precreated document table's id index") {
-		t.Fatalf("expected an unverifiable precreated document target to be unsupported: %s %s", r.Status, r.Reason)
+func TestSQLPointReadRejectsDuplicates(t *testing.T) {
+	db, err := sql.Open("postgres", startPGWireSmoke(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	var rows int
-	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM ycsb_doc").Scan(&rows); err != nil || rows != 0 {
-		t.Fatalf("precreated document table changed: rows=%d, err=%v", rows, err)
+	defer db.Close()
+	ctx := t.Context()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "CREATE TABLE ycsb_duplicates (id BIGINT, bucket BIGINT PRIMARY KEY, payload BYTEA) ENGINE = row"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "INSERT INTO ycsb_duplicates VALUES ($1,$2,$3),($1,$4,$3),($5,$6,$3)", int64(1), int64(11), []byte{0x12}, int64(12), int64(2), int64(13)); err != nil {
+		t.Fatal(err)
+	}
+	c := sqlClient{conn: conn, table: "ycsb_duplicates"}
+	if _, err := c.read(ctx, 1); err == nil || err.Error() != "point read returned more than one record" {
+		t.Fatalf("expected duplicate-match error, got %v", err)
+	}
+	got, err := c.read(ctx, 2)
+	if err != nil || got.ID != 2 || got.Bucket != 13 || len(got.Payload) != 1 || got.Payload[0] != 0x12 {
+		t.Fatalf("expected one record after duplicate-match error, got %+v and error %v", got, err)
+	}
+	if _, err := c.read(ctx, 3); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows, got %v", err)
 	}
 }
 

@@ -30,8 +30,13 @@ func openBackend(ctx context.Context, cfg config) (backend, error) {
 }
 
 func openSQLBackend(ctx context.Context, cfg config) (b backend, err error) {
-	if cfg.Precreated && cfg.Arm == pgwireDoc {
-		return b, fmt.Errorf("%w: TreeDB pgwire cannot verify a precreated document table's id index field and value type; omit -precreated", errUnsupported)
+	if cfg.Precreated {
+		switch cfg.Arm {
+		case pgwireRow:
+			return b, fmt.Errorf("%w: TreeDB pgwire cannot verify a precreated row table's bigint id primary key; omit -precreated", errUnsupported)
+		case pgwireDoc:
+			return b, fmt.Errorf("%w: TreeDB pgwire cannot verify a precreated document table's id index field and value type; omit -precreated", errUnsupported)
+		}
 	}
 	var db *sql.DB
 	if cfg.Arm == embeddedSQL {
@@ -206,37 +211,8 @@ func validateSQLTarget(ctx context.Context, cfg config, c *sqlClient) error {
 		if !indexedID {
 			return errors.New("require a usable B-tree primary key on the PostgreSQL heap table's bigint id column")
 		}
-	case pgwireRow:
-		return validatePGWireRowTable(ctx, cfg.Target, c.conn)
 	}
 	return nil
-}
-
-func validatePGWireRowTable(ctx context.Context, target string, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, "SHOW TABLES")
-	if err != nil {
-		return fmt.Errorf("identify TreeDB pgwire table: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name, engine, layout, format string
-		var sidecars bool
-		var indexes int
-		if err := rows.Scan(&name, &engine, &layout, &format, &sidecars, &indexes); err != nil {
-			return fmt.Errorf("identify TreeDB pgwire table: %w", err)
-		}
-		if name != target {
-			continue
-		}
-		if engine != "row" {
-			return fmt.Errorf("require TreeDB engine row, got %q", engine)
-		}
-		return rows.Close()
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("identify TreeDB pgwire table: %w", err)
-	}
-	return fmt.Errorf("TreeDB pgwire table %q does not exist", target)
 }
 
 func (c *sqlClient) insert(ctx context.Context, rows []record) error {
@@ -299,14 +275,33 @@ func checkAffected(result sql.Result, err error, want int) error {
 	return nil
 }
 
-func (c *sqlClient) read(ctx context.Context, id int64) (record, error) {
-	var row record
+func (c *sqlClient) read(ctx context.Context, id int64) (row record, err error) {
 	query := "SELECT id,bucket,payload FROM " + c.table + " WHERE id=$1"
 	if c.document {
 		query += "::bigint"
 	}
-	err := c.conn.QueryRowContext(ctx, query, id).Scan(&row.ID, &row.Bucket, &row.Payload)
-	return row, classifySQL(err)
+	rows, err := c.conn.QueryContext(ctx, query, id)
+	if err != nil {
+		return row, classifySQL(err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, classifySQL(closeErr))
+		}
+	}()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return row, classifySQL(err)
+		}
+		return row, sql.ErrNoRows
+	}
+	if err := rows.Scan(&row.ID, &row.Bucket, &row.Payload); err != nil {
+		return row, classifySQL(err)
+	}
+	if rows.Next() {
+		return row, errors.New("point read returned more than one record")
+	}
+	return row, classifySQL(rows.Err())
 }
 
 func (c *sqlClient) scan(ctx context.Context, first, last int64) ([]record, error) {
