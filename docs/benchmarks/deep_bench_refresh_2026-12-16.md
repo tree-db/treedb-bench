@@ -84,18 +84,21 @@ refresh, `treedb v0.1.10` (`3df8e13cc`) adds Wave 10 (`#303`–`#306`,
 `#411`, `#421`), and `#426`/`#429`/`#437`:
 
 - **Durable 1M BSON settled inserts:** strictly monotonic from `idx=0` to
-  `idx=32` (`+3.3%` to `+22.9%` over Dec 15):
+  `idx=32` (`+0.0%` to `+22.9%` over Dec 15; flat at `idx=16` and `+3.3%` to
+  `+22.9%` across the other six index counts):
   - `idx=0`: `1,064,739` → **1,219,309 docs/s (+14.5%, 2.16× MongoDB)**
   - `idx=1`: `985,952` → **1,086,616 docs/s (+10.2%, 2.87× MongoDB)**
   - `idx=2`: `1,001,038` → **1,033,671 docs/s (+3.3%, 3.17× MongoDB)**
   - `idx=4`: `864,354` → **918,891 docs/s (+6.3%, 3.82× MongoDB)**
   - `idx=8`: `659,292` → **810,129 docs/s (+22.9%, 5.09× MongoDB)**
+  - `idx=16`: `461,426` → **461,453 docs/s (+0.0%, 5.27× MongoDB)**
   - `idx=32`: `271,822` → **303,674 docs/s (+11.7%, 9.41× MongoDB)**
 - **Relaxed 1M BSON settled inserts:** `idx=0` rose **+5.5%** (**1,395,154**),
   `idx=1` rose **+7.0%** (**1,248,897**), `idx=2` rose **+13.4%**
   (**1,240,877**, **3.77×** MongoDB), `idx=4` rose **+6.4%** (**1,073,901**,
   **4.21×** MongoDB), and `idx=32` rose **+2.3%** (**319,645**, **8.36×**
-  MongoDB).
+  MongoDB), while `idx=8` was `-1.1%` (`893,977`, **5.73×** MongoDB) and
+  `idx=16` was `-10.2%` (`482,606`, **5.29×** MongoDB).
 - **Fast 1M BSON settled inserts:** improved across all 7 index counts
   (`+5.0%` to `+21.7%`), led by `idx=0` (**1,909,521**, **+11.8%**, **3.13×**
   MongoDB), `idx=2` (**1,537,776**, **+5.9%**, **4.72×** MongoDB), and `idx=32`
