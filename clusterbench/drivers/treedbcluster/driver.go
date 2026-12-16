@@ -110,8 +110,10 @@ type partState struct {
 }
 
 // Driver implements ClusterDriver, CASDriver, AppendTxnDriver,
-// ReplicaVerifyDriver, LeaderAwareDriver, LinkMatrixDriver, PauseableDriver,
-// and S3FaultDriver over production github.com/tree-db/treedb-cluster packages.
+// ReplicaVerifyDriver, LeaderAwareDriver, and PauseableDriver over production
+// github.com/tree-db/treedb-cluster packages. Mode-specific extensions
+// (LinkMatrixDriver, S3FaultDriver) are exposed via MeshDriver, ColdDriver,
+// and HotDriver so unsupported fault domains are never advertised.
 type Driver struct {
 	mode driverMode
 	name string
@@ -158,11 +160,23 @@ type Driver struct {
 	fsyncCount atomic.Int64
 }
 
-// MeshDriver wraps *Driver for Safekeeper TCP mesh modes (treedb-cluster-hot
-// and treedb-cluster-selfhosted) and additionally implements LinkMatrixDriver.
-// treedb-cluster-cold returns *Driver directly without LinkMatrixDriver.
+// MeshDriver wraps *Driver for Safekeeper TCP mesh modes (treedb-cluster-selfhosted
+// and embedded by HotDriver) and additionally implements LinkMatrixDriver.
+// treedb-cluster-selfhosted returns *MeshDriver without S3FaultDriver (Mode A has zero S3).
 type MeshDriver struct {
 	*Driver
+}
+
+// ColdDriver wraps *Driver for treedb-cluster-cold (Mode C) and implements
+// S3FaultDriver without LinkMatrixDriver (matching Phase 0 s3cas).
+type ColdDriver struct {
+	*Driver
+}
+
+// HotDriver wraps *MeshDriver for treedb-cluster-hot (Mode B) and implements
+// both LinkMatrixDriver and S3FaultDriver.
+type HotDriver struct {
+	*MeshDriver
 }
 
 var (
@@ -172,7 +186,6 @@ var (
 	_ clusterbench.ReplicaVerifyDriver = (*Driver)(nil)
 	_ clusterbench.LeaderAwareDriver   = (*Driver)(nil)
 	_ clusterbench.PauseableDriver     = (*Driver)(nil)
-	_ clusterbench.S3FaultDriver       = (*Driver)(nil)
 
 	_ clusterbench.ClusterDriver       = (*MeshDriver)(nil)
 	_ clusterbench.CASDriver           = (*MeshDriver)(nil)
@@ -181,17 +194,33 @@ var (
 	_ clusterbench.LeaderAwareDriver   = (*MeshDriver)(nil)
 	_ clusterbench.LinkMatrixDriver    = (*MeshDriver)(nil)
 	_ clusterbench.PauseableDriver     = (*MeshDriver)(nil)
-	_ clusterbench.S3FaultDriver       = (*MeshDriver)(nil)
+
+	_ clusterbench.ClusterDriver       = (*ColdDriver)(nil)
+	_ clusterbench.CASDriver           = (*ColdDriver)(nil)
+	_ clusterbench.AppendTxnDriver     = (*ColdDriver)(nil)
+	_ clusterbench.ReplicaVerifyDriver = (*ColdDriver)(nil)
+	_ clusterbench.LeaderAwareDriver   = (*ColdDriver)(nil)
+	_ clusterbench.PauseableDriver     = (*ColdDriver)(nil)
+	_ clusterbench.S3FaultDriver       = (*ColdDriver)(nil)
+
+	_ clusterbench.ClusterDriver       = (*HotDriver)(nil)
+	_ clusterbench.CASDriver           = (*HotDriver)(nil)
+	_ clusterbench.AppendTxnDriver     = (*HotDriver)(nil)
+	_ clusterbench.ReplicaVerifyDriver = (*HotDriver)(nil)
+	_ clusterbench.LeaderAwareDriver   = (*HotDriver)(nil)
+	_ clusterbench.LinkMatrixDriver    = (*HotDriver)(nil)
+	_ clusterbench.PauseableDriver     = (*HotDriver)(nil)
+	_ clusterbench.S3FaultDriver       = (*HotDriver)(nil)
 )
 
 // NewHot constructs an unstarted treedb-cluster-hot driver.
-func NewHot() *MeshDriver {
-	return &MeshDriver{Driver: &Driver{mode: modeHot, name: DriverNameHot}}
+func NewHot() *HotDriver {
+	return &HotDriver{MeshDriver: &MeshDriver{Driver: &Driver{mode: modeHot, name: DriverNameHot}}}
 }
 
 // NewCold constructs an unstarted treedb-cluster-cold driver.
-func NewCold() *Driver {
-	return &Driver{mode: modeCold, name: DriverNameCold}
+func NewCold() *ColdDriver {
+	return &ColdDriver{Driver: &Driver{mode: modeCold, name: DriverNameCold}}
 }
 
 // NewSelfHosted constructs an unstarted treedb-cluster-selfhosted (Mode A, no S3) driver.
@@ -2762,7 +2791,7 @@ func (d *Driver) ResumeNode(nodeID int) error {
 	return nil
 }
 
-func (d *Driver) SetS3Fault(cfg clusterbench.S3FaultConfig) error {
+func (d *Driver) setS3Fault(cfg clusterbench.S3FaultConfig) error {
 	d.mu.RLock()
 	ownS3 := d.ownS3
 	objURL := strings.TrimSpace(d.cfg.ObjStoreURL)
@@ -2776,18 +2805,30 @@ func (d *Driver) SetS3Fault(cfg clusterbench.S3FaultConfig) error {
 	return nil
 }
 
-func (d *Driver) ClearS3Fault() error {
+func (d *Driver) clearS3Fault() error {
 	d.mu.RLock()
 	ownS3 := d.ownS3
-	objURL := strings.TrimSpace(d.cfg.ObjStoreURL)
 	d.mu.RUnlock()
-	if d.mode == modeSelfHosted || (ownS3 == nil && objURL == "") {
-		return fmt.Errorf("%w: driver %s has no S3 simulator configured", errors.ErrUnsupported, d.name)
-	}
 	if ownS3 != nil {
 		ownS3.ClearFaults()
 	}
 	return nil
+}
+
+func (c *ColdDriver) SetS3Fault(cfg clusterbench.S3FaultConfig) error {
+	return c.Driver.setS3Fault(cfg)
+}
+
+func (c *ColdDriver) ClearS3Fault() error {
+	return c.Driver.clearS3Fault()
+}
+
+func (h *HotDriver) SetS3Fault(cfg clusterbench.S3FaultConfig) error {
+	return h.Driver.setS3Fault(cfg)
+}
+
+func (h *HotDriver) ClearS3Fault() error {
+	return h.Driver.clearS3Fault()
 }
 
 func (d *Driver) LeaderNode(partition uint64) (int, bool) {

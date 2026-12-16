@@ -1167,40 +1167,41 @@ func TestDrivers_StartAfterCloseReturnsErrClosed(t *testing.T) {
 }
 
 func TestDrivers_SetS3FaultUnsupportedWithoutSimulator(t *testing.T) {
-	for _, drvName := range []string{
-		treedbcluster.DriverNameSelfHosted,
-		treedbcluster.DriverNameHot,
-	} {
-		drvName := drvName
-		t.Run(drvName, func(t *testing.T) {
-			drv, _ := startTestCluster(t, drvName, 3, 1, false)
-			s3d := drv.(clusterbench.S3FaultDriver)
-			if err := s3d.SetS3Fault(clusterbench.S3FaultConfig{Error503Rate: 0.5}); !errors.Is(err, errors.ErrUnsupported) {
-				t.Fatalf("%s SetS3Fault without S3Sim = %v, want ErrUnsupported", drvName, err)
-			}
-			if err := s3d.ClearS3Fault(); !errors.Is(err, errors.ErrUnsupported) {
-				t.Fatalf("%s ClearS3Fault without S3Sim = %v, want ErrUnsupported", drvName, err)
-			}
-		})
-	}
-
-	// SelfHosted must ALSO return ErrUnsupported even if ObjStoreURL is supplied
-	// in config (Mode A never uses S3).
-	t.Run("selfhosted-ignores-objstore-url", func(t *testing.T) {
-		drv, _ := startTestCluster(t, treedbcluster.DriverNameSelfHosted, 3, 1, true)
-		s3d := drv.(clusterbench.S3FaultDriver)
-		if err := s3d.SetS3Fault(clusterbench.S3FaultConfig{Error503Rate: 0.5}); !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatalf("selfhosted SetS3Fault = %v, want ErrUnsupported", err)
+	// SelfHosted (Mode A, zero S3) must not advertise S3FaultDriver at all.
+	t.Run("selfhosted-no-s3fault-interface", func(t *testing.T) {
+		drv, _ := startTestCluster(t, treedbcluster.DriverNameSelfHosted, 3, 1, false)
+		if _, ok := drv.(clusterbench.S3FaultDriver); ok {
+			t.Fatalf("expected %s not to implement clusterbench.S3FaultDriver", treedbcluster.DriverNameSelfHosted)
 		}
-		if err := s3d.ClearS3Fault(); !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatalf("selfhosted ClearS3Fault = %v, want ErrUnsupported", err)
+		drvWithURL, _ := startTestCluster(t, treedbcluster.DriverNameSelfHosted, 3, 1, true)
+		if _, ok := drvWithURL.(clusterbench.S3FaultDriver); ok {
+			t.Fatalf("expected %s (with ObjStoreURL) not to implement clusterbench.S3FaultDriver", treedbcluster.DriverNameSelfHosted)
+		}
+	})
+
+	// Hot without an S3 simulator / ObjStoreURL rejects SetS3Fault with
+	// ErrUnsupported while keeping ClearS3Fault idempotent for heal/cleanup.
+	t.Run("hot-without-s3sim", func(t *testing.T) {
+		drv, _ := startTestCluster(t, treedbcluster.DriverNameHot, 3, 1, false)
+		s3d, ok := drv.(clusterbench.S3FaultDriver)
+		if !ok {
+			t.Fatalf("expected %s to implement clusterbench.S3FaultDriver", treedbcluster.DriverNameHot)
+		}
+		if err := s3d.SetS3Fault(clusterbench.S3FaultConfig{Error503Rate: 0.5}); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("hot SetS3Fault without S3Sim = %v, want ErrUnsupported", err)
+		}
+		if err := s3d.ClearS3Fault(); err != nil {
+			t.Fatalf("hot ClearS3Fault without S3Sim = %v, want nil (idempotent heal)", err)
 		}
 	})
 
 	// Cold with internal S3Sim supports SetS3Fault/ClearS3Fault cleanly.
 	t.Run("cold-internal-s3sim", func(t *testing.T) {
 		drv, _ := startTestCluster(t, treedbcluster.DriverNameCold, 3, 1, false)
-		s3d := drv.(clusterbench.S3FaultDriver)
+		s3d, ok := drv.(clusterbench.S3FaultDriver)
+		if !ok {
+			t.Fatalf("expected %s to implement clusterbench.S3FaultDriver", treedbcluster.DriverNameCold)
+		}
 		if err := s3d.SetS3Fault(clusterbench.S3FaultConfig{Error503Rate: 0.25}); err != nil {
 			t.Fatalf("cold SetS3Fault: %v", err)
 		}
