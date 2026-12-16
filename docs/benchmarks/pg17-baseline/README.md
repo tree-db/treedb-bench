@@ -136,6 +136,45 @@ without a bigint cast, and a bounded ID range all showed
 `parallel_projected_scan` with no selected index. Check the parameterized
 execution path separately. The plan does not explain NativeWire waiting.
 
+### Short YCSB BC pilot
+
+The [manifest](short-bc-manifest.json), [raw cells](short-bc-results.jsonl) and [coverage](short-bc-coverage.json)
+use the same configuration and units as short A. All 36 cells passed.
+
+YCSB B 381 reads · 19 updates
+
+| Path | Median ops/s | Min–max ops/s | p50 / p95 / p99 (ms) | Cell CPU (s) | Cell wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 10,468.0 | 10,217.9–11,025.0 | 0.131 / 0.262 / 8.389 | 1.06 | 2.07 |
+| PostgreSQL + TreeDB FDW | 9,538.5 | 4,285.8–9,771.3 | 0.131 / 0.524 / 8.389 | 1.44 | 2.60 |
+| TreeDB pgwire row | 4,889.9 | 2,646.7–10,470.5 | 0.131 / 4.194 / 8.389 | 0.99 | 1.69 |
+| TreeDB pgwire document | 21.1 | 19.8–21.7 | 268.435 / 268.435 / 536.871 | 51.17 | 52.26 |
+| TreeDB NativeWire | 584.4 | 459.4–592.0 | 0.066 / 2.097 / 268.435 | 0.89 | 3.79 |
+| TreeDB Embedded SQL | 7,420.3 | 6,599.2–10,535.1 | 0.016 / 0.262 / 8.389 | 0.48 | 1.15 |
+
+YCSB C 400 reads
+
+| Path | Median ops/s | Min–max ops/s | p50 / p95 / p99 (ms) | Cell CPU (s) | Cell wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 35,184.7 | 27,934.7–37,323.0 | 0.131 / 0.262 / 0.262 | 1.21 | 2.70 |
+| PostgreSQL + TreeDB FDW | 26,614.2 | 24,910.2–28,456.1 | 0.262 / 0.262 / 0.262 | 1.45 | 2.54 |
+| TreeDB pgwire row | 30,646.4 | 27,451.9–35,360.6 | 0.131 / 0.262 / 0.262 | 0.98 | 1.63 |
+| TreeDB pgwire document | 18.6 | 14.5–20.1 | 268.435 / 536.871 / 536.871 | 54.31 | 55.02 |
+| TreeDB NativeWire | 55,230.6 | 51,743.2–90,572.8 | 0.066 / 0.131 / 0.131 | 0.80 | 3.04 |
+| TreeDB Embedded SQL | 97,334.7 | 33,930.8–111,412.5 | 0.008 / 0.033 / 0.033 | 0.50 | 1.25 |
+
+The NativeWire read-only median was 55,231 ops/s. With 19 updates
+among 400 operations, the median fell to 584 ops/s and the p99 bucket
+rose from 0.131 to 268.435 ms. The pgwire document arm spent about
+one CPU-second per wall second even for read-only C. Profile read
+execution and write waits separately before attributing these gaps.
+These short runs do not support scaling or durability claims.
+
+Exclude all YCSB disk values from these provisional runs. The runner
+measured after client cleanup, which removed the data for some arms.
+The checksum covers observed values and the final state. A later write
+can mask a dropped intermediate update when no intervening read saw it.
+
 ## Interim integration
 
 The [local merge](integration/merge.json) combines the transaction, view,
