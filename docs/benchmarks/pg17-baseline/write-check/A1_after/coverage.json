@@ -1,0 +1,18 @@
+[
+  {
+    "suite": "ycsb",
+    "workload": "A",
+    "records": 64000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": false
+  }
+]

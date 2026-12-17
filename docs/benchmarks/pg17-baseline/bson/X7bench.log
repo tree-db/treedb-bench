@@ -1,0 +1,29 @@
+goos: linux
+goarch: amd64
+pkg: treedb.dev/protocol/pgwire
+cpu: AMD Ryzen 7 9700X 8-Core Processor
+BenchmarkPGWire_BSONInt64Point/Clients1/Visit1/plain-2         	     100	  13124029 ns/op	        76.20 ops/s	  12841315 p50-ns	  15163817 p95-ns	  17867123 p99-ns	         0 retries	 1042703 B/op	   64169 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients1/Visit1/indexed_docs-2  	     100	  13159829 ns/op	        75.99 ops/s	  12689273 p50-ns	  15881784 p95-ns	  17806283 p99-ns	         0 retries	 1043284 B/op	   64173 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients1/Visit2/indexed_docs-2  	     100	  13177130 ns/op	        75.89 ops/s	  12829934 p50-ns	  16261888 p95-ns	  18144086 p99-ns	         0 retries	 1043324 B/op	   64173 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients1/Visit2/plain-2         	     100	  13190668 ns/op	        75.81 ops/s	  12844334 p50-ns	  15314179 p95-ns	  18035065 p99-ns	         0 retries	 1042670 B/op	   64168 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients1/Visit3/plain-2         	     100	  13064188 ns/op	        76.55 ops/s	  12655733 p50-ns	  14676942 p95-ns	  18894833 p99-ns	         0 retries	 1042738 B/op	   64169 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients1/Visit3/indexed_docs-2  	     100	  13294059 ns/op	        75.22 ops/s	  12846254 p50-ns	  16715452 p95-ns	  17414359 p99-ns	         0 retries	 1043274 B/op	   64173 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients4/Visit1/plain-2         	     100	  11811838 ns/op	        84.66 ops/s	  45993066 p50-ns	  77992276 p95-ns	  84819092 p99-ns	         0 retries	 1046595 B/op	   64170 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients4/Visit1/indexed_docs-2  	     100	  11810549 ns/op	        84.67 ops/s	  45124398 p50-ns	  76332040 p95-ns	  91527057 p99-ns	         0 retries	 1047898 B/op	   64175 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients4/Visit2/indexed_docs-2  	     100	  11764599 ns/op	        85.00 ops/s	  43427771 p50-ns	  72064719 p95-ns	  84996584 p99-ns	         0 retries	 1046493 B/op	   64175 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients4/Visit2/plain-2         	     100	  11747266 ns/op	        85.13 ops/s	  43404172 p50-ns	  77672844 p95-ns	  91130984 p99-ns	         0 retries	 1045747 B/op	   64170 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients4/Visit3/plain-2         	     100	  11690293 ns/op	        85.54 ops/s	  43784054 p50-ns	  85367978 p95-ns	  95664098 p99-ns	         0 retries	 1045732 B/op	   64170 allocs/op
+BenchmarkPGWire_BSONInt64Point/Clients4/Visit3/indexed_docs-2  	     100	  11887027 ns/op	        84.13 ops/s	  46381360 p50-ns	  69931618 p95-ns	  86214616 p99-ns	         0 retries	 1046387 B/op	   64175 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients1/Visit1/plain-2      	     100	  16021433 ns/op	        62.42 ops/s	  15834534 p50-ns	  19494579 p95-ns	  20236816 p99-ns	         0 retries	 1221197 B/op	   64964 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients1/Visit1/indexed_docs-2         	     100	  15668710 ns/op	        63.82 ops/s	  15710963 p50-ns	  16967094 p95-ns	  19744462 p99-ns	         0 retries	 1221838 B/op	   64968 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients1/Visit2/indexed_docs-2         	     100	  15954276 ns/op	        62.68 ops/s	  15824293 p50-ns	  18600341 p95-ns	  20298027 p99-ns	         0 retries	 1222592 B/op	   64968 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients1/Visit2/plain-2                	     100	  15898361 ns/op	        62.90 ops/s	  15689982 p50-ns	  19037525 p95-ns	  20439959 p99-ns	         0 retries	 1223438 B/op	   64964 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients1/Visit3/plain-2                	     100	  15914427 ns/op	        62.84 ops/s	  15808304 p50-ns	  18581940 p95-ns	  20677930 p99-ns	         0 retries	 1226047 B/op	   64964 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients1/Visit3/indexed_docs-2         	     100	  15932608 ns/op	        62.76 ops/s	  15769953 p50-ns	  17891563 p95-ns	  18529470 p99-ns	         0 retries	 1221866 B/op	   64969 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients4/Visit1/plain-2                	     100	  13712348 ns/op	        72.93 ops/s	  49330469 p50-ns	 100401214 p95-ns	 105369132 p99-ns	         0 retries	 1224323 B/op	   64965 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients4/Visit1/indexed_docs-2         	     100	  13717060 ns/op	        72.90 ops/s	  53450928 p50-ns	  87115005 p95-ns	 110710784 p99-ns	         0 retries	 1224914 B/op	   64970 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients4/Visit2/indexed_docs-2         	     100	  14097114 ns/op	        70.94 ops/s	  50617572 p50-ns	  95873400 p95-ns	 112834324 p99-ns	         0 retries	 1224888 B/op	   64970 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients4/Visit2/plain-2                	     100	  14197449 ns/op	        70.44 ops/s	  55223555 p50-ns	  89761651 p95-ns	  96190223 p99-ns	         0 retries	 1224298 B/op	   64965 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients4/Visit3/plain-2                	     100	  13882057 ns/op	        72.04 ops/s	  54079994 p50-ns	  85765292 p95-ns	 100824718 p99-ns	         0 retries	 1224327 B/op	   64965 allocs/op
+BenchmarkPGWire_BSONInt64Range128/Clients4/Visit3/indexed_docs-2         	     100	  13988578 ns/op	        71.49 ops/s	  54745001 p50-ns	  80840774 p95-ns	 107643294 p99-ns	         0 retries	 1225042 B/op	   64970 allocs/op
+PASS

@@ -1,0 +1,50 @@
+[
+  {
+    "suite": "ycsb",
+    "workload": "A",
+    "records": 64000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "A",
+    "records": 64000,
+    "clients": 4,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "ycsb",
+    "workload": "A",
+    "records": 64000,
+    "clients": 4,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "postgres-fdw",
+      "pgwire-row",
+      "pgwire-document",
+      "nativewire",
+      "embedded-sql"
+    ],
+    "comparable": true
+  }
+]

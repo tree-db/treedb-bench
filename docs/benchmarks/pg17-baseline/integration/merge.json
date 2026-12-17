@@ -1,0 +1,13 @@
+{
+  "head": "2803911bf209f9d987e88fc523ad991d21f2fc57",
+  "tree": "9457569a0373cb82e84f3d89a03124a47f059a54",
+  "base": "9af7e70ffdbfdac43a2d6a977ec56cdc6cf0c34f",
+  "merge_in_order": [
+    "cd79d8427d98ba4ca2251f1ce6e3b77c2859dc00",
+    "289d8e08424466283bbce354f1da7b9f09f7c3dc",
+    "26bdf7ba30d2b8ccc48c3f18fba6d7e6c3d6991e",
+    "3e14a5e8af5b685e13a243681d2a61ede3772176",
+    "14af00fe2d3a2f240f0c554e8e0c3b81757f7e70"
+  ],
+  "guide": "Retain both view and recordset sections of docs/guides/pgwire-quickstart.md"
+}

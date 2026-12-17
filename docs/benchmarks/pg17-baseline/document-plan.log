@@ -1,0 +1,11 @@
+psql 17.5, TreeDB 33faaf80, document BSON, durable, bench tuning, 64000 rows
+Selected fields from EXPLAIN (output truncated by capture command)
+
+EXPLAIN SELECT id,bucket,payload FROM ycsb WHERE id=42;
+document | parallel_projected_scan |                  |                   | lowered onto Collection.ScanBorrowedDocumentsParallel + RowFieldProjector; columnar_path=RowScan aggregate_metadata=auto parts_total=0 parts_pruned=
+
+EXPLAIN SELECT id,bucket,payload FROM ycsb WHERE id=42::bigint;
+document | parallel_projected_scan |                  |                   | lowered onto Collection.ScanBorrowedDocumentsParallel + RowFieldProjector; columnar_path=RowScan aggregate_metadata=auto parts_total=0 parts_pruned=
+
+EXPLAIN SELECT id,bucket,payload FROM ycsb WHERE id>=0::bigint AND id<=255::bigint ORDER BY id;
+document | parallel_projected_scan |                  |                   | lowered onto Collection.ScanBorrowedDocumentsParallel + RowFieldProjector; columnar_path=RowScan aggregate_metadata=auto parts_total=0 parts_pruned=

@@ -1,0 +1,254 @@
+[
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 1,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 1,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 1,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 4,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 4,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 4,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 8,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 8,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 8,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 16,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 16,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 16,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 32,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 32,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 32,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 64,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 64,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 64,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 128,
+    "rep": 1,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 128,
+    "rep": 2,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  },
+  {
+    "suite": "pgbench",
+    "workload": "select-only",
+    "records": 64000,
+    "clients": 128,
+    "rep": 3,
+    "required": [
+      "postgres",
+      "pgwire-row"
+    ],
+    "comparable": true
+  }
+]

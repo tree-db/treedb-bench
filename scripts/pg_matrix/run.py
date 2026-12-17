@@ -369,6 +369,29 @@ def direct(args, f, cluster, c, out):
                     **evidence)
 
 
+def pgbench_results(text, out, planned):
+    # pgbench can exit zero with failed transactions and nonnumeric log entries.
+    processed = re.search(r"^number of transactions actually processed: (\d+)/(\d+)$", text, re.M)
+    failed = re.search(r"^number of failed transactions: (\d+)\b", text, re.M)
+    if not processed or not failed:
+        raise ValueError("missing pgbench transaction counts")
+    completed, total = map(int, processed.groups())
+    errors = int(failed[1])
+    if errors or completed != planned or total != planned:
+        raise ValueError(f"pgbench completed {completed}/{total} transactions, {errors} failed (planned {planned})")
+    times = []
+    for f in out.glob("pgbench_log.*"):
+        for row in f.read_text().splitlines():
+            fields = row.split()
+            if len(fields) < 3 or not fields[2].isdecimal():
+                raise ValueError("invalid pgbench transaction log")
+            times.append(int(fields[2]))
+    if len(times) != planned:
+        raise ValueError("incomplete pgbench transaction logs")
+    qps = float(re.search(r"^tps = ([0-9.]+)", text, re.M)[1])
+    return qps, sorted(times)
+
+
 def pgbench(args, cluster, c, env, out):
     scale = max(1, c.records // 100000)
     cmd = [args.pg_bindir / "pgbench", "-h", "127.0.0.1", "-p", str(cluster.port), "-U", "treedb_harness", "-n"]
@@ -405,11 +428,7 @@ def pgbench(args, cluster, c, env, out):
     n = max(1, args.ops // c.clients)
     text = invoke(["-s", str(scale), "-c", str(c.clients), "-j", str(min(c.clients, 8)), "-t", str(n),
                    "-M", "prepared", "-b", c.workload, "--random-seed=" + str(args.seed), "-l"], "pgbench.log")
-    qps = float(re.search(r"^tps = ([0-9.]+)", text, re.M)[1])
-    errors = int(re.search(r"number of failed transactions: (\d+)", text)[1])
-    times = sorted(int(row.split()[2]) for f in out.glob("pgbench_log.*") for row in f.read_text().splitlines())
-    if len(times) != c.clients*n or errors:
-        raise ValueError("incomplete pgbench transaction logs")
+    qps, times = pgbench_results(text, out, c.clients*n)
     with cluster.connection() as conn:
         if c.workload == "select-only":
             for aid in (1, records // 2, records):
@@ -426,7 +445,7 @@ def pgbench(args, cluster, c, env, out):
             if len(set(totals)) != 1:
                 raise ValueError("account totals disagree")
     return dict(status="passed", account_rows=records, scale=scale, qps=qps, verified=True,
-                planned=c.clients*n, completed=len(times), errors=errors,
+                planned=c.clients*n, completed=len(times), errors=0,
                 latency_us=percentiles(times))
 
 

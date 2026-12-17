@@ -1,0 +1,10 @@
+CREATE TABLE
+BEGIN
+ERROR:  0A000: treedb/sql: unsupported SQL construct: unsupported DML value expression *sql.IdentExpr
+ROLLBACK
+BEGIN
+INSERT 0 1
+ROLLBACK
+BEGIN
+INSERT 0 1
+ROLLBACK
