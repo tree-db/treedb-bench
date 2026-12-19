@@ -13,7 +13,8 @@ import (
 var (
 	profileArg = flag.String("profile", "", "Cross-DB benchmark preset to use (balanced, durable, fast, wal_on_fast, bench_unsafe). Not a TreeDB server profile. Overrides default flags unless explicitly set.")
 
-	pebbleSyncBatches bool
+	pebbleSyncBatches           bool
+	treeDBProfileVlogTrainBytes int
 )
 
 type Profile struct {
@@ -84,7 +85,7 @@ func init() {
 			Apply:       applyFast,
 		},
 		"wal_on_fast": {
-			Description: "Cross-DB relaxed-WAL preset. For TreeDB this selects command_wal_relaxed with verified read integrity and Celestia-aligned auto/snappy/balanced value-log compression.",
+			Description: "Cross-DB relaxed-WAL preset. For TreeDB this selects command_wal_relaxed with verified read integrity and dictionary-free automatic value-log compression with ZSTD as the default block codec.",
 			Apply:       applyWALOnFast,
 		},
 		"bench_unsafe": {
@@ -96,7 +97,7 @@ func init() {
 			Apply:       applyBenchUnsafe,
 		},
 		"durable": {
-			Description: "Cross-DB durable preset. For TreeDB this selects command_wal_durable with verified read integrity, index optimizations, and dictionary-free block/zstd value-log compression (live outer-leaf flushes use fast LZ4; CompactStorage repacks with ZSTD). Other supported adapters enable native synchronous writes. Explicit engine flags take precedence.",
+			Description: "Cross-DB durable preset. For TreeDB this selects command_wal_durable with verified read integrity, index optimizations, and dictionary-free automatic value-log compression with ZSTD as the default block codec (live outer-leaf flushes use fast LZ4; CompactStorage repacks with ZSTD). Other supported adapters enable native synchronous writes. Explicit engine flags take precedence.",
 			Apply: func(isSet map[string]bool) {
 				// TreeDB
 				applyTreeDBProfileIfUnset(treedb.ProfileCommandWALDurable, isSet)
@@ -169,6 +170,7 @@ func applyTreeDBProfileIfUnset(profile treedb.Profile, isSet map[string]bool) {
 	setBoolIfUnset("treedb-prefer-append-alloc", opts.PreferAppendAlloc, isSet, treedbPreferAppendAlloc)
 	profileCompression := formatTreeDBProfileVlogCompressionFlagValue(opts.ValueLog.Compression)
 	setStringIfUnset("treedb-vlog-compression", profileCompression, isSet, treedbVlogCompression)
+	treeDBProfileVlogTrainBytes = opts.ValueLog.DictTrain.TrainBytes
 	setStringIfUnset("treedb-vlog-block-codec", formatTreeDBVlogBlockCodec(opts.ValueLog.BlockCodec), isSet, treedbVlogBlockCodec)
 	setStringIfUnset("treedb-vlog-auto-policy", formatTreeDBVlogAutoPolicy(opts.ValueLog.AutoPolicy), isSet, treedbVlogAutoPolicy)
 	setStringIfUnset("treedb-vlog-compression-autotune", formatTreeDBVlogCompressionAutotune(opts.ValueLog.CompressionAutotune.Mode), isSet, treedbVlogCompressionAutotune)
@@ -209,6 +211,7 @@ func setStringIfUnset(name, val string, isSet map[string]bool, target *string) {
 }
 
 func applyProfile(name string, isSet map[string]bool) error {
+	treeDBProfileVlogTrainBytes = 0
 	profile := strings.ToLower(name)
 	if profile != "" {
 		p, ok := profiles[profile]
