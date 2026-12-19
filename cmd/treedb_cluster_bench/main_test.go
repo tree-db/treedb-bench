@@ -104,6 +104,38 @@ func TestCLI_SmokeAllDriversB5ReportsNonZeroS3Telemetry(t *testing.T) {
 	}
 }
 
+func TestCLI_DurableB5RejoinsUnderForegroundWrites(t *testing.T) {
+	outJSON := filepath.Join(t.TempDir(), "b5.json")
+	if code := run([]string{
+		"-drivers=treedb-cluster-hot,treedb-cluster-cold,treedb-cluster-selfhosted",
+		"-cells=B5",
+		"-scale=smoke",
+		"-fsync=true",
+		"-out-json=" + outJSON,
+	}); code != 0 {
+		t.Fatalf("durable B5 exited with %d", code)
+	}
+
+	raw, err := os.ReadFile(outJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report clusterbench.SuiteReport
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	if !report.Passed || len(report.Results) != 3 {
+		t.Fatalf("expected three passing B5 results, got %+v", report)
+	}
+	for _, result := range report.Results {
+		b5 := result.B5
+		if !result.Passed || b5 == nil || b5.BurstKeys != 128 || b5.VerifiedKeys != 128 ||
+			b5.SnapshotBytes == 0 || b5.ForegroundWriteOps == 0 {
+			t.Fatalf("%s: expected a snapshot rejoin with 128 verified keys and foreground writes, got %+v", result.Driver, b5)
+		}
+	}
+}
+
 func TestCLI_ServeJepsenLifecycleAndEndpoints(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

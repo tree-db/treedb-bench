@@ -3151,11 +3151,9 @@ func (d *Driver) rejoinHotLocked(
 		sk.WakeAll()
 	}
 
-	// Hydrate laggingNodeID from S3 snapshot + live Safekeeper WAL tail!
+	// Hydrate laggingNodeID from the S3 snapshot.
 	freshDir := d.nextHostDBDir(ps, laggingNodeID, curEpoch)
-	newReplica, err := virtuallog.OpenReplicaHost(ctx, d.hostConfig(ps, laggingNodeID, freshDir, activeLoglet), virtuallog.ReplicaOptions{
-		AutoStartTailing: false,
-	})
+	newReplica, err := openReplicaForRejoin(ctx, d.hostConfig(ps, laggingNodeID, freshDir, activeLoglet))
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("%s: hydrate lagging node %d from snapshot: %w", d.name, laggingNodeID, err)
 	}
@@ -3251,12 +3249,9 @@ func (d *Driver) rejoinColdLocked(
 		return clusterbench.SnapshotRejoinResult{}, err
 	}
 
-	// Cold-mount laggingNodeID as a synced replica from the published snapshot +
-	// any concurrent foreground S3CAS WAL tail above snapWM.Index!
+	// Cold-mount laggingNodeID from the published snapshot.
 	freshDir := d.nextHostDBDir(ps, laggingNodeID, curEpoch)
-	newReplica, err := virtuallog.OpenReplicaHost(ctx, d.hostConfig(ps, laggingNodeID, freshDir, activeLoglet), virtuallog.ReplicaOptions{
-		AutoStartTailing: false,
-	})
+	newReplica, err := openReplicaForRejoin(ctx, d.hostConfig(ps, laggingNodeID, freshDir, activeLoglet))
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("%s: cold-mount lagging node %d: %w", d.name, laggingNodeID, err)
 	}
@@ -3293,6 +3288,52 @@ func (d *Driver) rejoinColdLocked(
 		ReplayEntries: replayEntries,
 		Duration:      time.Since(start),
 	}, nil
+}
+
+// The mount wrappers embed the concrete loglets so the mounted replica keeps
+// their optional capabilities, including linearizable watermarks.
+type rejoinMountSafekeeper struct {
+	*safekeeper.Loglet
+	mounting *bool
+}
+
+func (l *rejoinMountSafekeeper) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+	if *l.mounting {
+		return nil, ctx.Err()
+	}
+	return l.Loglet.ReadRange(ctx, fromIndex, limit)
+}
+
+type rejoinMountS3CAS struct {
+	*s3cas.Loglet
+	mounting *bool
+}
+
+func (l *rejoinMountS3CAS) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+	if *l.mounting {
+		return nil, ctx.Err()
+	}
+	return l.Loglet.ReadRange(ctx, fromIndex, limit)
+}
+
+// OpenReplicaHost normally drains the live tail during mount even with
+// automatic tailing disabled. Rejoin mounts the snapshot first and then uses
+// catchUpReplicaForRejoin to replay through one committed watermark.
+func openReplicaForRejoin(ctx context.Context, cfg virtuallog.PartitionHostConfig) (*virtuallog.PartitionHost, error) {
+	mounting := true
+	switch loglet := cfg.Loglet.(type) {
+	case *safekeeper.Loglet:
+		cfg.Loglet = &rejoinMountSafekeeper{Loglet: loglet, mounting: &mounting}
+	case *s3cas.Loglet:
+		cfg.Loglet = &rejoinMountS3CAS{Loglet: loglet, mounting: &mounting}
+	default:
+		return nil, fmt.Errorf("rejoin replica: unsupported Loglet %T", loglet)
+	}
+	host, err := virtuallog.OpenReplicaHost(ctx, cfg, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	// The host is still private and has no background tailer. Restore live
+	// reads before passing the host to the caller for bounded replay.
+	mounting = false
+	return host, err
 }
 
 func (d *Driver) rejoinSelfHostedLocked(
@@ -3394,11 +3435,7 @@ func (d *Driver) rejoinSelfHostedLocked(
 		}
 	}
 
-	// Open laggingNodeID replica directly over the P2P-restored directory
-	// (AllowNoSnapshotBackend: true, zero S3!) and replay live Safekeeper WAL tail.
-	newReplica, err := virtuallog.OpenReplicaHost(ctx, d.hostConfig(ps, laggingNodeID, freshDir, activeLoglet), virtuallog.ReplicaOptions{
-		AutoStartTailing: false,
-	})
+	newReplica, err := openReplicaForRejoin(ctx, d.hostConfig(ps, laggingNodeID, freshDir, activeLoglet))
 	if err != nil {
 		return clusterbench.SnapshotRejoinResult{}, fmt.Errorf("%s: open p2p-restored replica on node %d: %w", d.name, laggingNodeID, err)
 	}
