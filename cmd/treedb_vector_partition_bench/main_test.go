@@ -1205,10 +1205,11 @@ func TestFixtureChecksumSupportsFewerThanTenVectors(t *testing.T) {
 }
 
 func TestTruthOracleTieOrderingAndAllPartitionParity(t *testing.T) {
-	m, _ := loadFixture(fixturePath(t))
+	m, err := loadFixture(fixturePath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	vectors, queries := deterministicFixture(m)
-	_ = vectors
-	_ = queries
 	got := exactTopK([][]float64{{1, 0}, {1, 0}, {0, 1}}, []float64{1, 0}, 2)
 	if got[0].ID != "doc-000000" || got[1].ID != "doc-000001" {
 		t.Fatalf("ties not ordered by stable ID: %#v", got[:2])
@@ -2013,7 +2014,10 @@ func TestConfigurableFixtureCapsRejectBeforeAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, _ := loadFixture(fixturePath(t))
+	m, err := loadFixture(fixturePath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := validateFixtureWithCaps(m, cfg.maxVectors, cfg.maxBytes); err == nil {
 		t.Fatal("accepted fixture beyond configured count cap")
 	}

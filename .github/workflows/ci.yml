@@ -42,6 +42,7 @@ jobs:
           go test -trimpath -race -short -timeout 10m ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/pg_ycsb
           go test -trimpath ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench -run TestProfileArtifactDir
           go test -trimpath -tags sqlite_bench ./collections_comparators -run 'TestSQLite|TestParseSQLite'
+          go test -trimpath -count=1 -timeout=5m ./cmd/treedb_text_hybrid_scale ./cmd/treedb_vector_partition_bench
           go build -trimpath ./cmd/treedb_cluster_bench ./cmd/unified_bench ./cmd/benchprof ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
