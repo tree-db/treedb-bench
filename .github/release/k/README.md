@@ -54,3 +54,10 @@ repository to resume an interrupted publication. Keep the successful
 prepare artifact. A retry checks the original plan and requires an existing
 tag at the original commit, still an ancestor of main. If the artifact
 expired, stop for maintainer review. Never move a tag to recover.
+
+The notify job reports callback failures as a failed step, an annotation
+and a run summary. A missed callback must leave the successful publisher
+attempt intact because the engine verifies the exact run and attempt in
+the public receipt. Repair the callback environment and dispatch
+`reconcile-release.yml` on engine main or wait for its daily sweep.
+Do not rerun a completed publisher to retry a notification.

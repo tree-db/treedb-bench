@@ -142,3 +142,10 @@ jobs:
         run: |
           tag=$(jq -er '.request.module_versions.engine' result/release-manifest.json)
           gh workflow run reconcile-release.yml --ref main -R tree-db/treedb -f engine_tag="$tag"
+      - name: Report a missed reconciliation callback
+        if: failure()
+        run: |
+          echo "::error::Bench published but the TreeDB reconciliation callback failed."
+          echo "### Reconciliation callback failed" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Check the release-callback App, then run Reconcile TreeDB releases on engine main. The daily sweep also recovers missed callbacks. Do not republish bench.' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
