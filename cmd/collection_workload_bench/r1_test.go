@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"treedb.dev/collections"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 )
 
 func r1TestSource() r1Source {
@@ -148,6 +151,23 @@ func TestR1PublicPathRehearsalAndRejectPackets(t *testing.T) {
 		})
 	}
 }
+func TestR1RelaxedAdmissionError(t *testing.T) {
+	rejection := fmt.Errorf(`%w: collections: column_store profile support "benchmark-relaxed" requires durable backend for create (durability=wal_on_fast)`, backenddb.ErrNativeSemanticUnsupported)
+	if !r1RelaxedAdmissionError(rejection) {
+		t.Fatal("expected typed relaxed create rejection")
+	}
+	for _, err := range []error{
+		errors.New(rejection.Error()),
+		backenddb.ErrCommandWALRejected,
+		backenddb.ErrNativeSemanticUnsupported,
+		fmt.Errorf("%w: unrelated operation", backenddb.ErrNativeSemanticUnsupported),
+	} {
+		if r1RelaxedAdmissionError(err) {
+			t.Fatalf("misclassified %v", err)
+		}
+	}
+}
+
 func TestR1RelaxedSettledRehearsal(t *testing.T) {
 	for _, state := range []string{"flushed", "checkpointed"} {
 		t.Run(state, func(t *testing.T) {
@@ -158,6 +178,22 @@ func TestR1RelaxedSettledRehearsal(t *testing.T) {
 			}
 			if e = validateR1Packet(p); e != nil {
 				t.Fatal(e)
+			}
+			for i, cell := range p.Cells {
+				if cell.Engine != "typed-row" {
+					continue
+				}
+				if cell.Unsupported != "typed_relaxed_write_admission" || len(cell.Phases) != 0 {
+					t.Fatalf("typed relaxed admission reported measurements: %+v", cell)
+				}
+				p.Cells[i].Rejection = r1RelaxedCreateRejection()
+				if err := validateR1Packet(p); err != nil {
+					t.Fatal(err)
+				}
+				p.Cells[i].Rejection = strings.Replace(r1RelaxedCreateRejection(), "for create", "for open", 1)
+				if validateR1Packet(p) == nil {
+					t.Fatal("accepted unrelated typed rejection")
+				}
 			}
 		})
 	}
