@@ -11,8 +11,9 @@ permissions:
 jobs:
   regress:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
+      MODE: candidate
       ENGINE_SHA: ${{ inputs.engine_sha }}
     steps:
       - uses: actions/checkout@v4
@@ -24,24 +25,24 @@ jobs:
         with:
           repository: tree-db/treedb
           ref: ${{ inputs.engine_sha }}
-          path: engine
+          fetch-depth: 0
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: 826de3fc7753416503fa0f3c680ac6926fecf70a
+          path: baseline
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version-file: engine/go.mod
+          go-version-file: candidate/go.mod
           cache: false
-      - name: Check harness and build engine
-        run: |
-          python3 -m unittest discover -s scripts/pg17 -p test_scorecard.py
-          cd engine
-          CGO_ENABLED=0 go build -buildvcs=true -trimpath -o "$RUNNER_TEMP/treedb-pgwire" ./cmd/treedb-pgwire
-      - name: Run PG17 serially
-        run: PGWIRE_BIN="$RUNNER_TEMP/treedb-pgwire" bash scripts/pg17/scorecard.sh
+      - run: bash .github/release/g/run.sh pg
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pg17-regress-scorecard
-          path: |
-            scorecard.json
-            scorecard.json.files/
+          path: ${{ runner.temp }}/guard/
+          overwrite: true
           if-no-files-found: error
