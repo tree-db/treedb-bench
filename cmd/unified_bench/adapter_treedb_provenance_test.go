@@ -1,0 +1,182 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+
+	treedb "treedb.dev"
+)
+
+func TestAutoBenchOptionProvenance(t *testing.T) {
+	t.Run("parse_codec_explicit_and_reject_misspelling", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			raw          string
+			want         treedb.ValueLogBlockCodec
+			wantExplicit bool
+		}{
+			{name: "absent", raw: "", want: treedb.ValueLogBlockAuto, wantExplicit: false},
+			{name: "default", raw: "default", want: treedb.ValueLogBlockAuto, wantExplicit: false},
+			{name: "unset", raw: "unset", want: treedb.ValueLogBlockAuto, wantExplicit: false},
+			{name: "auto", raw: "auto", want: treedb.ValueLogBlockAuto, wantExplicit: true},
+			{name: "snappy", raw: "snappy", want: treedb.ValueLogBlockSnappy, wantExplicit: true},
+			{name: "lz4", raw: "lz4", want: treedb.ValueLogBlockLZ4, wantExplicit: true},
+			{name: "zstd", raw: "zstd", want: treedb.ValueLogBlockZSTD, wantExplicit: true},
+			{name: "minlz", raw: "minlz", want: treedb.ValueLogBlockMinLZ, wantExplicit: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, explicit, err := parseTreeDBVlogBlockCodecExplicit(tc.raw)
+				if err != nil {
+					t.Fatalf("parseTreeDBVlogBlockCodecExplicit(%q): %v", tc.raw, err)
+				}
+				if got != tc.want || explicit != tc.wantExplicit {
+					t.Fatalf("parseTreeDBVlogBlockCodecExplicit(%q)=(%v,%t) want (%v,%t)", tc.raw, got, explicit, tc.want, tc.wantExplicit)
+				}
+			})
+		}
+		if _, _, err := parseTreeDBVlogBlockCodecExplicit("bogus_codec"); err == nil {
+			t.Fatal("expected error for misspelled codec")
+		}
+	})
+
+	t.Run("provenance_report_and_dict_opt_out", func(t *testing.T) {
+		saved := saveTreeDBFlagState()
+		defer restoreTreeDBFlagState(saved)
+
+		*treedbVlogCompression = "default"
+		*treedbVlogBlockCodec = ""
+		*treedbVlogDictTrainBytes = -1
+
+		opts, rep, err := buildTreeDBOptions("")
+		if err != nil {
+			t.Fatalf("buildTreeDBOptions(default): %v", err)
+		}
+		if opts.ValueLog.BlockCodec != treedb.ValueLogBlockAuto {
+			t.Fatalf("default BlockCodec=%v want ValueLogBlockAuto (0)", opts.ValueLog.BlockCodec)
+		}
+		if opts.ValueLog.DictTrain.TrainBytes != -1 {
+			t.Fatalf("intentional dict opt-out lost: TrainBytes=%d", opts.ValueLog.DictTrain.TrainBytes)
+		}
+		text := rep.formatText("")
+		for _, wantSub := range []string{
+			"vlog.compression=auto",
+			"vlog.compression_requested=default (explicit=false)",
+			"vlog.block_codec=auto",
+			"vlog.block_codec_requested=unset (explicit=false)",
+			"vlog.compression_goal=",
+			"vlog.dict_train_bytes_requested=-1",
+			"vlog.dict_train_bytes=-1",
+		} {
+			if !strings.Contains(text, wantSub) {
+				t.Fatalf("report missing %q:\n%s", wantSub, text)
+			}
+		}
+
+		// Explicit Block + Snappy labels itself as an explicit Block control.
+		*treedbVlogCompression = "block"
+		*treedbVlogBlockCodec = "snappy"
+		optsS, repS, err := buildTreeDBOptions("")
+		if err != nil {
+			t.Fatalf("buildTreeDBOptions(block/snappy): %v", err)
+		}
+		if optsS.ValueLog.BlockCodec != treedb.ValueLogBlockSnappy || optsS.ValueLog.Compression != treedb.ValueLogCompressionBlock {
+			t.Fatalf("block/snappy mismatch: %+v", optsS.ValueLog)
+		}
+		if got := repS.formatText(""); !strings.Contains(got, "vlog.control_label=explicit Block/snappy") {
+			t.Fatalf("missing explicit Block/snappy label:\n%s", got)
+		}
+
+		// Explicit MinLZ accepted cleanly.
+		*treedbVlogBlockCodec = "minlz"
+		optsM, repM, err := buildTreeDBOptions("")
+		if err != nil {
+			t.Fatalf("buildTreeDBOptions(block/minlz): %v", err)
+		}
+		if optsM.ValueLog.BlockCodec != treedb.ValueLogBlockMinLZ {
+			t.Fatalf("expected ValueLogBlockMinLZ, got %v", optsM.ValueLog.BlockCodec)
+		}
+		if got := repM.formatText(""); !strings.Contains(got, "vlog.block_codec=minlz") {
+			t.Fatalf("missing minlz codec in report:\n%s", got)
+		}
+
+		// Invalid codec rejected before setup.
+		*treedbVlogBlockCodec = "not_a_codec"
+		if _, _, err := buildTreeDBOptions(""); err == nil {
+			t.Fatal("expected error for invalid codec before setup")
+		}
+	})
+
+	t.Run("roundtrip_auto_and_explicit_snappy_adapters", func(t *testing.T) {
+		saved := saveTreeDBFlagState()
+		defer restoreTreeDBFlagState(saved)
+		*treedbVlogCompression = "default"
+		*treedbVlogBlockCodec = ""
+		*treedbVlogDictTrainBytes = -1
+
+		const numKeys = 32
+		expected := make(map[string][]byte, numKeys)
+		for i := 0; i < numKeys; i++ {
+			expected[fmt.Sprintf("k-%04d", i)] = bytes.Repeat([]byte(fmt.Sprintf("bench_prov_%02d_", i%8)), 8)
+		}
+
+		for _, tc := range []struct {
+			name string
+			open func(dir string) (interface {
+				Set(k, v []byte) error
+				Get(k []byte) ([]byte, error)
+				Close() error
+			}, error)
+		}{
+			{
+				name: "auto",
+				open: func(dir string) (interface {
+					Set(k, v []byte) error
+					Get(k []byte) ([]byte, error)
+					Close() error
+				}, error) {
+					return NewTreeDBVlogAuto(dir)
+				},
+			},
+			{
+				name: "explicit_block_snappy",
+				open: func(dir string) (interface {
+					Set(k, v []byte) error
+					Get(k []byte) ([]byte, error)
+					Close() error
+				}, error) {
+					return NewTreeDBVlogBlockSnappy(dir)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				db, err := tc.open(dir)
+				if err != nil {
+					t.Fatalf("open(1): %v", err)
+				}
+				for k, v := range expected {
+					if err := db.Set([]byte(k), v); err != nil {
+						_ = db.Close()
+						t.Fatalf("Set(%s): %v", k, err)
+					}
+				}
+				if err := db.Close(); err != nil {
+					t.Fatalf("Close(1): %v", err)
+				}
+				db2, err := tc.open(dir)
+				if err != nil {
+					t.Fatalf("open(2): %v", err)
+				}
+				defer func() { _ = db2.Close() }()
+				for k, want := range expected {
+					got, err := db2.Get([]byte(k))
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("Get(%s): err=%v got=%q want=%q", k, err, got, want)
+					}
+				}
+			})
+		}
+	})
+}
