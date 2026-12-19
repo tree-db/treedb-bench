@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tree-db/treedb-bench/kvstore"
+	treedbadapter "github.com/tree-db/treedb-bench/kvstore/adapters/treedb"
 	treedb "treedb.dev"
 	treedbcaching "treedb.dev/engine/caching"
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
-	"github.com/tree-db/treedb-bench/kvstore"
-	treedbadapter "github.com/tree-db/treedb-bench/kvstore/adapters/treedb"
 )
 
 const (
@@ -939,8 +939,13 @@ func buildTreeDBOptionsWithConfig(dir string, cfg treeDBOptionsBuildConfig) (tre
 		opts.BackgroundStorageCompactionInterval = -1
 	}
 
+	trainBytes := *treedbVlogDictTrainBytes
+	if !compressionExplicit && trainBytes == 0 && !flagExplicit("treedb-vlog-dict-train-bytes") {
+		// Match the preset's training default while leaving explicit modes and variants free to opt in.
+		trainBytes = treeDBProfileVlogTrainBytes
+	}
 	setOptionalVlogTrainConfig(&opts,
-		*treedbVlogDictTrainBytes,
+		trainBytes,
 		*treedbVlogDictDictBytes,
 		*treedbVlogDictMinRecords,
 		*treedbVlogDictMaxRecordBytes,
