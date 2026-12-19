@@ -297,9 +297,6 @@ def arm_tests(run, arm, request, sources, pins):
         evidence["modules"] = modules
         run.go("vet", "vet", "-trimpath", "./...", timeout=900)
         outcomes["vet"] = "pass"
-        full = run.go("full-tests", "test", "-json", "-trimpath", "-count=1", "-timeout=12m",
-                      "./...", timeout=1350, suffix="jsonl")
-        evidence["full_test_passes"] = test_events(full)
         race = run.go("race", "test", "-json", "-trimpath", "-race", "-short", "-count=1",
                       "-timeout=10m", *RACE_PACKAGES, timeout=1200, suffix="jsonl")
         evidence["race_test_passes"] = test_events(race, [
@@ -345,6 +342,13 @@ def arm_tests(run, arm, request, sources, pins):
         cluster_report(json.loads(cluster.read_text()))
         require(not git(Path.cwd(), "status", "--porcelain"), "qualification changed the benchmark checkout")
         outcomes["bounded-smoke"] = "pass"
+
+        # Preserve module, build and workload diagnostics even if the full suite fails.
+        evidence["full_tests"] = "fail"
+        full = run.go("full-tests", "test", "-json", "-trimpath", "-count=1", "-timeout=12m",
+                      "./...", timeout=1350, suffix="jsonl")
+        evidence["full_test_passes"] = test_events(full)
+        evidence["full_tests"] = "pass"
     except (ValueError, TypeError, OSError, KeyError, subprocess.SubprocessError) as exc:
         evidence["error"] = str(exc)
         print(f"{arm} failed: {exc}", file=sys.stderr)
@@ -391,8 +395,10 @@ def main():
         evidence["arms"][arm] = arm_tests(run, arm, request, sources, pins)
     evidence["tests"] = {name: ("pass" if all(arm["tests"].get(name) == "pass" for arm in evidence["arms"].values())
                                 else "fail") for name in TESTS}
+    evidence["passed"] = ("fail" not in evidence["tests"].values()
+                          and all(arm.get("full_tests") == "pass" for arm in evidence["arms"].values()))
     write(args.out / "evidence.json", evidence)
-    return "fail" in evidence["tests"].values()
+    return not evidence["passed"]
 
 
 if __name__ == "__main__":
