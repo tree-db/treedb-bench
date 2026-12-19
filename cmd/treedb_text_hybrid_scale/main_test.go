@@ -866,14 +866,15 @@ func TestScaleWrapperApprovalFollowsEffectiveRows(t *testing.T) {
 	for _, tc := range []struct{ enabled, rows string }{
 		{"RUN_SMOKE", "SMOKE_ROWS"},
 		{"RUN_1M", "ONE_M_ROWS"},
+		{"RUN_1M", "ONE_M_BACKFILL_ROWS"},
 		{"RUN_GO_BENCH", "GO_BENCH_ROWS"},
 	} {
-		t.Run(tc.enabled, func(t *testing.T) {
+		t.Run(tc.rows, func(t *testing.T) {
 			runDir := t.TempDir()
 			cmd := exec.Command("bash", "scripts/bench_text_hybrid_scale.sh")
 			cmd.Dir = filepath.Join("..", "..")
 			cmd.Env = append(os.Environ(), "RUN_DIR="+runDir, "RUN_SMOKE=false", "RUN_1M=false",
-				"RUN_10M=false", "RUN_GO_BENCH=false", "APPROVE_10M=false", "GO_BIN=true",
+				"RUN_10M=false", "RUN_GO_BENCH=false", "APPROVE_10M=false", "GO_BIN=true", "PHASES=all",
 				tc.enabled+"=true", tc.rows+"=10000000")
 			output, err := cmd.CombinedOutput()
 			if err == nil || !strings.Contains(string(output), tc.rows+" requires APPROVE_10M=true") {
@@ -884,6 +885,16 @@ func TestScaleWrapperApprovalFollowsEffectiveRows(t *testing.T) {
 			}
 		})
 	}
+	t.Run("retrieval skips backfill", func(t *testing.T) {
+		cmd := exec.Command("bash", "scripts/bench_text_hybrid_scale.sh")
+		cmd.Dir = filepath.Join("..", "..")
+		cmd.Env = append(os.Environ(), "RUN_DIR="+t.TempDir(), "RUN_SMOKE=false", "RUN_1M=true",
+			"RUN_10M=false", "RUN_GO_BENCH=false", "APPROVE_10M=false", "GO_BIN=true", "PHASES=retrieval",
+			"ONE_M_ROWS=1", "ONE_M_BACKFILL_ROWS=10000000")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("retrieval should ignore backfill size: %v\n%s", err, output)
+		}
+	})
 }
 
 func TestRetrievalRepetitionsRequireRetrievalPhase4327(t *testing.T) {

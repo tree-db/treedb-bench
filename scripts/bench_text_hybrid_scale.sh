@@ -73,7 +73,13 @@ check_row_approval() {
 }
 
 if is_enabled "$RUN_SMOKE"; then check_row_approval SMOKE_ROWS "$SMOKE_ROWS"; fi
-if is_enabled "$RUN_1M"; then check_row_approval ONE_M_ROWS "$ONE_M_ROWS"; fi
+if is_enabled "$RUN_1M"; then
+  check_row_approval ONE_M_ROWS "$ONE_M_ROWS"
+  # Only the "all" selector runs backfill. Zero reuses the primary fixture row count.
+  if [[ ",${PHASES//[[:space:]]/}," == *,all,* && "$ONE_M_BACKFILL_ROWS" != 0 ]]; then
+    check_row_approval ONE_M_BACKFILL_ROWS "$ONE_M_BACKFILL_ROWS"
+  fi
+fi
 if is_enabled "$RUN_GO_BENCH"; then check_row_approval GO_BENCH_ROWS "$GO_BENCH_ROWS"; fi
 
 mkdir -p "$RUN_DIR"
