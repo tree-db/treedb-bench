@@ -1,0 +1,74 @@
+name: Release guardrails
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        required: true
+        type: string
+      mode:
+        required: true
+        type: choice
+        options: [candidate, released]
+permissions:
+  contents: read
+jobs:
+  bench-guardrails:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check request
+        env:
+          REQUEST: ${{ inputs.request }}
+        run: |
+          printf '%s' "$REQUEST" > "$RUNNER_TEMP/request.json"
+          sha="$(jq -er '.engine_sha' "$RUNNER_TEMP/request.json")"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(jq -er .consumer_shas.bench "$RUNNER_TEMP/request.json")" == "$GITHUB_SHA" ]]
+          echo "ENGINE_SHA=$sha" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ env.ENGINE_SHA }}
+          fetch-depth: 0
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: 826de3fc7753416503fa0f3c680ac6926fecf70a
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: candidate/go.mod
+          cache: false
+      - run: bash .github/release/g/run.sh release
+      - name: Bind evidence
+        run: |
+          mkdir "$RUNNER_TEMP/result"
+          cp "$RUNNER_TEMP/guard/evidence.json" "$RUNNER_TEMP/result/"
+          python3 candidate/.github/release/a/contract.py receipt \
+            --request "$RUNNER_TEMP/request.json" \
+            --slot bench-guardrails --tree-sha "$(git rev-parse 'HEAD^{tree}')" \
+            --artifact "$RUNNER_TEMP/result/evidence.json" --out "$RUNNER_TEMP/result/receipt.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-guardrails
+          path: ${{ runner.temp }}/result/
+          overwrite: true
+          if-no-files-found: error
+      - name: Retain raw scorecards and samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guardrails-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/guard/*.json
+            ${{ runner.temp }}/guard/*.txt
+            ${{ runner.temp }}/guard/*.jsonl
+            ${{ runner.temp }}/guard/*.json.files/
