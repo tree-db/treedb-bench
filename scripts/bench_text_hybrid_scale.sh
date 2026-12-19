@@ -55,6 +55,27 @@ if (( RETRIEVAL_REPETITIONS > 1 )) && [[ "$PHASES" != "retrieval" ]]; then
   exit 2
 fi
 
+is_enabled() {
+  [[ "$1" == true || "$1" == 1 || "$1" == yes ]]
+}
+
+check_row_approval() {
+  local name="$1" rows="$2"
+  if ! [[ "$rows" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$name must be a positive decimal row count" >&2
+    exit 2
+  fi
+  # Compare the decimal width so even a count above the shell's integer range is gated.
+  if [[ ${#rows} -ge 8 ]] && ! is_enabled "$APPROVE_10M"; then
+    echo "$name requires APPROVE_10M=true for 10 million rows or more" >&2
+    exit 2
+  fi
+}
+
+if is_enabled "$RUN_SMOKE"; then check_row_approval SMOKE_ROWS "$SMOKE_ROWS"; fi
+if is_enabled "$RUN_1M"; then check_row_approval ONE_M_ROWS "$ONE_M_ROWS"; fi
+if is_enabled "$RUN_GO_BENCH"; then check_row_approval GO_BENCH_ROWS "$GO_BENCH_ROWS"; fi
+
 mkdir -p "$RUN_DIR"
 
 {
@@ -86,7 +107,9 @@ not as a passing latency row.
 Primary selected 10M text/hybrid/load/reopen/concurrent row:
 
 \`\`\`sh
-RUN_DIR=$RUN_DIR RUN_10M=true APPROVE_10M=true PHASES=$PHASES \\
+RUN_DIR=$(printf '%q' "$RUN_DIR") GO_BIN=$(printf '%q' "$GO_BIN") \\
+RUN_SMOKE=false RUN_1M=false RUN_10M=true RUN_GO_BENCH=false APPROVE_10M=true PHASES=$(printf '%q' "$PHASES") \\
+DIMS=$DIMS M=$M EF_CONSTRUCTION=$EF_CONSTRUCTION EF_SEARCH=$EF_SEARCH TOP_K=$TOP_K READERS=$READERS KEEP_DB=$KEEP_DB \\
 TEN_M_ROWS=$TEN_M_ROWS TEN_M_QUERIES=$TEN_M_QUERIES TEN_M_BATCH_SIZE=$TEN_M_BATCH_SIZE \\
 TEN_M_CANDIDATE_LIMIT=$TEN_M_CANDIDATE_LIMIT \\
 TEN_M_BACKFILL_ROWS=$TEN_M_BACKFILL_ROWS TEN_M_MAINTENANCE_UPDATES=$TEN_M_MAINTENANCE_UPDATES TEN_M_MAINTENANCE_DELETES=$TEN_M_MAINTENANCE_DELETES \\
@@ -96,7 +119,7 @@ scripts/bench_text_hybrid_scale.sh
 Direct command equivalent:
 
 \`\`\`sh
-GOWORK=off $GO_BIN run ./cmd/treedb_text_hybrid_scale \\
+GOWORK=off $(printf '%q' "$GO_BIN") run ./cmd/treedb_text_hybrid_scale \\
   -out-dir "$RUN_DIR/scale_10m_selected" \\
   -rows $TEN_M_ROWS -batch-size $TEN_M_BATCH_SIZE -dims $DIMS -m $M \\
   -ef-construction $EF_CONSTRUCTION -ef-search $EF_SEARCH \\
@@ -110,8 +133,9 @@ For allocation evidence on selected Go benchmark rows, run with an explicit row
 count and be prepared for long setup time:
 
 \`\`\`sh
-RUN_GO_BENCH=true GO_BENCH_ROWS=$TEN_M_ROWS GO_BENCHTIME=1x GO_COUNT=1 \\
-RUN_SMOKE=false RUN_10M=false RUN_DIR=$RUN_DIR scripts/bench_text_hybrid_scale.sh
+RUN_GO_BENCH=true APPROVE_10M=true GO_BENCH_ROWS=$TEN_M_ROWS GO_BENCHTIME=1x GO_COUNT=1 \\
+RUN_SMOKE=false RUN_1M=false RUN_10M=false RUN_DIR=$(printf '%q' "$RUN_DIR") \\
+GO_BIN=$(printf '%q' "$GO_BIN") DIMS=$DIMS M=$M scripts/bench_text_hybrid_scale.sh
 \`\`\`
 EOF_PLAN
 }
@@ -174,18 +198,18 @@ run_go_benchmarks() {
 
 write_10m_plan
 
-if [[ "$RUN_SMOKE" == "true" || "$RUN_SMOKE" == "1" || "$RUN_SMOKE" == "yes" ]]; then
+if is_enabled "$RUN_SMOKE"; then
   run_scale "scale_smoke_${SMOKE_ROWS}" "$SMOKE_ROWS" "$SMOKE_QUERIES" "$SMOKE_BATCH_SIZE" "$SMOKE_ROWS" "$(( SMOKE_ROWS / 100 > 0 ? SMOKE_ROWS / 100 : 1 ))" "$(( SMOKE_ROWS / 200 > 0 ? SMOKE_ROWS / 200 : 1 ))" "$SMOKE_CANDIDATE_LIMIT"
 fi
 
-if [[ "$RUN_1M" == "true" || "$RUN_1M" == "1" || "$RUN_1M" == "yes" ]]; then
+if is_enabled "$RUN_1M"; then
   for ((rep = 1; rep <= RETRIEVAL_REPETITIONS; rep++)); do
     run_scale "scale_1m_rep${rep}" "$ONE_M_ROWS" "$ONE_M_QUERIES" "$ONE_M_BATCH_SIZE" "$ONE_M_BACKFILL_ROWS" "$ONE_M_MAINTENANCE_UPDATES" "$ONE_M_MAINTENANCE_DELETES" "$ONE_M_CANDIDATE_LIMIT"
   done
 fi
 
-if [[ "$RUN_10M" == "true" || "$RUN_10M" == "1" || "$RUN_10M" == "yes" ]]; then
-  if [[ "$APPROVE_10M" != "true" && "$APPROVE_10M" != "1" && "$APPROVE_10M" != "yes" ]]; then
+if is_enabled "$RUN_10M"; then
+  if ! is_enabled "$APPROVE_10M"; then
     cat > "$RUN_DIR/10m_not_run.md" <<EOF_SKIP
 # 10M run not started
 
@@ -198,7 +222,7 @@ EOF_SKIP
   fi
 fi
 
-if [[ "$RUN_GO_BENCH" == "true" || "$RUN_GO_BENCH" == "1" || "$RUN_GO_BENCH" == "yes" ]]; then
+if is_enabled "$RUN_GO_BENCH"; then
   run_go_benchmarks
 fi
 

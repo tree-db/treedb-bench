@@ -68,8 +68,11 @@ if [[ -n "$PROFILE_PHASE" && "$profile_phase_selected" != true ]]; then echo "PR
 if ! check_profile_source; then exit 2; fi
 profile_commit=$("${controlled_git_env[@]}" git rev-parse HEAD)
 if [[ -L "$RUN_DIR" || ( -e "$RUN_DIR" && ! -d "$RUN_DIR" ) ]]; then echo "RUN_DIR must be an empty directory: $RUN_DIR" >&2; exit 2; fi
-mkdir -p "$RUN_DIR"
+mkdir -p -- "$RUN_DIR"
+RUN_DIR=$(cd -- "$RUN_DIR" && pwd -P)
 if (shopt -s nullglob dotglob; entries=("$RUN_DIR"/*); ((${#entries[@]}))); then echo "RUN_DIR must be empty: $RUN_DIR; use a fresh RUN_DIR" >&2; exit 2; fi
+# Claim the directory when creating provenance, in case another process passed the empty check.
+set -o noclobber
 {
   echo "commit=$profile_commit"
   printf 'command='
@@ -86,6 +89,7 @@ if (shopt -s nullglob dotglob; entries=("$RUN_DIR"/*); ((${#entries[@]}))); then
   echo "treedb_performance_overrides=cleared ${treedb_performance_env[*]}"
   if [[ -n "${GODEBUG:-}" ]]; then printf 'godebug_shell_escaped=%q\n' "$GODEBUG"; fi
 } > "$RUN_DIR/context.txt"
+set +o noclobber
 
 run_matrix() {
   local rows="$1" phase phase_dir artifact_before artifact_after db_before db_after db_filesystem db_mount measured_seconds test_rows elapsed elapsed_file mode godebug

@@ -832,7 +832,8 @@ func TestTenMPlanPropagatesPhaseSelector4327(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "scripts/bench_text_hybrid_scale.sh")
 	cmd.Dir = filepath.Join("..", "..")
-	cmd.Env = append(os.Environ(), "RUN_DIR="+runDir, "RUN_SMOKE=false", "RUN_1M=false", "RUN_10M=false", "RUN_GO_BENCH=false", "PHASES=retrieval", "GO_BIN=true")
+	cmd.Env = append(os.Environ(), "RUN_DIR="+runDir, "RUN_SMOKE=false", "RUN_1M=false", "RUN_10M=false", "RUN_GO_BENCH=false", "PHASES=retrieval", "GO_BIN=true",
+		"DIMS=32", "M=12", "EF_CONSTRUCTION=160", "EF_SEARCH=192", "TOP_K=14", "READERS=8", "KEEP_DB=true")
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("generate 10M plan timed out: %v\n%s", ctx.Err(), output)
@@ -849,6 +850,39 @@ func TestTenMPlanPropagatesPhaseSelector4327(t *testing.T) {
 	}
 	if got := strings.Count(string(plan), "PHASES=retrieval"); got != 1 {
 		t.Fatalf("wrapper command phase selector count=%d plan:\n%s", got, plan)
+	}
+	wrapper, _, ok := strings.Cut(string(plan), "Direct command equivalent")
+	if !ok {
+		t.Fatalf("missing direct command: %s", plan)
+	}
+	for _, assignment := range []string{"DIMS=32", "M=12", "EF_CONSTRUCTION=160", "EF_SEARCH=192", "TOP_K=14", "READERS=8", "KEEP_DB=true", "GO_BIN=true"} {
+		if !strings.Contains(wrapper, assignment) {
+			t.Errorf("wrapper command lacks %s", assignment)
+		}
+	}
+}
+
+func TestScaleWrapperApprovalFollowsEffectiveRows(t *testing.T) {
+	for _, tc := range []struct{ enabled, rows string }{
+		{"RUN_SMOKE", "SMOKE_ROWS"},
+		{"RUN_1M", "ONE_M_ROWS"},
+		{"RUN_GO_BENCH", "GO_BENCH_ROWS"},
+	} {
+		t.Run(tc.enabled, func(t *testing.T) {
+			runDir := t.TempDir()
+			cmd := exec.Command("bash", "scripts/bench_text_hybrid_scale.sh")
+			cmd.Dir = filepath.Join("..", "..")
+			cmd.Env = append(os.Environ(), "RUN_DIR="+runDir, "RUN_SMOKE=false", "RUN_1M=false",
+				"RUN_10M=false", "RUN_GO_BENCH=false", "APPROVE_10M=false", "GO_BIN=true",
+				tc.enabled+"=true", tc.rows+"=10000000")
+			output, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(output), tc.rows+" requires APPROVE_10M=true") {
+				t.Fatalf("expected approval rejection, err=%v output=%s", err, output)
+			}
+			if _, err := os.Stat(filepath.Join(runDir, "context.txt")); !os.IsNotExist(err) {
+				t.Fatalf("rejected workload wrote provenance: %v", err)
+			}
+		})
 	}
 }
 
@@ -1144,12 +1178,19 @@ func TestManualProfileWrapperGuards4546(t *testing.T) {
 		t.Fatalf("nonempty run dir wrote provenance: %v", err)
 	}
 	dryRun := t.TempDir()
-	if output, err := run("RUN_DIR="+dryRun, "PHASES=phrase", "DRY_RUN=true"); err != nil || !strings.Contains(string(output), "artifacts:") {
+	relativeRun, err := filepath.Rel(cleanCheckout, dryRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output, err := run("RUN_DIR="+relativeRun, "PHASES=phrase", "DRY_RUN=true"); err != nil || !strings.Contains(string(output), "artifacts:") {
 		t.Fatalf("phase selection err=%v output=%s", err, output)
 	}
 	command, err := os.ReadFile(filepath.Join(dryRun, "10000", "phrase", "command.txt"))
 	if err != nil || !strings.Contains(string(command), "TREEDB_TEXT_PROFILE_ROWS=10000") {
 		t.Fatalf("dry-run command=%q err=%v", command, err)
+	}
+	if !strings.Contains(string(command), "TREEDB_TEXT_PROFILE_DIR=/") {
+		t.Fatalf("dry-run profile directory must be absolute: command=%q", command)
 	}
 	dryRunContext, err := os.ReadFile(filepath.Join(dryRun, "context.txt"))
 	if err != nil || !strings.Contains(string(dryRunContext), "command=scripts/treedb_text_hybrid_scale_profile.sh ") {
