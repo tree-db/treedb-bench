@@ -17,6 +17,12 @@ class Guard(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(baseline, self.cases())
 
+    def test_reordered_schedule(self):
+        baseline = self.cases()
+        self.rows[0], self.rows[1] = self.rows[1], self.rows[0]
+        with self.assertRaisesRegex(ValueError, "schedule changed"):
+            compare(baseline, self.cases())
+
     def test_missing(self):
         self.rows.pop()
         with self.assertRaises(ValueError):

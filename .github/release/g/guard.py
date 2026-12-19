@@ -30,7 +30,7 @@ def parse(rows):
 
 
 def compare(old, new):
-    if old.keys() != new.keys():
+    if list(old) != list(new):
         raise ValueError("schedule changed")
     lost = [name for name in old if old[name] and not new[name]]
     if lost:
