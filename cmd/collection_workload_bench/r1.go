@@ -20,10 +20,10 @@ import (
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const r1Schema = "gomap-r1-row-v1"
@@ -214,6 +214,20 @@ func runR1Command(w io.Writer, args []string) error {
 	enc.SetIndent("", "  ")
 	return enc.Encode(p)
 }
+
+// Older engines reject relaxed typed writes at command admission. Newer
+// engines reject the same profile earlier, during collection creation.
+// ErrNativeSemanticUnsupported also covers unrelated failures, so require
+// the exact profile, operation and durability before recording a rejection.
+func r1RelaxedCreateRejection() string {
+	return backenddb.ErrNativeSemanticUnsupported.Error() + `: collections: column_store profile support "benchmark-relaxed" requires durable backend for create (durability=wal_on_fast)`
+}
+
+func r1RelaxedAdmissionError(err error) bool {
+	return errors.Is(err, backenddb.ErrCommandWALRejected) && strings.Contains(err.Error(), "relaxed durability modes are unsupported") ||
+		errors.Is(err, backenddb.ErrNativeSemanticUnsupported) && err.Error() == r1RelaxedCreateRejection()
+}
+
 func runR1(c r1Config, source r1Source) (r1Packet, error) {
 	host, err := os.Hostname()
 	if err != nil {
@@ -231,7 +245,7 @@ func runR1(c r1Config, source r1Source) (r1Packet, error) {
 		for _, engine := range c.Engines {
 			cell, err := runR1Cell(c, engine, rep, fixture)
 			if err != nil {
-				if engine == "typed-row" && c.Durability == "relaxed" && errors.Is(err, backenddb.ErrCommandWALRejected) {
+				if engine == "typed-row" && c.Durability == "relaxed" && r1RelaxedAdmissionError(err) {
 					cell = r1Cell{Engine: engine, Repetition: rep, Unsupported: "typed_relaxed_write_admission", Rejection: err.Error()}
 				} else {
 					return p, fmt.Errorf("%s repetition %d: %w", engine, rep, err)
@@ -968,7 +982,7 @@ func validateR1Packet(p r1Packet) error {
 		}
 		seen[key] = true
 		if cell.Unsupported != "" {
-			if cell.Unsupported != "typed_relaxed_write_admission" || cell.Engine != "typed-row" || c.Durability != "relaxed" || !strings.Contains(cell.Rejection, "relaxed durability modes are unsupported") || len(cell.Phases) != 0 {
+			if cell.Unsupported != "typed_relaxed_write_admission" || cell.Engine != "typed-row" || c.Durability != "relaxed" || (!strings.Contains(cell.Rejection, "relaxed durability modes are unsupported") && cell.Rejection != r1RelaxedCreateRejection()) || len(cell.Phases) != 0 {
 				return errors.New("invalid unsupported cell")
 			}
 			continue
