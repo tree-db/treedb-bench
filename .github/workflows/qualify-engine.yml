@@ -97,6 +97,9 @@ jobs:
           if-no-files-found: warn
           overwrite: true
       - name: Bind qualification evidence to the request
+        env:
+          QUALIFICATION_MODE: ${{ inputs.mode }}
+        shell: bash
         working-directory: bench
         run: |
           set -euo pipefail
@@ -110,6 +113,13 @@ jobs:
               cp "$arm/$report.json" "$outcome/$arm_name-$report.json"
             done
           done
+          if [[ "$QUALIFICATION_MODE" == released ]]; then
+            version=$(jq -er '.module_versions.bench' "$RUNNER_TEMP/bench-request.json")
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              -C "$RUNNER_TEMP/bench-work/released/bin" -cf - unified_bench treedb_cluster_bench |
+              gzip -n > "$outcome/treedb-bench_${version}_linux_amd64.tar.gz"
+          fi
           artifacts=()
           for file in "$outcome"/*; do
             artifacts+=(--artifact "$file")
