@@ -326,6 +326,11 @@ func (d *DB) Checkpoint() error { return d.DB.Checkpoint() }
 
 func (d *DB) VacuumIndexOnline(ctx context.Context) error { return d.DB.VacuumIndexOnline(ctx) }
 
+func (d *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) error {
+	_, err := d.DB.VacuumIndexOnlineIfNeeded(ctx)
+	return err
+}
+
 func (d *DB) CompactStorage(ctx context.Context) error {
 	_, err := d.CompactStorageWithReport(ctx)
 	return err
