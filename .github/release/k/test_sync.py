@@ -66,9 +66,11 @@ class Reconcile(unittest.TestCase):
         sync.protected([create, fixed], 10)
         omitted_create = {k: v for k, v in create.items() if k != "bypass_actors"}
         omitted_fixed = {k: v for k, v in fixed.items() if k != "bypass_actors"}
+        omitted_combined = {k: v for k, v in rule(["creation", "update", "deletion"], []).items() if k != "bypass_actors"}
         sync.protected([omitted_create, omitted_fixed], 10)
         wrong_actor = [{"actor_type":"Integration", "actor_id":99, "bypass_mode":"always"}]
-        for bad in ([create], [fixed], [create, rule(["update","deletion"],writer)],
+        for bad in ([create], [fixed], [omitted_combined],
+                    [create, rule(["update","deletion"],writer)],
                     [fixed,rule(["creation"], writer * 2)], [fixed,dict(create,enforcement="evaluate")],
                     [fixed, rule(["creation"], wrong_actor)],
                     [omitted_create, rule(["update","deletion"], wrong_actor)]):
