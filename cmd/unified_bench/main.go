@@ -29,13 +29,13 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/tree-db/treedb-bench/internal/benchprof"
+	"github.com/tree-db/treedb-bench/internal/treedbstats"
+	"github.com/tree-db/treedb-bench/kvstore"
+	treedbadapter "github.com/tree-db/treedb-bench/kvstore/adapters/treedb"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	treedbdb "treedb.dev/engine/db"
-	"github.com/tree-db/treedb-bench/internal/treedbstats"
-	"github.com/tree-db/treedb-bench/internal/benchprof"
-	"github.com/tree-db/treedb-bench/kvstore"
-	treedbadapter "github.com/tree-db/treedb-bench/kvstore/adapters/treedb"
 )
 
 // --- Benchmark Runner ---
@@ -94,7 +94,7 @@ var (
 	checkpointBetweenTests          = flag.Bool("checkpoint-between-tests", false, "Force a best-effort durability checkpoint between each benchmark test (DBs that support Checkpoint())")
 	checkpointSettleBeforeTestsArg  = flag.String("checkpoint-settle-before-tests", "", "Comma-separated checkpoint-before-test labels that should wait for TreeDB queue/background debt to drain before checkpointing (use all for every checkpoint; supports post-run)")
 	checkpointSettleTimeout         = flag.Duration("checkpoint-settle-timeout", defaultCheckpointSettleTimeout, "Maximum time to wait for TreeDB queue/background debt to drain before a selected checkpoint")
-	vacuumBetweenTests              = flag.Bool("vacuum-between-tests", false, "Index Vacuum (index.db) for supported DBs between each benchmark test (implies -checkpoint-between-tests; TreeDB: VacuumIndexOnline)")
+	vacuumBetweenTests              = flag.Bool("vacuum-between-tests", false, "Index Vacuum (index.db) for supported DBs between each benchmark test (implies -checkpoint-between-tests; TreeDB: VacuumIndexOnlineIfNeeded)")
 	checkpointEveryOps              = flag.Int("checkpoint-every-ops", 0, "Force a best-effort durability checkpoint every N ops during write-heavy tests (0=disabled; DBs that support Checkpoint())")
 	checkpointEveryBytes            = flag.Int64("checkpoint-every-bytes", 0, "Force a best-effort durability checkpoint every N approx bytes during write-heavy tests (0=disabled; DBs that support Checkpoint())")
 	batchWriteSteadyCheckpointBytes = flag.Int64("batch-write-steady-checkpoint-bytes", 64<<20, "batch_write_steady: default periodic checkpoint interval in bytes when checkpoint-every-* flags are unset (0 disables)")
@@ -2554,6 +2554,10 @@ type checkpointer interface {
 
 type vacuumIndexOnline interface {
 	VacuumIndexOnline(ctx context.Context) error
+}
+
+type vacuumIndexOnlineIfNeeded interface {
+	VacuumIndexOnlineIfNeeded(ctx context.Context) error
 }
 
 type periodicCheckpoint struct {
@@ -5666,8 +5670,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				vacMap := make(map[string]time.Duration)
 				bytesMap := make(map[string][2]uint64)
 				for _, inst := range instances {
-					vac, ok := inst.Wrapper.(vacuumIndexOnline)
-					if !ok {
+					var runVacuum func(context.Context) error
+					if vacIfNeeded, ok := inst.Wrapper.(vacuumIndexOnlineIfNeeded); ok {
+						runVacuum = vacIfNeeded.VacuumIndexOnlineIfNeeded
+					} else if vac, ok := inst.Wrapper.(vacuumIndexOnline); ok {
+						runVacuum = vac.VacuumIndexOnline
+					} else {
 						continue
 					}
 
@@ -5680,7 +5688,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 
 					start := time.Now()
-					if err := vac.VacuumIndexOnline(context.Background()); err != nil {
+					if err := runVacuum(context.Background()); err != nil {
 						return BenchRun{}, fmt.Errorf("vacuum %s before %s: %w", inst.Name, testName, err)
 					}
 					vacMap[inst.Wrapper.Name()] = time.Since(start)
