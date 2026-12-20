@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -17,8 +21,32 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
       - name: Vet and Core Tests
         run: |
-          go vet ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
-          go test ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench -run TestProfileArtifactDir
-          go build ./cmd/unified_bench ./cmd/benchprof ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
+          go vet -trimpath ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb ./cmd/pg_ycsb
+          go test -trimpath -race -short -timeout 10m ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/pg_ycsb
+          go test -trimpath ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench -run 'TestProfileArtifactDir|TestApplyProfile_'
+          go test -trimpath -tags sqlite_bench ./collections_comparators -run 'TestSQLite|TestParseSQLite'
+          go test -trimpath -count=1 -timeout=5m ./cmd/treedb_text_hybrid_scale ./cmd/treedb_vector_partition_bench
+          go build -trimpath ./cmd/treedb_cluster_bench ./cmd/unified_bench ./cmd/benchprof ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}

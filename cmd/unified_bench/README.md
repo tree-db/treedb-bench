@@ -290,12 +290,16 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
 - `batch_delete` — Batch Delete
 - `batch_delete_range` — Batch DeleteRange (dense ordered range-delete batches; result table is DeleteRange calls/sec)
 - `delete_rand` — Random Delete
-- `random_read` — Random Read
+- `random_read` — Random Read (`100%` hits default via deterministic `-seed` `readKeyOracle`; fail-closed on misses and validates `len(val) == -valsize`)
+- `random_read_mixed` — Random Read (`50%` hits / `50%` misses)
+- `random_read_low_hit` — Random Read (`10%` hits / `90%` misses)
+- `random_read_miss` — Random Read (`0%` hits / `100%` misses; fail-closed on hits)
 - `random_read_parallel` — Random Read (Parallel aggregate throughput)
 - `random_read_parallel_acquire_snapshot` — Random Read (Parallel, Snapshot Per Key)
 - `random_read_batch` — Random Read (Batch)
 - `full_scan` — Full Scan (iterate the full keyspace)
-- `prefix_scan` — Prefix Scan (range scans over `[start,end)`)
+- `prefix_scan` — Prefix Scan (range scans over `[start,end)`, reading both `iter.Key()` and `iter.Value()`; defaults to at least `2,000` queries / `200ms` when `-range-queries` is unset and `-keys >= 100000`)
+- `prefix_scan_keys_only` — Prefix Scan (Keys Only; iterates `iter.Key()` without `iter.Value()`)
   - Aliases: `scan` → `full_scan`, `range_scan` → `prefix_scan`, `read_rand` → `random_read`, `read_rand_parallel` → `random_read_parallel`, `read_rand_batch`/`read_random_batch` → `random_read_batch`
 
 `random_read_batch` always exercises value-read paths:
@@ -313,7 +317,7 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
   - `durable` (cross-DB benchmark preset for native synchronous writes on supported adapters, including TreeDB, Badger, LevelDB, and Pebble)
   - `fast` (TreeDB selects production `no_wal_fast`: verified reads and volatile ordinary ACKs; explicit `*Sync`, `Checkpoint`, and clean `Close` seal a durable root. Persistent value-log/outer-leaf assets remain protected. A crash may lose recent volatile writes, never a torn batch or a root with missing references. Independently buffered collection domains do not promise a global ordinary-ACK-order prefix; explicit database boundaries drain registered managers.)
   - `bench_unsafe` (explicit benchmark-only ceiling; TreeDB skips read checksums and has no production durability promise; `unsafe` is its legacy alias)
-  - `wal_on_fast` (benchmark-runner relaxed-WAL preset; TreeDB maps this to `command_wal_relaxed` with verified read integrity and the same compression defaults)
+  - `wal_on_fast` (benchmark-runner relaxed-WAL preset; TreeDB maps this to `command_wal_relaxed` with verified read integrity)
   - These names are unified-bench presets shared across database adapters. Native no-sync flags have engine-specific guarantees and are not durability-equivalent. The public TreeDB server profile vocabulary is separate. Public TreeDB servers should use `command_wal_durable`, `command_wal_relaxed`, or `no_wal_fast`; benchmark-only `bench_unsafe` requires an explicit benchmark constructor boundary.
 - `-dbs` selects a comma-separated list of DBs. `all` (the default) selects
   the default set. Run `unified-bench -help` to see that set, explicit variants,
@@ -349,14 +353,17 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
 - `-valsize` value size in bytes (default 128)
 - `-val-pattern` value pattern for write tests (including `dataset_write_*`) (`zero|repeat|repeat_tail64|ultra_compressible_repeat|highly_compressible_notail|half_repeat_half_random|medium_compressible_sparse|celestia_height_prefix_fill|random`)
   - Note: dataset-write generation now uses the same normalized behavior as other write tests (legacy pattern names are accepted as aliases, but generation is unified under `makeValuePool`). Reusable dataset key/value fixtures for `dataset_write_*` and `dataset_read_random` are materialized before per-test CPU/allocation/contention profiles and runtime traces start, so those artifacts represent the measured DB loops rather than fixture setup.
-- `-val-pool-size` number of distinct values to cycle through for `-val-pattern` (`0` = auto)
+- `-val-pool-size` number of distinct values to cycle through for `-val-pattern` (`0` = auto, which resolves to `2048` for non-zero patterns; the run banner reports the effective repeat cycle vs 32 KiB 8-leaf frame window and theoretical per-frame entropy floor)
+- `-val-unique` generate unique per-key random tails/values deterministically instead of cycling a fixed value pool (default `false`)
 - `-batchsize` batch size (default 8000)
+- `-allow-cross-phase-overlap` allow `batch_random` and `batch_write` key ranges to overlap (default `false`: `batch_write` owns `[keys, 2*keys)` and `batch_random` owns `[2*keys, 12*keys)`)
 - `-batch-delete-range-width` affected keys per `batch_delete_range` DeleteRange call (default 100)
 - `-batch-delete-ranges-per-batch` DeleteRange calls per `batch_delete_range` batch commit (default 100)
 - `-batch-delete-range-validate` validate after measured deletes that loaded dense keys were removed (excluded from delete timing)
 - `-batch-delete-range-refill` reload deleted dense keys after measured deletes/validation so later tests see the dataset (excluded from delete timing)
 - `-read-workers` number of goroutines for `random_read_parallel` and `random_read_parallel_acquire_snapshot` (default `GOMAXPROCS`)
 - `-read-require-hit` fail read benchmarks (`random_read*`, `random_read_batch`) on misses and validate value length matches `-valsize`
+- `-read-hit-rate` target hit rate in `[0.0, 1.0]` for `random_read`, `random_read_parallel`, `random_read_parallel_acquire_snapshot`, and `random_read_batch` (`-1` = use each test's canonical target)
 - `-range-queries` number of prefix/range queries (default 200)
 - `-range-span` number of keys per range (default 100)
 - `-leveldb-block-compression` LevelDB: block compression mode (`default|on|off|both`)
@@ -381,10 +388,16 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
     `-profile-dir`, `-blockprofile`, `-mutexprofile`, and `-trace` (suites and
     global process-level profile/trace artifacts require single-process mode or
     separate per-DB invocations).
-- **`-compact-after-run`:** Invokes `kvstore.Compactor` (`CompactStorage`) on
-  every capable DB after the benchmark tests complete (including TreeDB, Pebble,
-  LevelDB, and YogaDB) and prints a **Compaction & Disk Summary** table with
-  `DB`, `Supported`, `Pre-Compact`, `Post-Compact`, `Saved`, and `Compact (ms)`.
+- **`-compact-after-run`:** Invokes `kvstore.DetailedCompactor`
+  (`CompactStorageWithReport`) when implemented (including TreeDB) or falls back
+  to `kvstore.Compactor` (`CompactStorage`) on every capable DB after the
+  benchmark tests complete (including TreeDB, Pebble, LevelDB, and YogaDB) and
+  prints a **Compaction & Disk Summary** table with `DB`, `Supported`,
+  `Pre-Compact`, `Post-Compact`, `Saved`, and `Compact (ms)`. Whenever a
+  `DetailedCompactor` reports `unsupported_phases`, `policy_fully_compacted=false`,
+  or non-empty `remaining_debt_summary`, `unified-bench` emits explicit
+  `WARNING:` lines in text/markdown output and preserves those structured fields
+  in JSON (`compaction_report`).
 - **Memory & Allocation Summary Tables:** Every run reports:
   - **Memory Usage Summary:** post-GC end-of-run `HeapAlloc`, `HeapInuse`,
     `LiveRSS`, `PeakRSS`, and `Mode` (`isolated` when running a single DB or
@@ -429,8 +442,8 @@ native persistence semantics.
 - `-treedb-prefer-append-alloc` TreeDB: prefer append allocation over freelist reuse
 - `-treedb-force-value-pointers` TreeDB: force all values into the value log
 - `-treedb-value-log-threshold` TreeDB: inline-vs-pointer threshold
-- `-treedb-vlog-compression` TreeDB: value-log compression mode (`default|off|block|dict|auto`). Benchmark-fast profiles (`fast`/`no_wal_fast`, `bench_unsafe`) default to `block` with `lz4` (32 KiB balanced ordinary-value raw-frame cap); WAL-enabled production profiles (`durable`/`command_wal_durable`, `wal_on_fast`/`command_wal_relaxed`) default to dictionary-free `block` with `zstd` (8 KiB balanced ordinary-value raw-frame cap, live outer-leaf flushes use fast LZ4 while `CompactStorage` repacks outer leaves with ZSTD, no background dictionary training or auto-selector overhead); pass `auto` or `dict` explicitly to enable runtime auto-selection or dictionary training.
-- `-treedb-vlog-block-codec` TreeDB: block codec (`snappy|lz4|zstd`; `fast`/`no_wal_fast`/`bench_unsafe` default to `lz4`, `durable`/`command_wal_durable`/`wal_on_fast`/`command_wal_relaxed` default to `zstd`). When `-treedb-vlog-compression=auto`, this is the forced block-mode/default block codec, not proof that auto selected that codec; use the value-log codec summary and `treedb.cache.vlog_auto.*` stats for actual per-frame selection.
+- `-treedb-vlog-compression` TreeDB: value-log compression mode (`default|off|block|dict|auto`). The `fast`, `wal_on_fast`, `durable`, and `bench_unsafe` presets use automatic codec selection with background dictionary training disabled. Explicit `auto` or `dict` enables the engine training default unless overridden by `-treedb-vlog-dict-train-bytes`. Use `block` to force the selected block codec.
+- `-treedb-vlog-block-codec` TreeDB: block codec (`snappy|lz4|zstd`; `fast`/`no_wal_fast`/`bench_unsafe` default to `lz4`, `durable`/`command_wal_durable`/`wal_on_fast`/`command_wal_relaxed` default to `zstd`). With automatic compression, use the value-log codec summary and `treedb.cache.vlog_auto.*` stats for actual per-frame selection.
 - `-treedb-vlog-auto-policy` TreeDB: value-log auto policy (`balanced|throughput|size`)
 - `-treedb-vlog-generation-policy` TreeDB: generation policy (`default|off|hot_warm_cold`)
 
@@ -509,13 +522,13 @@ explicitly deferred.
 - `-trace` write runtime execution trace to file
 - `-max-wall` abort the run if wall time exceeds this duration (guardrail; `0` = disabled)
 - `-max-rss-mb` abort the run if RSS exceeds this many MiB (guardrail; `0` = disabled; Linux-only)
-- `-checkpoint-between-tests` force a best-effort durability checkpoint between tests (DBs that support `Checkpoint()`), and also once after the final test so end-of-run disk usage reflects a settled state
+- `-checkpoint-between-tests` force a best-effort durability checkpoint between tests (DBs that support `Checkpoint()`), and also once after the final test (`After Run`) so end-of-run disk usage reflects a settled state; recorded `Checkpoint Time` excludes `pprof.StopCPUProfile()` overhead, and post-run shutdown skips a redundant `Checkpoint()` when `After Run` already checkpointed cleanly with zero intervening writes
 - `-checkpoint-settle-before-tests` comma-separated checkpoint labels that should first wait for TreeDB queue/background debt to drain before checkpointing (for example `random_read`, `post-run`, or `all`; explicit labels must match the selected test order or the run fails); useful for immediate-vs-settled checkpoint comparisons without changing production behavior
 - `-checkpoint-settle-timeout` maximum wait for `-checkpoint-settle-before-tests` (default `10m`)
-- `-vacuum-between-tests` vacuum supported DBs between tests (implies `-checkpoint-between-tests`; TreeDB uses `VacuumIndexOnline`)
+- `-vacuum-between-tests` run `Index Vacuum (index.db)` on supported DBs between tests (implies `-checkpoint-between-tests`; TreeDB uses `VacuumIndexOnline` and emits `Index Vacuum (index.db) Time/Bytes (Between Tests)` tables)
 - `-treedb-vlog-rewrite-after-run` run the full TreeDB `CompactStorage` path after the run and report before/after disk usage + the data directory path; the flag name is kept for compatibility
 - `-treedb-vacuum-after-vlog-rewrite-run` run offline TreeDB index vacuum after `-treedb-vlog-rewrite-after-run` before final reporting (disable explicitly with `-treedb-vacuum-after-vlog-rewrite-run=false`)
-- `-compact-after-run` invoke `kvstore.Compactor` (`CompactStorage`) on all capable DBs after the benchmark run and emit the `Compaction & Disk Summary` table
+- `-compact-after-run` invoke `kvstore.DetailedCompactor` (`CompactStorageWithReport`) or `kvstore.Compactor` (`CompactStorage`) on all capable DBs after the benchmark run, emit the `Compaction & Disk Summary` table, and print explicit `WARNING:` lines + structured JSON debt fields whenever unsupported phases or remaining debt are reported
 - `-isolate-db-processes` run each selected DB in an isolated child process and merge results into one combined summary (uncontaminated `PeakRSS`/`LiveRSS`/`HeapAlloc`/`HeapInuse` and per-test `B/op`, `allocs/op`; cannot be combined with `-suite`, `-profile-dir`, `-blockprofile`, `-mutexprofile`, or `-trace`)
 - `-checkpoint-every-ops` force a best-effort durability checkpoint every N ops during write-heavy tests (DBs that support `Checkpoint()`)
 - `-checkpoint-every-bytes` force a best-effort durability checkpoint every N approx bytes during write-heavy tests (DBs that support `Checkpoint()`)

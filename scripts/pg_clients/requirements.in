@@ -1,0 +1,4 @@
+psycopg[binary]==3.2.13
+asyncpg==0.30.0
+SQLAlchemy==2.0.43
+alembic==1.16.5

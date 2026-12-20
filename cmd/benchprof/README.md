@@ -198,7 +198,7 @@ splits, and per-workload counters) into a "Collection Workload Metadata" table.
 - `benchprof` currently reads:
   - `benchprof_results.json` (preferred; auto-written by `unified-bench -profile-dir`)
   - `benchprof_results.md` (fallback; auto-written by `unified-bench -profile-dir`)
-- Non-dataset `unified-bench` workloads default to `-key-shape=varlen_mixed` (hierarchical varying-length keys; opt-in alternatives: `varlen_wide`, `hex32`, `be8`, `be8_prefix4`). `benchprof_results.json` records `runs[].key_shape`, and `benchprof` surfaces it in `insights.json` (`key_shape`) and `insights.md` (`- key shape: ...`).
+- Non-dataset `unified-bench` workloads default to `-key-shape=varlen_mixed` (hierarchical varying-length keys; opt-in alternatives: `varlen_wide`, `hex32`, `be8`, `be8_prefix4`). `benchprof_results.json` records `runs[].key_shape` and `runs[].read_hit_reports` (exact hits/misses/hit_rate for `random_read`, `random_read_mixed`, `random_read_low_hit`, `random_read_miss`, `random_read_parallel`, `random_read_parallel_acquire_snapshot`, and `random_read_batch`), and `benchprof` recognizes all standard test names including `random_read_mixed`, `random_read_low_hit`, `random_read_miss`, and `prefix_scan_keys_only` when parsing profile filenames. `benchprof` surfaces key shape in `insights.json` (`key_shape`) and `insights.md` (`- key shape: ...`).
   - `cpu_<test>_<db>.pprof` (all test sections)
   - `allocs_<test>_<db>.pprof` (allocation delta profiles by section; auto-written by `unified-bench -profile-dir`)
   - `block_<test>_<db>.pprof` (per-test block contention delta profiles; present when non-empty)
@@ -212,9 +212,14 @@ splits, and per-workload counters) into a "Collection Workload Metadata" table.
   benchmark-unsafe and memtable-mode Stats fields; missing fields remain absent.
   Requested flags and pre-open option text cannot substitute for these fields.
   Checkpoint-enabled
-  runs also expose `runs[].checkpoint_durations_seconds`, optional
-  `runs[].checkpoint_settle_seconds`, and checkpoint-local selected stats under
-  `runs[].checkpoint_treedb_stats`. This is the raw
+  runs also expose `runs[].checkpoint_durations_seconds` (measured around
+  `Checkpoint()` itself, excluding `pprof.StopCPUProfile()` flush overhead),
+  optional `runs[].checkpoint_settle_seconds`, checkpoint-local selected stats
+  under `runs[].checkpoint_treedb_stats`, and (when `-compact-after-run` is
+  enabled) `runs[].compaction_report` including structured
+  `CompactStorageReport` debt fields (`fully_compacted`,
+  `policy_fully_compacted`, `unsupported_phases`, `skipped_phases`, and
+  `remaining_debt_summary`). This is the raw
   counter metadata used for TreeDB root-apply/cache review artifacts. For
   value-log mmap reads, unified-bench selected displays prefer backend
   `treedb.vlog.mmap_read.*` counters over cache-prefixed aliases, and the

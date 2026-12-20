@@ -140,13 +140,26 @@ type benchprofResultsFile struct {
 	Runs []benchprofResultsRun `json:"runs"`
 }
 
+type benchprofCompactionReport struct {
+	Supported            bool     `json:"supported"`
+	BeforeBytes          uint64   `json:"before_bytes"`
+	AfterBytes           uint64   `json:"after_bytes"`
+	CompactMs            float64  `json:"compact_ms"`
+	FullyCompacted       *bool    `json:"fully_compacted,omitempty"`
+	PolicyFullyCompacted *bool    `json:"policy_fully_compacted,omitempty"`
+	UnsupportedPhases    []string `json:"unsupported_phases,omitempty"`
+	SkippedPhases        []string `json:"skipped_phases,omitempty"`
+	RemainingDebtSummary string   `json:"remaining_debt_summary,omitempty"`
+}
+
 type benchprofResultsRun struct {
-	CheckpointDurationsSeconds map[string]map[string]float64 `json:"checkpoint_durations_seconds,omitempty"`
-	Keys                       int                           `json:"keys"`
-	KeyShape                   string                        `json:"key_shape,omitempty"`
-	Results                    map[string]map[string]float64 `json:"results"`
-	TreeDBStats                map[string]map[string]string  `json:"treedb_stats,omitempty"`
-	CollectionWorkloads        []benchprofCollectionWorkload `json:"collection_workloads,omitempty"`
+	CheckpointDurationsSeconds map[string]map[string]float64        `json:"checkpoint_durations_seconds,omitempty"`
+	Keys                       int                                  `json:"keys"`
+	KeyShape                   string                               `json:"key_shape,omitempty"`
+	Results                    map[string]map[string]float64        `json:"results"`
+	TreeDBStats                map[string]map[string]string         `json:"treedb_stats,omitempty"`
+	CompactionReport           map[string]benchprofCompactionReport `json:"compaction_report,omitempty"`
+	CollectionWorkloads        []benchprofCollectionWorkload        `json:"collection_workloads,omitempty"`
 }
 
 type benchprofCollectionWorkload struct {
@@ -666,8 +679,41 @@ func loadQuicksilverOps(profilesDir string) ([]quicksilverOpsRow, error) {
 	return rows, nil
 }
 
+var defaultKnownBenchTests = []string{
+	"sequential_write",
+	"random_write",
+	"random_write_parallel",
+	"dataset_write_random",
+	"dataset_write_sorted",
+	"batch_write",
+	"batch_write_steady",
+	"batch_random",
+	"batch_delete",
+	"batch_delete_range",
+	"batch_small_seq",
+	"random_delete",
+	"random_read",
+	"random_read_mixed",
+	"random_read_low_hit",
+	"random_read_miss",
+	"random_read_parallel",
+	"random_read_parallel_acquire_snapshot",
+	"random_read_batch",
+	"dataset_read_random",
+	"full_scan",
+	"full_scan2",
+	"prefix_scan",
+	"prefix_scan_keys_only",
+	"prefix_scan2",
+	"update_fork_choice",
+	"dataset_update_fork_choice",
+}
+
 func loadKnownTests(profilesDir string) map[string]struct{} {
-	tests := make(map[string]struct{})
+	tests := make(map[string]struct{}, len(defaultKnownBenchTests))
+	for _, name := range defaultKnownBenchTests {
+		tests[name] = struct{}{}
+	}
 	path := filepath.Join(strings.TrimSpace(profilesDir), "benchprof_results.json")
 	st, err := os.Stat(path)
 	if err != nil || st.IsDir() {
@@ -1472,7 +1518,6 @@ func profileName(prof pprofSummary) string {
 	}
 	return prefix + prof.Test + "/" + prof.DBTag
 }
-
 
 func resolveTreeDBSourceRoot(benchRoot string) string {
 	if env := strings.TrimSpace(os.Getenv("TREEDB_SRC")); env != "" {

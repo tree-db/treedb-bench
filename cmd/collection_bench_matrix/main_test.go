@@ -181,14 +181,20 @@ func TestGoTestArgsIncludeSQLiteTagsOnlyForSQLiteCell(t *testing.T) {
 	if !strings.Contains(treeArgs, "-benchtime 10x") {
 		t.Fatalf("tree args missing benchtime: %s", treeArgs)
 	}
+	if !strings.Contains(treeArgs, "treedb.dev/collections") {
+		t.Fatalf("tree args missing treedb.dev/collections package: %s", treeArgs)
+	}
 	if !strings.Contains(treeArgs, "-timeout 0") {
 		t.Fatalf("tree args missing disabled timeout: %s", treeArgs)
 	}
 
-	sqlite := matrixCell{BenchmarkPattern: "BenchmarkSQLiteShapeInsertBatchJSON", Tags: []string{"sqlite_bench"}}
+	sqlite := matrixCell{ExecutionPath: "sqlite", BenchmarkPattern: "BenchmarkSQLiteShapeInsertBatchJSON", Tags: []string{"sqlite_bench"}}
 	sqliteArgs := strings.Join(goTestArgs(sqlite, cfg), " ")
 	if !strings.Contains(sqliteArgs, "-tags sqlite_bench") {
 		t.Fatalf("sqlite args missing tags: %s", sqliteArgs)
+	}
+	if !strings.Contains(sqliteArgs, "./collections_comparators") {
+		t.Fatalf("sqlite args missing ./collections_comparators package: %s", sqliteArgs)
 	}
 }
 

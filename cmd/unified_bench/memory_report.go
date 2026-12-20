@@ -41,10 +41,25 @@ type dbMemoryReport struct {
 
 // dbCompactionReport captures before/after disk usage and duration for -compact-after-run.
 type dbCompactionReport struct {
-	Supported   bool    `json:"supported"`
-	BeforeBytes uint64  `json:"before_bytes"`
-	AfterBytes  uint64  `json:"after_bytes"`
-	CompactMs   float64 `json:"compact_ms"`
+	Supported            bool     `json:"supported"`
+	BeforeBytes          uint64   `json:"before_bytes"`
+	AfterBytes           uint64   `json:"after_bytes"`
+	CompactMs            float64  `json:"compact_ms"`
+	FullyCompacted       *bool    `json:"fully_compacted,omitempty"`
+	PolicyFullyCompacted *bool    `json:"policy_fully_compacted,omitempty"`
+	UnsupportedPhases    []string `json:"unsupported_phases,omitempty"`
+	SkippedPhases        []string `json:"skipped_phases,omitempty"`
+	RemainingDebtSummary string   `json:"remaining_debt_summary,omitempty"`
+}
+
+func (r dbCompactionReport) hasDebtWarning() bool {
+	if len(r.UnsupportedPhases) > 0 {
+		return true
+	}
+	if r.PolicyFullyCompacted != nil && !*r.PolicyFullyCompacted {
+		return true
+	}
+	return strings.TrimSpace(r.RemainingDebtSummary) != ""
 }
 
 // parseProcStatusKB parses a Linux /proc/self/status kB field (e.g. "VmRSS:" or "VmHWM:")
@@ -128,7 +143,7 @@ func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, ac
 			}
 		}
 		return cfg.Keys
-	case "full_scan", "full_scan2", "prefix_scan", "prefix_scan2":
+	case "full_scan", "full_scan2", "prefix_scan", "prefix_scan_keys_only", "prefix_scan2":
 		return 0
 	case "random_read_parallel", "random_read_parallel_acquire_snapshot":
 		return cfg.Keys * resolveReadWorkers(cfg.ReadWorkers)
@@ -284,7 +299,35 @@ func renderCompactionReportString(instances []*DBInstance, reports map[string]db
 			compactMs,
 		})
 	}
-	return formatAlignedTable(headers, rows, map[int]bool{2: true, 3: true, 4: true, 5: true})
+	out := formatAlignedTable(headers, rows, map[int]bool{2: true, 3: true, 4: true, 5: true})
+	var warnings []string
+	for _, name := range names {
+		r := reports[name]
+		if !r.hasDebtWarning() {
+			continue
+		}
+		var details []string
+		if r.PolicyFullyCompacted != nil && !*r.PolicyFullyCompacted {
+			details = append(details, "policy_fully_compacted=false")
+		}
+		if r.FullyCompacted != nil && !*r.FullyCompacted {
+			details = append(details, "fully_compacted=false")
+		}
+		if len(r.UnsupportedPhases) > 0 {
+			details = append(details, "unsupported_phases=["+strings.Join(r.UnsupportedPhases, "; ")+"]")
+		}
+		if len(r.SkippedPhases) > 0 {
+			details = append(details, "skipped_phases=["+strings.Join(r.SkippedPhases, "; ")+"]")
+		}
+		if summary := strings.TrimSpace(r.RemainingDebtSummary); summary != "" {
+			details = append(details, "remaining_debt="+summary)
+		}
+		warnings = append(warnings, fmt.Sprintf("WARNING: %s post-run compaction incomplete: %s", name, strings.Join(details, ", ")))
+	}
+	if len(warnings) > 0 {
+		out += strings.Join(warnings, "\n") + "\n"
+	}
+	return out
 }
 
 func renderMemoryUsageString(instances []*DBInstance, reports map[string]dbMemoryReport) string {
@@ -434,6 +477,7 @@ type isolatedBenchRunPayload struct {
 	TreeDBStats               map[string]map[string]string                 `json:"treedb_stats,omitempty"`
 	DiskUsage                 map[string]dirDiskUsage                      `json:"disk_usage,omitempty"`
 	BatchDeleteRange          map[string]map[string]batchDeleteRangeReport `json:"batch_delete_range,omitempty"`
+	ReadHitReports            map[string]map[string]readHitReport          `json:"read_hit_reports,omitempty"`
 	CompactionReport          map[string]dbCompactionReport                `json:"compaction_report,omitempty"`
 	MemoryUsage               map[string]dbMemoryReport                    `json:"memory_usage,omitempty"`
 	TestAllocs                map[string]map[string]testAllocMetrics       `json:"test_allocs,omitempty"`
@@ -489,6 +533,7 @@ func encodeBenchRunForIsolation(run BenchRun) isolatedBenchRunPayload {
 		TreeDBStats:               run.TreeDBStats,
 		DiskUsage:                 run.DiskUsage,
 		BatchDeleteRange:          run.BatchDeleteRange,
+		ReadHitReports:            run.ReadHitReports,
 		CompactionReport:          run.CompactionReport,
 		MemoryUsage:               run.MemoryUsage,
 		TestAllocs:                run.TestAllocs,
@@ -535,6 +580,7 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 		TreeDBStats:               make(map[string]map[string]string),
 		DiskUsage:                 make(map[string]dirDiskUsage),
 		BatchDeleteRange:          make(map[string]map[string]batchDeleteRangeReport),
+		ReadHitReports:            make(map[string]map[string]readHitReport),
 		CompactionReport:          make(map[string]dbCompactionReport),
 		MemoryUsage:               make(map[string]dbMemoryReport),
 		TestAllocs:                make(map[string]map[string]testAllocMetrics),
@@ -651,6 +697,16 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 			if dst == nil {
 				dst = make(map[string]batchDeleteRangeReport, len(perDB))
 				merged.BatchDeleteRange[testName] = dst
+			}
+			for dbName, rep := range perDB {
+				dst[dbName] = rep
+			}
+		}
+		for testName, perDB := range p.ReadHitReports {
+			dst := merged.ReadHitReports[testName]
+			if dst == nil {
+				dst = make(map[string]readHitReport, len(perDB))
+				merged.ReadHitReports[testName] = dst
 			}
 			for dbName, rep := range perDB {
 				dst[dbName] = rep

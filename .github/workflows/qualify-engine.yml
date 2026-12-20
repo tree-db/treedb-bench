@@ -1,0 +1,136 @@
+name: Qualify TreeDB Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Versioned TreeDB release request JSON
+        required: true
+        type: string
+      mode:
+        description: Module resolution mode
+        required: true
+        type: choice
+        options:
+          - candidate
+          - released
+  pull_request:
+    paths:
+      - .github/release/f/**
+      - .github/workflows/qualify-engine.yml
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  bench-qualification-fixtures:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/release/f -p 'test_*.py'
+
+  bench-engine:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: bench
+          persist-credentials: false
+      - name: Validate dispatch pins
+        env:
+          QUALIFICATION_REQUEST: ${{ inputs.request }}
+        working-directory: bench
+        run: |
+          umask 0022
+          printf '%s\n' "$QUALIFICATION_REQUEST" > "$RUNNER_TEMP/bench-request.json"
+          python3 .github/release/f/qualify.py refs --request "$RUNNER_TEMP/bench-request.json"
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: main
+          fetch-depth: 0
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb-cluster
+          ref: main
+          fetch-depth: 0
+          path: cluster
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: bench/go.mod
+          cache: false
+      - name: Run qualification fixtures
+        working-directory: bench
+        run: python3 -m unittest discover -s .github/release/f -p 'test_*.py'
+      - name: Test engine and cluster compatibility
+        working-directory: bench
+        timeout-minutes: 90
+        env:
+          QUALIFICATION_MODE: ${{ inputs.mode }}
+        run: |
+          umask 0022
+          python3 .github/release/f/qualify.py qualify --mode "$QUALIFICATION_MODE" \
+            --request "$RUNNER_TEMP/bench-request.json" --engine ../engine --cluster ../cluster \
+            --scratch "$RUNNER_TEMP/bench-work" --out "$RUNNER_TEMP/bench-diagnostics"
+      - name: Upload qualification diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-engine-diagnostics
+          path: ${{ runner.temp }}/bench-diagnostics/
+          if-no-files-found: warn
+          overwrite: true
+      - name: Bind qualification evidence to the request
+        env:
+          QUALIFICATION_MODE: ${{ inputs.mode }}
+        shell: bash
+        working-directory: bench
+        run: |
+          set -euo pipefail
+          outcome="$RUNNER_TEMP/bench-engine"
+          diagnostics="$RUNNER_TEMP/bench-diagnostics"
+          mkdir "$outcome"
+          cp "$diagnostics/evidence.json" "$outcome/"
+          for arm in "$diagnostics"/*/; do
+            arm_name="$(basename "$arm")"
+            for report in unified unified-reopen cluster; do
+              cp "$arm/$report.json" "$outcome/$arm_name-$report.json"
+            done
+          done
+          if [[ "$QUALIFICATION_MODE" == released ]]; then
+            version=$(jq -er '.module_versions.bench' "$RUNNER_TEMP/bench-request.json")
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              -C "$RUNNER_TEMP/bench-work/released/bin" -cf - unified_bench treedb_cluster_bench |
+              gzip -n > "$outcome/treedb-bench_${version}_linux_amd64.tar.gz"
+          fi
+          artifacts=()
+          for file in "$outcome"/*; do
+            artifacts+=(--artifact "$file")
+          done
+          python3 ../engine/.github/release/a/contract.py receipt \
+            --request "$RUNNER_TEMP/bench-request.json" --slot bench-engine \
+            --tree-sha "$(git rev-parse 'HEAD^{tree}')" \
+            "${artifacts[@]}" --out "$outcome/receipt.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-engine
+          path: ${{ runner.temp }}/bench-engine/
+          if-no-files-found: error
+          overwrite: true

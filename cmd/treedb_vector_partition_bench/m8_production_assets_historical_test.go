@@ -3,9 +3,17 @@ package main
 import (
 	"context"
 	"errors"
+	"testing"
 
 	"treedb.dev/collections"
 )
+
+func requireM8PersistentAssetSupportV1(t testing.TB) {
+	t.Helper()
+	if !collections.VectorPartitionNamespacePersistenceSupportedForTestingV1() {
+		t.Skip("persistent vector-partition assets unsupported on this platform")
+	}
+}
 
 // newM8HistoricalOverlayRetainedAssetsV1 makes the explicit V2 overlay source
 // used only by #4105 characterization fixtures. Production fixture creation

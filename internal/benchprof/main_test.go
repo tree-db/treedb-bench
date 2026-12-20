@@ -637,3 +637,66 @@ func TestQuicksilverThroughputInsights(t *testing.T) {
 		t.Fatalf("missing point read table: %s", md)
 	}
 }
+
+func TestParseProfileFilenames_NewReadRegimesAndPrefixKeysOnly(t *testing.T) {
+	dir := t.TempDir()
+	known := loadKnownTests(dir)
+	cases := []struct {
+		file     string
+		wantTest string
+		wantDB   string
+	}{
+		{"cpu_random_read_mixed_treedb.pprof", "random_read_mixed", "treedb"},
+		{"cpu_random_read_low_hit_treedb_vlog_off.pprof", "random_read_low_hit", "treedb_vlog_off"},
+		{"cpu_random_read_miss_yogadb.pprof", "random_read_miss", "yogadb"},
+		{"cpu_prefix_scan_keys_only_treedb.pprof", "prefix_scan_keys_only", "treedb"},
+	}
+	for _, tc := range cases {
+		got, ok := parseCPUProfileFilename(tc.file, known)
+		if !ok || got.Test != tc.wantTest || got.DBTag != tc.wantDB {
+			t.Fatalf("parseCPUProfileFilename(%q) = (%+v, %v), want test=%q db=%q", tc.file, got, ok, tc.wantTest, tc.wantDB)
+		}
+	}
+}
+
+func TestBenchprofResultsRun_ParsesCompactionDebtFields(t *testing.T) {
+	raw := []byte(`{
+		"runs": [{
+			"keys": 100,
+			"results": {"sequential_write": {"TreeDB": 1000}},
+			"compaction_report": {
+				"TreeDB": {
+					"supported": true,
+					"before_bytes": 4096,
+					"after_bytes": 2048,
+					"compact_ms": 12.5,
+					"fully_compacted": false,
+					"policy_fully_compacted": false,
+					"unsupported_phases": ["index-vacuum (unsupported on windows)"],
+					"skipped_phases": ["leaf-generation-pack-0 (policy budget)"],
+					"remaining_debt_summary": "index_vacuum=freelist_reclaimable"
+				}
+			}
+		}]
+	}`)
+	var parsed benchprofResultsFile
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal benchprofResultsFile: %v", err)
+	}
+	if len(parsed.Runs) != 1 {
+		t.Fatalf("runs=%d, want 1", len(parsed.Runs))
+	}
+	rep, ok := parsed.Runs[0].CompactionReport["TreeDB"]
+	if !ok {
+		t.Fatalf("missing TreeDB compaction_report: %+v", parsed.Runs[0].CompactionReport)
+	}
+	if rep.PolicyFullyCompacted == nil || *rep.PolicyFullyCompacted {
+		t.Fatalf("policy_fully_compacted=%v, want false", rep.PolicyFullyCompacted)
+	}
+	if len(rep.UnsupportedPhases) != 1 || rep.UnsupportedPhases[0] != "index-vacuum (unsupported on windows)" {
+		t.Fatalf("unsupported_phases=%v", rep.UnsupportedPhases)
+	}
+	if rep.RemainingDebtSummary != "index_vacuum=freelist_reclaimable" {
+		t.Fatalf("remaining_debt_summary=%q", rep.RemainingDebtSummary)
+	}
+}

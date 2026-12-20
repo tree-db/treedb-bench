@@ -161,3 +161,20 @@ type Batcher interface {
 type Compactor interface {
 	CompactStorage(ctx context.Context) error
 }
+
+// CompactStorageReport captures structured outcomes and any remaining storage
+// compaction debt reported by engines implementing DetailedCompactor.
+type CompactStorageReport struct {
+	FullyCompacted       bool     `json:"fully_compacted"`
+	PolicyFullyCompacted bool     `json:"policy_fully_compacted"`
+	UnsupportedPhases    []string `json:"unsupported_phases,omitempty"`
+	SkippedPhases        []string `json:"skipped_phases,omitempty"`
+	RemainingDebtSummary string   `json:"remaining_debt_summary,omitempty"`
+}
+
+// DetailedCompactor is an optional capability for engines that can report
+// structured compaction completion and remaining-debt details after full
+// on-disk storage compaction.
+type DetailedCompactor interface {
+	CompactStorageWithReport(ctx context.Context) (CompactStorageReport, error)
+}

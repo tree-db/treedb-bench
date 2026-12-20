@@ -1,0 +1,48 @@
+name: PG17 regression scorecard
+on:
+  workflow_dispatch:
+    inputs:
+      engine_sha:
+        description: Full commit of tree-db/treedb to qualify
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  regress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MODE: candidate
+      ENGINE_SHA: ${{ inputs.engine_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate engine revision
+        run: '[[ "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ inputs.engine_sha }}
+          fetch-depth: 0
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: 826de3fc7753416503fa0f3c680ac6926fecf70a
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: candidate/go.mod
+          cache: false
+      - run: bash .github/release/g/run.sh pg
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg17-regress-scorecard
+          path: ${{ runner.temp }}/guard/
+          overwrite: true
+          if-no-files-found: error

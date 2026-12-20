@@ -77,12 +77,9 @@ func TestExternalFixtureImportRoundTripV1(t *testing.T) {
 	if err != nil || loaded != m {
 		t.Fatal("relocation changed manifest identity")
 	}
-	got, queryGot, err := m8ProductionFixtureDataV1(config{dataset: newDir}, loaded)
+	got, queryGot, err := loadFixtureDataV1(newDir, loaded)
 	if err != nil || !reflect.DeepEqual(got, vectors) || !reflect.DeepEqual(queryGot, queries) {
-		t.Fatalf("M8 did not load frozen external bytes: %v", err)
-	}
-	if v, q, err := m8ProductionFixtureDataV1(config{dataset: "missing", m8VariantDBs: []string{"parent-only"}}, m); err != nil || v != nil || q != nil {
-		t.Fatal("matrix parent allocated fixture")
+		t.Fatalf("did not load frozen external bytes: %v", err)
 	}
 	cache := t.TempDir()
 	var truthOutput strings.Builder
@@ -349,8 +346,7 @@ func TestExternalFixtureRetainedBuildAndReplayV1(t *testing.T) {
 	if err := runWithHermeticProvenance(t, build, &output); err != nil {
 		t.Fatal(err)
 	}
-	descriptor, err := m3ReadVariantDescriptorV1(dbDir)
-	if err != nil {
+	if _, err := m3ReadVariantDescriptorV1(dbDir); err != nil {
 		t.Fatal(err)
 	}
 	vectors, _, err := loadFixtureDataV1(dataset, m)
@@ -365,7 +361,6 @@ func TestExternalFixtureRetainedBuildAndReplayV1(t *testing.T) {
 		_ = assets.Close()
 		t.Fatal(err)
 	}
-	representatives := assets.status.Representatives
 	if err := assets.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -379,39 +374,7 @@ func TestExternalFixtureRetainedBuildAndReplayV1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Exercise the retained attribution loader without collecting serving rows.
-	report := m8ProductionReportV1{Dataset: m, DatasetDirectory: dataset, Variant: &descriptor,
-		RouterRepresentatives: representatives, Config: m8ProductionConfigEvidenceV1{TopK: 10, RouterScoreBudget: 1024}}
-	if err := m8QualificationRetainedAttributionV1(root, report, truth, m8ProductionMeasurementTranscriptV1{}); err != nil {
-		t.Fatal(err)
-	}
-	report.DatasetDirectory = t.TempDir()
-	if err := m8QualificationRetainedAttributionV1(root, report, truth, m8ProductionMeasurementTranscriptV1{}); err == nil || !strings.Contains(err.Error(), "outside qualification root") {
-		t.Fatalf("external retained queries escaped qualification root: %v", err)
-	}
-	report.DatasetDirectory = dataset
-	if err := os.Rename(filepath.Join(dataset, "queries.f32"), filepath.Join(dataset, "queries.saved")); err != nil {
-		t.Fatal(err)
-	}
-	if err := m8QualificationRetainedAttributionV1(root, report, truth, m8ProductionMeasurementTranscriptV1{}); err == nil {
-		t.Fatal("retained attribution silently regenerated missing external queries")
-	}
-	if err := os.Rename(filepath.Join(dataset, "queries.saved"), filepath.Join(dataset, "queries.f32")); err != nil {
-		t.Fatal(err)
-	}
-	cfg := config{dataset: dataset, out: filepath.Join(root, "feasibility"), m8TruthCache: cache, m8TruthCacheSHA256: truthSHA,
-		topK: 10, recallTarget: 0, m8MembershipProbes: 2, m8MembershipPackLimit: 4, maxBytes: 1 << 30}
-	artifact, err := m8RunMembershipFeasibilityV1(cfg, m, vectors, dbDir, descriptor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m8ReplayMembershipFeasibilityV1(cfg, m, dbDir, descriptor, artifact); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(dataset, "documents.f32"), filepath.Join(dataset, "documents.saved")); err != nil {
-		t.Fatal(err)
-	}
-	if err := m8ReplayMembershipFeasibilityV1(cfg, m, dbDir, descriptor, artifact); err == nil {
-		t.Fatal("retained replay silently regenerated missing external corpus")
+	if len(truth) != m.Queries {
+		t.Fatalf("truth queries=%d want %d", len(truth), m.Queries)
 	}
 }
