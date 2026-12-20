@@ -16,10 +16,12 @@ func yogadbBenchSaveFlags(t *testing.T) {
 	origNoSync := *yogaDBNoSync
 	origCacheMB := *yogaDBCacheMB
 	origDefer := *yogaDBDeferAllowReads
+	origDisableBgFlush := *yogaDBDisableBgFlush
 	t.Cleanup(func() {
 		*yogaDBNoSync = origNoSync
 		*yogaDBCacheMB = origCacheMB
 		*yogaDBDeferAllowReads = origDefer
+		*yogaDBDisableBgFlush = origDisableBgFlush
 	})
 }
 
@@ -29,6 +31,7 @@ func yogadbBenchOpen(t *testing.T, dir string, noSync, deferAllowReads bool) *Yo
 	*yogaDBNoSync = noSync
 	*yogaDBCacheMB = 16
 	*yogaDBDeferAllowReads = deferAllowReads
+	*yogaDBDisableBgFlush = false
 
 	db, err := NewYogaDB(dir)
 	if err != nil {
@@ -701,5 +704,83 @@ func TestYogaDBBatchReset(t *testing.T) {
 	}
 	if got, err := w.Get([]byte("post-err-key")); err != nil || !bytes.Equal(got, []byte("ok")) {
 		t.Fatalf("Get(post-err-key) = (%q, %v), want ok", got, err)
+	}
+}
+
+func TestYogaDBDisableBgFlushFlag(t *testing.T) {
+	yogadbBenchSaveFlags(t)
+
+	if *yogaDBDisableBgFlush {
+		t.Fatalf("default yogaDBDisableBgFlush = true, want false")
+	}
+	if cfg := yogaDBConfig(); cfg.DisableBackgroundFlush {
+		t.Fatalf("default yogaDBConfig().DisableBackgroundFlush = true, want false")
+	}
+
+	// Profiles must preserve DisableBackgroundFlush=false by default.
+	for _, profile := range []string{"fast", "wal_on_fast", "bench_unsafe", "durable", "balanced"} {
+		*yogaDBDisableBgFlush = false
+		if err := applyProfile(profile, map[string]bool{}); err != nil {
+			t.Fatalf("applyProfile(%q): %v", profile, err)
+		}
+		if *yogaDBDisableBgFlush {
+			t.Fatalf("profile %q flipped yogaDBDisableBgFlush to true", profile)
+		}
+		if cfg := yogaDBConfig(); cfg.DisableBackgroundFlush {
+			t.Fatalf("profile %q: yogaDBConfig().DisableBackgroundFlush = true, want false", profile)
+		}
+	}
+
+	// Opt-in true wires DisableBackgroundFlush into config and supports full
+	// write -> checkpoint -> close -> reopen round-trip.
+	*yogaDBNoSync = false
+	*yogaDBCacheMB = 16
+	*yogaDBDeferAllowReads = false
+	*yogaDBDisableBgFlush = true
+	if cfg := yogaDBConfig(); !cfg.DisableBackgroundFlush {
+		t.Fatalf("opt-in yogaDBConfig().DisableBackgroundFlush = false, want true")
+	}
+
+	dir := t.TempDir()
+	db, err := NewYogaDB(dir)
+	if err != nil {
+		t.Fatalf("NewYogaDB(disableBgFlush=true): %v", err)
+	}
+	w := db.(*YogaDBWrapper)
+	b, err := w.NewBatch()
+	if err != nil {
+		t.Fatalf("NewBatch: %v", err)
+	}
+	largeVal := bytes.Repeat([]byte("F"), 256)
+	sv := b.(interface{ SetView(key, value []byte) error })
+	if err := sv.SetView([]byte("bg-inline"), []byte("inline-val")); err != nil {
+		t.Fatalf("SetView inline: %v", err)
+	}
+	if err := sv.SetView([]byte("bg-large"), largeVal); err != nil {
+		t.Fatalf("SetView large: %v", err)
+	}
+	if err := b.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("batch Close: %v", err)
+	}
+	if err := w.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := NewYogaDB(dir)
+	if err != nil {
+		t.Fatalf("reopen NewYogaDB: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if v, err := reopened.Get([]byte("bg-inline")); err != nil || !bytes.Equal(v, []byte("inline-val")) {
+		t.Fatalf("reopened Get(bg-inline) = (%q, %v)", v, err)
+	}
+	if v, err := reopened.Get([]byte("bg-large")); err != nil || !bytes.Equal(v, largeVal) {
+		t.Fatalf("reopened Get(bg-large) len=%d err=%v", len(v), err)
 	}
 }
