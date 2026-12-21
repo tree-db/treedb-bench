@@ -203,3 +203,61 @@ func TestRunCellSmokeAndFailureInjection(t *testing.T) {
 		t.Fatal("expected stale result to fail validation")
 	}
 }
+
+func TestAutoComparisonReviewGuards(t *testing.T) {
+	// 1. manifest_restore and manifest_records without records_file must be rejected.
+	if _, err := ResolveWorkloadRecords(ManifestWorkload{ID: "r1", Kind: WorkloadManifestRestore, RestoredDir: "/tmp/db"}, ""); err == nil {
+		t.Fatal("expected error for manifest_restore without records_file")
+	}
+	if _, err := ResolveWorkloadRecords(ManifestWorkload{ID: "r2", Kind: WorkloadManifestRecords}, ""); err == nil {
+		t.Fatal("expected error for manifest_records without records_file")
+	}
+
+	// 2. Expected source digest mismatch must fail validation.
+	c := baseValidCell("w__exp", "w", "block_lz4")
+	c.ExpectedSourceDigest = "sha256:expected-digest"
+	c.LogicalSourceDigest = "actual-different-digest"
+	if v := ValidateCell(c); v.Valid {
+		t.Fatal("expected expected_source_digest_mismatch to fail validation")
+	}
+	c.ExpectedSourceDigest = "sha256:source-111"
+	c.LogicalSourceDigest = "source-111"
+	if v := ValidateCell(c); !v.Valid {
+		t.Fatalf("expected matching sha256-prefixed expected digest to pass, got %v", v.InvalidReasons)
+	}
+
+	// 3. BuildPlan honors manifest profile/ACK when CLI overrides are omitted.
+	m := &InputManifest{
+		SchemaVersion: SchemaVersion,
+		Name:          "fast-manifest",
+		Profile:       "fast",
+		DurabilityACK: "relaxed",
+		Workloads:     DefaultSmokeWorkloads(7, 8)[:1],
+	}
+	plan := BuildPlan("full", 0, 8, "", "", m)
+	if plan.Controls[0].Profile != "fast" || plan.Controls[0].DurabilityACK != "relaxed" {
+		t.Fatalf("manifest profile/ack ignored: got profile=%q ack=%q", plan.Controls[0].Profile, plan.Controls[0].DurabilityACK)
+	}
+
+	// 4. RunCell must not fabricate DominantCodec or PathwayLabel from the request.
+	out := t.TempDir()
+	w := DefaultSmokeWorkloads(42, 8)[0]
+	recs := GenerateWorkload(w)
+	ctrl := CodecControlSpec{
+		ID:              "block_lz4",
+		ActivationLabel: ActivationLegacyControl,
+		Geometry:        "fixed",
+		Compression:     "block",
+		BlockCodec:      "lz4",
+		DictTrainBytes:  -1,
+		Profile:         "durable",
+		DurabilityACK:   "sync",
+	}
+	rc := RunCell(out, w, recs, ctrl, FailureInjection{})
+	if rc.ObservedPathway.DominantCodec != "" || rc.ObservedPathway.PathwayLabel != "" {
+		t.Fatalf("RunCell fabricated observed pathway from request: %+v", rc.ObservedPathway)
+	}
+	if rc.ObservedPathway.EvidenceSource != "stats" && rc.ObservedPathway.EvidenceSource != "unavailable" {
+		t.Fatalf("unexpected evidence_source: %q", rc.ObservedPathway.EvidenceSource)
+	}
+}

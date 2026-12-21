@@ -15,8 +15,8 @@ func main() {
 	outDir := flag.String("out", "", "Output directory for plan, cell receipts, and summary JSON")
 	seed := flag.Int64("seed", 20261221, "Deterministic workload generation seed")
 	records := flag.Int("records", 64, "Records per built-in smoke workload")
-	profile := flag.String("profile", "durable", "TreeDB durability profile (durable|fast)")
-	ack := flag.String("ack", "sync", "Durability ACK label recorded in receipts")
+	profile := flag.String("profile", "", "TreeDB durability profile (durable|fast; defaults to manifest value or durable)")
+	ack := flag.String("ack", "", "Durability ACK label recorded in receipts (defaults to manifest value or sync)")
 	flag.Parse()
 
 	var manifest *InputManifest
@@ -60,20 +60,10 @@ func main() {
 
 	var cells []CellReceipt
 	for _, w := range plan.Workloads {
-		var recs []WorkloadRecord
-		var err error
-		if w.RecordsFile != "" {
-			path := w.RecordsFile
-			if !filepath.IsAbs(path) && manifestBase != "" {
-				path = filepath.Join(manifestBase, path)
-			}
-			recs, err = LoadRecordsFile(path)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "auto_compression: workload %s: %v\n", w.ID, err)
-				os.Exit(1)
-			}
-		} else {
-			recs = GenerateWorkload(w)
+		recs, err := ResolveWorkloadRecords(w, manifestBase)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "auto_compression: %v\n", err)
+			os.Exit(1)
 		}
 
 		for _, ctrl := range plan.Controls {

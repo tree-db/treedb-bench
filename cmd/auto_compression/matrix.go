@@ -118,10 +118,11 @@ type CodecControlSpec struct {
 }
 
 // ObservedPathway captures the 5 shared bounded counters from #662/#663/#666/#667
-// plus observed physical tags and fallback status.
+// plus observed physical tags, evidence provenance, and fallback status.
 type ObservedPathway struct {
-	PathwayLabel     string `json:"pathway_label"`
-	DominantCodec    string `json:"dominant_codec"`
+	EvidenceSource   string `json:"evidence_source,omitempty"` // "stats", "synthetic", or "unavailable"
+	PathwayLabel     string `json:"pathway_label,omitempty"`
+	DominantCodec    string `json:"dominant_codec,omitempty"`
 	PhysicalTag      string `json:"physical_tag,omitempty"`
 	FallbackDetected bool   `json:"fallback_detected"`
 	AutoDecisions    uint64 `json:"auto_decisions"`
@@ -132,50 +133,51 @@ type ObservedPathway struct {
 }
 
 type CellReceipt struct {
-	SchemaVersion       string            `json:"schema_version"`
-	CellID              string            `json:"cell_id"`
-	WorkloadID          string            `json:"workload_id"`
-	ControlID           string            `json:"control_id"`
-	ActivationLabel     ActivationLabel   `json:"activation_label"`
-	Synthetic           bool              `json:"synthetic,omitempty"`
-	IsFixedFrameReceipt bool              `json:"is_fixed_frame_receipt,omitempty"`
-	BenchCommit         string            `json:"bench_commit"`
-	EngineCommit        string            `json:"engine_commit"`
-	EngineModuleVersion string            `json:"engine_module_version"`
-	GoVersion           string            `json:"go_version"`
-	CPUs                int               `json:"cpus"`
-	Concurrency         int               `json:"concurrency"`
-	Seed                int64             `json:"seed"`
-	RecordOrder         string            `json:"record_order"`
-	Profile             string            `json:"profile"`
-	DurabilityACK       string            `json:"durability_ack"`
-	Flags               []string          `json:"flags,omitempty"`
-	EffectiveOptions    map[string]string `json:"effective_options"`
-	RequestedCodec      string            `json:"requested_codec,omitempty"`
-	InputLabel          string            `json:"input_label"`
-	InputManifestDigest string            `json:"input_manifest_digest"`
-	LogicalSourceDigest string            `json:"logical_source_digest"`
-	RestoreIdentity     string            `json:"restore_identity,omitempty"`
-	TrainBoundary       int               `json:"train_boundary"`
-	HoldoutBoundary     int               `json:"holdout_boundary"`
-	OutputDirRel        string            `json:"output_dir_rel"`
-	LogicalOutputDigest string            `json:"logical_output_digest"`
-	PhysicalBytes       int64             `json:"physical_bytes"`
-	VlogAuditBytes      int64             `json:"vlog_audit_bytes"`
-	VlogAuditPresent    bool              `json:"vlog_audit_present"`
-	RecordCount         int               `json:"record_count"`
-	WriteWallMS         float64           `json:"write_wall_ms"`
-	CloseWallMS         float64           `json:"close_wall_ms"`
-	ReadWallMS          float64           `json:"read_wall_ms"`
-	ReopenWallMS        float64           `json:"reopen_wall_ms"`
-	AllocBytes          uint64            `json:"alloc_bytes"`
-	PeakRSSBytes        uint64            `json:"peak_rss_bytes"`
-	CloseErr            string            `json:"close_err,omitempty"`
-	ReadMismatch        bool              `json:"read_mismatch,omitempty"`
-	StaleResult         bool              `json:"stale_result,omitempty"`
-	ObservedPathway     ObservedPathway   `json:"observed_pathway"`
-	Valid               bool              `json:"valid"`
-	InvalidReasons      []string          `json:"invalid_reasons,omitempty"`
+	SchemaVersion        string            `json:"schema_version"`
+	CellID               string            `json:"cell_id"`
+	WorkloadID           string            `json:"workload_id"`
+	ControlID            string            `json:"control_id"`
+	ActivationLabel      ActivationLabel   `json:"activation_label"`
+	Synthetic            bool              `json:"synthetic,omitempty"`
+	IsFixedFrameReceipt  bool              `json:"is_fixed_frame_receipt,omitempty"`
+	BenchCommit          string            `json:"bench_commit"`
+	EngineCommit         string            `json:"engine_commit"`
+	EngineModuleVersion  string            `json:"engine_module_version"`
+	GoVersion            string            `json:"go_version"`
+	CPUs                 int               `json:"cpus"`
+	Concurrency          int               `json:"concurrency"`
+	Seed                 int64             `json:"seed"`
+	RecordOrder          string            `json:"record_order"`
+	Profile              string            `json:"profile"`
+	DurabilityACK        string            `json:"durability_ack"`
+	Flags                []string          `json:"flags,omitempty"`
+	EffectiveOptions     map[string]string `json:"effective_options"`
+	RequestedCodec       string            `json:"requested_codec,omitempty"`
+	InputLabel           string            `json:"input_label"`
+	InputManifestDigest  string            `json:"input_manifest_digest"`
+	LogicalSourceDigest  string            `json:"logical_source_digest"`
+	RestoreIdentity      string            `json:"restore_identity,omitempty"`
+	TrainBoundary        int               `json:"train_boundary"`
+	HoldoutBoundary      int               `json:"holdout_boundary"`
+	OutputDirRel         string            `json:"output_dir_rel"`
+	LogicalOutputDigest  string            `json:"logical_output_digest"`
+	PhysicalBytes        int64             `json:"physical_bytes"`
+	VlogAuditBytes       int64             `json:"vlog_audit_bytes"`
+	VlogAuditPresent     bool              `json:"vlog_audit_present"`
+	RecordCount          int               `json:"record_count"`
+	WriteWallMS          float64           `json:"write_wall_ms"`
+	CloseWallMS          float64           `json:"close_wall_ms"`
+	ReadWallMS           float64           `json:"read_wall_ms"`
+	ReopenWallMS         float64           `json:"reopen_wall_ms"`
+	AllocBytes           uint64            `json:"alloc_bytes"`
+	RuntimeSysBytes      uint64            `json:"runtime_sys_bytes"`
+	ExpectedSourceDigest string            `json:"expected_source_digest,omitempty"`
+	CloseErr             string            `json:"close_err,omitempty"`
+	ReadMismatch         bool              `json:"read_mismatch,omitempty"`
+	StaleResult          bool              `json:"stale_result,omitempty"`
+	ObservedPathway      ObservedPathway   `json:"observed_pathway"`
+	Valid                bool              `json:"valid"`
+	InvalidReasons       []string          `json:"invalid_reasons,omitempty"`
 }
 
 type Plan struct {
@@ -378,6 +380,26 @@ func LoadRecordsFile(path string) ([]WorkloadRecord, error) {
 	return recs, nil
 }
 
+// ResolveWorkloadRecords loads frozen records from w.RecordsFile when provided,
+// rejects unsupported manifest_restore entries lacking records_file, or generates
+// deterministic built-in workload records.
+func ResolveWorkloadRecords(w ManifestWorkload, manifestBase string) ([]WorkloadRecord, error) {
+	if w.RecordsFile != "" {
+		path := w.RecordsFile
+		if !filepath.IsAbs(path) && manifestBase != "" {
+			path = filepath.Join(manifestBase, path)
+		}
+		return LoadRecordsFile(path)
+	}
+	if w.Kind == WorkloadManifestRestore {
+		return nil, fmt.Errorf("workload %s: manifest_restore requires records_file (direct DB restore loading is not implemented)", w.ID)
+	}
+	if w.Kind == WorkloadManifestRecords {
+		return nil, fmt.Errorf("workload %s: manifest_records requires records_file", w.ID)
+	}
+	return GenerateWorkload(w), nil
+}
+
 func LoadManifest(path string) (*InputManifest, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -410,6 +432,13 @@ func ValidateCell(c CellReceipt) CellReceipt {
 	}
 	if c.LogicalSourceDigest == "" {
 		reasons = append(reasons, "missing_logical_source_digest")
+	}
+	if c.ExpectedSourceDigest != "" && c.LogicalSourceDigest != "" {
+		want := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.ExpectedSourceDigest)), "sha256:")
+		got := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.LogicalSourceDigest)), "sha256:")
+		if got != want {
+			reasons = append(reasons, fmt.Sprintf("expected_source_digest_mismatch: want=%s got=%s", want, got))
+		}
 	}
 	if c.LogicalOutputDigest == "" {
 		reasons = append(reasons, "missing_logical_output_digest")
@@ -587,32 +616,33 @@ func RunCell(outRoot string, w ManifestWorkload, recs []WorkloadRecord, ctrl Cod
 	manifestDigest := NormalizeInputIdentity(w)
 
 	receipt := CellReceipt{
-		SchemaVersion:       SchemaVersion,
-		CellID:              cellID,
-		WorkloadID:          w.ID,
-		ControlID:           ctrl.ID,
-		ActivationLabel:     ctrl.ActivationLabel,
-		IsFixedFrameReceipt: ctrl.IsFixedFrameReceipt,
-		BenchCommit:         buildVCSRevision(),
-		EngineCommit:        buildVCSRevision(),
-		EngineModuleVersion: buildModuleVersion("treedb.dev"),
-		GoVersion:           runtime.Version(),
-		CPUs:                runtime.NumCPU(),
-		Concurrency:         1,
-		Seed:                w.Seed,
-		RecordOrder:         orderDigest,
-		Profile:             ctrl.Profile,
-		DurabilityACK:       ctrl.DurabilityACK,
-		RequestedCodec:      ctrl.BlockCodec,
-		InputLabel:          w.InputLabel,
-		InputManifestDigest: manifestDigest,
-		LogicalSourceDigest: sourceDigest,
-		RestoreIdentity:     w.RestoreIdentity,
-		TrainBoundary:       w.TrainCount,
-		HoldoutBoundary:     w.HoldoutCount,
-		OutputDirRel:        filepath.ToSlash(relDir),
-		RecordCount:         len(recs),
-		StaleResult:         fi.StaleResult,
+		SchemaVersion:        SchemaVersion,
+		CellID:               cellID,
+		WorkloadID:           w.ID,
+		ControlID:            ctrl.ID,
+		ActivationLabel:      ctrl.ActivationLabel,
+		IsFixedFrameReceipt:  ctrl.IsFixedFrameReceipt,
+		BenchCommit:          buildVCSRevision(),
+		EngineCommit:         buildVCSRevision(),
+		EngineModuleVersion:  buildModuleVersion("treedb.dev"),
+		GoVersion:            runtime.Version(),
+		CPUs:                 runtime.NumCPU(),
+		Concurrency:          1,
+		Seed:                 w.Seed,
+		RecordOrder:          orderDigest,
+		Profile:              ctrl.Profile,
+		DurabilityACK:        ctrl.DurabilityACK,
+		RequestedCodec:       ctrl.BlockCodec,
+		InputLabel:           w.InputLabel,
+		InputManifestDigest:  manifestDigest,
+		LogicalSourceDigest:  sourceDigest,
+		ExpectedSourceDigest: w.ExpectedDigest,
+		RestoreIdentity:      w.RestoreIdentity,
+		TrainBoundary:        w.TrainCount,
+		HoldoutBoundary:      w.HoldoutCount,
+		OutputDirRel:         filepath.ToSlash(relDir),
+		RecordCount:          len(recs),
+		StaleResult:          fi.StaleResult,
 		EffectiveOptions: map[string]string{
 			"compression":      ctrl.Compression,
 			"block_codec":      ctrl.BlockCodec,
@@ -621,8 +651,7 @@ func RunCell(outRoot string, w ManifestWorkload, recs []WorkloadRecord, ctrl Cod
 			"profile":          ctrl.Profile,
 		},
 		ObservedPathway: ObservedPathway{
-			PathwayLabel:  string(ctrl.ActivationLabel),
-			DominantCodec: ctrl.BlockCodec,
+			EvidenceSource: "unavailable",
 		},
 	}
 
@@ -644,6 +673,9 @@ func RunCell(outRoot string, w ManifestWorkload, recs []WorkloadRecord, ctrl Cod
 		}
 	}
 	receipt.WriteWallMS = float64(time.Since(tWriteStart).Microseconds()) / 1000.0
+	if stats := db.Stats(); len(stats) > 0 {
+		receipt.ObservedPathway = observePathwayFromStats(stats)
+	}
 
 	tCloseStart := time.Now()
 	closeErr := db.Close()
@@ -701,12 +733,49 @@ func RunCell(outRoot string, w ManifestWorkload, recs []WorkloadRecord, ctrl Cod
 	if msAfter.TotalAlloc >= msBefore.TotalAlloc {
 		receipt.AllocBytes = msAfter.TotalAlloc - msBefore.TotalAlloc
 	}
-	receipt.PeakRSSBytes = msAfter.Sys
+	receipt.RuntimeSysBytes = msAfter.Sys
 
-	if receipt.ObservedPathway.DominantCodec == "auto" {
-		receipt.ObservedPathway.DominantCodec = ctrl.BlockCodec
-	}
 	return ValidateCell(receipt)
+}
+
+func observePathwayFromStats(stats map[string]string) ObservedPathway {
+	p := ObservedPathway{EvidenceSource: "unavailable"}
+	parseU64 := func(keys ...string) (uint64, bool) {
+		for _, k := range keys {
+			if raw, ok := stats[k]; ok && raw != "" {
+				var v uint64
+				if _, err := fmt.Sscanf(raw, "%d", &v); err == nil {
+					return v, true
+				}
+			}
+		}
+		return 0, false
+	}
+	var sawAny bool
+	if v, ok := parseU64("treedb.cache.vlog_auto.decisions", "treedb.cache.vlog_auto.probe_attempts"); ok {
+		p.AutoDecisions = v
+		sawAny = true
+	}
+	if v, ok := parseU64("treedb.cache.vlog_auto.codec_switches"); ok {
+		p.CodecSwitches = v
+		sawAny = true
+	}
+	if v, ok := parseU64("treedb.cache.vlog_auto.dict_rotations"); ok {
+		p.DictRotations = v
+		sawAny = true
+	}
+	if v, ok := parseU64("treedb.cache.vlog_auto.hold_enters"); ok {
+		p.HoldEntries = v
+		sawAny = true
+	}
+	if v, ok := parseU64("treedb.cache.vlog_auto.probe_attempts"); ok {
+		p.ProbeAttempts = v
+		sawAny = true
+	}
+	if sawAny {
+		p.EvidenceSource = "stats"
+	}
+	return p
 }
 
 func buildOptionsForControl(dir string, ctrl CodecControlSpec) treedb.Options {
