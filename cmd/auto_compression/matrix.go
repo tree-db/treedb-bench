@@ -418,6 +418,16 @@ func LoadManifest(path string) (*InputManifest, error) {
 	if len(m.Workloads) == 0 {
 		return nil, errors.New("manifest has no workloads")
 	}
+	seen := make(map[string]struct{}, len(m.Workloads))
+	for i, w := range m.Workloads {
+		if strings.TrimSpace(w.ID) == "" {
+			return nil, fmt.Errorf("manifest workload[%d] has empty id", i)
+		}
+		if _, dup := seen[w.ID]; dup {
+			return nil, fmt.Errorf("manifest contains duplicate workload id %q", w.ID)
+		}
+		seen[w.ID] = struct{}{}
+	}
 	return &m, nil
 }
 

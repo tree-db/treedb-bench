@@ -218,6 +218,16 @@ func TestAutoComparisonReviewGuards(t *testing.T) {
 		t.Fatal("expected error for unknown workload kind")
 	}
 
+	// LoadManifest rejects duplicate workload IDs before execution.
+	dupPath := filepath.Join(t.TempDir(), "dup.json")
+	dupJSON := `{"schema_version":"auto_compression/v1","name":"dup","workloads":[{"id":"same","kind":"mixed","input_label":"a"},{"id":"same","kind":"mixed","input_label":"b"}]}`
+	if err := os.WriteFile(dupPath, []byte(dupJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadManifest(dupPath); err == nil {
+		t.Fatal("expected error for duplicate workload id in manifest")
+	}
+
 	// 2. Expected source digest mismatch must fail validation.
 	c := baseValidCell("w__exp", "w", "block_lz4")
 	c.ExpectedSourceDigest = "sha256:expected-digest"
