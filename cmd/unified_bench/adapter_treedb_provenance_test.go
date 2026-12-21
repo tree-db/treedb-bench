@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
@@ -169,6 +170,57 @@ func TestAutoBenchOptionProvenance(t *testing.T) {
 		}
 		if optsOff.ValueLog.CompressionAutotune.Mode != treedb.AutotuneOff {
 			t.Fatalf("explicit autotune=off got %v want AutotuneOff", optsOff.ValueLog.CompressionAutotune.Mode)
+		}
+	})
+
+	t.Run("minlz_codec_scan_accounting", func(t *testing.T) {
+		const k = 2
+		const rawLen = 64
+		prefixLen := treeDBVlogScanFrameHeaderSize + (k * 8) + ((k + 1) * 4)
+		body := make([]byte, prefixLen+32)
+		body[0] = treeDBVlogScanFrameVersion
+		body[1] = treeDBVlogScanFrameFlagCompressed
+		body[2] = k
+		body[3] = treeDBVlogScanBlockCodecMinLZ
+		// dictID = 0 (block frame)
+		offsetStart := treeDBVlogScanFrameHeaderSize + (k * 8)
+		binary.LittleEndian.PutUint32(body[offsetStart:], 0)
+		binary.LittleEndian.PutUint32(body[offsetStart+4:], rawLen/2)
+		binary.LittleEndian.PutUint32(body[offsetStart+8:], rawLen)
+
+		stats := newTreeDBVlogCodecScanStats()
+		if err := stats.observeValueLogFrame(body, true); err != nil {
+			t.Fatalf("observeValueLogFrame(minlz): %v", err)
+		}
+		if stats.BlockCodecs["minlz"].Frames != 1 {
+			t.Fatalf("BlockCodecs[minlz].Frames=%d want 1", stats.BlockCodecs["minlz"].Frames)
+		}
+		if stats.AutoCandidates["block_minlz"].Frames != 1 {
+			t.Fatalf("AutoCandidates[block_minlz].Frames=%d want 1", stats.AutoCandidates["block_minlz"].Frames)
+		}
+		if stats.BlockKCount["minlz"] != 1 || stats.BlockKSum["minlz"] != k || stats.BlockKMax["minlz"] != k {
+			t.Fatalf("unexpected BlockK stats for minlz: count=%d sum=%d max=%d",
+				stats.BlockKCount["minlz"], stats.BlockKSum["minlz"], stats.BlockKMax["minlz"])
+		}
+		m := stats.treeDBStats()
+		for _, wantKey := range []string{
+			"treedb.cache.vlog_auto.frames.block_minlz",
+			"treedb.cache.vlog_auto.bytes.block_minlz",
+			"treedb.cache.vlog_auto.frames_frac.block_minlz",
+			"treedb.cache.vlog_block.k.count.minlz",
+			"treedb.cache.vlog_block.ratio.minlz",
+		} {
+			if m[wantKey] == "" {
+				t.Fatalf("missing stat %q in %v", wantKey, m)
+			}
+		}
+		var sb strings.Builder
+		appendTreeDBLeafScanVlogSummaryLines(&sb, map[string]string{
+			"treedb.cache.vlog_leaf_scan.auto.frames.block_minlz": "1",
+			"treedb.cache.vlog_leaf_scan.block.k.count.minlz":     "1",
+		})
+		if !strings.Contains(sb.String(), "block_minlz=1") || !strings.Contains(sb.String(), "vlog_leaf_scan.block.k.minlz") {
+			t.Fatalf("summary missing minlz entries:\n%s", sb.String())
 		}
 	})
 
