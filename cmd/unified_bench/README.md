@@ -443,7 +443,7 @@ native persistence semantics.
 - `-treedb-force-value-pointers` TreeDB: force all values into the value log
 - `-treedb-value-log-threshold` TreeDB: inline-vs-pointer threshold
 - `-treedb-vlog-compression` TreeDB: value-log compression mode (`default|off|block|dict|auto`). The `fast`, `wal_on_fast`, `durable`, and `bench_unsafe` presets use automatic codec selection with background dictionary training disabled. Explicit `auto` or `dict` enables the engine training default unless overridden by `-treedb-vlog-dict-train-bytes`. Use `block` to force the selected block codec.
-- `-treedb-vlog-block-codec` TreeDB: block codec (`snappy|lz4|zstd`; `fast`/`no_wal_fast`/`bench_unsafe` default to `lz4`, `durable`/`command_wal_durable`/`wal_on_fast`/`command_wal_relaxed` default to `zstd`). With automatic compression, use the value-log codec summary and `treedb.cache.vlog_auto.*` stats for actual per-frame selection.
+- `-treedb-vlog-block-codec` TreeDB: block codec (`unset=auto; values: auto|snappy|lz4|zstd|minlz`). Unset preserves `treedb.ValueLogBlockAuto` (`0`) so the engine selects codecs dynamically; explicit `fast`/`no_wal_fast`/`bench_unsafe` presets seed `lz4`, and `durable`/`command_wal_durable`/`wal_on_fast`/`command_wal_relaxed` presets seed `zstd`. With automatic compression, reported `vlog.block_codec` reflects configured intent separately from observed on-disk frames (`treedb.cache.vlog_auto.*` and the value-log codec summary).
 - `-treedb-vlog-auto-policy` TreeDB: value-log auto policy (`balanced|throughput|size`)
 - `-treedb-vlog-generation-policy` TreeDB: generation policy (`default|off|hot_warm_cold`)
 
