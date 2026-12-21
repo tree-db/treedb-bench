@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: tree-db/treedb
-          ref: 826de3fc7753416503fa0f3c680ac6926fecf70a
+          ref: eac96ef7361b07b2e3f3e12ba248c0722e3dd73b
           path: baseline
           persist-credentials: false
       - uses: actions/setup-go@v5
