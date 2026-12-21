@@ -9,7 +9,7 @@ require (
 	github.com/buger/jsonparser v1.1.2
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.8.0
-	github.com/glycerine/yogadb v0.25.12
+	github.com/glycerine/yogadb v0.27.2
 	github.com/lib/pq v1.10.9
 	github.com/mattn/go-sqlite3 v1.14.42
 	github.com/nutsdb/nutsdb v1.1.0

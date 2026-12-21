@@ -170,8 +170,14 @@ func applyTreeDBProfileIfUnset(profile treedb.Profile, isSet map[string]bool) {
 	setBoolIfUnset("treedb-prefer-append-alloc", opts.PreferAppendAlloc, isSet, treedbPreferAppendAlloc)
 	profileCompression := formatTreeDBProfileVlogCompressionFlagValue(opts.ValueLog.Compression)
 	setStringIfUnset("treedb-vlog-compression", profileCompression, isSet, treedbVlogCompression)
-	treeDBProfileVlogTrainBytes = opts.ValueLog.DictTrain.TrainBytes
-	setStringIfUnset("treedb-vlog-block-codec", formatTreeDBVlogBlockCodec(opts.ValueLog.BlockCodec), isSet, treedbVlogBlockCodec)
+	// Keep the benchmark presets reproducible even when TreeDB defaults to
+	// automatic block codec selection and permits dictionary training.
+	treeDBProfileVlogTrainBytes = -1
+	codec := "zstd"
+	if resolved == treedb.ProfileNoWALFast || resolved == treedb.ProfileBenchUnsafe {
+		codec = "lz4"
+	}
+	setStringIfUnset("treedb-vlog-block-codec", codec, isSet, treedbVlogBlockCodec)
 	setStringIfUnset("treedb-vlog-auto-policy", formatTreeDBVlogAutoPolicy(opts.ValueLog.AutoPolicy), isSet, treedbVlogAutoPolicy)
 	setStringIfUnset("treedb-vlog-compression-autotune", formatTreeDBVlogCompressionAutotune(opts.ValueLog.CompressionAutotune.Mode), isSet, treedbVlogCompressionAutotune)
 	setIntIfUnset("treedb-vlog-dict-incompressible-hold-bytes", opts.ValueLog.DictIncompressibleHoldBytes, isSet, treedbVlogDictIncompressibleHoldBytes)

@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedb "treedb.dev"
 )
 
 var (
@@ -444,6 +444,14 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 		wg.Add(1)
 		go func(w int, s *quicksilverReader) {
 			defer wg.Done()
+			db, release, err := workerDB(db)
+			if err != nil {
+				s.err = err
+				cancel()
+				ready.Done()
+				return
+			}
+			defer func() { s.err = errors.Join(s.err, release()) }()
 			var snap kvstore.ReadSnapshot
 			defer func() {
 				if snap != nil {
@@ -957,7 +965,12 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		}
 		res.Phases = append(res.Phases, p)
 	}
-	writer := func(ctx context.Context) error {
+	writer := func(ctx context.Context) (err error) {
+		db, release, err := workerDB(db)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, release()) }()
 		batches := (c.Updates + 999) / 1000
 		t := time.Now()
 		for i := 0; i < batches; i++ {

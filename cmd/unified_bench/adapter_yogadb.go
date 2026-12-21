@@ -29,10 +29,22 @@ var (
 	_ kvstore.Iterator                              = (*YogaDBIterator)(nil)
 )
 
-// YogaDBWrapper adapts github.com/glycerine/yogadb (*yogadb.FlexDB) to kvstore.
+// YogaDBWrapper owns one session for its goroutine. Only the opener closes the database.
 type YogaDBWrapper struct {
 	db     *yogadb.FlexDB
+	sess   *yogadb.SessionPerGoro
 	noSync bool
+	worker bool
+}
+
+// ForWorker creates a session on the shared database for the calling goroutine.
+func (w *YogaDBWrapper) ForWorker() (kvstore.DB, error) {
+	return &YogaDBWrapper{
+		db:     w.db,
+		sess:   w.db.NewSessionPerGoro(),
+		noSync: w.noSync,
+		worker: true,
+	}, nil
 }
 
 func yogaDBConfig() *yogadb.Config {
@@ -57,6 +69,7 @@ func NewYogaDB(dir string) (kvstore.DB, error) {
 	}
 	return &YogaDBWrapper{
 		db:     db,
+		sess:   db.NewSessionPerGoro(),
 		noSync: *yogaDBNoSync,
 	}, nil
 }
@@ -67,14 +80,20 @@ func (w *YogaDBWrapper) Close() error {
 	if w == nil || w.db == nil {
 		return nil
 	}
-	w.db.Close()
+	if err := w.sess.Close(); err != nil {
+		return err
+	}
+	w.sess = nil
+	if !w.worker {
+		w.db.Close()
+	}
 	w.db = nil
 	return nil
 }
 
 func (w *YogaDBWrapper) Get(key []byte) ([]byte, error) {
 	w.db.AllowReads()
-	val, found, _, _, err := w.db.Get(string(key))
+	val, found, _, _, err := w.sess.Get(string(key))
 	if err != nil {
 		return nil, err
 	}
@@ -89,33 +108,33 @@ func (w *YogaDBWrapper) Get(key []byte) ([]byte, error) {
 
 func (w *YogaDBWrapper) Set(key, value []byte) error {
 	w.db.AllowReads()
-	_, err := w.db.Put(string(key), value, 0)
+	_, err := w.sess.Put(string(key), value, 0)
 	return err
 }
 
 func (w *YogaDBWrapper) Delete(key []byte) error {
 	w.db.AllowReads()
-	return w.db.Delete(string(key))
+	return w.sess.Delete(string(key))
 }
 
 func (w *YogaDBWrapper) SetSync(key, value []byte) error {
 	w.db.AllowReads()
-	if _, err := w.db.Put(string(key), value, 0); err != nil {
+	if _, err := w.sess.Put(string(key), value, 0); err != nil {
 		return err
 	}
 	if w.noSync {
-		return w.db.Sync()
+		return w.sess.Sync()
 	}
 	return nil
 }
 
 func (w *YogaDBWrapper) DeleteSync(key []byte) error {
 	w.db.AllowReads()
-	if err := w.db.Delete(string(key)); err != nil {
+	if err := w.sess.Delete(string(key)); err != nil {
 		return err
 	}
 	if w.noSync {
-		return w.db.Sync()
+		return w.sess.Sync()
 	}
 	return nil
 }
@@ -124,7 +143,7 @@ func (w *YogaDBWrapper) Checkpoint() error {
 	if w == nil || w.db == nil {
 		return nil
 	}
-	return w.db.Sync()
+	return w.sess.Sync()
 }
 
 func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
@@ -137,7 +156,7 @@ func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
 		}
 	}
 	w.db.AllowReads()
-	if _, err := w.db.VacuumVLOG(); err != nil {
+	if _, err := w.sess.VacuumVLOG(); err != nil {
 		return err
 	}
 	if ctx != nil {
@@ -145,7 +164,7 @@ func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
 			return err
 		}
 	}
-	_, err := w.db.VacuumKV()
+	_, err := w.sess.VacuumKV()
 	return err
 }
 
@@ -156,7 +175,8 @@ func (w *YogaDBWrapper) RangeDeleteMode() string {
 func (w *YogaDBWrapper) NewBatch() (kvstore.Batch, error) {
 	return &YogaDBBatch{
 		db:     w.db,
-		batch:  w.db.NewBatch(),
+		sess:   w.sess,
+		batch:  w.sess.NewBatch(),
 		noSync: w.noSync,
 	}, nil
 }
@@ -166,7 +186,10 @@ func (w *YogaDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	if yogaDBRangeIsEmpty(start, end) {
 		return &YogaDBIterator{empty: true, closed: true}, nil
 	}
-	roTx := w.db.BeginView()
+	roTx, err := w.sess.BeginView()
+	if err != nil {
+		return nil, err
+	}
 	it := roTx.NewIter()
 	if len(start) > 0 {
 		it.Seek(string(start))
@@ -186,7 +209,10 @@ func (w *YogaDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, er
 	if yogaDBRangeIsEmpty(start, end) {
 		return &YogaDBIterator{empty: true, closed: true, reverse: true}, nil
 	}
-	roTx := w.db.BeginView()
+	roTx, err := w.sess.BeginView()
+	if err != nil {
+		return nil, err
+	}
 	it := roTx.NewIter()
 	if end == nil {
 		it.SeekLast()
@@ -234,6 +260,7 @@ func cloneYogaDBBound(bound []byte) []byte {
 // YogaDBBatch buffers point writes/deletes or native DeleteRange calls.
 type YogaDBBatch struct {
 	db       *yogadb.FlexDB
+	sess     *yogadb.SessionPerGoro
 	batch    *yogadb.Batch
 	noSync   bool
 	pointOps int
@@ -304,12 +331,12 @@ func (b *YogaDBBatch) commit(wantSync bool) error {
 			begKey := string(r.start)
 			begInc := len(r.start) > 0
 			endKey := string(r.end)
-			if _, _, err := b.db.DeleteRange(true, begKey, endKey, begInc, false); err != nil {
+			if _, _, err := b.sess.DeleteRange(true, begKey, endKey, begInc, false); err != nil {
 				return err
 			}
 		}
 		if wantSync && b.noSync {
-			return b.db.Sync()
+			return b.sess.Sync()
 		}
 		return nil
 	}
@@ -319,7 +346,7 @@ func (b *YogaDBBatch) commit(wantSync bool) error {
 		if _, err := b.batch.Commit(false); err != nil {
 			return err
 		}
-		return b.db.Sync()
+		return b.sess.Sync()
 	}
 	_, err := b.batch.Commit(wantSync)
 	return err
