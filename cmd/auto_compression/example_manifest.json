@@ -1,0 +1,29 @@
+{
+  "schema_version": "auto_compression/v1",
+  "name": "example_synthetic_manifest",
+  "profile": "durable",
+  "durability_ack": "sync",
+  "seed": 20261221,
+  "workloads": [
+    {
+      "id": "example_short_text",
+      "kind": "short_repeated_text",
+      "input_label": "example_short_text",
+      "record_count": 32,
+      "seed": 20261221,
+      "train_count": 16,
+      "holdout_count": 16,
+      "partition": "smoke"
+    },
+    {
+      "id": "example_phase_change",
+      "kind": "phase_changing",
+      "input_label": "example_phase_change",
+      "record_count": 32,
+      "seed": 20261222,
+      "train_count": 16,
+      "holdout_count": 16,
+      "partition": "smoke"
+    }
+  ]
+}
