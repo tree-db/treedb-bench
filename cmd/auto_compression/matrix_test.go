@@ -228,6 +228,16 @@ func TestAutoComparisonReviewGuards(t *testing.T) {
 		t.Fatal("expected error for duplicate workload id in manifest")
 	}
 
+	// LoadManifest rejects unsafe path-segment workload IDs before execution.
+	badIDPath := filepath.Join(t.TempDir(), "bad_id.json")
+	badIDJSON := `{"schema_version":"auto_compression/v1","name":"bad","workloads":[{"id":"group/./sample","kind":"mixed","input_label":"a"}]}`
+	if err := os.WriteFile(badIDPath, []byte(badIDJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadManifest(badIDPath); err == nil {
+		t.Fatal("expected error for path-separator workload id in manifest")
+	}
+
 	// 2. Expected source digest mismatch must fail validation.
 	c := baseValidCell("w__exp", "w", "block_lz4")
 	c.ExpectedSourceDigest = "sha256:expected-digest"

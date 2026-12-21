@@ -423,6 +423,9 @@ func LoadManifest(path string) (*InputManifest, error) {
 		if strings.TrimSpace(w.ID) == "" {
 			return nil, fmt.Errorf("manifest workload[%d] has empty id", i)
 		}
+		if w.ID == "." || w.ID == ".." || strings.ContainsAny(w.ID, "/\\\x00") || strings.TrimSpace(w.ID) != w.ID {
+			return nil, fmt.Errorf("manifest workload[%d] id %q must be a single safe path segment", i, w.ID)
+		}
 		if _, dup := seen[w.ID]; dup {
 			return nil, fmt.Errorf("manifest contains duplicate workload id %q", w.ID)
 		}
