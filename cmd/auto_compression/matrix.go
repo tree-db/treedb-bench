@@ -397,7 +397,13 @@ func ResolveWorkloadRecords(w ManifestWorkload, manifestBase string) ([]Workload
 	if w.Kind == WorkloadManifestRecords {
 		return nil, fmt.Errorf("workload %s: manifest_records requires records_file", w.ID)
 	}
-	return GenerateWorkload(w), nil
+	switch w.Kind {
+	case WorkloadShortRepeatedText, WorkloadLargeRepeatedText, WorkloadFloatVectors,
+		WorkloadSeededRandom, WorkloadMixed, WorkloadPhaseChanging:
+		return GenerateWorkload(w), nil
+	default:
+		return nil, fmt.Errorf("workload %s: unsupported kind %q", w.ID, w.Kind)
+	}
 }
 
 func LoadManifest(path string) (*InputManifest, error) {

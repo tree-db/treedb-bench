@@ -214,6 +214,9 @@ func TestAutoComparisonReviewGuards(t *testing.T) {
 	if _, err := ResolveWorkloadRecords(ManifestWorkload{ID: "r2", Kind: WorkloadManifestRecords}, ""); err == nil {
 		t.Fatal("expected error for manifest_records without records_file")
 	}
+	if _, err := ResolveWorkloadRecords(ManifestWorkload{ID: "r3", Kind: WorkloadKind("bogus_kind")}, ""); err == nil {
+		t.Fatal("expected error for unknown workload kind")
+	}
 
 	// 2. Expected source digest mismatch must fail validation.
 	c := baseValidCell("w__exp", "w", "block_lz4")
