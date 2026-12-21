@@ -25,7 +25,7 @@ require (
 	golang.org/x/sys v0.48.0
 	gonum.org/v1/plot v0.16.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.24-0.20261220194817-e3f6e642df25
+	treedb.dev v0.1.10
 )
 
 require (
