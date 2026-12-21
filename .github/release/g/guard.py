@@ -7,7 +7,7 @@ import statistics
 import subprocess
 import sys
 
-BASE = "826de3fc7753416503fa0f3c680ac6926fecf70a"
+BASE = "eac96ef7361b07b2e3f3e12ba248c0722e3dd73b"
 ITER = "BenchmarkSnapshotIteratorSeekNext"
 DICT = "BenchmarkValueLogDictCompressibilitySweep"
 KINDS = ("highly_compressible_tail64", "medium_compressible", "incompressible")
