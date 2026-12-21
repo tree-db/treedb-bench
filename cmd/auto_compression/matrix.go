@@ -866,7 +866,7 @@ func vlogDirSizeBytes(root string) (int64, bool, error) {
 			if p == "wal" || p == "journal" {
 				inWAL = true
 			}
-			if p == "value_log" || p == "leaf_vlog" || p == "vlog" {
+			if p == "value_log" || p == "value_vlog" || p == "leaf_vlog" || p == "vlog" {
 				inVlog = true
 			}
 		}

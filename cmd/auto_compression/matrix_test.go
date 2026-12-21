@@ -283,9 +283,15 @@ func TestAutoComparisonReviewGuards(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dbDir, "value_log", "0001.log"), make([]byte, 321), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(dbDir, "maindb", "value_vlog"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "maindb", "value_vlog", "value-l0-000001.log"), make([]byte, 123), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	vlogBytes, ok, err := vlogDirSizeBytes(dbDir)
-	if err != nil || !ok || vlogBytes != 321 {
-		t.Fatalf("vlogDirSizeBytes=%d ok=%t err=%v want 321,true,nil", vlogBytes, ok, err)
+	if err != nil || !ok || vlogBytes != 444 {
+		t.Fatalf("vlogDirSizeBytes=%d ok=%t err=%v want 444,true,nil", vlogBytes, ok, err)
 	}
 
 	// 6. EngineCommit must not simply copy BenchCommit.
