@@ -623,7 +623,7 @@ func RunCell(outRoot string, w ManifestWorkload, recs []WorkloadRecord, ctrl Cod
 		ActivationLabel:      ctrl.ActivationLabel,
 		IsFixedFrameReceipt:  ctrl.IsFixedFrameReceipt,
 		BenchCommit:          buildVCSRevision(),
-		EngineCommit:         buildVCSRevision(),
+		EngineCommit:         buildModuleCommit("treedb.dev"),
 		EngineModuleVersion:  buildModuleVersion("treedb.dev"),
 		GoVersion:            runtime.Version(),
 		CPUs:                 runtime.NumCPU(),
@@ -686,11 +686,12 @@ func RunCell(outRoot string, w ManifestWorkload, recs []WorkloadRecord, ctrl Cod
 		receipt.CloseErr = closeErr.Error()
 	}
 
-	// Measure physical directory size.
+	// Measure physical directory size and value-log bytes separately.
 	physBytes, _ := dirSizeBytes(absDir)
 	receipt.PhysicalBytes = physBytes
-	receipt.VlogAuditBytes = physBytes
-	receipt.VlogAuditPresent = physBytes > 0
+	vlogBytes, hasVlog, _ := vlogDirSizeBytes(absDir)
+	receipt.VlogAuditBytes = vlogBytes
+	receipt.VlogAuditPresent = hasVlog
 
 	// Reopen and verify complete logical output digest.
 	tReopenStart := time.Now()
@@ -840,6 +841,78 @@ func buildVCSRevision() string {
 		if s.Key == "vcs.revision" && s.Value != "" {
 			return s.Value
 		}
+	}
+	return "unknown"
+}
+
+func vlogDirSizeBytes(root string) (int64, bool, error) {
+	var total int64
+	var found bool
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return nil
+		}
+		parts := strings.Split(filepath.ToSlash(strings.ToLower(rel)), "/")
+		inWAL := false
+		inVlog := false
+		for _, p := range parts[:len(parts)-1] {
+			if p == "wal" || p == "journal" {
+				inWAL = true
+			}
+			if p == "value_log" || p == "leaf_vlog" || p == "vlog" {
+				inVlog = true
+			}
+		}
+		if inWAL || !inVlog {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		total += info.Size()
+		found = true
+		return nil
+	})
+	return total, found, err
+}
+
+func buildModuleCommit(mod string) string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	for _, d := range info.Deps {
+		if d.Path != mod {
+			continue
+		}
+		ver := d.Version
+		if d.Replace != nil {
+			ver = d.Replace.Version
+		}
+		// Pseudo-versions end with "-<14-digit-timestamp>-<12-char-commit>".
+		if idx := strings.LastIndexByte(ver, '-'); idx >= 0 && len(ver)-idx-1 >= 7 {
+			cand := ver[idx+1:]
+			isHex := true
+			for i := 0; i < len(cand); i++ {
+				ch := cand[i]
+				if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+					isHex = false
+					break
+				}
+			}
+			if isHex {
+				return cand
+			}
+		}
+		return "unknown"
 	}
 	return "unknown"
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -259,5 +261,35 @@ func TestAutoComparisonReviewGuards(t *testing.T) {
 	}
 	if rc.ObservedPathway.EvidenceSource != "stats" && rc.ObservedPathway.EvidenceSource != "unavailable" {
 		t.Fatalf("unexpected evidence_source: %q", rc.ObservedPathway.EvidenceSource)
+	}
+
+	// 5. vlogDirSizeBytes counts only value-log files, excluding WAL and index files.
+	dbDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dbDir, "wal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "wal", "0001.log"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "index.db"), make([]byte, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := vlogDirSizeBytes(dbDir); err != nil || ok {
+		t.Fatalf("expected no vlog bytes when only wal/index exist, got ok=%t err=%v", ok, err)
+	}
+	if err := os.MkdirAll(filepath.Join(dbDir, "value_log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "value_log", "0001.log"), make([]byte, 321), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vlogBytes, ok, err := vlogDirSizeBytes(dbDir)
+	if err != nil || !ok || vlogBytes != 321 {
+		t.Fatalf("vlogDirSizeBytes=%d ok=%t err=%v want 321,true,nil", vlogBytes, ok, err)
+	}
+
+	// 6. EngineCommit must not simply copy BenchCommit.
+	if rc.EngineModuleVersion == "v0.1.24" && rc.EngineCommit != "unknown" {
+		t.Fatalf("expected EngineCommit=unknown for tagged module v0.1.24, got %q", rc.EngineCommit)
 	}
 }
