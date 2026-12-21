@@ -326,6 +326,18 @@ func (d *DB) Checkpoint() error { return d.DB.Checkpoint() }
 
 func (d *DB) VacuumIndexOnline(ctx context.Context) error { return d.DB.VacuumIndexOnline(ctx) }
 
+type vacuumIndexOnlineIfNeededEngine interface {
+	VacuumIndexOnlineIfNeeded(ctx context.Context) (treedb.VacuumOnlineStats, error)
+}
+
+func (d *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) error {
+	if v, ok := any(d.DB).(vacuumIndexOnlineIfNeededEngine); ok {
+		_, err := v.VacuumIndexOnlineIfNeeded(ctx)
+		return err
+	}
+	return d.DB.VacuumIndexOnline(ctx)
+}
+
 func (d *DB) CompactStorage(ctx context.Context) error {
 	_, err := d.CompactStorageWithReport(ctx)
 	return err
