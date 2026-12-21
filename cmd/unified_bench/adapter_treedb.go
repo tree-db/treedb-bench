@@ -88,7 +88,7 @@ var (
 	treedbVlogRawWritevMinAvgBytes        = flag.Int("treedb-vlog-raw-writev-min-avg-bytes", 0, "TreeDB: raw grouped-frame writev min average payload bytes/record (0=adaptive)")
 	treedbVlogRawWritevMinBatchRecs       = flag.Int("treedb-vlog-raw-writev-min-batch-records", 0, "TreeDB: raw grouped-frame writev min records/batch (0=default)")
 	treedbVlogCompression                 = flag.String("treedb-vlog-compression", "default", "TreeDB: value-log compression mode (default=auto; values: off|block|dict|auto)")
-	treedbVlogBlockCodec                  = flag.String("treedb-vlog-block-codec", "snappy", "TreeDB: value-log block codec (snappy|lz4|zstd)")
+	treedbVlogBlockCodec                  = flag.String("treedb-vlog-block-codec", "", "TreeDB: value-log block codec (unset=auto; values: auto|snappy|lz4|zstd|minlz)")
 	treedbVlogAutoPolicy                  = flag.String("treedb-vlog-auto-policy", "balanced", "TreeDB: value-log auto policy (balanced|throughput|size)")
 	treedbVlogGenerationPolicy            = flag.String("treedb-vlog-generation-policy", "default", "TreeDB: value-log generation policy (default|off|hot_warm_cold)")
 	treedbVlogGenerationHotSegmentBytes   = flag.Int64("treedb-vlog-generation-hot-segment-bytes", 0, "TreeDB: generational hot segment target bytes (0=default)")
@@ -304,17 +304,28 @@ func parseTreeDBVlogCompressionMode(s string) (treedb.ValueLogCompressionMode, b
 	}
 }
 
-func parseTreeDBVlogBlockCodec(s string) (treedb.ValueLogBlockCodec, error) {
+func parseTreeDBVlogBlockCodecExplicit(s string) (treedb.ValueLogBlockCodec, bool, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "snappy":
-		return treedb.ValueLogBlockSnappy, nil
+	case "", "default", "unset":
+		return treedb.ValueLogBlockAuto, false, nil
+	case "auto":
+		return treedb.ValueLogBlockAuto, true, nil
+	case "snappy":
+		return treedb.ValueLogBlockSnappy, true, nil
 	case "lz4":
-		return treedb.ValueLogBlockLZ4, nil
+		return treedb.ValueLogBlockLZ4, true, nil
 	case "zstd":
-		return treedb.ValueLogBlockZSTD, nil
+		return treedb.ValueLogBlockZSTD, true, nil
+	case "minlz":
+		return treedb.ValueLogBlockMinLZ, true, nil
 	default:
-		return treedb.ValueLogBlockSnappy, fmt.Errorf("unsupported -treedb-vlog-block-codec=%q (expected snappy|lz4|zstd)", s)
+		return treedb.ValueLogBlockAuto, false, fmt.Errorf("unsupported -treedb-vlog-block-codec=%q (expected auto|snappy|lz4|zstd|minlz)", s)
 	}
+}
+
+func parseTreeDBVlogBlockCodec(s string) (treedb.ValueLogBlockCodec, error) {
+	codec, _, err := parseTreeDBVlogBlockCodecExplicit(s)
+	return codec, err
 }
 
 func parseTreeDBVlogAutoPolicy(s string) (treedb.ValueLogAutoPolicy, error) {
@@ -417,11 +428,16 @@ func parseTreeDBFlushAdmissionPolicy(raw string) (treedb.FlushAdmissionPolicy, e
 }
 
 type treeDBOptionsReport struct {
-	primaryDirectoryRequested bool
-	opts                      treedb.Options
-	maintenanceMode           string
-	notes                     []string
-	warnings                  []string
+	primaryDirectoryRequested    bool
+	requestedCompression         string
+	requestedCompressionExplicit bool
+	requestedBlockCodec          string
+	requestedBlockCodecExplicit  bool
+	requestedDictTrainBytes      int
+	opts                         treedb.Options
+	maintenanceMode              string
+	notes                        []string
+	warnings                     []string
 }
 
 func (r treeDBOptionsReport) hasReport() bool {
@@ -503,7 +519,15 @@ func (r treeDBOptionsReport) formatText(indent string) string {
 		lines = append(lines, fmt.Sprintf("vlog.pointer_threshold=%dB", threshold))
 	}
 	lines = append(lines, fmt.Sprintf("vlog.compression=%s", formatTreeDBVlogCompression(r.opts.ValueLog.Compression)))
+	lines = append(lines, fmt.Sprintf("vlog.compression_requested=%s (explicit=%t)", formatRequestedFlagValue(r.requestedCompression), r.requestedCompressionExplicit))
 	lines = append(lines, fmt.Sprintf("vlog.block_codec=%s", formatTreeDBVlogBlockCodec(r.opts.ValueLog.BlockCodec)))
+	lines = append(lines, fmt.Sprintf("vlog.block_codec_requested=%s (explicit=%t)", formatRequestedFlagValue(r.requestedBlockCodec), r.requestedBlockCodecExplicit))
+	lines = append(lines, fmt.Sprintf("vlog.compression_goal=%s", r.opts.ValueLog.CompressionGoal))
+	lines = append(lines, fmt.Sprintf("vlog.dict_train_bytes_requested=%d", r.requestedDictTrainBytes))
+	lines = append(lines, fmt.Sprintf("vlog.dict_train_bytes=%d", r.opts.ValueLog.DictTrain.TrainBytes))
+	if r.opts.ValueLog.Compression == treedb.ValueLogCompressionBlock && r.opts.ValueLog.BlockCodec == treedb.ValueLogBlockSnappy {
+		lines = append(lines, "vlog.control_label=explicit Block/snappy")
+	}
 	lines = append(lines, fmt.Sprintf("vlog.auto_policy=%s", formatTreeDBVlogAutoPolicy(r.opts.ValueLog.AutoPolicy)))
 	if mode := r.opts.ValueLog.CompressionAutotune.Mode; mode == treedb.AutotuneUnset {
 		lines = append(lines, "vlog.compression_autotune=default (effective=medium)")
@@ -639,14 +663,26 @@ func formatTreeDBVlogCompressionFlagValue(mode treedb.ValueLogCompressionMode) s
 	return formatTreeDBVlogCompression(mode)
 }
 
+func formatRequestedFlagValue(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "unset"
+	}
+	return s
+}
+
 func formatTreeDBVlogBlockCodec(codec treedb.ValueLogBlockCodec) string {
 	switch codec {
+	case treedb.ValueLogBlockAuto:
+		return "auto"
 	case treedb.ValueLogBlockSnappy:
 		return "snappy"
 	case treedb.ValueLogBlockLZ4:
 		return "lz4"
 	case treedb.ValueLogBlockZSTD:
 		return "zstd"
+	case treedb.ValueLogBlockMinLZ:
+		return "minlz"
 	default:
 		return fmt.Sprintf("block_codec_%d", codec)
 	}
@@ -887,7 +923,7 @@ func buildTreeDBOptionsWithConfig(dir string, cfg treeDBOptionsBuildConfig) (tre
 		return treedb.Options{}, treeDBOptionsReport{}, err
 	}
 	opts.ValueLog.Compression = compressionMode
-	blockCodec, err := parseTreeDBVlogBlockCodec(*treedbVlogBlockCodec)
+	blockCodec, _, err := parseTreeDBVlogBlockCodecExplicit(*treedbVlogBlockCodec)
 	if err != nil {
 		return treedb.Options{}, treeDBOptionsReport{}, err
 	}
@@ -1045,7 +1081,18 @@ func buildTreeDBOptionsWithConfig(dir string, cfg treeDBOptionsBuildConfig) (tre
 		notes = append(notes, "flush_admission_policy=auto declined: "+admission.Reason)
 	}
 
-	rep := treeDBOptionsReport{primaryDirectoryRequested: *treedbIndexPrimaryDirectory, opts: opts, maintenanceMode: maintenanceMode, notes: notes, warnings: warnings}
+	rep := treeDBOptionsReport{
+		primaryDirectoryRequested:    *treedbIndexPrimaryDirectory,
+		requestedCompression:         *treedbVlogCompression,
+		requestedCompressionExplicit: flagExplicit("treedb-vlog-compression"),
+		requestedBlockCodec:          *treedbVlogBlockCodec,
+		requestedBlockCodecExplicit:  flagExplicit("treedb-vlog-block-codec"),
+		requestedDictTrainBytes:      *treedbVlogDictTrainBytes,
+		opts:                         opts,
+		maintenanceMode:              maintenanceMode,
+		notes:                        notes,
+		warnings:                     warnings,
+	}
 	return opts, rep, nil
 }
 
@@ -1319,25 +1366,28 @@ func NewTreeDBVlogAuto(dir string) (kvstore.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts.ValueLog.Compression = treedb.ValueLogCompressionAuto
-
-	mode, err := resolvedTreeDBVlogCompressionModeForDictVariants()
-	if err != nil {
-		return nil, err
+	// Preserve the no-override engine default path: do not inject a forced
+	// concrete codec, geometry, or dictionary-training workaround when flags
+	// are left unset. Explicit flags are still applied verbatim.
+	if !flagExplicit("treedb-vlog-compression") {
+		opts.ValueLog.Compression = treedb.ValueLogCompressionAuto
 	}
-	setOptionalVlogAutotuneMode(&opts, mode)
-
-	trainBytes := *treedbVlogDictTrainBytes
-	dictBytes := *treedbVlogDictDictBytes
-	trainBytes, dictBytes = resolvedTreeDBVlogTrainDefaults(trainBytes, dictBytes)
-	setOptionalVlogTrainConfig(&opts,
-		trainBytes,
-		dictBytes,
-		*treedbVlogDictMinRecords,
-		*treedbVlogDictMaxRecordBytes,
-		*treedbVlogDictSampleStride,
-		*treedbVlogDictDedupWindow,
-	)
+	if !flagExplicit("treedb-vlog-block-codec") {
+		opts.ValueLog.BlockCodec = treedb.ValueLogBlockAuto
+	}
+	if flagExplicit("treedb-vlog-dict-train-bytes") || flagExplicit("treedb-vlog-dict-dict-bytes") {
+		trainBytes := *treedbVlogDictTrainBytes
+		dictBytes := *treedbVlogDictDictBytes
+		trainBytes, dictBytes = resolvedTreeDBVlogTrainDefaults(trainBytes, dictBytes)
+		setOptionalVlogTrainConfig(&opts,
+			trainBytes,
+			dictBytes,
+			*treedbVlogDictMinRecords,
+			*treedbVlogDictMaxRecordBytes,
+			*treedbVlogDictSampleStride,
+			*treedbVlogDictDedupWindow,
+		)
+	}
 
 	db, err := treedb.Open(opts)
 	if err != nil {

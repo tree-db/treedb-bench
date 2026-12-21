@@ -2010,6 +2010,7 @@ func printTreeDBCacheStats(w io.Writer, inst *DBInstance, prefix string) {
 		"treedb.cache.vlog_auto.frames.block_snappy",
 		"treedb.cache.vlog_auto.frames.block_lz4",
 		"treedb.cache.vlog_auto.frames.block_zstd",
+		"treedb.cache.vlog_auto.frames.block_minlz",
 		"treedb.cache.vlog_auto.probe_attempts",
 		"treedb.cache.vlog_auto.probe_successes",
 		"treedb.cache.vlog_auto.hold_enters",
@@ -6349,6 +6350,12 @@ func selectedTreeDBVlogCompressionMode(dbName string) (treedb.ValueLogCompressio
 		"treedb_vlog_dict_on_level_best", "treedb_vlog_dict_on_level_best_entropy":
 		return treedb.ValueLogCompressionDict, true
 	case "treedb_vlog_auto":
+		if flagExplicit("treedb-vlog-compression") {
+			mode, _, err := parseTreeDBVlogCompressionMode(*treedbVlogCompression)
+			if err == nil {
+				return mode, true
+			}
+		}
 		return treedb.ValueLogCompressionAuto, true
 	case treedbAdapterName:
 		mode, _, err := parseTreeDBVlogCompressionMode(*treedbVlogCompression)
@@ -6474,6 +6481,7 @@ const (
 	treeDBVlogScanBlockCodecSnappy    = 1
 	treeDBVlogScanBlockCodecLZ4       = 2
 	treeDBVlogScanBlockCodecZSTD      = 3
+	treeDBVlogScanBlockCodecMinLZ     = 5
 	treeDBVlogScanMaxFrameK           = 128
 
 	treeDBVlogScanOuterLeafCodecHeaderOffset = 5
@@ -6696,6 +6704,9 @@ func (s *treeDBVlogCodecScanStats) observeValueLogFrame(body []byte, countAuto b
 		case treeDBVlogScanBlockCodecSnappy:
 			blockCodec = "snappy"
 			autoCandidate = "block_snappy"
+		case treeDBVlogScanBlockCodecMinLZ:
+			blockCodec = "minlz"
+			autoCandidate = "block_minlz"
 		default:
 			autoCandidate = ""
 		}
@@ -6711,7 +6722,7 @@ func (s *treeDBVlogCodecScanStats) observeValueLogFrame(body []byte, countAuto b
 	if countAuto && autoCandidate != "" {
 		s.addCounters(s.AutoCandidates, autoCandidate, k, rawPayloadBytes, storedPayloadBytes)
 	}
-	if writeMode == "block" && (blockCodec == "snappy" || blockCodec == "lz4" || blockCodec == "zstd") {
+	if writeMode == "block" && (blockCodec == "snappy" || blockCodec == "lz4" || blockCodec == "zstd" || blockCodec == "minlz") {
 		s.BlockKCount[blockCodec]++
 		s.BlockKSum[blockCodec] += uint64(k)
 		if uint64(k) > s.BlockKMax[blockCodec] {
@@ -6835,7 +6846,7 @@ func (s *treeDBVlogCodecScanStats) treeDBStats() map[string]string {
 		}
 	}
 
-	for _, codec := range []string{"snappy", "lz4", "zstd"} {
+	for _, codec := range []string{"snappy", "lz4", "zstd", "minlz"} {
 		count := s.BlockKCount[codec]
 		if count == 0 {
 			continue
@@ -7513,6 +7524,7 @@ func renderTreeDBVlogCodecSummaryString(instances []*DBInstance, treeStats map[s
 			{label: "block_snappy", key: "treedb.cache.vlog_auto.frames.block_snappy"},
 			{label: "block_lz4", key: "treedb.cache.vlog_auto.frames.block_lz4"},
 			{label: "block_zstd", key: "treedb.cache.vlog_auto.frames.block_zstd"},
+			{label: "block_minlz", key: "treedb.cache.vlog_auto.frames.block_minlz"},
 		})
 		appendTreeDBVlogSummaryLine(&dbSB, stats, "vlog_auto.bytes", []treeDBVlogSummaryMetric{
 			{label: "off", key: "treedb.cache.vlog_auto.bytes.off"},
@@ -7520,6 +7532,7 @@ func renderTreeDBVlogCodecSummaryString(instances []*DBInstance, treeStats map[s
 			{label: "block_snappy", key: "treedb.cache.vlog_auto.bytes.block_snappy"},
 			{label: "block_lz4", key: "treedb.cache.vlog_auto.bytes.block_lz4"},
 			{label: "block_zstd", key: "treedb.cache.vlog_auto.bytes.block_zstd"},
+			{label: "block_minlz", key: "treedb.cache.vlog_auto.bytes.block_minlz"},
 		})
 		appendTreeDBVlogSummaryLine(&dbSB, stats, "vlog_auto.frames_frac", []treeDBVlogSummaryMetric{
 			{label: "off", key: "treedb.cache.vlog_auto.frames_frac.off"},
@@ -7527,6 +7540,7 @@ func renderTreeDBVlogCodecSummaryString(instances []*DBInstance, treeStats map[s
 			{label: "block_snappy", key: "treedb.cache.vlog_auto.frames_frac.block_snappy"},
 			{label: "block_lz4", key: "treedb.cache.vlog_auto.frames_frac.block_lz4"},
 			{label: "block_zstd", key: "treedb.cache.vlog_auto.frames_frac.block_zstd"},
+			{label: "block_minlz", key: "treedb.cache.vlog_auto.frames_frac.block_minlz"},
 		})
 		appendTreeDBVlogSummaryLine(&dbSB, stats, "vlog_auto.probes", []treeDBVlogSummaryMetric{
 			{label: "attempts", key: "treedb.cache.vlog_auto.probe_attempts"},
@@ -7568,7 +7582,7 @@ func renderTreeDBVlogCodecSummaryString(instances []*DBInstance, treeStats map[s
 				{label: "stored_ratio", key: "treedb.cache.vlog_outer_leaf_codec.stored_ratio." + codec},
 			})
 		}
-		for _, codec := range []string{"snappy", "lz4", "zstd"} {
+		for _, codec := range []string{"snappy", "lz4", "zstd", "minlz"} {
 			appendTreeDBVlogSummaryLine(&dbSB, stats, "vlog_block.k."+codec, []treeDBVlogSummaryMetric{
 				{label: "count", key: "treedb.cache.vlog_block.k.count." + codec},
 				{label: "avg", key: "treedb.cache.vlog_block.k.avg." + codec},
@@ -7604,6 +7618,7 @@ func appendTreeDBLeafScanVlogSummaryLines(sb *strings.Builder, stats map[string]
 		{label: "block_snappy", key: "treedb.cache.vlog_leaf_scan.auto.frames.block_snappy"},
 		{label: "block_lz4", key: "treedb.cache.vlog_leaf_scan.auto.frames.block_lz4"},
 		{label: "block_zstd", key: "treedb.cache.vlog_leaf_scan.auto.frames.block_zstd"},
+		{label: "block_minlz", key: "treedb.cache.vlog_leaf_scan.auto.frames.block_minlz"},
 	})
 	for _, mode := range []string{"off", "block", "dict"} {
 		appendTreeDBVlogSummaryLine(sb, stats, "vlog_leaf_scan.write_mode."+mode, []treeDBVlogSummaryMetric{
@@ -7621,7 +7636,7 @@ func appendTreeDBLeafScanVlogSummaryLines(sb *strings.Builder, stats map[string]
 			{label: "stored_ratio", key: "treedb.cache.vlog_leaf_scan.outer_leaf_codec.stored_ratio." + codec},
 		})
 	}
-	for _, codec := range []string{"snappy", "lz4", "zstd"} {
+	for _, codec := range []string{"snappy", "lz4", "zstd", "minlz"} {
 		appendTreeDBVlogSummaryLine(sb, stats, "vlog_leaf_scan.block.k."+codec, []treeDBVlogSummaryMetric{
 			{label: "count", key: "treedb.cache.vlog_leaf_scan.block.k.count." + codec},
 			{label: "avg", key: "treedb.cache.vlog_leaf_scan.block.k.avg." + codec},
