@@ -923,7 +923,7 @@ func buildTreeDBOptionsWithConfig(dir string, cfg treeDBOptionsBuildConfig) (tre
 		return treedb.Options{}, treeDBOptionsReport{}, err
 	}
 	opts.ValueLog.Compression = compressionMode
-	blockCodec, blockCodecExplicit, err := parseTreeDBVlogBlockCodecExplicit(*treedbVlogBlockCodec)
+	blockCodec, _, err := parseTreeDBVlogBlockCodecExplicit(*treedbVlogBlockCodec)
 	if err != nil {
 		return treedb.Options{}, treeDBOptionsReport{}, err
 	}
@@ -1084,9 +1084,9 @@ func buildTreeDBOptionsWithConfig(dir string, cfg treeDBOptionsBuildConfig) (tre
 	rep := treeDBOptionsReport{
 		primaryDirectoryRequested:    *treedbIndexPrimaryDirectory,
 		requestedCompression:         *treedbVlogCompression,
-		requestedCompressionExplicit: compressionExplicit,
+		requestedCompressionExplicit: flagExplicit("treedb-vlog-compression"),
 		requestedBlockCodec:          *treedbVlogBlockCodec,
-		requestedBlockCodecExplicit:  blockCodecExplicit,
+		requestedBlockCodecExplicit:  flagExplicit("treedb-vlog-block-codec"),
 		requestedDictTrainBytes:      *treedbVlogDictTrainBytes,
 		opts:                         opts,
 		maintenanceMode:              maintenanceMode,
@@ -1374,13 +1374,6 @@ func NewTreeDBVlogAuto(dir string) (kvstore.DB, error) {
 	}
 	if !flagExplicit("treedb-vlog-block-codec") {
 		opts.ValueLog.BlockCodec = treedb.ValueLogBlockAuto
-	}
-	if flagExplicit("treedb-vlog-compression-autotune") {
-		mode, err := resolvedTreeDBVlogCompressionModeForDictVariants()
-		if err != nil {
-			return nil, err
-		}
-		setOptionalVlogAutotuneMode(&opts, mode)
 	}
 	if flagExplicit("treedb-vlog-dict-train-bytes") || flagExplicit("treedb-vlog-dict-dict-bytes") {
 		trainBytes := *treedbVlogDictTrainBytes

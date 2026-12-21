@@ -6349,6 +6349,12 @@ func selectedTreeDBVlogCompressionMode(dbName string) (treedb.ValueLogCompressio
 		"treedb_vlog_dict_on_level_best", "treedb_vlog_dict_on_level_best_entropy":
 		return treedb.ValueLogCompressionDict, true
 	case "treedb_vlog_auto":
+		if flagExplicit("treedb-vlog-compression") {
+			mode, _, err := parseTreeDBVlogCompressionMode(*treedbVlogCompression)
+			if err == nil {
+				return mode, true
+			}
+		}
 		return treedb.ValueLogCompressionAuto, true
 	case treedbAdapterName:
 		mode, _, err := parseTreeDBVlogCompressionMode(*treedbVlogCompression)

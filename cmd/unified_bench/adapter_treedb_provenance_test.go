@@ -108,6 +108,70 @@ func TestAutoBenchOptionProvenance(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_flag_provenance_and_auto_mode_accounting", func(t *testing.T) {
+		saved := saveTreeDBFlagState()
+		savedExplicit := explicitFlags
+		defer func() {
+			explicitFlags = savedExplicit
+			restoreTreeDBFlagState(saved)
+		}()
+
+		// Seeded (non-explicit) flag values must report explicit=false.
+		explicitFlags = map[string]bool{}
+		*treedbVlogCompression = "block"
+		*treedbVlogBlockCodec = "lz4"
+		_, repSeeded, err := buildTreeDBOptions("")
+		if err != nil {
+			t.Fatalf("buildTreeDBOptions(seeded): %v", err)
+		}
+		if repSeeded.requestedCompressionExplicit || repSeeded.requestedBlockCodecExplicit {
+			t.Fatalf("seeded values must report explicit=false, got comp=%t codec=%t",
+				repSeeded.requestedCompressionExplicit, repSeeded.requestedBlockCodecExplicit)
+		}
+		if mode, ok := selectedTreeDBVlogCompressionMode("treedb_vlog_auto"); !ok || mode != treedb.ValueLogCompressionAuto {
+			t.Fatalf("selectedTreeDBVlogCompressionMode(auto, seeded)=(%v,%t) want (auto,true)", mode, ok)
+		}
+
+		// Explicit -treedb-vlog-compression overrides mode accounting for treedb_vlog_auto.
+		explicitFlags = map[string]bool{
+			"treedb-vlog-compression": true,
+			"treedb-vlog-block-codec": true,
+		}
+		*treedbVlogCompression = "off"
+		*treedbVlogBlockCodec = "lz4"
+		_, repExp, err := buildTreeDBOptions("")
+		if err != nil {
+			t.Fatalf("buildTreeDBOptions(explicit): %v", err)
+		}
+		if !repExp.requestedCompressionExplicit || !repExp.requestedBlockCodecExplicit {
+			t.Fatalf("explicit flags must report explicit=true, got comp=%t codec=%t",
+				repExp.requestedCompressionExplicit, repExp.requestedBlockCodecExplicit)
+		}
+		if mode, ok := selectedTreeDBVlogCompressionMode("treedb_vlog_auto"); !ok || mode != treedb.ValueLogCompressionOff {
+			t.Fatalf("selectedTreeDBVlogCompressionMode(auto, explicit=off)=(%v,%t) want (off,true)", mode, ok)
+		}
+		*treedbVlogCompression = "block"
+		if mode, ok := selectedTreeDBVlogCompressionMode("treedb_vlog_auto"); !ok || mode != treedb.ValueLogCompressionBlock {
+			t.Fatalf("selectedTreeDBVlogCompressionMode(auto, explicit=block)=(%v,%t) want (block,true)", mode, ok)
+		}
+		*treedbVlogCompression = "dict"
+		if mode, ok := selectedTreeDBVlogCompressionMode("treedb_vlog_auto"); !ok || mode != treedb.ValueLogCompressionDict {
+			t.Fatalf("selectedTreeDBVlogCompressionMode(auto, explicit=dict)=(%v,%t) want (dict,true)", mode, ok)
+		}
+
+		// Explicit -treedb-vlog-compression-autotune=off must remain off in buildTreeDBOptions.
+		explicitFlags = map[string]bool{"treedb-vlog-compression-autotune": true}
+		*treedbVlogCompression = "auto"
+		*treedbVlogCompressionAutotune = "off"
+		optsOff, _, err := buildTreeDBOptions("")
+		if err != nil {
+			t.Fatalf("buildTreeDBOptions(autotune=off): %v", err)
+		}
+		if optsOff.ValueLog.CompressionAutotune.Mode != treedb.AutotuneOff {
+			t.Fatalf("explicit autotune=off got %v want AutotuneOff", optsOff.ValueLog.CompressionAutotune.Mode)
+		}
+	})
+
 	t.Run("roundtrip_auto_and_explicit_snappy_adapters", func(t *testing.T) {
 		saved := saveTreeDBFlagState()
 		defer restoreTreeDBFlagState(saved)
