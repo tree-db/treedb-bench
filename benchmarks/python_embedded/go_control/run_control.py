@@ -52,6 +52,65 @@ _SCHEMA_DURABILITY_MAP: dict[str, str] = {
 
 _REJECTED_PROFILES: frozenset[str] = frozenset({"command_wal_relaxed", "relaxed_sync"})
 
+_DURABLE_ONLY_GO_ENGINES: frozenset[str] = frozenset(
+    {"column", "column_shredded", "hybrid"}
+)
+
+
+def normalize_go_engine(engine: str) -> str:
+    """Normalize a ``cmd/clickbench_treedb`` engine name the same way the Go runner does."""
+    return str(engine).strip().lower()
+
+
+def _validate_cache_state(cache_state: str) -> str:
+    """Reject ``cold`` per-query labels until per-query cache-reset isolation exists."""
+    normalized = str(cache_state).strip().lower()
+    if normalized == "cold":
+        raise ValueError(
+            "cache_state='cold' is rejected for go_control: cmd/clickbench_treedb "
+            "executes all queries and retries on a single shared open backend without "
+            "resetting caches between queries, so per-query timings cannot be labeled 'cold'"
+        )
+    return normalized
+
+
+def validate_query_selection(queries: str) -> str:
+    """Validate an explicit ``-queries`` selection and reject empty or duplicate IDs."""
+    raw = str(queries).strip()
+    if not raw:
+        raise ValueError(
+            "queries selection must be non-empty (use 'all' or comma-separated query indices)"
+        )
+    if raw.lower() == "all":
+        return "all"
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"queries selection {queries!r} resolves to no query IDs")
+    seen: set[str] = set()
+    indices: list[str] = []
+    for part in parts:
+        token = part.upper()
+        if token.startswith("Q"):
+            token = token[1:]
+        try:
+            idx = int(token)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid query ID {part!r} in queries selection {queries!r}"
+            ) from exc
+        if idx < 0:
+            raise ValueError(
+                f"query ID must be non-negative, got {idx} in {queries!r}"
+            )
+        qid = f"Q{idx:02d}"
+        if qid in seen:
+            raise ValueError(
+                f"queries selection {queries!r} contains duplicate query ID {qid}"
+            )
+        seen.add(qid)
+        indices.append(str(idx))
+    return ",".join(indices)
+
 
 def map_go_profile(profile: str) -> str:
     """Strictly map a durability/profile name to ``'durable'`` or ``'fast'``."""
@@ -104,19 +163,27 @@ def build_clickbench_command(
         raise ValueError(f"tries must be positive, got {tries}")
 
     go_profile = map_go_profile(profile)
+    norm_engine = normalize_go_engine(engine)
+    if go_profile == "fast" and norm_engine in _DURABLE_ONLY_GO_ENGINES:
+        raise ValueError(
+            f"Profile {profile!r} maps to 'fast', which is rejected for engine "
+            f"{norm_engine!r}: cmd/clickbench_treedb forces durable mode for "
+            f"{sorted(_DURABLE_ONLY_GO_ENGINES)}"
+        )
+    norm_queries = validate_query_selection(queries)
     cmd = [
         str(binary),
         "-db-dir",
         str(db_dir),
         "-engine",
-        str(engine),
+        norm_engine,
         "-profile",
         go_profile,
         "-skip-load",
         "-max-memory-gb",
         str(int(max_memory_gb)),
         "-queries",
-        str(queries),
+        norm_queries,
         "-tries",
         str(int(tries)),
         "-out",
@@ -171,14 +238,21 @@ def normalize_control_report(
     """Normalize a raw ``cmd/clickbench_treedb`` JSON report into ``StageResult`` dict."""
     go_profile = map_go_profile(str(report.get("profile", "durable")))
     schema_durability = _SCHEMA_DURABILITY_MAP[go_profile]
+    cache_state = _validate_cache_state(cache_state)
 
     query_outcomes: list[QueryOutcome] = []
     query_seconds_by_id: dict[str, float] = {}
+    seen_qids: set[str] = set()
     total_query_sec = 0.0
     any_error = False
 
     for entry in report.get("queries", []):
         qid = _normalize_query_id(entry)
+        if qid in seen_qids:
+            raise ValueError(
+                f"Duplicate query ID {qid!r} in go_control report"
+            )
+        seen_qids.add(qid)
         raw_status = str(entry.get("status", "error"))
         status = "ok" if raw_status == "ok" else "error"
         if status != "ok":
@@ -202,6 +276,9 @@ def normalize_control_report(
                 error=entry.get("error") or None,
             )
         )
+
+    if not query_outcomes:
+        raise ValueError("go_control report contains no queries")
 
     stage_status = "error" if any_error else "ok"
     shas = dict(git_shas) if git_shas else {"treedb_bench": "0000000"}
@@ -283,6 +360,7 @@ def run_go_control(
     timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Execute ``cmd/clickbench_treedb`` with ``-skip-load`` and return normalized JSON."""
+    cache_state = _validate_cache_state(cache_state)
     env = build_control_env(block_cache_mb=block_cache_mb, gomemlimit=gomemlimit)
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
         out_path = Path(tmp.name)
@@ -343,7 +421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--tries", type=int, default=1, help="Timed tries per query")
     parser.add_argument("--engine", default="column", help="Table engine label passed to clickbench_treedb")
     parser.add_argument("--engine-version", default="unknown", help="Engine version string")
-    parser.add_argument("--cache-state", default="warm", choices=["cold", "warm", "warm_only_no_root"])
+    parser.add_argument("--cache-state", default="warm", choices=["warm", "warm_only_no_root"])
     parser.add_argument("--query-timeout", default=None, help="Optional Go duration per query (e.g. 30s)")
     parser.add_argument("--out", default=None, help="Optional output path for normalized StageResult JSON")
     args = parser.parse_args(list(argv) if argv is not None else None)

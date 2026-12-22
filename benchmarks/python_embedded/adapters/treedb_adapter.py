@@ -434,6 +434,9 @@ class TreeDBAdapter(EmbeddedAdapter):
         self._db: Any | None = None
         self._work_dir: Path | None = None
         self._active_copy_roots: list[str] = list(self._copy_from_roots) if self._copy_from_roots else []
+        self._active_sizing: str | None = None
+        self._active_profile: str | None = None
+        self._active_schema_durability_mode: str | None = None
         self.reopen_mode: str = REOPEN_MODE_WRITABLE_V1
         self.last_compact_stats: dict[str, Any] | None = None
         self.last_compact_storage_result: str | None = None
@@ -466,15 +469,21 @@ class TreeDBAdapter(EmbeddedAdapter):
         effective_roots = [str(Path(r).resolve()) for r in copy_roots]
         if not effective_roots:
             effective_roots = [str(work_dir.resolve())]
+        effective_sizing = sizing or self.sizing
+        effective_profile, effective_schema_mode = normalize_durability_mode(profile or self.profile)
         self._active_copy_roots = effective_roots
-        return mod.open(
+        db = mod.open(
             str(work_dir),
-            profile=profile or self.profile,
-            sizing=sizing or self.sizing,
+            profile=effective_profile,
+            sizing=effective_sizing,
             read_only=False,
             allow_copy_from_file=True,
             copy_from_roots=effective_roots,
         )
+        self._active_sizing = effective_sizing
+        self._active_profile = effective_profile
+        self._active_schema_durability_mode = effective_schema_mode
+        return db
 
     def load(
         self,
@@ -631,17 +640,23 @@ class TreeDBAdapter(EmbeddedAdapter):
         seed: int = STAGE_4B_DEFAULT_SEED,
         work_dir: Path | None = None,
         existing_rows: Sequence[Mapping[str, Any]] | None = None,
-        durability_mode: str = "command_wal_durable",
+        durability_mode: str | None = None,
     ) -> Mapping[str, Any]:
         """Run Stage 4B mixed workload on ``hits_oltp`` (``ENGINE = row``).
 
-        Uses ``sizing="columnar"`` so the row-engine table shares the same
-        open backend preset without reopening under a different sizing profile.
+        Uses ``sizing="columnar"`` when opening a new handle so the row-engine
+        table shares the same backend preset as columnar stages without
+        switching profiles. When reusing an already-open handle, defaults to
+        its active profile, rejects explicit ``durability_mode`` mismatches
+        before writing, and reports the handle's actual effective sizing.
         All statements execute in autocommit mode (no standalone
         ``BEGIN``/``COMMIT``/``ROLLBACK`` on C ABI SQL).
         """
-        profile, schema_mode = normalize_durability_mode(durability_mode)
-        if work_dir is not None and self._db is None:
+        if self._db is None:
+            if work_dir is None:
+                raise RuntimeError("Database is not open; call load(), reopen(), or pass work_dir")
+            effective_mode = durability_mode if durability_mode is not None else "command_wal_durable"
+            profile, schema_mode = normalize_durability_mode(effective_mode)
             db_dir = Path(work_dir)
             db_dir.mkdir(parents=True, exist_ok=True)
             self._work_dir = db_dir
@@ -653,8 +668,20 @@ class TreeDBAdapter(EmbeddedAdapter):
                 sizing=STAGE_4B_SIZING_CHOICE,
                 profile=profile,
             )
-        if self._db is None:
-            raise RuntimeError("Database is not open; call load(), reopen(), or pass work_dir")
+            effective_sizing = self._active_sizing or STAGE_4B_SIZING_CHOICE
+        else:
+            profile = self._active_profile or self.profile
+            schema_mode = self._active_schema_durability_mode or self.schema_durability_mode
+            effective_sizing = self._active_sizing or self.sizing
+            if durability_mode is not None:
+                req_profile, req_schema_mode = normalize_durability_mode(durability_mode)
+                if req_profile != profile:
+                    raise ValueError(
+                        f"Stage 4B durability_mode {durability_mode!r} "
+                        f"(profile={req_profile!r}, schema_mode={req_schema_mode!r}) "
+                        f"does not match open handle profile={profile!r} "
+                        f"(schema_mode={schema_mode!r}); close() and reopen with the requested profile"
+                    )
 
         self._db.execute(STAGE_4B_DDL_TREEDB)
         secondary_index_created = False
@@ -752,7 +779,7 @@ class TreeDBAdapter(EmbeddedAdapter):
         return {
             "status": "ok",
             "table_name": STAGE_4B_TABLE_NAME,
-            "sizing": STAGE_4B_SIZING_CHOICE,
+            "sizing": effective_sizing,
             "durability_mode": schema_mode,
             "profile": profile,
             "transaction_mode": "autocommit_cabi_v1",
@@ -772,3 +799,6 @@ class TreeDBAdapter(EmbeddedAdapter):
                 self._db.close()
             finally:
                 self._db = None
+                self._active_sizing = None
+                self._active_profile = None
+                self._active_schema_durability_mode = None

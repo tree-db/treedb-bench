@@ -31,6 +31,9 @@ from go_control.run_control import (  # noqa: E402
     build_control_env,
     map_go_profile,
     normalize_control_report,
+    normalize_go_engine,
+    run_go_control,
+    validate_query_selection,
 )
 from queries import (  # noqa: E402
     CLICKBENCH_QUERIES,
@@ -334,6 +337,151 @@ def test_go_control_profile_mapping_and_schema_validation() -> None:
 
     schema = json.loads((PKG_DIR / "result.schema.json").read_text(encoding="utf-8"))
     jsonschema.validate(instance=normalized, schema=schema)
+
+
+def test_stage_4b_rejects_profile_mismatch_on_open_handle(tmp_path: Path) -> None:
+    parquet_path = generate_synthetic_dataset(tmp_path / "hits_synthetic_1k.parquet", num_rows=5)
+    fake_mod = _FakeTreeDBModule()
+    adapter = TreeDBAdapter(treedb_module=fake_mod)
+    adapter.load(parquet_path, tmp_path / "db", durability_mode="command_wal_durable")
+    exec_count_before = sum(1 for entry in fake_mod.log if entry[0] == "execute")
+
+    with pytest.raises(ValueError, match="does not match open handle profile"):
+        adapter.run_stage_4b(num_lookups=2, num_inserts=2, durability_mode="no_wal_fast")
+
+    # No writes or DDL executed before rejecting.
+    assert sum(1 for entry in fake_mod.log if entry[0] == "execute") == exec_count_before
+
+    # Defaulting (durability_mode=None) reuses the handle's actual profile.
+    s4b = adapter.run_stage_4b(num_lookups=2, num_inserts=2)
+    assert s4b["profile"] == "command_wal_durable"
+    assert s4b["durability_mode"] == "strict_durable"
+    adapter.close()
+
+
+def test_stage_4b_reports_actual_effective_sizing(tmp_path: Path) -> None:
+    parquet_path = generate_synthetic_dataset(tmp_path / "hits_synthetic_1k.parquet", num_rows=5)
+    fake_mod = _FakeTreeDBModule()
+    adapter = TreeDBAdapter(sizing="embedded", treedb_module=fake_mod)
+    adapter.load(parquet_path, tmp_path / "db", durability_mode="command_wal_durable")
+
+    s4b = adapter.run_stage_4b(num_lookups=2, num_inserts=2)
+    assert s4b["sizing"] == "embedded"
+    adapter.close()
+
+    # Opening a fresh handle via Stage 4B forces STAGE_4B_SIZING_CHOICE ('columnar').
+    fresh_adapter = TreeDBAdapter(sizing="embedded", treedb_module=fake_mod)
+    s4b_fresh = fresh_adapter.run_stage_4b(
+        num_lookups=2,
+        num_inserts=2,
+        work_dir=tmp_path / "db_fresh",
+        durability_mode="no_wal_fast",
+    )
+    assert s4b_fresh["sizing"] == "columnar"
+    assert s4b_fresh["profile"] == "no_wal_fast"
+    assert s4b_fresh["durability_mode"] == "disable_wal"
+    fresh_adapter.close()
+
+
+def test_go_control_rejects_fast_for_durable_only_engines() -> None:
+    assert normalize_go_engine("  Column  ") == "column"
+    for engine in ("column", "COLUMN", " column_shredded ", "Hybrid"):
+        for profile in ("fast", "no_wal_fast", "disable_wal"):
+            with pytest.raises(ValueError, match="forces durable mode"):
+                build_clickbench_command(
+                    "/usr/local/bin/clickbench_treedb",
+                    "/tmp/db",
+                    "/tmp/out.json",
+                    profile=profile,
+                    engine=engine,
+                )
+
+    # Non-durable-only engines still allow fast mode.
+    cmd = build_clickbench_command(
+        "/usr/local/bin/clickbench_treedb",
+        "/tmp/db",
+        "/tmp/out.json",
+        profile="no_wal_fast",
+        engine=" ROW ",
+    )
+    assert cmd[cmd.index("-engine") + 1] == "row"
+    assert cmd[cmd.index("-profile") + 1] == "fast"
+
+
+def test_go_control_rejects_cold_cache_state() -> None:
+    raw_report = {
+        "db_dir": "/tmp/db",
+        "engine": "column",
+        "profile": "durable",
+        "queries": [
+            {"index": 0, "name": "Q0", "status": "ok", "result_rows": 1, "median_sec": 0.012},
+        ],
+    }
+    with pytest.raises(ValueError, match="cache_state='cold' is rejected"):
+        normalize_control_report(
+            raw_report,
+            tier="synthetic",
+            input_parquet_bytes=1024,
+            cache_state="cold",
+        )
+    with pytest.raises(ValueError, match="cache_state='cold' is rejected"):
+        run_go_control(
+            "/usr/local/bin/clickbench_treedb",
+            "/tmp/db",
+            tier="synthetic",
+            input_parquet_bytes=1024,
+            cache_state="cold",
+        )
+
+
+def test_go_control_rejects_empty_and_duplicate_query_selections() -> None:
+    assert validate_query_selection("all") == "all"
+    assert validate_query_selection("0, 4") == "0,4"
+    assert validate_query_selection("Q0,Q4") == "0,4"
+
+    for bad in ("", "   ", ",", " , , "):
+        with pytest.raises(ValueError, match="non-empty|resolves to no query IDs"):
+            validate_query_selection(bad)
+        with pytest.raises(ValueError, match="non-empty|resolves to no query IDs"):
+            build_clickbench_command(
+                "/usr/local/bin/clickbench_treedb",
+                "/tmp/db",
+                "/tmp/out.json",
+                queries=bad,
+            )
+
+    for dup in ("0,0", "0, 0", "Q0,0"):
+        with pytest.raises(ValueError, match="duplicate query ID"):
+            validate_query_selection(dup)
+        with pytest.raises(ValueError, match="duplicate query ID"):
+            build_clickbench_command(
+                "/usr/local/bin/clickbench_treedb",
+                "/tmp/db",
+                "/tmp/out.json",
+                queries=dup,
+            )
+
+    with pytest.raises(ValueError, match="contains no queries"):
+        normalize_control_report(
+            {"db_dir": "/tmp/db", "engine": "column", "profile": "durable", "queries": []},
+            tier="synthetic",
+            input_parquet_bytes=1024,
+        )
+
+    with pytest.raises(ValueError, match="Duplicate query ID"):
+        normalize_control_report(
+            {
+                "db_dir": "/tmp/db",
+                "engine": "column",
+                "profile": "durable",
+                "queries": [
+                    {"index": 0, "name": "Q0", "status": "ok", "result_rows": 1, "median_sec": 0.01},
+                    {"index": 0, "name": "Q0", "status": "ok", "result_rows": 1, "median_sec": 0.02},
+                ],
+            },
+            tier="synthetic",
+            input_parquet_bytes=1024,
+        )
 
 
 def test_live_treedb_adapter_synthetic_end_to_end(tmp_path: Path) -> None:
