@@ -1,0 +1,122 @@
+{
+  "schema_version": "treedb_python_embedded_manifest/v1",
+  "dataset": {
+    "name": "clickbench_hits",
+    "source_url": "https://datasets.clickhouse.com/hits_compatible/hits.parquet",
+    "source_filename": "hits.parquet",
+    "data_dir_env": "TREEDB_BENCH_DATA_DIR",
+    "commit_datasets_to_git": false,
+    "tiers": {
+      "synthetic": {
+        "row_count": 1000,
+        "source": "generated_local",
+        "network_required": false,
+        "filename": "hits_synthetic_1k.parquet",
+        "generator": "datasets.py:generate_synthetic_dataset",
+        "seed": 20261222,
+        "expected_empty_queries": ["Q27", "Q28", "Q38", "Q39", "Q40", "Q41", "Q42"],
+        "notes": "Deterministic 1,000-row ClickBench-shaped fixture including CounterID=62 and July 2013 rows. Q27/Q28 (HAVING COUNT(*) > 100000), Q38/Q39/Q41/Q42 (OFFSET >= 1000), and Q40 (too few matching rows) are expected empty."
+      },
+      "cb-100k": {
+        "row_count": 100000,
+        "source": "prefix_slice",
+        "network_required": true,
+        "filename": "hits_100k.parquet",
+        "expected_empty_queries": ["Q27", "Q28", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42"],
+        "notes": "Prefix slicing of hits.parquet may yield empty sets for CounterID=62 / July 2013 predicates (Q36-Q42) and HAVING COUNT(*) > 100000 (Q27-Q28) on cb-100k."
+      },
+      "cb-1m": {
+        "row_count": 1000000,
+        "source": "prefix_slice",
+        "network_required": true,
+        "filename": "hits_1m.parquet",
+        "expected_empty_queries": ["Q38", "Q39", "Q41", "Q42"],
+        "notes": "Prefix slice of first 1,000,000 rows from hits.parquet; high-offset queries (OFFSET 1000/10000) may still be empty depending on row distribution."
+      },
+      "cb-10m": {
+        "row_count": 10000000,
+        "source": "prefix_slice",
+        "network_required": true,
+        "filename": "hits_10m.parquet",
+        "expected_empty_queries": [],
+        "notes": "Prefix slice of first 10,000,000 rows from hits.parquet."
+      },
+      "cb-100m": {
+        "row_count": 99997497,
+        "max_rows": 100000000,
+        "source": "full_download",
+        "network_required": true,
+        "filename": "hits.parquet",
+        "expected_empty_queries": [],
+        "notes": "Official full ClickBench hits.parquet (~99,997,497 rows)."
+      }
+    }
+  },
+  "queries": {
+    "source_repo": "tree-db/treedb-bench",
+    "source_ref": "7722a27",
+    "source_path": "cmd/clickbench_treedb/queries.go",
+    "query_count": 43,
+    "spotlight_ids": ["Q00", "Q04", "Q09", "Q12", "Q18", "Q23", "Q28", "Q32", "Q36", "Q42"],
+    "offset_tie_sensitive_ids": ["Q38", "Q39", "Q40", "Q41", "Q42"]
+  },
+  "schema_normalization": {
+    "float_relative_tolerance": 1e-6,
+    "integer_float_coercion": true,
+    "negative_zero_to_zero": true,
+    "sqlite_event_date_time_affinity": "normalize EventDate to ISO YYYY-MM-DD and EventTime to ISO YYYY-MM-DDTHH:MM:SS (UTC) or canonical string representation when integer epoch seconds are returned",
+    "unordered_row_sorting": "Sort normalized result rows lexicographically for queries without full tie-breaking ORDER BY.",
+    "limit_offset_ties_policy": "Flag Q38-Q42 explicitly as OFFSET tie-sensitive when engines break equal-count ties differently."
+  },
+  "stage_3b": {
+    "name": "projected_extract",
+    "projected_columns": [
+      "WatchID",
+      "EventTime",
+      "EventDate",
+      "CounterID",
+      "UserID",
+      "RegionID",
+      "SearchPhrase",
+      "URL"
+    ],
+    "large_tier_row_limit": 1000000,
+    "full_table_tiers": ["synthetic", "cb-100k", "cb-1m"],
+    "limited_tiers": ["cb-10m", "cb-100m"]
+  },
+  "stage_4b": {
+    "name": "hits_oltp_mixed",
+    "table_name": "hits_oltp",
+    "columns": [
+      {"name": "_id", "type": "TEXT PRIMARY KEY"},
+      {"name": "user_id", "type": "BIGINT NOT NULL"},
+      {"name": "counter_id", "type": "INT NOT NULL"},
+      {"name": "event_date", "type": "TEXT NOT NULL"},
+      {"name": "url", "type": "TEXT NOT NULL"},
+      {"name": "search_phrase", "type": "TEXT NOT NULL"}
+    ],
+    "secondary_indexes": ["user_id"],
+    "engine_notes": {
+      "treedb": "ENGINE = row with PRIMARY KEY on _id",
+      "sqlite": "PRIMARY KEY on _id + secondary index on user_id",
+      "duckdb": "PRIMARY KEY on _id + secondary index on user_id"
+    },
+    "workload": {
+      "point_lookups": 1000,
+      "single_row_inserts": 1000,
+      "durable_inserts": true,
+      "rng_seed": 20261222
+    }
+  },
+  "storage_accounting": {
+    "treedb": {
+      "exclude_rule": "relative path equals 'wal' or starts with 'wal/' (matches cmd/clickbench_treedb dirSizeBytes)"
+    },
+    "duckdb": {
+      "exclude_rule": "files ending with '.wal'"
+    },
+    "sqlite": {
+      "exclude_rule": "files ending with '-wal' or '-shm'"
+    }
+  }
+}

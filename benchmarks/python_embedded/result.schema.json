@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/tree-db/treedb-bench/benchmarks/python_embedded/result.schema.json",
+  "title": "TreeDB embedded Python benchmark result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tier",
+    "engine",
+    "engine_version",
+    "durability_mode",
+    "cache_state",
+    "git_shas",
+    "hardware",
+    "timings",
+    "disk_wal_excluded_bytes",
+    "disk_total_bytes",
+    "input_parquet_bytes",
+    "peak_rss_bytes",
+    "swap_in_delta",
+    "swap_out_delta",
+    "memory_limit_bytes",
+    "reopen_mode",
+    "status",
+    "error",
+    "parity_sha256"
+  ],
+  "properties": {
+    "schema_version": { "const": "treedb_python_embedded_result/v1" },
+    "tier": {
+      "enum": ["synthetic", "cb-100k", "cb-1m", "cb-10m", "cb-100m"]
+    },
+    "engine": { "type": "string", "minLength": 1 },
+    "engine_version": { "type": "string", "minLength": 1 },
+    "stage": { "type": "string", "minLength": 1 },
+    "durability_mode": {
+      "enum": ["strict_durable", "relaxed_sync", "disable_wal", "ephemeral", "unknown"]
+    },
+    "cache_state": {
+      "enum": ["cold", "warm", "warm_only_no_root"]
+    },
+    "git_shas": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{7,40}$"
+      }
+    },
+    "hardware": { "$ref": "#/$defs/hardware" },
+    "timings": { "$ref": "#/$defs/timings" },
+    "disk_wal_excluded_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "disk_total_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "input_parquet_bytes": { "type": "integer", "minimum": 0 },
+    "peak_rss_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "swap_in_delta": { "type": ["integer", "null"] },
+    "swap_out_delta": { "type": ["integer", "null"] },
+    "memory_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "reopen_mode": {
+      "enum": ["none", "cold_reopen", "warm_reopen", "in_memory"]
+    },
+    "status": {
+      "enum": ["ok", "skipped_unsupported", "warm_only_no_root", "oom", "error"]
+    },
+    "error": { "type": ["string", "null"] },
+    "parity_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "queries": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/queryResult" }
+    },
+    "caveats": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "metadata": { "type": "object" }
+  },
+  "$defs": {
+    "hardware": {
+      "type": "object",
+      "required": ["os", "arch", "cpu_count", "total_memory_bytes"],
+      "properties": {
+        "hostname": { "type": "string" },
+        "os": { "type": "string", "minLength": 1 },
+        "kernel": { "type": "string" },
+        "arch": { "type": "string", "minLength": 1 },
+        "cpu_model": { "type": "string" },
+        "cpu_count": { "type": "integer", "minimum": 1 },
+        "total_memory_bytes": { "type": "integer", "minimum": 1 },
+        "python_version": { "type": "string" },
+        "storage_kind": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "timings": {
+      "type": "object",
+      "properties": {
+        "load_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "compact_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "reopen_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "extract_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "query_total_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "query_seconds_by_id": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0 }
+        },
+        "oltp_lookup_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "oltp_insert_seconds": { "type": ["number", "null"], "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "queryResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "elapsed_seconds", "row_count", "result_sha256", "error"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^Q[0-9]{2}$" },
+        "status": {
+          "enum": ["ok", "skipped_unsupported", "warm_only_no_root", "oom", "error"]
+        },
+        "elapsed_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "row_count": { "type": ["integer", "null"], "minimum": 0 },
+        "result_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "offset_tie_sensitive": { "type": "boolean" },
+        "cache_state": {
+          "enum": ["cold", "warm", "warm_only_no_root"]
+        },
+        "error": { "type": ["string", "null"] }
+      }
+    },
+    "sitePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "generated_at",
+        "repos",
+        "hardware",
+        "stages",
+        "spotlight_queries",
+        "caveats"
+      ],
+      "properties": {
+        "schema_version": { "const": "treedb_python_embedded_site_payload/v1" },
+        "tier": {
+          "enum": ["synthetic", "cb-100k", "cb-1m", "cb-10m", "cb-100m"]
+        },
+        "generated_at": { "type": "string", "minLength": 1 },
+        "repos": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "hardware": { "$ref": "#/$defs/hardware" },
+        "stages": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "type": "object" }
+        },
+        "spotlight_queries": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^Q[0-9]{2}$" },
+          "uniqueItems": true
+        },
+        "caveats": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}
