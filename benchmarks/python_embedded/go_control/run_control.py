@@ -447,7 +447,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         Path(args.out).write_text(payload + "\n", encoding="utf-8")
     else:
         print(payload)
-    return 0
+    return 1 if result.get("status") == "error" else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

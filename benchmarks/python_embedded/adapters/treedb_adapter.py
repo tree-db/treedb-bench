@@ -670,6 +670,14 @@ class TreeDBAdapter(EmbeddedAdapter):
             )
             effective_sizing = self._active_sizing or STAGE_4B_SIZING_CHOICE
         else:
+            if work_dir is not None and self._work_dir is not None:
+                req_dir = Path(work_dir).resolve()
+                active_dir = self._work_dir.resolve()
+                if req_dir != active_dir:
+                    raise ValueError(
+                        f"Stage 4B work_dir {str(req_dir)!r} does not match open handle "
+                        f"work_dir {str(active_dir)!r}; close() and reopen with the requested directory"
+                    )
             profile = self._active_profile or self.profile
             schema_mode = self._active_schema_durability_mode or self.schema_durability_mode
             effective_sizing = self._active_sizing or self.sizing

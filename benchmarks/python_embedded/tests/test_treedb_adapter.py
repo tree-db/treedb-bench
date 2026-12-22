@@ -356,6 +356,13 @@ def test_stage_4b_rejects_profile_mismatch_on_open_handle(tmp_path: Path) -> Non
     s4b = adapter.run_stage_4b(num_lookups=2, num_inserts=2)
     assert s4b["profile"] == "command_wal_durable"
     assert s4b["durability_mode"] == "strict_durable"
+
+    # Reject explicit work_dir pointing to a different directory on an open handle.
+    other_dir = tmp_path / "other_db"
+    exec_count_before_dir = sum(1 for entry in fake_mod.log if entry[0] == "execute")
+    with pytest.raises(ValueError, match="does not match open handle work_dir"):
+        adapter.run_stage_4b(num_lookups=2, num_inserts=2, work_dir=other_dir)
+    assert sum(1 for entry in fake_mod.log if entry[0] == "execute") == exec_count_before_dir
     adapter.close()
 
 
@@ -578,3 +585,29 @@ def test_live_treedb_no_wal_fast_behavior(tmp_path: Path) -> None:
         assert s4b["num_inserts"] == 25
     finally:
         row_adapter.close()
+
+
+def test_go_control_main_returns_nonzero_on_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from go_control import run_control as rc
+
+    out_file = tmp_path / "control.json"
+    monkeypatch.setattr(
+        rc,
+        "run_go_control",
+        lambda *args, **kwargs: {"status": "error", "stage": "4C", "error": "timeout"},
+    )
+    code = rc.main(
+        [
+            "--binary",
+            "/usr/local/bin/clickbench_treedb",
+            "--db-dir",
+            str(tmp_path / "db"),
+            "--tier",
+            "synthetic",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert code == 1
+    assert out_file.exists()
+    assert json.loads(out_file.read_text(encoding="utf-8"))["status"] == "error"
