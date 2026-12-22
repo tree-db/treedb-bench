@@ -513,14 +513,51 @@ def _bipartite_rows_match(
 ) -> bool:
     if len(left) != len(right):
         return False
-    n = len(left)
+    # Fast exact-equality pre-pass avoids quadratic matching & recursion on duplicate rows (e.g., Q19).
+    def _exact_sig(row: Sequence[Any]) -> str:
+        vals = [
+            normalize_value(
+                v,
+                rel_tol=rel_tol,
+                column_name=(columns[idx] if columns and idx < len(columns) else None),
+                coerce_numeric_strings=coerce_numeric_strings,
+            )
+            for idx, v in enumerate(row)
+        ]
+        return json.dumps(vals, ensure_ascii=False, separators=(",", ":"))
+
+    rem_right: dict[str, list[Sequence[Any]]] = {}
+    for rb in right:
+        rem_right.setdefault(_exact_sig(rb), []).append(rb)
+
+    unmatched_left: list[Sequence[Any]] = []
+    for ra in left:
+        sig = _exact_sig(ra)
+        bucket = rem_right.get(sig)
+        if bucket:
+            for idx, rb in enumerate(bucket):
+                if _rows_equal(ra, rb, columns=columns, rel_tol=rel_tol, coerce_numeric_strings=coerce_numeric_strings):
+                    bucket.pop(idx)
+                    break
+            else:
+                unmatched_left.append(ra)
+        else:
+            unmatched_left.append(ra)
+
+    if not unmatched_left:
+        return True
+    unmatched_right: list[Sequence[Any]] = [rb for bucket in rem_right.values() for rb in bucket]
+    n = len(unmatched_left)
+    if n != len(unmatched_right):
+        return False
+
     adj: list[list[int]] = [
         [
             j
             for j in range(n)
             if _rows_equal(
-                left[i],
-                right[j],
+                unmatched_left[i],
+                unmatched_right[j],
                 columns=columns,
                 rel_tol=rel_tol,
                 coerce_numeric_strings=coerce_numeric_strings,
@@ -528,21 +565,34 @@ def _bipartite_rows_match(
         ]
         for i in range(n)
     ]
+    match_l = [-1] * n
     match_r = [-1] * n
-
-    def _dfs(u: int, seen: list[bool]) -> bool:
-        for v in adj[u]:
-            if seen[v]:
-                continue
-            seen[v] = True
-            if match_r[v] == -1 or _dfs(match_r[v], seen):
-                match_r[v] = u
-                return True
-        return False
-
-    for u in range(n):
-        if not _dfs(u, [False] * n):
+    # Iterative augmenting-path search (no recursion limit).
+    for start in range(n):
+        seen = [False] * n
+        parent_r = [-1] * n
+        stack: list[int] = [start]
+        found_r = -1
+        while stack and found_r == -1:
+            u = stack.pop()
+            for v in adj[u]:
+                if seen[v]:
+                    continue
+                seen[v] = True
+                parent_r[v] = u
+                if match_r[v] == -1:
+                    found_r = v
+                    break
+                stack.append(match_r[v])
+        if found_r == -1:
             return False
+        cur_r = found_r
+        while cur_r != -1:
+            prev_u = parent_r[cur_r]
+            next_r = match_l[prev_u]
+            match_r[cur_r] = prev_u
+            match_l[prev_u] = cur_r
+            cur_r = next_r
     return True
 
 

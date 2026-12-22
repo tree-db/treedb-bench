@@ -269,6 +269,8 @@ def test_canonical_digest_invariance_float_and_type_affinity() -> None:
     assert results_match([(True,)], [(1,)])
     assert results_match([(0.0,), (1.5e-6,)], [(0.75e-6,), (0.0,)])
     assert results_match([(0.0,), (1.5e-6,)], [(0.0,), (0.75e-6,)])
+    # Duplicate rows exceeding Python's default recursion limit must match cleanly.
+    assert results_match([(435090932899640449,)] * 1200, [(435090932899640449,)] * 1200)
     assert is_offset_tie_sensitive("Q08") and is_offset_tie_sensitive("Q23")
 
 
