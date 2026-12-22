@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import platform
@@ -139,12 +140,60 @@ def _run_git_cmd(args: Sequence[str], cwd: Path) -> str | None:
     return None
 
 
-def collect_git_info(repo_root: Path | None = None) -> tuple[dict[str, str], bool]:
-    """Return ``(git_shas, is_dirty)`` for the benchmark repository."""
+def _is_ignored_generated_path(rel_path: str, exclude_rel_prefixes: Sequence[str]) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if norm.startswith('"') and norm.endswith('"'):
+        norm = norm[1:-1]
+    parts = [p for p in norm.split("/") if p]
+    if "__pycache__" in parts or norm.endswith((".pyc", ".pyo", ".pyd")):
+        return True
+    if norm == "out_pybench" or norm.startswith("out_pybench/"):
+        return True
+    for prefix in exclude_rel_prefixes:
+        pnorm = prefix.replace("\\", "/").strip("/")
+        if not pnorm:
+            continue
+        if norm == pnorm or norm.startswith(pnorm + "/"):
+            return True
+    return False
+
+
+def collect_git_info(
+    repo_root: Path | None = None,
+    *,
+    exclude_paths: Sequence[Path] | None = None,
+) -> tuple[dict[str, str], bool]:
+    """Return ``(git_shas, is_dirty)`` for the benchmark repository.
+
+    Excludes Python bytecode (``__pycache__``, ``*.py[cod]``), the documented
+    ``out_pybench`` directory, and any explicit ``exclude_paths`` under the repo
+    so generated harness artifacts never mark a clean checkout dirty.
+    """
     root = repo_root or _THIS_DIR
     sha = _run_git_cmd(["rev-parse", "HEAD"], root) or "0000000"
-    status = _run_git_cmd(["status", "--porcelain"], root)
-    is_dirty = bool(status and status.strip())
+    toplevel_str = _run_git_cmd(["rev-parse", "--show-toplevel"], root)
+    toplevel = Path(toplevel_str).resolve() if toplevel_str else root.resolve()
+
+    exclude_rel_prefixes: list[str] = []
+    for p in exclude_paths or ():
+        try:
+            rel = Path(p).resolve().relative_to(toplevel)
+            exclude_rel_prefixes.append(str(rel))
+        except ValueError:
+            continue
+
+    status = _run_git_cmd(["status", "--porcelain", "-uall"], root)
+    is_dirty = False
+    if status:
+        for line in status.splitlines():
+            if not line.strip():
+                continue
+            path_part = line[3:].strip() if len(line) > 3 else line.strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            if not _is_ignored_generated_path(path_part, exclude_rel_prefixes):
+                is_dirty = True
+                break
     return {"treedb_bench": sha}, is_dirty
 
 
@@ -301,6 +350,18 @@ def parse_engines(raw: str) -> list[str]:
     return out
 
 
+def _normalize_polars_mode(mode: str) -> tuple[str, bool]:
+    """Map a Polars engine spec mode to ``(canonical_mode, streaming)``."""
+    mode_l = mode.strip().lower()
+    if mode_l == "streaming":
+        return "parquet_scan", True
+    if mode_l == "sorted_zstd_streaming":
+        return "sorted_zstd", True
+    if mode_l:
+        return mode_l, False
+    return "parquet_scan", False
+
+
 def _adapter_info_for_spec(spec: str) -> tuple[str, str]:
     """Return ``(durability_mode, default_reopen_mode)`` for an engine spec."""
     base = spec.split(":", 1)[0].lower()
@@ -310,7 +371,8 @@ def _adapter_info_for_spec(spec: str) -> tuple[str, str]:
             return "ephemeral", "in_memory"
         return "strict_durable", "warm_reopen"
     if base == "polars":
-        if mode == "sorted_zstd":
+        canon_mode, _streaming = _normalize_polars_mode(mode)
+        if canon_mode == "sorted_zstd":
             return "strict_durable", "warm_reopen"
         return "ephemeral", "in_memory"
     if base == "sqlite":
@@ -346,11 +408,24 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 pass
 
 
+def _file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of ``path`` using bounded chunk reads."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _input_signature(parquet_path: Path, tier: str, synthetic_rows: int) -> dict[str, Any]:
     resolved = parquet_path.resolve()
     return {
         "parquet_path": str(resolved),
         "input_parquet_bytes": resolved.stat().st_size,
+        "input_parquet_sha256": _file_sha256(resolved),
         "tier": tier,
         "synthetic_rows": int(synthetic_rows) if tier == "synthetic" else None,
     }
@@ -367,10 +442,13 @@ def _write_input_manifest(
     signature: Mapping[str, Any],
     *,
     stage_2_compacted: bool = False,
+    treedb_profile: str | None = None,
 ) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     payload = dict(signature)
     payload["stage_2_compacted"] = bool(stage_2_compacted)
+    if treedb_profile is not None:
+        payload["treedb_profile"] = str(treedb_profile)
     _atomic_write_text(work_dir / INPUT_MANIFEST_NAME, json.dumps(payload, indent=2) + "\n")
 
 
@@ -395,7 +473,7 @@ def _verify_input_manifest(work_dir: Path, expected: Mapping[str, Any]) -> None:
             f"Work directory {work_dir} has existing database files without {INPUT_MANIFEST_NAME}; "
             "refusing to reopen a database from an unverified input. Use a fresh --out directory or re-run Stage 1."
         )
-    for key in ("parquet_path", "input_parquet_bytes", "tier", "synthetic_rows"):
+    for key in ("parquet_path", "input_parquet_bytes", "input_parquet_sha256", "tier", "synthetic_rows"):
         if manifest.get(key) != expected.get(key):
             raise RuntimeError(
                 f"Work directory {work_dir} was built for a different input "
@@ -418,15 +496,7 @@ def build_adapter(spec: str, *, durability_mode: str | None = None) -> EmbeddedA
     if base == "polars":
         from adapters.polars_adapter import PolarsAdapter
 
-        streaming = False
-        eff_mode = "parquet_scan"
-        if mode == "streaming":
-            streaming = True
-        elif mode == "sorted_zstd_streaming":
-            eff_mode = "sorted_zstd"
-            streaming = True
-        elif mode:
-            eff_mode = mode
+        eff_mode, streaming = _normalize_polars_mode(mode)
         return PolarsAdapter(mode=eff_mode, streaming=streaming, engine_id=spec)
     if base == "sqlite":
         from adapters.sqlite_adapter import SQLiteAdapter, _synchronous_pragma_for_mode
@@ -797,7 +867,7 @@ def _check_stage_4c_prerequisite(
             False,
             f"Stage 4C refused: {work_dir} is missing {INPUT_MANIFEST_NAME}",
         )
-    for key in ("parquet_path", "input_parquet_bytes", "tier", "synthetic_rows"):
+    for key in ("parquet_path", "input_parquet_bytes", "input_parquet_sha256", "tier", "synthetic_rows"):
         if manifest.get(key) != expected_sig.get(key):
             return (
                 False,
@@ -824,7 +894,10 @@ def _run_worker(args: argparse.Namespace) -> int:
     result_path = Path(args.result_path).resolve()
     result_path.parent.mkdir(parents=True, exist_ok=True)
 
-    git_shas, is_dirty = collect_git_info(_THIS_DIR)
+    exclude_paths: list[Path] = []
+    if result_path.parent.name == "results":
+        exclude_paths.append(result_path.parent.parent)
+    git_shas, is_dirty = collect_git_info(_THIS_DIR, exclude_paths=exclude_paths)
     hardware = collect_hardware()
     mem_limit_bytes = (
         (int(args.memory_limit_gb) << 30) if args.memory_limit_gb else detect_memory_limit_bytes()
@@ -900,7 +973,55 @@ def _run_worker(args: argparse.Namespace) -> int:
                 metadata=metadata,
             )
         else:
-            from go_control.run_control import run_go_control
+            from go_control.run_control import map_go_profile, run_go_control
+
+            manifest = _read_input_manifest(work_dir) or {}
+            control_profile = (
+                str(manifest["treedb_profile"])
+                if manifest.get("treedb_profile")
+                else (args.durability_mode or "command_wal_durable")
+            )
+            try:
+                mapped_profile = map_go_profile(control_profile)
+            except ValueError as exc:
+                sr = _make_skipped_result(
+                    tier=tier,
+                    engine_spec="treedb_go_control",
+                    stage=stage,
+                    reason=f"Stage 4C skipped: {exc}",
+                    input_parquet_bytes=input_parquet_bytes,
+                    git_shas=git_shas,
+                    hardware=hardware,
+                    cache_state=cache_state,
+                    memory_limit_bytes=mem_limit_bytes,
+                    caveats=caveats,
+                    metadata={**metadata, "source_engine": engine_spec, "treedb_profile": control_profile},
+                )
+                payload = sr.to_dict()
+                validate_result_dict(payload)
+                _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
+                return 0
+            if mapped_profile == "fast":
+                sr = _make_skipped_result(
+                    tier=tier,
+                    engine_spec="treedb_go_control",
+                    stage=stage,
+                    reason=(
+                        f"Stage 4C skipped: Stage 2 TreeDB profile {control_profile!r} maps to 'fast', "
+                        "which cmd/clickbench_treedb rejects for its column engine"
+                    ),
+                    input_parquet_bytes=input_parquet_bytes,
+                    git_shas=git_shas,
+                    hardware=hardware,
+                    cache_state=cache_state,
+                    memory_limit_bytes=mem_limit_bytes,
+                    caveats=caveats,
+                    metadata={**metadata, "source_engine": engine_spec, "treedb_profile": control_profile},
+                )
+                payload = sr.to_dict()
+                validate_result_dict(payload)
+                _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
+                return 0
 
             go_queries = _to_go_control_queries(args.queries)
             go_cache_state = "warm" if cache_state == "cold" else cache_state
@@ -914,7 +1035,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                 work_dir,
                 tier=tier,
                 input_parquet_bytes=input_parquet_bytes,
-                profile=args.durability_mode or "command_wal_durable",
+                profile=control_profile,
                 queries=go_queries,
                 tries=args.tries,
                 cache_state=go_cache_state,
@@ -923,6 +1044,8 @@ def _run_worker(args: argparse.Namespace) -> int:
             )
             go_meta = dict(go_res.get("metadata") or {})
             go_meta["go_sql_max_memory_bytes"] = go_res.get("memory_limit_bytes")
+            go_meta["source_engine"] = engine_spec
+            go_meta["treedb_profile"] = control_profile
             go_meta.update(metadata)
             go_res["metadata"] = go_meta
             go_res["memory_limit_bytes"] = mem_limit_bytes
@@ -945,14 +1068,54 @@ def _run_worker(args: argparse.Namespace) -> int:
     status = "ok"
     error_msg: str | None = None
     reopen_mode = reopen_mode_default
-    version = adapter.engine_version()
     effective_stage_cache_state = cache_state
+    try:
+        version = adapter.engine_version()
+    except (ImportError, NotImplementedError) as exc:
+        adapter.close()
+        sr = _make_skipped_result(
+            tier=tier,
+            engine_spec=engine_spec,
+            stage=stage,
+            reason=str(exc),
+            input_parquet_bytes=input_parquet_bytes,
+            git_shas=git_shas,
+            hardware=hardware,
+            cache_state=cache_state,
+            memory_limit_bytes=mem_limit_bytes,
+            caveats=caveats,
+            metadata=metadata,
+        )
+        payload = sr.to_dict()
+        validate_result_dict(payload)
+        _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
+        return 0
+
+    def _adapter_treedb_profile() -> str | None:
+        if engine_spec.split(":", 1)[0].strip().lower() != "treedb":
+            return None
+        prof = getattr(adapter, "_active_profile", None) or getattr(adapter, "profile", None)
+        return str(prof) if prof else None
+
+    def _needs_polars_source_init() -> bool:
+        return (
+            engine_spec.split(":", 1)[0].strip().lower() == "polars"
+            and getattr(adapter, "mode", None) == "sorted_zstd"
+            and getattr(adapter, "_parquet_path", None) is None
+        )
 
     try:
         if stage == "stage_1_load":
+            # Invalidate any stale derived Polars artifact from a previous input.
+            (work_dir / "hits_sorted_zstd.parquet").unlink(missing_ok=True)
             load_sec = adapter.load(parquet_path, work_dir, durability_mode=durability_mode)
             timings["load_seconds"] = load_sec
-            _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+            _write_input_manifest(
+                work_dir,
+                expected_sig,
+                stage_2_compacted=False,
+                treedb_profile=_adapter_treedb_profile(),
+            )
         elif stage == "stage_2_compact":
             if _has_work_dir_contents(work_dir):
                 _verify_input_manifest(work_dir, expected_sig)
@@ -963,20 +1126,41 @@ def _run_worker(args: argparse.Namespace) -> int:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
-                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+                    _write_input_manifest(
+                        work_dir,
+                        expected_sig,
+                        stage_2_compacted=False,
+                        treedb_profile=_adapter_treedb_profile(),
+                    )
                 else:
                     timings["reopen_seconds"] = reopen_sec
+                    if _needs_polars_source_init():
+                        timings["load_seconds"] = adapter.load(
+                            parquet_path, work_dir, durability_mode=durability_mode
+                        )
             else:
                 timings["load_seconds"] = adapter.load(
                     parquet_path, work_dir, durability_mode=durability_mode
                 )
-                _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+            # Clear any prior stage_2_compacted marker before mutating storage.
+            _write_input_manifest(
+                work_dir,
+                expected_sig,
+                stage_2_compacted=False,
+                treedb_profile=_adapter_treedb_profile(),
+            )
             compact_sec = adapter.compact()
             timings["compact_seconds"] = compact_sec
             if compact_sec is None:
                 metadata["compact_note"] = "no-op for engine mode"
-            _write_input_manifest(work_dir, expected_sig, stage_2_compacted=True)
+            _write_input_manifest(
+                work_dir,
+                expected_sig,
+                stage_2_compacted=True,
+                treedb_profile=_adapter_treedb_profile(),
+            )
         elif stage == "stage_3a_queries":
+            did_load = False
             if _has_work_dir_contents(work_dir):
                 _verify_input_manifest(work_dir, expected_sig)
                 try:
@@ -985,17 +1169,39 @@ def _run_worker(args: argparse.Namespace) -> int:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
-                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+                    did_load = True
+                    _write_input_manifest(
+                        work_dir,
+                        expected_sig,
+                        stage_2_compacted=False,
+                        treedb_profile=_adapter_treedb_profile(),
+                    )
                 else:
                     timings["reopen_seconds"] = reopen_sec
             else:
                 timings["load_seconds"] = adapter.load(
                     parquet_path, work_dir, durability_mode=durability_mode
                 )
-                _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+                did_load = True
+                _write_input_manifest(
+                    work_dir,
+                    expected_sig,
+                    stage_2_compacted=False,
+                    treedb_profile=_adapter_treedb_profile(),
+                )
 
             if hasattr(adapter, "reopen_mode"):
                 metadata["adapter_reopen_mode"] = str(getattr(adapter, "reopen_mode"))
+
+            q_initial_cache = cache_state
+            q_cold_drop = cold_drop_performed
+            if did_load and cold_drop_performed:
+                q_initial_cache = "warm"
+                q_cold_drop = False
+                caveats.append(
+                    "Pre-stage page-cache drop was performed (cold_drop_performed=true) before load(), "
+                    "which warmed the database pages; query timings are labeled 'warm'."
+                )
 
             qids = _select_query_ids(args.queries)
             (
@@ -1010,8 +1216,8 @@ def _run_worker(args: argparse.Namespace) -> int:
                 adapter,
                 qids=qids,
                 tries=int(args.tries),
-                initial_cache_state=cache_state,
-                cold_drop_performed=cold_drop_performed,
+                initial_cache_state=q_initial_cache,
+                cold_drop_performed=q_cold_drop,
             )
             caveats.extend(q_caveats)
             timings["query_total_seconds"] = total_sec
@@ -1049,6 +1255,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                 )
             else:
                 metadata["stage_4a_mode"] = engine_spec
+                did_load_or_compact = False
                 if _has_work_dir_contents(work_dir):
                     _verify_input_manifest(work_dir, expected_sig)
                     try:
@@ -1057,15 +1264,45 @@ def _run_worker(args: argparse.Namespace) -> int:
                         timings["load_seconds"] = adapter.load(
                             parquet_path, work_dir, durability_mode=durability_mode
                         )
-                        _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+                        did_load_or_compact = True
+                        _write_input_manifest(
+                            work_dir,
+                            expected_sig,
+                            stage_2_compacted=False,
+                            treedb_profile=_adapter_treedb_profile(),
+                        )
+                    else:
+                        if _needs_polars_source_init():
+                            timings["load_seconds"] = adapter.load(
+                                parquet_path, work_dir, durability_mode=durability_mode
+                            )
+                            did_load_or_compact = True
                 else:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
-                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+                    did_load_or_compact = True
+                    _write_input_manifest(
+                        work_dir,
+                        expected_sig,
+                        stage_2_compacted=False,
+                        treedb_profile=_adapter_treedb_profile(),
+                    )
                 compact_sec = adapter.compact()
                 if compact_sec is not None:
                     timings["compact_seconds"] = compact_sec
+                    did_load_or_compact = True
+
+                q_initial_cache = cache_state
+                q_cold_drop = cold_drop_performed
+                if did_load_or_compact and cold_drop_performed:
+                    q_initial_cache = "warm"
+                    q_cold_drop = False
+                    caveats.append(
+                        "Pre-stage page-cache drop was performed (cold_drop_performed=true) before load/compaction, "
+                        "which warmed the data; post-compaction query timings are labeled 'warm'."
+                    )
+
                 qids = _select_query_ids(args.queries)
                 (
                     queries_out,
@@ -1079,8 +1316,8 @@ def _run_worker(args: argparse.Namespace) -> int:
                     adapter,
                     qids=qids,
                     tries=int(args.tries),
-                    initial_cache_state=cache_state,
-                    cold_drop_performed=cold_drop_performed,
+                    initial_cache_state=q_initial_cache,
+                    cold_drop_performed=q_cold_drop,
                 )
                 caveats.extend(q_caveats)
                 timings["query_total_seconds"] = total_sec
@@ -1229,11 +1466,15 @@ def evaluate_parity(
 
     for res in other_results:
         eng = str(res.get("engine", ""))
+        eng_queries = res.get("queries", [])
+        seen_qids: set[str] = set()
         eng_compared = 0
-        for q in res.get("queries", []):
-            if q.get("status") != "ok":
-                continue
+        for q in eng_queries:
             qid = str(q["id"])
+            seen_qids.add(qid)
+            if q.get("status") != "ok":
+                missing_coverage.append(f"{eng}:{qid} status={q.get('status')}")
+                continue
             ref_q = ref_queries.get(qid)
             if ref_q is None:
                 missing_coverage.append(f"{eng}:{qid} missing in reference")
@@ -1265,6 +1506,9 @@ def evaluate_parity(
                     warnings.append(f"[tie-sensitive] {msg}")
                 else:
                     mismatches.append(msg)
+        for qid in sorted(ref_queries.keys()):
+            if qid not in seen_qids:
+                missing_coverage.append(f"{eng}:{qid} missing in comparator")
         if eng_compared == 0:
             missing_coverage.append(f"{eng}: 0 queries compared")
 
@@ -1283,6 +1527,15 @@ def evaluate_parity(
             "parity_ok": None,
             "compared_queries": 0,
             "missing_coverage": missing_coverage or ["0 queries compared across engines"],
+            "warnings": warnings,
+            "error": None,
+        }
+    if missing_coverage:
+        return {
+            "parity_status": "partial",
+            "parity_ok": None,
+            "compared_queries": compared_queries,
+            "missing_coverage": missing_coverage,
             "warnings": warnings,
             "error": None,
         }
@@ -1395,7 +1648,8 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
         )
         return 2
 
-    git_shas, is_dirty = collect_git_info(_THIS_DIR)
+    out_dir = Path(args.out).resolve()
+    git_shas, is_dirty = collect_git_info(_THIS_DIR, exclude_paths=[out_dir])
     if is_dirty and not args.allow_dirty:
         print(
             "ERROR: Git working tree is dirty. Commit changes or pass --allow-dirty "
@@ -1405,7 +1659,6 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
         return 2
 
     hardware = collect_hardware()
-    out_dir = Path(args.out).resolve()
     results_dir = out_dir / "results"
     work_root = out_dir / "work"
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -1575,7 +1828,7 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
 
             current_run_result_files.append(result_path.name)
             all_results.append(payload)
-            if stage == "stage_3a_queries":
+            if stage in ("stage_3a_queries", "stage_4a_secondary"):
                 stage_3a_results.append(payload)
 
     parity_eval = evaluate_parity(stage_3a_results, reference_engine="duckdb")

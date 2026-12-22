@@ -132,13 +132,35 @@ def _build_site_payload(
     hardware = dict(summary.get("hardware") or (results[0].get("hardware") if results else {}))
     grouped = _group_by_stage(results)
 
+    parity_status = summary.get("parity_status")
+    if parity_status is None:
+        raw_ok = summary.get("parity_ok")
+        parity_status = "passed" if raw_ok is True else ("failed" if raw_ok is False else "not_checked")
+    parity_error = summary.get("parity_error")
+    missing_coverage = list(summary.get("missing_coverage") or [])
+    has_summary_eligibility = "retained_evidence_eligible" in summary
+    run_eligible = (
+        bool(summary.get("retained_evidence_eligible"))
+        if has_summary_eligibility
+        else (parity_status != "failed" and not bool(summary.get("git_dirty")))
+    )
+
     stages_payload: dict[str, dict[str, Any]] = {}
     for full, short, _title in CANONICAL_STAGES:
         entries = grouped.get(full, [])
         engine_map: dict[str, Any] = {}
         for item in entries:
-            eng = str(item.get("engine", "unknown"))
-            engine_map[eng] = item
+            rec = dict(item)
+            if not run_eligible:
+                meta = dict(rec.get("metadata") or {})
+                meta["retained_evidence_eligible"] = False
+                rec["metadata"] = meta
+            eng = str(rec.get("engine", "unknown"))
+            if full == "stage_4c_go_control" and eng == "treedb_go_control":
+                src_eng = (rec.get("metadata") or {}).get("source_engine")
+                if src_eng:
+                    eng = f"{eng}:{src_eng}"
+            engine_map[eng] = rec
         stages_payload[short] = engine_map
 
     payload: dict[str, Any] = {
@@ -150,6 +172,10 @@ def _build_site_payload(
         "stages": stages_payload,
         "spotlight_queries": list(SPOTLIGHT_QUERY_IDS),
         "caveats": _collect_caveats(summary, results),
+        "retained_evidence_eligible": run_eligible,
+        "parity_status": str(parity_status),
+        "parity_error": str(parity_error) if parity_error is not None else None,
+        "missing_coverage": missing_coverage,
     }
     validate_site_payload(payload)
     return payload
@@ -332,7 +358,7 @@ def render_report_md(
                 out_dir_arg = tok.split("=", 1)[1]
         rep_out = out_dir_arg or "./out_pybench"
         report_cmd_str = shlex.join(
-            ["python3", "-E", "-s", "benchmarks/python_embedded/report.py", "--input", rep_out, "--out", rep_out]
+            [recorded_cmd[0], "-E", "-s", "benchmarks/python_embedded/report.py", "--input", rep_out, "--out", rep_out]
         )
         lines.extend(
             [

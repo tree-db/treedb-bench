@@ -61,7 +61,11 @@ def test_runner_synthetic_isolation_schema_parity_and_report(tmp_path: Path) -> 
     assert summary_path.exists()
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["tier"] == "synthetic"
-    assert summary["parity_ok"] is True
+    # sqlite skips unsupported spotlight queries (e.g. Q28 regex), so coverage is partial.
+    assert summary["parity_status"] == "partial"
+    assert summary["parity_ok"] is None
+    assert summary["compared_queries"] > 0
+    assert summary["missing_coverage"]
     assert summary["hardware"]["cpu_count"] >= 1
     assert summary["hardware"]["total_memory_bytes"] >= 1
     assert "treedb_bench" in summary["git_shas"]
@@ -175,7 +179,7 @@ def test_runner_memory_limit_skips_when_systemd_unavailable(
     monkeypatch.setattr(
         runner_mod,
         "collect_git_info",
-        lambda _root=None: ({"treedb_bench": "a" * 40}, is_dirty),
+        lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, is_dirty),
     )
     monkeypatch.setattr(
         runner_mod,
@@ -294,7 +298,7 @@ def test_runner_stale_result_unlinked_and_nonzero_worker_fails(
     monkeypatch.setattr(
         runner_mod,
         "collect_git_info",
-        lambda _root=None: ({"treedb_bench": "a" * 40}, False),
+        lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False),
     )
 
     def _crash_worker(*_args, **_kwargs):
@@ -457,7 +461,7 @@ def test_stage_4c_default_spotlight_and_prereq_and_memory_budget(
         }
 
     monkeypatch.setattr(gc_mod, "run_go_control", _fake_run_go_control)
-    monkeypatch.setattr(runner_mod, "collect_git_info", lambda _r=None: ({"treedb_bench": "a" * 40}, False))
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
     res_path = tmp_path / "out" / "results" / "treedb__stage_4c_go_control.json"
     args = runner_mod.build_parser().parse_args(
         [
@@ -523,3 +527,395 @@ def test_stage_4a_executes_secondary_duckdb_mode(tmp_path: Path) -> None:
     assert payload["status"] == "ok"
     assert payload["metadata"]["stage_4a_mode"] == "duckdb:compacted_zstd_sorted"
     assert len(payload["queries"]) == 2
+
+
+def test_polars_sorted_zstd_streaming_alias_and_recompact_after_stage2(tmp_path: Path) -> None:
+    assert runner_mod._adapter_info_for_spec("polars:sorted_zstd_streaming") == (
+        "strict_durable",
+        "warm_reopen",
+    )
+    out_dir = tmp_path / "polars_recompact"
+    proc = _run_isolated(
+        RUNNER_SCRIPT,
+        "--tier",
+        "synthetic",
+        "--engines",
+        "polars:sorted_zstd_streaming",
+        "--stages",
+        "1,2,4a",
+        "--queries",
+        "Q00",
+        "--tries",
+        "1",
+        "--synthetic-rows",
+        "30",
+        "--drop-caches",
+        "off",
+        "--allow-dirty",
+        "--out",
+        str(out_dir),
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    s4a = json.loads(
+        (out_dir / "results" / "polars_sorted_zstd_streaming__stage_4a_secondary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert s4a["status"] == "ok"
+    assert s4a["durability_mode"] == "strict_durable"
+    assert s4a["reopen_mode"] == "warm_reopen"
+    assert s4a["queries"][0]["row_count"] == 1
+
+    # Stage 1 reload with a different row count in the same out dir invalidates old sorted artifact.
+    pq_new = runner_mod._ensure_dataset_parquet(
+        "synthetic",
+        data_dir=tmp_path / "data_new",
+        explicit_parquet=None,
+        out_dir=out_dir,
+        synthetic_rows=45,
+    )
+    work_dir = out_dir / "work" / "polars_sorted_zstd_streaming"
+    assert (work_dir / "hits_sorted_zstd.parquet").exists()
+    adapter = runner_mod.build_adapter("polars:sorted_zstd_streaming")
+    adapter.load(pq_new, work_dir)
+    assert not (work_dir / "hits_sorted_zstd.parquet").exists()
+
+
+def test_input_manifest_rejects_equal_size_replaced_file(tmp_path: Path) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"ABCD1234")
+    sig1 = runner_mod._input_signature(pq, "cb-100k", 0)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "index.db").write_text("x", encoding="utf-8")
+    runner_mod._write_input_manifest(work_dir, sig1, stage_2_compacted=True)
+
+    # Replace in place with identical byte length, different bytes.
+    pq.write_bytes(b"WXYZ5678")
+    sig2 = runner_mod._input_signature(pq, "cb-100k", 0)
+    assert sig1["input_parquet_bytes"] == sig2["input_parquet_bytes"]
+    assert sig1["input_parquet_sha256"] != sig2["input_parquet_sha256"]
+
+    with pytest.raises(RuntimeError, match="input_parquet_sha256"):
+        runner_mod._verify_input_manifest(work_dir, sig2)
+    ok, reason = runner_mod._check_stage_4c_prerequisite("treedb", work_dir, sig2)
+    assert not ok and "input_parquet_sha256" in (reason or "")
+
+
+def test_stage2_clears_marker_before_failed_recompact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"PARQTEST")
+    sig = runner_mod._input_signature(pq, "synthetic", 10)
+    work_dir = tmp_path / "work" / "treedb"
+    work_dir.mkdir(parents=True)
+    (work_dir / "index.db").write_text("db", encoding="utf-8")
+    runner_mod._write_input_manifest(work_dir, sig, stage_2_compacted=True, treedb_profile="command_wal_durable")
+
+    class _FailingCompactAdapter:
+        def engine_version(self) -> str:
+            return "test"
+
+        def reopen(self, _work_dir: Path) -> float:
+            return 0.01
+
+        def compact(self) -> float:
+            raise RuntimeError("compact exploded")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "build_adapter", lambda *_a, **_kw: _FailingCompactAdapter())
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    res_path = tmp_path / "out" / "results" / "treedb__stage_2_compact.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "treedb",
+            "--stage",
+            "stage_2_compact",
+            "--parquet",
+            str(pq),
+            "--work-dir",
+            str(work_dir),
+            "--result-path",
+            str(res_path),
+            "--synthetic-rows",
+            "10",
+            "--drop-caches",
+            "off",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 1
+    ok, reason = runner_mod._check_stage_4c_prerequisite("treedb", work_dir, sig)
+    assert not ok and "Stage 2" in (reason or "")
+
+
+def test_stage_4c_uses_stage2_profile_and_skips_fast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"PARQFAST")
+    sig = runner_mod._input_signature(pq, "synthetic", 10)
+    work_dir = tmp_path / "work" / "treedb_no_wal_fast"
+    work_dir.mkdir(parents=True)
+    (work_dir / "index.db").write_text("db", encoding="utf-8")
+    runner_mod._write_input_manifest(work_dir, sig, stage_2_compacted=True, treedb_profile="no_wal_fast")
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    res_path = tmp_path / "out" / "results" / "treedb_no_wal_fast__stage_4c_go_control.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "treedb:no_wal_fast",
+            "--stage",
+            "stage_4c_go_control",
+            "--parquet",
+            str(pq),
+            "--work-dir",
+            str(work_dir),
+            "--result-path",
+            str(res_path),
+            "--synthetic-rows",
+            "10",
+            "--drop-caches",
+            "off",
+            "--go-control-binary",
+            "/bin/echo",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 0
+    payload = json.loads(res_path.read_text(encoding="utf-8"))
+    runner_mod.validate_result_dict(payload)
+    assert payload["status"] == "skipped_unsupported"
+    assert "no_wal_fast" in (payload["error"] or "")
+    assert payload["metadata"]["source_engine"] == "treedb:no_wal_fast"
+
+
+def test_worker_skips_cleanly_when_adapter_version_raises_importerror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"PARQ")
+
+    class _MissingWheelAdapter:
+        def engine_version(self) -> str:
+            raise ImportError("treedb-embedded wheel not installed")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "build_adapter", lambda *_a, **_kw: _MissingWheelAdapter())
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    res_path = tmp_path / "out" / "results" / "treedb__stage_1_load.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "treedb",
+            "--stage",
+            "stage_1_load",
+            "--parquet",
+            str(pq),
+            "--work-dir",
+            str(tmp_path / "work"),
+            "--result-path",
+            str(res_path),
+            "--drop-caches",
+            "off",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 0
+    payload = json.loads(res_path.read_text(encoding="utf-8"))
+    runner_mod.validate_result_dict(payload)
+    assert payload["status"] == "skipped_unsupported"
+    assert "wheel" in (payload["error"] or "").lower()
+
+
+def test_post_load_query_after_cold_drop_labeled_warm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"PARQ")
+
+    class _SimpleAdapter:
+        def engine_version(self) -> str:
+            return "1.0"
+
+        def load(self, *_a, **_kw) -> float:
+            return 0.01
+
+        def run_query(self, _qid: str, _sql: str):
+            return [(1,)], ["c"]
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "build_adapter", lambda *_a, **_kw: _SimpleAdapter())
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    monkeypatch.setattr(runner_mod, "_resolve_cache_state", lambda _mode: ("cold", None))
+    res_path = tmp_path / "out" / "results" / "duckdb__stage_3a_queries.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "duckdb",
+            "--stage",
+            "stage_3a_queries",
+            "--parquet",
+            str(pq),
+            "--work-dir",
+            str(tmp_path / "work_fresh"),
+            "--result-path",
+            str(res_path),
+            "--queries",
+            "Q00",
+            "--tries",
+            "1",
+            "--drop-caches",
+            "auto",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 0
+    payload = json.loads(res_path.read_text(encoding="utf-8"))
+    assert payload["cache_state"] == "warm"
+    assert payload["queries"][0]["cache_state"] == "warm"
+    assert payload["metadata"]["cold_drop_performed"] is True
+
+
+def test_evaluate_parity_reports_partial_coverage() -> None:
+    results = [
+        {
+            "engine": "duckdb",
+            "queries": [
+                {"id": "Q00", "status": "ok", "row_count": 1, "result_sha256": "a" * 64},
+                {"id": "Q01", "status": "ok", "row_count": 1, "result_sha256": "b" * 64},
+            ],
+        },
+        {
+            "engine": "polars",
+            "queries": [
+                {"id": "Q00", "status": "ok", "row_count": 1, "result_sha256": "a" * 64},
+                {"id": "Q01", "status": "skipped_unsupported", "row_count": None, "result_sha256": None},
+            ],
+        },
+    ]
+    ev = runner_mod.evaluate_parity(results, reference_engine="duckdb")
+    assert ev["parity_status"] == "partial"
+    assert ev["parity_ok"] is None
+    assert ev["compared_queries"] == 1
+    assert any("Q01" in m for m in ev["missing_coverage"])
+
+
+def test_collect_git_info_excludes_pycache_and_out_dir(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / "src.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "src.cpython-313.pyc").write_bytes(b"pyc")
+    (repo / "out_pybench").mkdir()
+    (repo / "out_pybench" / "summary.json").write_text("{}", encoding="utf-8")
+    custom_out = repo / "custom_out"
+    custom_out.mkdir()
+    (custom_out / "x.json").write_text("{}", encoding="utf-8")
+
+    _shas, dirty = runner_mod.collect_git_info(repo, exclude_paths=[custom_out])
+    assert dirty is False
+
+    (repo / "src.py").write_text("x = 2\n", encoding="utf-8")
+    _shas, dirty_after = runner_mod.collect_git_info(repo, exclude_paths=[custom_out])
+    assert dirty_after is True
+
+
+def test_report_preserves_eligibility_parity_distinct_4c_and_interpreter(tmp_path: Path) -> None:
+    out_dir = tmp_path / "rep_out"
+    results_dir = out_dir / "results"
+    results_dir.mkdir(parents=True)
+    base = {
+        "schema_version": "treedb_python_embedded_result/v1",
+        "tier": "synthetic",
+        "engine_version": "1.0.0",
+        "durability_mode": "strict_durable",
+        "cache_state": "warm",
+        "git_shas": {"treedb_bench": "abcdef1"},
+        "hardware": {"os": "linux", "arch": "x86_64", "cpu_count": 4, "total_memory_bytes": 1024},
+        "timings": {},
+        "disk_wal_excluded_bytes": 1,
+        "disk_total_bytes": 1,
+        "input_parquet_bytes": 1,
+        "peak_rss_bytes": 1,
+        "swap_in_delta": 0,
+        "swap_out_delta": 0,
+        "memory_limit_bytes": None,
+        "reopen_mode": "warm_reopen",
+        "status": "ok",
+        "error": None,
+        "parity_sha256": None,
+    }
+    r1 = {
+        **base,
+        "engine": "treedb_go_control",
+        "stage": "stage_4c_go_control",
+        "metadata": {"retained_evidence_eligible": True, "source_engine": "treedb"},
+    }
+    r2 = {
+        **base,
+        "engine": "treedb_go_control",
+        "stage": "stage_4c_go_control",
+        "metadata": {"retained_evidence_eligible": True, "source_engine": "treedb:command_wal_durable"},
+    }
+    (results_dir / "r1.json").write_text(json.dumps(r1), encoding="utf-8")
+    (results_dir / "r2.json").write_text(json.dumps(r2), encoding="utf-8")
+    summary = {
+        "tier": "synthetic",
+        "generated_at": "2026-12-22T00:00:00+00:00",
+        "git_shas": {"treedb_bench": "abcdef1"},
+        "git_dirty": False,
+        "retained_evidence_eligible": False,
+        "parity_status": "failed",
+        "parity_ok": False,
+        "parity_error": "Q00 mismatch",
+        "missing_coverage": [],
+        "hardware": base["hardware"],
+        "result_files": ["r1.json", "r2.json"],
+        "command": ["/opt/venv/bin/python", "-E", "-s", "benchmarks/python_embedded/runner.py", "--out", "./my_out"],
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    report_path, payload_path = report_mod.generate_reports(out_dir, out_dir)
+    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    runner_mod.validate_site_payload(payload)
+    assert payload["retained_evidence_eligible"] is False
+    assert payload["parity_status"] == "failed"
+    assert payload["parity_error"] == "Q00 mismatch"
+    s4c = payload["stages"]["4C"]
+    assert set(s4c.keys()) == {
+        "treedb_go_control:treedb",
+        "treedb_go_control:treedb:command_wal_durable",
+    }
+    assert all(rec["metadata"]["retained_evidence_eligible"] is False for rec in s4c.values())
+    report_md = report_path.read_text(encoding="utf-8")
+    assert "/opt/venv/bin/python -E -s benchmarks/python_embedded/report.py" in report_md

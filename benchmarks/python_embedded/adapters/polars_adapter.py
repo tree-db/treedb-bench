@@ -116,6 +116,8 @@ class PolarsAdapter(EmbeddedAdapter):
         self._parquet_path = Path(parquet_path).resolve()
         self._work_dir = Path(work_dir).resolve()
         self._work_dir.mkdir(parents=True, exist_ok=True)
+        # Invalidate any stale derived sorted artifact from a previous input.
+        (self._work_dir / "hits_sorted_zstd.parquet").unlink(missing_ok=True)
         self._active_parquet_path = self._parquet_path
 
         t0 = time.perf_counter()

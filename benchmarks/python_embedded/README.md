@@ -44,7 +44,7 @@ Example download and prefix-slice preparation:
 
 ```sh
 export TREEDB_BENCH_DATA_DIR=/path/to/clickbench-data
-python3 -E -s -c "
+.venv/bin/python -E -s -c "
 from pathlib import Path
 from benchmarks.python_embedded.datasets import atomic_download, build_prefix_slice, load_manifest
 m = load_manifest()
