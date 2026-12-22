@@ -14,8 +14,8 @@
         "filename": "hits_synthetic_1k.parquet",
         "generator": "datasets.py:generate_synthetic_dataset",
         "seed": 20261222,
-        "expected_empty_queries": [],
-        "notes": "Deterministic 1,000-row ClickBench-shaped fixture including CounterID=62 and July 2013 rows so spotlight queries return non-empty results."
+        "expected_empty_queries": ["Q27", "Q28", "Q38", "Q39", "Q40", "Q41", "Q42"],
+        "notes": "Deterministic 1,000-row ClickBench-shaped fixture including CounterID=62 and July 2013 rows. Q27/Q28 (HAVING COUNT(*) > 100000), Q38/Q39/Q41/Q42 (OFFSET >= 1000), and Q40 (too few matching rows) are expected empty."
       },
       "cb-100k": {
         "row_count": 100000,

@@ -263,6 +263,13 @@ def test_canonical_digest_invariance_float_and_type_affinity() -> None:
         [("A", 1.234565), ("B", 1.2345651)],
         [("B", 1.2345650), ("A", 1.2345652)],
     )
+    # Cross-type numeric equality in unordered bucketing + order-independent bipartite matching.
+    assert results_match([(42,)], [(decimal.Decimal("42"),)])
+    assert results_match([(42,)], [(42.0,)])
+    assert results_match([(True,)], [(1,)])
+    assert results_match([(0.0,), (1.5e-6,)], [(0.75e-6,), (0.0,)])
+    assert results_match([(0.0,), (1.5e-6,)], [(0.0,), (0.75e-6,)])
+    assert is_offset_tie_sensitive("Q08") and is_offset_tie_sensitive("Q23")
 
 
 def test_synthetic_fixture_deterministic_and_non_empty_july_2013_counter62(tmp_path: Path) -> None:

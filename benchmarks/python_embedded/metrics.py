@@ -58,9 +58,12 @@ def dir_size_bytes(root: Path | str, engine: str = "generic") -> DirSize:
         excluded = _is_wal_excluded_relpath(root_path.name, root_path.name, engine)
         return DirSize(total_bytes=sz, wal_excluded_bytes=0 if excluded else sz)
 
+    def _raise_walk_error(err: OSError) -> None:
+        raise err
+
     total = 0
     wal_excl = 0
-    for dirpath, _dirnames, filenames in os.walk(root_path):
+    for dirpath, _dirnames, filenames in os.walk(root_path, onerror=_raise_walk_error):
         dir_p = Path(dirpath)
         for name in filenames:
             full_path = dir_p / name
@@ -155,14 +158,25 @@ def _parse_cgroup_limit_file(path: Path) -> int | None:
     return None
 
 
-def _tightest_hierarchy_limit(mount_root: Path, rel_path: str, filename: str) -> int | None:
+def _tightest_hierarchy_limit(mount_root: Path, mount_point: Path, rel_path: str, filename: str) -> int | None:
+    rel_clean = "/" + rel_path.lstrip("/")
+    root_clean = "/" + str(mount_root).lstrip("/")
+    if root_clean != "/":
+        if rel_clean == root_clean:
+            sub = ""
+        elif rel_clean.startswith(root_clean.rstrip("/") + "/"):
+            sub = rel_clean[len(root_clean.rstrip("/")):]
+        else:
+            return None
+    else:
+        sub = rel_clean
     best: int | None = None
-    cur = mount_root / rel_path.lstrip("/")
+    cur = mount_point / sub.lstrip("/")
     while True:
         val = _parse_cgroup_limit_file(cur / filename)
         if val is not None and (best is None or val < best):
             best = val
-        if cur == mount_root or cur == cur.parent:
+        if cur == mount_point or cur == cur.parent:
             break
         cur = cur.parent
     return best
@@ -188,8 +202,8 @@ def detect_memory_limit_bytes() -> int | None:
                     v1_mem_rel = rel
         except OSError:
             pass
-    v2_mount: Path | None = None
-    v1_mount: Path | None = None
+    v2_mounts: list[tuple[Path, Path]] = []
+    v1_mounts: list[tuple[Path, Path]] = []
     if mountinfo_proc.exists():
         try:
             for line in mountinfo_proc.read_text(encoding="utf-8").splitlines():
@@ -201,21 +215,24 @@ def detect_memory_limit_bytes() -> int | None:
                 if len(left_fields) < 5 or len(right_fields) < 3:
                     continue
                 fstype = right_fields[0]
+                mount_root = Path(left_fields[3])
                 mount_point = Path(left_fields[4])
-                if fstype == "cgroup2" and v2_mount is None:
-                    v2_mount = mount_point
-                elif fstype == "cgroup" and "memory" in right_fields[2].split(",") and v1_mount is None:
-                    v1_mount = mount_point
+                if fstype == "cgroup2":
+                    v2_mounts.append((mount_root, mount_point))
+                elif fstype == "cgroup" and "memory" in right_fields[2].split(","):
+                    v1_mounts.append((mount_root, mount_point))
         except OSError:
             pass
-    if v2_mount is not None and v2_rel is not None:
-        val = _tightest_hierarchy_limit(v2_mount, v2_rel, "memory.max")
-        if val is not None:
-            best = val if best is None else min(best, val)
-    if v1_mount is not None and v1_mem_rel is not None:
-        val = _tightest_hierarchy_limit(v1_mount, v1_mem_rel, "memory.limit_in_bytes")
-        if val is not None:
-            best = val if best is None else min(best, val)
+    if v2_rel is not None:
+        for mount_root, mount_point in v2_mounts:
+            val = _tightest_hierarchy_limit(mount_root, mount_point, v2_rel, "memory.max")
+            if val is not None:
+                best = val if best is None else min(best, val)
+    if v1_mem_rel is not None:
+        for mount_root, mount_point in v1_mounts:
+            val = _tightest_hierarchy_limit(mount_root, mount_point, v1_mem_rel, "memory.limit_in_bytes")
+            if val is not None:
+                best = val if best is None else min(best, val)
     if best is None:
         for cgroup_file in (
             Path("/sys/fs/cgroup/memory.max"),

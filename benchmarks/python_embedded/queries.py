@@ -35,8 +35,10 @@ SPOTLIGHT_QUERY_IDS: tuple[str, ...] = (
 )
 
 OFFSET_TIE_SENSITIVE_QUERY_IDS: tuple[str, ...] = (
+    "Q08",
     "Q09",
     "Q17",
+    "Q23",
     "Q38",
     "Q39",
     "Q40",
@@ -454,8 +456,18 @@ def _rows_equal(
     return True
 
 
-def _is_approx_value(v: Any) -> bool:
-    return isinstance(v, (float, decimal.Decimal))
+def _is_numeric_bucket_value(v: Any, *, coerce_numeric_strings: bool) -> bool:
+    if isinstance(v, (bool, int, float, decimal.Decimal)):
+        return True
+    if coerce_numeric_strings and isinstance(v, str):
+        s = v.strip()
+        if s:
+            try:
+                float(s)
+                return True
+            except ValueError:
+                return False
+    return False
 
 
 def _row_exact_key(
@@ -465,18 +477,73 @@ def _row_exact_key(
     rel_tol: float = DEFAULT_FLOAT_REL_TOL,
     coerce_numeric_strings: bool = False,
 ) -> str:
-    parts = [
-        None
-        if _is_approx_value(v)
-        else normalize_value(
-            v,
-            rel_tol=rel_tol,
-            column_name=(columns[idx] if columns and idx < len(columns) else None),
-            coerce_numeric_strings=coerce_numeric_strings,
-        )
-        for idx, v in enumerate(row)
-    ]
+    parts = []
+    for idx, v in enumerate(row):
+        col = columns[idx] if columns and idx < len(columns) else None
+        if (col or "").lower() in ("eventdate", "eventtime"):
+            parts.append(
+                normalize_value(
+                    v,
+                    rel_tol=rel_tol,
+                    column_name=col,
+                    coerce_numeric_strings=coerce_numeric_strings,
+                )
+            )
+        elif _is_numeric_bucket_value(v, coerce_numeric_strings=coerce_numeric_strings):
+            parts.append(None)
+        else:
+            parts.append(
+                normalize_value(
+                    v,
+                    rel_tol=rel_tol,
+                    column_name=col,
+                    coerce_numeric_strings=coerce_numeric_strings,
+                )
+            )
     return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+
+
+def _bipartite_rows_match(
+    left: Sequence[Sequence[Any]],
+    right: Sequence[Sequence[Any]],
+    *,
+    columns: Sequence[str] | None,
+    rel_tol: float,
+    coerce_numeric_strings: bool,
+) -> bool:
+    if len(left) != len(right):
+        return False
+    n = len(left)
+    adj: list[list[int]] = [
+        [
+            j
+            for j in range(n)
+            if _rows_equal(
+                left[i],
+                right[j],
+                columns=columns,
+                rel_tol=rel_tol,
+                coerce_numeric_strings=coerce_numeric_strings,
+            )
+        ]
+        for i in range(n)
+    ]
+    match_r = [-1] * n
+
+    def _dfs(u: int, seen: list[bool]) -> bool:
+        for v in adj[u]:
+            if seen[v]:
+                continue
+            seen[v] = True
+            if match_r[v] == -1 or _dfs(match_r[v], seen):
+                match_r[v] = u
+                return True
+        return False
+
+    for u in range(n):
+        if not _dfs(u, [False] * n):
+            return False
+    return True
 
 
 def results_match(
@@ -502,29 +569,25 @@ def results_match(
             )
             for ra, rb in zip(rows_a, rows_b)
         )
+    buckets_a: dict[str, list[Sequence[Any]]] = {}
     buckets_b: dict[str, list[Sequence[Any]]] = {}
+    for ra in rows_a:
+        key = _row_exact_key(ra, columns=columns, rel_tol=rel_tol, coerce_numeric_strings=coerce_numeric_strings)
+        buckets_a.setdefault(key, []).append(ra)
     for rb in rows_b:
         key = _row_exact_key(rb, columns=columns, rel_tol=rel_tol, coerce_numeric_strings=coerce_numeric_strings)
         buckets_b.setdefault(key, []).append(rb)
-    for ra in rows_a:
-        key = _row_exact_key(ra, columns=columns, rel_tol=rel_tol, coerce_numeric_strings=coerce_numeric_strings)
-        candidates = buckets_b.get(key)
-        if not candidates:
+    if set(buckets_a.keys()) != set(buckets_b.keys()):
+        return False
+    for key, left in buckets_a.items():
+        if not _bipartite_rows_match(
+            left,
+            buckets_b[key],
+            columns=columns,
+            rel_tol=rel_tol,
+            coerce_numeric_strings=coerce_numeric_strings,
+        ):
             return False
-        matched_idx = -1
-        for i, rb in enumerate(candidates):
-            if _rows_equal(
-                ra,
-                rb,
-                columns=columns,
-                rel_tol=rel_tol,
-                coerce_numeric_strings=coerce_numeric_strings,
-            ):
-                matched_idx = i
-                break
-        if matched_idx < 0:
-            return False
-        candidates.pop(matched_idx)
     return True
 
 

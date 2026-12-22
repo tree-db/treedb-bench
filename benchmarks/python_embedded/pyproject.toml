@@ -26,8 +26,8 @@ py-modules = ["datasets", "metrics", "queries"]
 packages = ["adapters"]
 include-package-data = true
 
-[tool.setuptools.package-data]
-"*" = ["*.json"]
+[tool.setuptools.data-files]
+"share/treedb_python_embedded_bench" = ["manifest.json", "result.schema.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

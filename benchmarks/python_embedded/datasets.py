@@ -7,13 +7,16 @@ import hashlib
 import json
 import os
 import random
+import sys
 import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 DATA_DIR_ENV = "TREEDB_BENCH_DATA_DIR"
-MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.json"
+_LOCAL_MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.json"
+_INSTALLED_MANIFEST_PATH = Path(sys.prefix) / "share" / "treedb_python_embedded_bench" / "manifest.json"
+MANIFEST_PATH = _LOCAL_MANIFEST_PATH if _LOCAL_MANIFEST_PATH.exists() else _INSTALLED_MANIFEST_PATH
 DEFAULT_SYNTHETIC_ROWS = 1000
 DEFAULT_SYNTHETIC_SEED = 20261222
 _HASH_CHUNK_BYTES = 1024 * 1024
@@ -117,10 +120,9 @@ def atomic_download(
                     f"SHA-256 mismatch downloading {url}: expected {expected}, got {actual}"
                 )
         os.replace(tmp_path, dest)
-    except Exception:
+    finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
-        raise
     return dest
 
 
@@ -174,12 +176,14 @@ def build_prefix_slice(
         if expected_sha256 is not None:
             verify_sha256(tmp_path, expected_sha256)
         os.replace(tmp_path, dest)
-    except Exception:
+    finally:
         if writer is not None:
-            writer.close()
+            try:
+                writer.close()
+            except Exception:
+                pass
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
-        raise
     return dest
 
 
@@ -600,8 +604,7 @@ def generate_synthetic_dataset(
             write_statistics=True,
         )
         os.replace(tmp_path, dest)
-    except Exception:
+    finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
-        raise
     return dest
