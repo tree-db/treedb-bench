@@ -84,7 +84,12 @@ class PolarsAdapter(EmbeddedAdapter):
 
     def _collect(self, lf: Any) -> Any:
         if self.streaming:
-            return lf.collect(engine="streaming")
+            try:
+                return lf.collect(engine="streaming")
+            except TypeError as exc:
+                if "engine" not in str(exc):
+                    raise
+                return lf.collect(streaming=True)
         return lf.collect()
 
     def _event_time_expr(self, schema: Mapping[str, Any]) -> Any:
@@ -114,19 +119,7 @@ class PolarsAdapter(EmbeddedAdapter):
         self._active_parquet_path = self._parquet_path
 
         t0 = time.perf_counter()
-        if self.mode == "sorted_zstd":
-            out_path = self._work_dir / "hits_sorted_zstd.parquet"
-            lf = self._scan(self._parquet_path).sort(["CounterID", "EventDate", "UserID"])
-            df = self._collect(lf)
-            df.write_parquet(
-                str(out_path),
-                compression="zstd",
-                row_group_size=self.row_group_size,
-            )
-            self._active_parquet_path = out_path
-            self._lf = self._scan(out_path)
-        else:
-            self._lf = self._scan(self._parquet_path)
+        self._lf = self._scan(self._parquet_path)
         return time.perf_counter() - t0
 
     def compact(self) -> float | None:

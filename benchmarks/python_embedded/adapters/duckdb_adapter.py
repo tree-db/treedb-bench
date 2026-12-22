@@ -232,13 +232,24 @@ class DuckDBAdapter(EmbeddedAdapter):
     ) -> Mapping[str, Any]:
         if duckdb is None:
             return {"status": "skipped_unsupported", "error": "duckdb is not installed"}
+        try:
+            import pyarrow  # type: ignore  # noqa: F401
+        except ImportError:
+            return {
+                "status": "skipped_unsupported",
+                "error": "pyarrow is required for DuckDB Arrow extract; install the arrow extra",
+            }
         conn = self._require_conn()
         col_list = ", ".join(columns)
         sql = f"SELECT {col_list} FROM hits"
         if row_limit is not None:
             sql += f" LIMIT {int(row_limit)}"
         t0 = time.perf_counter()
-        arrow_table = conn.sql(sql).to_arrow_table()
+        rel = conn.sql(sql)
+        if hasattr(rel, "to_arrow_table"):
+            arrow_table = rel.to_arrow_table()
+        else:
+            arrow_table = rel.fetch_arrow_table()
         elapsed = time.perf_counter() - t0
         return {
             "status": "ok",
@@ -257,11 +268,18 @@ class DuckDBAdapter(EmbeddedAdapter):
     ) -> Mapping[str, Any]:
         if duckdb is None:
             return {"status": "skipped_unsupported", "error": "duckdb is not installed"}
+        if self.mode == "parquet_view":
+            return {
+                "status": "skipped_unsupported",
+                "error": "DuckDB parquet_view mode is in-memory and does not support durable OLTP writes",
+            }
         conn = self._require_conn()
         conn.execute(STAGE_4B_DDL_DUCKDB)
 
-        existing_count = conn.execute(f"SELECT COUNT(*) FROM {STAGE_4B_TABLE_NAME}").fetchone()[0]
-        if existing_count == 0:
+        seeded_count = conn.execute(
+            f"SELECT COUNT(*) FROM {STAGE_4B_TABLE_NAME} WHERE _id NOT LIKE 'oltp-insert-%'"
+        ).fetchone()[0]
+        if seeded_count == 0:
             seed_limit = max(num_lookups, 100)
             seed_rows = conn.execute(
                 "SELECT CAST(WatchID AS VARCHAR), UserID, CounterID, "
@@ -278,7 +296,9 @@ class DuckDBAdapter(EmbeddedAdapter):
 
         existing_ids = [
             row[0]
-            for row in conn.execute(f"SELECT _id FROM {STAGE_4B_TABLE_NAME}").fetchall()
+            for row in conn.execute(
+                f"SELECT _id FROM {STAGE_4B_TABLE_NAME} WHERE _id NOT LIKE 'oltp-insert-%'"
+            ).fetchall()
         ]
         workload = build_stage_4b_workload(
             existing_ids,
@@ -287,12 +307,8 @@ class DuckDBAdapter(EmbeddedAdapter):
             seed=seed,
         )
 
-        # Ensure a clean idempotent run for generated insert IDs.
-        if workload.insert_rows:
-            conn.executemany(
-                f"DELETE FROM {STAGE_4B_TABLE_NAME} WHERE _id = ?",
-                [(r["_id"],) for r in workload.insert_rows],
-            )
+        # Ensure a clean idempotent run across the entire generated-ID namespace.
+        conn.execute(f"DELETE FROM {STAGE_4B_TABLE_NAME} WHERE _id LIKE 'oltp-insert-%'")
 
         t0 = time.perf_counter()
         lookups_found = 0

@@ -118,6 +118,7 @@ class SQLiteAdapter(EmbeddedAdapter):
     def _configure_pragmas(self, conn: sqlite3.Connection, synchronous: str) -> None:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(f"PRAGMA synchronous={synchronous};")
+        conn.execute("PRAGMA case_sensitive_like=ON;")
 
     def load(
         self,
@@ -260,8 +261,10 @@ class SQLiteAdapter(EmbeddedAdapter):
         conn = self._require_conn()
         conn.executescript(STAGE_4B_DDL_SQLITE)
 
-        existing_count = conn.execute(f"SELECT COUNT(*) FROM {STAGE_4B_TABLE_NAME}").fetchone()[0]
-        if existing_count == 0:
+        seeded_count = conn.execute(
+            f"SELECT COUNT(*) FROM {STAGE_4B_TABLE_NAME} WHERE _id NOT GLOB 'oltp-insert-*'"
+        ).fetchone()[0]
+        if seeded_count == 0:
             seed_limit = max(num_lookups, 100)
             seed_rows = conn.execute(
                 "SELECT CAST(WatchID AS TEXT), UserID, CounterID, "
@@ -279,7 +282,9 @@ class SQLiteAdapter(EmbeddedAdapter):
 
         existing_ids = [
             row[0]
-            for row in conn.execute(f"SELECT _id FROM {STAGE_4B_TABLE_NAME}").fetchall()
+            for row in conn.execute(
+                f"SELECT _id FROM {STAGE_4B_TABLE_NAME} WHERE _id NOT GLOB 'oltp-insert-*'"
+            ).fetchall()
         ]
         workload = build_stage_4b_workload(
             existing_ids,
@@ -288,13 +293,9 @@ class SQLiteAdapter(EmbeddedAdapter):
             seed=seed,
         )
 
-        # Ensure clean idempotent run for generated insert IDs.
-        if workload.insert_rows:
-            conn.executemany(
-                f"DELETE FROM {STAGE_4B_TABLE_NAME} WHERE _id = ?",
-                [(r["_id"],) for r in workload.insert_rows],
-            )
-            conn.commit()
+        # Ensure clean idempotent run across the entire generated-ID namespace.
+        conn.execute(f"DELETE FROM {STAGE_4B_TABLE_NAME} WHERE _id GLOB 'oltp-insert-*'")
+        conn.commit()
 
         prev_sync = self._synchronous
         if workload.durable_inserts:

@@ -17,7 +17,12 @@ if str(PKG_DIR) not in sys.path:
 
 from adapters.arrow_adapter import ArrowAdapter, is_available as arrow_available  # noqa: E402
 from adapters.base import QueryOutcome, StageResult  # noqa: E402
-from adapters.chdb_adapter import ChDBAdapter, is_available as chdb_available  # noqa: E402
+from adapters.chdb_adapter import (  # noqa: E402
+    ChDBAdapter,
+    _build_hits_view_sql,
+    _decode_json_compact,
+    is_available as chdb_available,
+)
 from adapters.duckdb_adapter import DuckDBAdapter  # noqa: E402
 from adapters.polars_adapter import PolarsAdapter  # noqa: E402
 from adapters.sqlite_adapter import SQLiteAdapter, SQLiteUnsupportedQueryError  # noqa: E402
@@ -203,13 +208,26 @@ def test_duckdb_modes_parity_and_schema(
         assert s3b["column_names"] == list(STAGE_3B_COLUMNS)
         assert s3b["extract_format"] == "arrow"
 
-        # Stage 4B OLTP (only on persistent/compacted modes to exercise disk durability)
-        if mode == "persistent":
-            s4b = adapter.run_stage_4b(num_lookups=25, num_inserts=15, seed=42)
+        # Stage 4B OLTP (persistent exercises disk durability; parquet_view skips)
+        if mode == "parquet_view":
+            s4b = adapter.run_stage_4b(num_lookups=5, num_inserts=5, seed=42)
+            assert s4b["status"] == "skipped_unsupported"
+        elif mode == "persistent":
+            s4b_first = adapter.run_stage_4b(num_lookups=25, num_inserts=20, seed=42)
+            assert s4b_first["status"] == "ok"
+            assert s4b_first["lookups_found"] == 25
+            assert s4b_first["inserts_committed"] == 20
+            assert s4b_first["durable_inserts"] is True
+            s4b = adapter.run_stage_4b(num_lookups=25, num_inserts=5, seed=42)
             assert s4b["status"] == "ok"
             assert s4b["lookups_found"] == 25
-            assert s4b["inserts_committed"] == 15
+            assert s4b["inserts_committed"] == 5
             assert s4b["durable_inserts"] is True
+            gen_count = adapter.run_query(
+                "CHECK_OLTP",
+                "SELECT COUNT(*) FROM hits_oltp WHERE _id LIKE 'oltp-insert-%'",
+            )[0][0][0]
+            assert gen_count == 5
 
         result = _base_stage_result(
             engine=f"duckdb_{mode}",
@@ -256,12 +274,14 @@ def test_polars_modes_parity_and_schema(
 
     try:
         load_s = adapter.load(synthetic_parquet, work_dir)
+        sorted_file = work_dir / "hits_sorted_zstd.parquet"
+        if mode == "sorted_zstd":
+            assert not sorted_file.exists(), "sorted_zstd should rewrite once in compact(), not load()"
         compact_s = adapter.compact()
         reopen_s = adapter.reopen(work_dir)
         sizes = adapter.disk_sizes(work_dir)
 
         if mode == "sorted_zstd":
-            sorted_file = work_dir / "hits_sorted_zstd.parquet"
             assert sorted_file.exists()
             assert pq.read_metadata(sorted_file).num_rows == 1000
             assert compact_s is not None and compact_s >= 0.0
@@ -411,11 +431,22 @@ def test_sqlite_modes_parity_and_schema(
         assert s3b["column_names"] == list(STAGE_3B_COLUMNS)
         assert s3b["extract_format"] == "fetchall"
 
-        s4b = adapter.run_stage_4b(num_lookups=25, num_inserts=15, seed=42)
+        s4b_first = adapter.run_stage_4b(num_lookups=25, num_inserts=20, seed=42)
+        assert s4b_first["status"] == "ok"
+        assert s4b_first["lookups_found"] == 25
+        assert s4b_first["inserts_committed"] == 20
+        assert s4b_first["durable_inserts"] is True
+
+        s4b = adapter.run_stage_4b(num_lookups=25, num_inserts=5, seed=42)
         assert s4b["status"] == "ok"
         assert s4b["lookups_found"] == 25
-        assert s4b["inserts_committed"] == 15
+        assert s4b["inserts_committed"] == 5
         assert s4b["durable_inserts"] is True
+        gen_count = adapter.run_query(
+            "CHECK_OLTP",
+            "SELECT COUNT(*) FROM hits_oltp WHERE _id GLOB 'oltp-insert-*'",
+        )[0][0][0]
+        assert gen_count == 5
 
         result = _base_stage_result(
             engine=f"sqlite_{mode}",
@@ -456,8 +487,143 @@ def test_chdb_optional_guard(synthetic_parquet: Path, tmp_path: Path) -> None:
             adapter.load(synthetic_parquet, tmp_path / "chdb")
             rows, _ = adapter.run_query("Q00", CLICKBENCH_QUERIES["Q00"])
             assert rows == [(1000,)]
+            for qid in ("Q18", "Q42"):
+                q_rows, _ = adapter.run_query(qid, CLICKBENCH_QUERIES[qid])
+                assert isinstance(q_rows, list)
     finally:
         adapter.close()
+
+
+def test_chdb_view_sql_and_json_compact_decoding() -> None:
+    int_sql = _build_hits_view_sql("/tmp/hits.parquet", "Int64")
+    assert "toDateTime(EventTime, 'UTC') AS EventTime" in int_sql
+
+    nullable_int_sql = _build_hits_view_sql("/tmp/hits.parquet", "Nullable(UInt64)")
+    assert "toDateTime(EventTime, 'UTC') AS EventTime" in nullable_int_sql
+
+    ts_sql = _build_hits_view_sql("/tmp/hits.parquet", "DateTime64(3, 'UTC')")
+    assert "toDateTime(" not in ts_sql
+
+    sample_payload = json.dumps(
+        {
+            "meta": [
+                {"name": "c_u64", "type": "UInt64"},
+                {"name": "c_i64", "type": "Nullable(Int64)"},
+                {"name": "c_lc", "type": "LowCardinality(Int64)"},
+                {"name": "c_null", "type": "UInt64"},
+                {"name": "c_str", "type": "String"},
+            ],
+            "data": [["1000", "-42", "9007199254740993", None, "123"]],
+        }
+    )
+    rows, cols = _decode_json_compact(sample_payload)
+    assert cols == ["c_u64", "c_i64", "c_lc", "c_null", "c_str"]
+    assert rows == [(1000, -42, 9007199254740993, None, "123")]
+    assert type(rows[0][0]) is int
+    assert type(rows[0][1]) is int
+    assert type(rows[0][2]) is int
+    assert rows[0][3] is None
+    assert type(rows[0][4]) is str
+
+
+def test_polars_streaming_v1_fallback() -> None:
+    class _FakeV1LazyFrame:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def collect(self, **kwargs):
+            self.calls.append(kwargs)
+            if "engine" in kwargs:
+                raise TypeError("collect() got an unexpected keyword argument 'engine'")
+            return {"ok": True, "kwargs": kwargs}
+
+    adapter = PolarsAdapter(mode="parquet_scan", streaming=True)
+    lf = _FakeV1LazyFrame()
+    result = adapter._collect(lf)
+    assert result == {"ok": True, "kwargs": {"streaming": True}}
+    assert lf.calls == [{"engine": "streaming"}, {"streaming": True}]
+
+
+def test_duckdb_stage_3b_arrow_api_compat(
+    synthetic_parquet: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeTable:
+        num_rows = 2
+        column_names = ["WatchID"]
+
+    class _LegacyRel:
+        def fetch_arrow_table(self):
+            return _FakeTable()
+
+    class _FakeConn:
+        def sql(self, _query: str):
+            return _LegacyRel()
+
+        def close(self) -> None:
+            pass
+
+    adapter = DuckDBAdapter(mode="parquet_view")
+    adapter._conn = _FakeConn()
+    s3b = adapter.run_stage_3b(["WatchID"], row_limit=2)
+    assert s3b["status"] == "ok"
+    assert s3b["row_count"] == 2
+    assert s3b["column_names"] == ["WatchID"]
+
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    s3b_missing = adapter.run_stage_3b(["WatchID"], row_limit=2)
+    assert s3b_missing["status"] == "skipped_unsupported"
+    assert "pyarrow" in s3b_missing["error"].lower()
+
+
+def test_sqlite_case_sensitive_like_parity_vs_duckdb(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    table = pa.table(
+        {
+            "WatchID": pa.array([1, 2, 3, 4], type=pa.int64()),
+            "EventTime": pa.array([1373846400, 1373846401, 1373846402, 1373846403], type=pa.int64()),
+            "EventDate": pa.array(["2013-07-15"] * 4, type=pa.string()),
+            "UserID": pa.array([10, 20, 30, 40], type=pa.int64()),
+            "SearchPhrase": pa.array(["alpha", "beta", "gamma", "delta"], type=pa.string()),
+            "URL": pa.array(
+                [
+                    "https://GOOGLE.com/upper",
+                    "https://google.com/lower",
+                    "https://www.google.com/sub",
+                    "https://WWW.GOOGLE.COM/UPPER",
+                ],
+                type=pa.string(),
+            ),
+            "Title": pa.array(
+                [
+                    "Google Upper URL",
+                    "google lowercase title",
+                    "Google Subdomain",
+                    "GOOGLE ALL CAPS",
+                ],
+                type=pa.string(),
+            ),
+        }
+    )
+    parquet_path = tmp_path / "mixed_case_hits.parquet"
+    pq.write_table(table, parquet_path)
+
+    ddb = DuckDBAdapter(mode="persistent", threads=1)
+    sq = SQLiteAdapter(mode="wal_full", batch_size=10)
+    try:
+        ddb.load(parquet_path, tmp_path / "ddb")
+        sq.load(parquet_path, tmp_path / "sq")
+        for qid in ("Q20", "Q21", "Q22", "Q23"):
+            ddb_rows, ddb_cols = ddb.run_query(qid, CLICKBENCH_QUERIES[qid])
+            sq_rows, sq_cols = sq.run_query(qid, CLICKBENCH_QUERIES[qid])
+            assert canonical_result_sha256(sq_rows, columns=sq_cols) == canonical_result_sha256(
+                ddb_rows, columns=ddb_cols
+            ), f"Case-sensitive LIKE mismatch on {qid}"
+    finally:
+        ddb.close()
+        sq.close()
 
 
 def test_arrow_optional_scan_floor(
