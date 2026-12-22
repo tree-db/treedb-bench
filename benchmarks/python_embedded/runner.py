@@ -1125,6 +1125,11 @@ def _run_worker(args: argparse.Namespace) -> int:
 
     try:
         if stage == "stage_1_load":
+            # Reset existing TreeDB storage (or stale manifest/derived artifacts)
+            # before rerunning Stage 1 so CREATE TABLE hits starts from a clean dir.
+            if engine_spec.split(":", 1)[0].strip().lower() == "treedb" and work_dir.exists():
+                shutil.rmtree(work_dir)
+                work_dir.mkdir(parents=True, exist_ok=True)
             # Invalidate any stale derived Polars artifact from a previous input.
             (work_dir / "hits_sorted_zstd.parquet").unlink(missing_ok=True)
             load_sec = adapter.load(parquet_path, work_dir, durability_mode=durability_mode)

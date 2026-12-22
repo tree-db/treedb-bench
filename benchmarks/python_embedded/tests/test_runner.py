@@ -1002,3 +1002,56 @@ def test_stage_3b_after_load_with_cold_drop_labeled_warm(
     payload = json.loads(res_path.read_text(encoding="utf-8"))
     assert payload["cache_state"] == "warm"
     assert payload["metadata"]["cold_drop_performed"] is True
+
+
+def test_stage_1_resets_existing_treedb_work_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"PARQ")
+    work_dir = tmp_path / "work_treedb"
+    work_dir.mkdir()
+    stale = work_dir / "index.db"
+    stale.write_bytes(b"stale")
+    seen_stale_exists: list[bool] = []
+
+    class _FakeTreeDBLoadAdapter:
+        profile = "command_wal_durable"
+
+        def engine_version(self) -> str:
+            return "v0.1.24"
+
+        def load(self, _pq: Path, wd: Path, **_kw) -> float:
+            seen_stale_exists.append((wd / "index.db").exists())
+            return 0.01
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "build_adapter", lambda *_a, **_kw: _FakeTreeDBLoadAdapter())
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    monkeypatch.setattr(runner_mod, "_resolve_cache_state", lambda _mode: ("warm", None))
+    res_path = tmp_path / "out" / "results" / "treedb__stage_1_load.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "treedb",
+            "--stage",
+            "stage_1_load",
+            "--parquet",
+            str(pq),
+            "--work-dir",
+            str(work_dir),
+            "--result-path",
+            str(res_path),
+            "--drop-caches",
+            "off",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 0
+    assert seen_stale_exists == [False]
