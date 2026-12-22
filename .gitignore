@@ -3,3 +3,6 @@ go.work
 go.work.sum
 *.pprof
 *.out
+__pycache__/
+*.py[cod]
+out_pybench/
