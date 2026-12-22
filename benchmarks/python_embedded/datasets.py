@@ -170,6 +170,11 @@ def build_prefix_slice(
             remaining -= batch.num_rows
         if writer is None:
             raise ValueError(f"Source Parquet file {src} contains 0 rows")
+        if remaining > 0:
+            raise ValueError(
+                f"Source Parquet file {src} contains fewer than requested {max_rows} rows "
+                f"(short by {remaining} rows)"
+            )
         writer.close()
         writer = None
 

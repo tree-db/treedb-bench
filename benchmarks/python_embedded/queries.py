@@ -429,20 +429,21 @@ def values_equal(
     ib = _to_exact_int_if_possible(b, coerce_numeric_strings=coerce_numeric_strings)
     if ia is not None and ib is not None:
         return ia == ib
-    is_approx_pair = isinstance(a, (float, decimal.Decimal)) or isinstance(b, (float, decimal.Decimal))
-    if not is_approx_pair and coerce_numeric_strings and isinstance(a, str) and isinstance(b, str):
-        try:
-            float(a.strip())
-            float(b.strip())
-            is_approx_pair = True
-        except ValueError:
-            pass
-    if is_approx_pair:
-        try:
-            fa = float(a)
-            fb = float(b)
-        except (TypeError, ValueError):
-            return False
+    def _as_numeric_float(val: Any) -> float | None:
+        if isinstance(val, (bool, int, float, decimal.Decimal)):
+            return float(val)
+        if coerce_numeric_strings and isinstance(val, str):
+            s = val.strip()
+            if s:
+                try:
+                    return float(s)
+                except ValueError:
+                    return None
+        return None
+
+    fa = _as_numeric_float(a)
+    fb = _as_numeric_float(b)
+    if fa is not None and fb is not None:
         if math.isnan(fa) and math.isnan(fb):
             return True
         if math.isinf(fa) or math.isinf(fb):

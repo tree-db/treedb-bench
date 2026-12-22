@@ -241,12 +241,10 @@ def detect_memory_limit_bytes() -> int | None:
             val = _parse_cgroup_limit_file(cgroup_file)
             if val is not None:
                 best = val if best is None else min(best, val)
-    if best is not None:
-        return best
     try:
         soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
         if soft > 0 and soft != resource.RLIM_INFINITY:
-            return int(soft)
+            best = int(soft) if best is None else min(best, int(soft))
     except (OSError, ValueError):
         pass
-    return None
+    return best

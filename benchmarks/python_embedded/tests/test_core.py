@@ -276,6 +276,8 @@ def test_canonical_digest_invariance_float_and_type_affinity() -> None:
     # Coerced decimal strings must use raw float tolerance, never rounded exact signatures.
     assert not results_match([("1.234561",)], [("1.234564",)], coerce_numeric_strings=True)
     assert results_match([("1.234565",)], [("1.2345651",)], coerce_numeric_strings=True)
+    assert results_match([(42,)], [("42.0",)], coerce_numeric_strings=True)
+    assert not results_match([(42.0,)], [("042",)], sort_rows=False)
     assert is_offset_tie_sensitive("Q08") and is_offset_tie_sensitive("Q23") and is_offset_tie_sensitive("Q32")
 
 
