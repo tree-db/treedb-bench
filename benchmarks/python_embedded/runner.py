@@ -1467,12 +1467,21 @@ def evaluate_parity(
     | ``"not_checked"``), ``parity_ok`` (``True`` | ``False`` | ``None``),
     ``compared_queries``, ``missing_coverage``, ``warnings``, and ``error``.
     """
+    ref_candidates = [
+        res
+        for res in stage_3a_results
+        if (
+            str(res.get("engine", "")) == reference_engine
+            or str(res.get("engine", "")).startswith(reference_engine + ":")
+        )
+    ]
     ref_result: Mapping[str, Any] | None = None
-    for res in stage_3a_results:
-        eng = str(res.get("engine", ""))
-        if eng == reference_engine or eng.startswith(reference_engine + ":"):
+    for res in ref_candidates:
+        if any(q.get("status") == "ok" for q in res.get("queries", [])):
             ref_result = res
             break
+    if ref_result is None and ref_candidates:
+        ref_result = ref_candidates[0]
     if ref_result is None:
         return {
             "parity_status": "not_checked",

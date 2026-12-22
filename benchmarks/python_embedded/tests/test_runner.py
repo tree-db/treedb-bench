@@ -1137,3 +1137,26 @@ def test_stage_4b_after_cold_drop_labeled_warm(
     payload = json.loads(res_path.read_text(encoding="utf-8"))
     assert payload["cache_state"] == "warm"
     assert payload["metadata"]["cold_drop_performed"] is True
+
+
+def test_evaluate_parity_skips_empty_duckdb_reference_for_populated_secondary() -> None:
+    results = [
+        {"engine": "duckdb", "status": "skipped_unsupported", "queries": []},
+        {
+            "engine": "duckdb:compacted_zstd_sorted",
+            "queries": [
+                {"id": "Q00", "status": "ok", "row_count": 1, "result_sha256": "a" * 64},
+            ],
+        },
+        {
+            "engine": "polars:sorted_zstd",
+            "queries": [
+                {"id": "Q00", "status": "ok", "row_count": 1, "result_sha256": "b" * 64},
+            ],
+        },
+    ]
+    ev = runner_mod.evaluate_parity(results, reference_engine="duckdb")
+    assert ev["parity_status"] == "failed"
+    assert ev["parity_ok"] is False
+    assert ev["compared_queries"] == 1
+    assert "duckdb:compacted_zstd_sorted" in (ev["error"] or "")
