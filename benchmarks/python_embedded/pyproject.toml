@@ -23,7 +23,7 @@ dev = [
 
 [tool.setuptools]
 py-modules = ["datasets", "metrics", "queries"]
-packages = ["adapters"]
+packages = ["adapters", "go_control"]
 include-package-data = true
 
 [tool.setuptools.data-files]
