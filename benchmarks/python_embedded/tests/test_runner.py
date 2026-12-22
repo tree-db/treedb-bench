@@ -1055,3 +1055,85 @@ def test_stage_1_resets_existing_treedb_work_dir(
     rc = runner_mod._run_worker(args)
     assert rc == 0
     assert seen_stale_exists == [False]
+
+
+def test_evaluate_parity_rejects_raw_float_mismatch_even_when_digests_match() -> None:
+    same_sha = "c" * 64
+    results = [
+        {
+            "engine": "duckdb",
+            "queries": [
+                {"id": "Q01", "status": "ok", "row_count": 1, "result_sha256": same_sha},
+            ],
+            "metadata": {
+                "parity_rows_by_id": {
+                    "Q01": {"columns": ["avg_val"], "rows": [[1.234561]]},
+                }
+            },
+        },
+        {
+            "engine": "polars",
+            "queries": [
+                {"id": "Q01", "status": "ok", "row_count": 1, "result_sha256": same_sha},
+            ],
+            "metadata": {
+                "parity_rows_by_id": {
+                    "Q01": {"columns": ["avg_val"], "rows": [[1.234564]]},
+                }
+            },
+        },
+    ]
+    ev = runner_mod.evaluate_parity(results, reference_engine="duckdb")
+    assert ev["parity_status"] == "failed"
+    assert ev["parity_ok"] is False
+    assert "raw rows differ beyond tolerance" in (ev["error"] or "")
+
+
+def test_stage_4b_after_cold_drop_labeled_warm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"PARQ")
+
+    class _SimpleOLTPAdapter:
+        def engine_version(self) -> str:
+            return "1.0"
+
+        def load(self, *_a, **_kw) -> float:
+            return 0.01
+
+        def run_stage_4b(self, **_kw):
+            return {"status": "ok", "oltp_lookup_seconds": 0.01, "oltp_insert_seconds": 0.02}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "build_adapter", lambda *_a, **_kw: _SimpleOLTPAdapter())
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    monkeypatch.setattr(runner_mod, "_resolve_cache_state", lambda _mode: ("cold", None))
+    res_path = tmp_path / "out" / "results" / "duckdb__stage_4b_oltp.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "duckdb",
+            "--stage",
+            "stage_4b_oltp",
+            "--parquet",
+            str(pq),
+            "--work-dir",
+            str(tmp_path / "work_fresh_4b"),
+            "--result-path",
+            str(res_path),
+            "--drop-caches",
+            "auto",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 0
+    payload = json.loads(res_path.read_text(encoding="utf-8"))
+    assert payload["cache_state"] == "warm"
+    assert payload["metadata"]["cold_drop_performed"] is True

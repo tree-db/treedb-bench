@@ -1385,6 +1385,13 @@ def _run_worker(args: argparse.Namespace) -> int:
                     seed=STAGE_4B_DEFAULT_SEED,
                 )
             )
+            if cold_drop_performed:
+                effective_stage_cache_state = "warm"
+                caveats.append(
+                    "Pre-stage page-cache drop was performed (cold_drop_performed=true), "
+                    "but Stage 4B seeds/scans hits_oltp (and may load the database) before timing; "
+                    "OLTP timings are labeled 'warm'."
+                )
             status = str(res_4b.get("status", "ok"))
             error_msg = res_4b.get("error")
             if res_4b.get("oltp_lookup_seconds") is not None:
@@ -1542,21 +1549,36 @@ def evaluate_parity(
                     f"expected {ref_result['engine']}={ref_rows}, got {eng}={eng_rows}"
                 )
                 continue
-            if ref_sha != eng_sha:
-                ref_payload = ref_parity_rows.get(qid) if isinstance(ref_parity_rows, Mapping) else None
-                eng_payload = eng_parity_rows.get(qid) if isinstance(eng_parity_rows, Mapping) else None
-                if (
-                    isinstance(ref_payload, Mapping)
-                    and isinstance(eng_payload, Mapping)
-                    and results_match(
-                        ref_payload.get("rows", []),
-                        eng_payload.get("rows", []),
-                        columns=ref_payload.get("columns"),
-                        sort_rows=True,
-                        coerce_numeric_strings=True,
-                    )
-                ):
+            ref_payload = ref_parity_rows.get(qid) if isinstance(ref_parity_rows, Mapping) else None
+            eng_payload = eng_parity_rows.get(qid) if isinstance(eng_parity_rows, Mapping) else None
+            have_both_payloads = isinstance(ref_payload, Mapping) and isinstance(eng_payload, Mapping)
+            if have_both_payloads:
+                matched = results_match(
+                    ref_payload.get("rows", []),
+                    eng_payload.get("rows", []),
+                    columns=ref_payload.get("columns"),
+                    sort_rows=True,
+                    coerce_numeric_strings=True,
+                )
+                if matched:
                     continue
+                msg = (
+                    f"Parity mismatch for {eng} query {qid}: "
+                    f"raw rows differ beyond tolerance "
+                    f"(expected {ref_result['engine']}={ref_sha} rows={ref_rows}, "
+                    f"got {eng}={eng_sha} rows={eng_rows})"
+                )
+                tie_sens = bool(
+                    q.get("offset_tie_sensitive")
+                    or is_offset_tie_sensitive(qid)
+                    or qid in LIMIT_TIE_SENSITIVE_QUERY_IDS
+                )
+                if tie_sens and not fail_on_tie_sensitive:
+                    warnings.append(f"[tie-sensitive] {msg}")
+                else:
+                    mismatches.append(msg)
+                continue
+            if ref_sha != eng_sha:
                 msg = (
                     f"Parity mismatch for {eng} query {qid}: "
                     f"expected {ref_result['engine']}={ref_sha} (rows={ref_rows}), "
