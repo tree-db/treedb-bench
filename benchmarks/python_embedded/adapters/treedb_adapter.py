@@ -725,6 +725,12 @@ class TreeDBAdapter(EmbeddedAdapter):
                 for i in range(count)
             ]
 
+        # Clear any generated insert rows from prior runs outside the timed section
+        # so repeated Stage 4B invocations measure fresh inserts.
+        self._db.execute(
+            f"DELETE FROM {STAGE_4B_TABLE_NAME} WHERE _id LIKE 'oltp-insert-%'"
+        )
+        delete_by_id_sql = f"DELETE FROM {STAGE_4B_TABLE_NAME} WHERE _id = $1"
         insert_sql = (
             f"INSERT INTO {STAGE_4B_TABLE_NAME} "
             "(_id, user_id, counter_id, event_date, url, search_phrase) "
@@ -734,6 +740,7 @@ class TreeDBAdapter(EmbeddedAdapter):
         for row in seed_rows:
             doc_id = str(row["_id"])
             existing_ids.append(doc_id)
+            self._db.execute(delete_by_id_sql, [doc_id])
             self._db.execute(
                 insert_sql,
                 [

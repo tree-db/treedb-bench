@@ -356,6 +356,9 @@ def test_stage_4b_rejects_profile_mismatch_on_open_handle(tmp_path: Path) -> Non
     s4b = adapter.run_stage_4b(num_lookups=2, num_inserts=2)
     assert s4b["profile"] == "command_wal_durable"
     assert s4b["durability_mode"] == "strict_durable"
+    exec_sqls = [entry[1] for entry in fake_mod.log if entry[0] == "execute"]
+    assert any("DELETE FROM hits_oltp WHERE _id LIKE 'oltp-insert-%'" in sql for sql in exec_sqls)
+    assert any("DELETE FROM hits_oltp WHERE _id = $1" in sql for sql in exec_sqls)
 
     # Reject explicit work_dir pointing to a different directory on an open handle.
     other_dir = tmp_path / "other_db"
