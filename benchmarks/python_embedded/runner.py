@@ -56,6 +56,7 @@ from queries import (  # noqa: E402
 )
 
 SCHEMA_PATH = _THIS_DIR / "result.schema.json"
+INPUT_MANIFEST_NAME = ".pybench_input.json"
 VALID_TIERS: tuple[str, ...] = ("synthetic", "cb-100k", "cb-1m", "cb-10m", "cb-100m")
 STAGE_ALIASES: dict[str, str] = {
     "1": "stage_1_load",
@@ -327,7 +328,83 @@ def _adapter_info_for_spec(spec: str) -> tuple[str, str]:
     return "unknown", "none"
 
 
-def build_adapter(spec: str) -> EmbeddedAdapter:
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` atomically to ``path`` using a sibling temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _input_signature(parquet_path: Path, tier: str, synthetic_rows: int) -> dict[str, Any]:
+    resolved = parquet_path.resolve()
+    return {
+        "parquet_path": str(resolved),
+        "input_parquet_bytes": resolved.stat().st_size,
+        "tier": tier,
+        "synthetic_rows": int(synthetic_rows) if tier == "synthetic" else None,
+    }
+
+
+def _has_work_dir_contents(work_dir: Path) -> bool:
+    if not work_dir.exists():
+        return False
+    return any(p.name != INPUT_MANIFEST_NAME for p in work_dir.iterdir())
+
+
+def _write_input_manifest(
+    work_dir: Path,
+    signature: Mapping[str, Any],
+    *,
+    stage_2_compacted: bool = False,
+) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    payload = dict(signature)
+    payload["stage_2_compacted"] = bool(stage_2_compacted)
+    _atomic_write_text(work_dir / INPUT_MANIFEST_NAME, json.dumps(payload, indent=2) + "\n")
+
+
+def _read_input_manifest(work_dir: Path) -> dict[str, Any] | None:
+    manifest_path = work_dir / INPUT_MANIFEST_NAME
+    if not manifest_path.exists():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _verify_input_manifest(work_dir: Path, expected: Mapping[str, Any]) -> None:
+    """Verify ``work_dir`` was built from the exact same benchmark input before reopening."""
+    if not _has_work_dir_contents(work_dir):
+        return
+    manifest = _read_input_manifest(work_dir)
+    if manifest is None:
+        raise RuntimeError(
+            f"Work directory {work_dir} has existing database files without {INPUT_MANIFEST_NAME}; "
+            "refusing to reopen a database from an unverified input. Use a fresh --out directory or re-run Stage 1."
+        )
+    for key in ("parquet_path", "input_parquet_bytes", "tier", "synthetic_rows"):
+        if manifest.get(key) != expected.get(key):
+            raise RuntimeError(
+                f"Work directory {work_dir} was built for a different input "
+                f"({key}: stored={manifest.get(key)!r} != expected={expected.get(key)!r}). "
+                "Use a fresh --out directory or re-run Stage 1."
+            )
+
+
+def build_adapter(spec: str, *, durability_mode: str | None = None) -> EmbeddedAdapter:
     """Instantiate an ``EmbeddedAdapter`` from an engine specification string."""
     parts = spec.split(":", 1)
     base = parts[0].strip().lower()
@@ -352,14 +429,19 @@ def build_adapter(spec: str) -> EmbeddedAdapter:
             eff_mode = mode
         return PolarsAdapter(mode=eff_mode, streaming=streaming, engine_id=spec)
     if base == "sqlite":
-        from adapters.sqlite_adapter import SQLiteAdapter
+        from adapters.sqlite_adapter import SQLiteAdapter, _synchronous_pragma_for_mode
 
         eff_mode = mode or "wal_full"
-        return SQLiteAdapter(mode=eff_mode, engine_id=spec)
+        adapter = SQLiteAdapter(mode=eff_mode, engine_id=spec)
+        if durability_mode:
+            adapter._synchronous = _synchronous_pragma_for_mode(eff_mode, durability_mode)
+        return adapter
     if base == "treedb":
-        from adapters.treedb_adapter import TreeDBAdapter
+        from adapters.treedb_adapter import DURABILITY_MODE_MAP, TreeDBAdapter
 
         profile = mode or "command_wal_durable"
+        if durability_mode and durability_mode.strip().lower() in DURABILITY_MODE_MAP:
+            profile = durability_mode.strip().lower()
         adapter = TreeDBAdapter(profile=profile)
         adapter.engine_id = spec
         return adapter
@@ -372,6 +454,40 @@ def build_adapter(spec: str) -> EmbeddedAdapter:
 
         return ChDBAdapter(engine_id=spec)
     raise ValueError(f"Unsupported engine spec: {spec!r}")
+
+
+def _effective_adapter_durability(adapter: EmbeddedAdapter, fallback: str) -> str:
+    """Return the effective durability mode actually used by an opened adapter."""
+    active_treedb = getattr(adapter, "_active_schema_durability_mode", None)
+    if active_treedb:
+        return str(active_treedb)
+    schema_treedb = getattr(adapter, "schema_durability_mode", None)
+    if schema_treedb:
+        return str(schema_treedb)
+    if hasattr(adapter, "_synchronous"):
+        sync_val = str(getattr(adapter, "_synchronous") or "").upper()
+        if getattr(adapter, "mode", None) == "wal_off" or sync_val == "OFF":
+            return "disable_wal"
+        return "strict_durable"
+    return fallback
+
+
+def _is_secondary_stage_4a_spec(engine_spec: str, memory_limit_gb: int | None) -> bool:
+    """Return True if ``(engine_spec, memory_limit_gb)`` qualifies for Stage 4A."""
+    if memory_limit_gb is not None:
+        return True
+    if ":" not in engine_spec:
+        return False
+    base, mode = engine_spec.split(":", 1)
+    base_l = base.strip().lower()
+    mode_l = mode.strip().lower()
+    secondary_modes: dict[str, frozenset[str]] = {
+        "duckdb": frozenset({"compacted", "compacted_zstd_sorted", "parquet_view"}),
+        "polars": frozenset({"sorted_zstd", "streaming", "sorted_zstd_streaming"}),
+        "sqlite": frozenset({"wal_off"}),
+        "treedb": frozenset({"no_wal_fast", "disable_wal", "command_wal_relaxed", "relaxed_sync"}),
+    }
+    return mode_l in secondary_modes.get(base_l, frozenset())
 
 
 def _resolve_disk_sizes(adapter: EmbeddedAdapter, work_dir: Path, engine_spec: str) -> tuple[int | None, int | None]:
@@ -493,8 +609,20 @@ def _ensure_dataset_parquet(
     if tier == "synthetic":
         target_dir = data_dir or (out_dir / "_data")
         target_dir.mkdir(parents=True, exist_ok=True)
-        pq_path = target_dir / filename
-        if not pq_path.exists():
+        src_p = Path(filename)
+        suffix = src_p.suffix or ".parquet"
+        pq_path = target_dir / f"{src_p.stem}_rows_{int(synthetic_rows)}{suffix}"
+        needs_generate = not pq_path.exists()
+        if not needs_generate:
+            try:
+                import pyarrow.parquet as pq  # type: ignore
+
+                actual_rows = pq.ParquetFile(pq_path).metadata.num_rows
+                if int(actual_rows) != int(synthetic_rows):
+                    needs_generate = True
+            except Exception:
+                needs_generate = True
+        if needs_generate:
             generate_synthetic_dataset(pq_path, num_rows=synthetic_rows)
         return pq_path.resolve()
 
@@ -540,6 +668,150 @@ def _aggregate_parity_sha256(outcomes: Sequence[QueryOutcome]) -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _execute_query_loop(
+    adapter: EmbeddedAdapter,
+    *,
+    qids: Sequence[str],
+    tries: int,
+    initial_cache_state: str,
+    cold_drop_performed: bool,
+) -> tuple[list[QueryOutcome], dict[str, float], float, str, str | None, str, list[str]]:
+    """Run ``qids`` on a single open adapter with honest cache-state labeling."""
+    queries_out: list[QueryOutcome] = []
+    query_secs_by_id: dict[str, float] = {}
+    total_sec = 0.0
+    status = "ok"
+    error_msg: str | None = None
+    extra_caveats: list[str] = []
+    eff_tries = max(1, int(tries))
+
+    repeated_on_shared = cold_drop_performed and (len(qids) > 1 or eff_tries > 1)
+    effective_stage_cache_state = "warm" if repeated_on_shared else initial_cache_state
+    if repeated_on_shared:
+        extra_caveats.append(
+            "Pre-stage page-cache drop was performed (cold_drop_performed=true), "
+            "but queries/retries shared one open adapter without per-query cache resets; "
+            "repeated query timings are labeled 'warm'."
+        )
+
+    for q_idx, qid in enumerate(qids):
+        sql = CLICKBENCH_QUERIES[qid]
+        q_cache_state = (
+            "cold"
+            if (cold_drop_performed and q_idx == 0 and eff_tries == 1)
+            else ("warm" if cold_drop_performed else initial_cache_state)
+        )
+        try:
+            samples: list[float] = []
+            last_rows: list[tuple[Any, ...]] = []
+            last_cols: list[str] | None = None
+            for _ in range(eff_tries):
+                t0 = time.perf_counter()
+                last_rows, last_cols = adapter.run_query(qid, sql)
+                samples.append(time.perf_counter() - t0)
+            median_sec = float(statistics.median(samples))
+            digest = canonical_result_sha256(
+                last_rows,
+                columns=last_cols,
+                sort_rows=True,
+                coerce_numeric_strings=True,
+            )
+            queries_out.append(
+                QueryOutcome(
+                    id=qid,
+                    status="ok",
+                    elapsed_seconds=median_sec,
+                    row_count=len(last_rows),
+                    result_sha256=digest,
+                    offset_tie_sensitive=is_offset_tie_sensitive(qid),
+                    cache_state=q_cache_state,
+                    error=None,
+                )
+            )
+            query_secs_by_id[qid] = median_sec
+            total_sec += median_sec
+        except NotImplementedError as exc:
+            queries_out.append(
+                QueryOutcome(
+                    id=qid,
+                    status="skipped_unsupported",
+                    elapsed_seconds=None,
+                    row_count=None,
+                    result_sha256=None,
+                    offset_tie_sensitive=is_offset_tie_sensitive(qid),
+                    cache_state=q_cache_state,
+                    error=str(exc),
+                )
+            )
+        except Exception as exc:
+            queries_out.append(
+                QueryOutcome(
+                    id=qid,
+                    status="error",
+                    elapsed_seconds=None,
+                    row_count=None,
+                    result_sha256=None,
+                    offset_tie_sensitive=is_offset_tie_sensitive(qid),
+                    cache_state=q_cache_state,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            status = "error"
+            error_msg = error_msg or f"Query {qid} failed: {exc}"
+
+    if queries_out and all(q.status == "skipped_unsupported" for q in queries_out):
+        status = "skipped_unsupported"
+        error_msg = "All selected queries returned skipped_unsupported"
+    return queries_out, query_secs_by_id, total_sec, status, error_msg, effective_stage_cache_state, extra_caveats
+
+
+def _to_go_control_queries(queries_mode: str) -> str:
+    """Translate runner ``--queries`` aliases (e.g. ``spotlight``) for ``go_control``."""
+    mode = queries_mode.strip().lower()
+    if mode == "all":
+        return "all"
+    qids = _select_query_ids(queries_mode)
+    return ",".join(str(int(qid[1:])) for qid in qids)
+
+
+def _check_stage_4c_prerequisite(
+    engine_spec: str,
+    work_dir: Path,
+    expected_sig: Mapping[str, Any],
+) -> tuple[bool, str | None]:
+    """Return ``(ok, skip_reason)`` enforcing TreeDB + verified Stage 2 DB dir."""
+    base = engine_spec.split(":", 1)[0].strip().lower()
+    if base != "treedb":
+        return (
+            False,
+            f"Stage 4C go_control runs only for TreeDB engines with a verified Stage 2 artifact (got {engine_spec!r})",
+        )
+    if not _has_work_dir_contents(work_dir):
+        return (
+            False,
+            f"Stage 4C requires a verified compacted Stage 2 TreeDB directory at {work_dir}",
+        )
+    manifest = _read_input_manifest(work_dir)
+    if manifest is None:
+        return (
+            False,
+            f"Stage 4C refused: {work_dir} is missing {INPUT_MANIFEST_NAME}",
+        )
+    for key in ("parquet_path", "input_parquet_bytes", "tier", "synthetic_rows"):
+        if manifest.get(key) != expected_sig.get(key):
+            return (
+                False,
+                f"Stage 4C refused: {work_dir} input mismatch on {key} "
+                f"(stored={manifest.get(key)!r} != expected={expected_sig.get(key)!r})",
+            )
+    if not manifest.get("stage_2_compacted"):
+        return (
+            False,
+            f"Stage 4C refused: {work_dir} does not have a verified successful Stage 2 compaction",
+        )
+    return True, None
+
+
 def _run_worker(args: argparse.Namespace) -> int:
     """Execute one ``(engine, stage)`` inside an isolated worker subprocess."""
     engine_spec: str = args.engine
@@ -547,6 +819,7 @@ def _run_worker(args: argparse.Namespace) -> int:
     tier: str = args.tier
     parquet_path = Path(args.parquet).resolve()
     input_parquet_bytes = parquet_path.stat().st_size
+    expected_sig = _input_signature(parquet_path, tier, int(args.synthetic_rows))
     work_dir = Path(args.work_dir).resolve()
     result_path = Path(args.result_path).resolve()
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -557,6 +830,7 @@ def _run_worker(args: argparse.Namespace) -> int:
         (int(args.memory_limit_gb) << 30) if args.memory_limit_gb else detect_memory_limit_bytes()
     )
     cache_state, cache_err = _resolve_cache_state(args.drop_caches)
+    cold_drop_performed = cache_state == "cold"
     durability_default, reopen_mode_default = _adapter_info_for_spec(engine_spec)
     durability_mode = args.durability_mode or durability_default
 
@@ -567,6 +841,7 @@ def _run_worker(args: argparse.Namespace) -> int:
         "isolated": is_isolated_python(),
         "git_dirty": is_dirty,
         "retained_evidence_eligible": not is_dirty,
+        "cold_drop_performed": cold_drop_performed,
     }
     if is_dirty:
         caveats.append("Repository working tree was dirty (--allow-dirty); ineligible for retained evidence.")
@@ -590,12 +865,27 @@ def _run_worker(args: argparse.Namespace) -> int:
         )
         payload = sr.to_dict()
         validate_result_dict(payload)
-        result_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
         return 1
 
     # Stage 4C delegates to go_control wrapper.
     if stage == "stage_4c_go_control":
-        if not args.go_control_binary:
+        prereq_ok, prereq_reason = _check_stage_4c_prerequisite(engine_spec, work_dir, expected_sig)
+        if not prereq_ok:
+            sr = _make_skipped_result(
+                tier=tier,
+                engine_spec=engine_spec,
+                stage=stage,
+                reason=prereq_reason or "Stage 4C prerequisite not satisfied",
+                input_parquet_bytes=input_parquet_bytes,
+                git_shas=git_shas,
+                hardware=hardware,
+                cache_state=cache_state,
+                memory_limit_bytes=mem_limit_bytes,
+                caveats=caveats,
+                metadata=metadata,
+            )
+        elif not args.go_control_binary:
             sr = _make_skipped_result(
                 tier=tier,
                 engine_spec="treedb_go_control",
@@ -612,31 +902,40 @@ def _run_worker(args: argparse.Namespace) -> int:
         else:
             from go_control.run_control import run_go_control
 
+            go_queries = _to_go_control_queries(args.queries)
+            go_cache_state = "warm" if cache_state == "cold" else cache_state
+            if cold_drop_performed:
+                caveats.append(
+                    "Pre-stage page-cache drop was performed (cold_drop_performed=true), "
+                    "but go_control runs queries on a single shared open backend; timings are labeled 'warm'."
+                )
             go_res = run_go_control(
                 args.go_control_binary,
                 work_dir,
                 tier=tier,
                 input_parquet_bytes=input_parquet_bytes,
                 profile=args.durability_mode or "command_wal_durable",
-                queries=args.queries,
+                queries=go_queries,
                 tries=args.tries,
-                cache_state=cache_state,
+                cache_state=go_cache_state,
                 git_shas=git_shas,
                 hardware=hardware,
             )
             go_meta = dict(go_res.get("metadata") or {})
+            go_meta["go_sql_max_memory_bytes"] = go_res.get("memory_limit_bytes")
             go_meta.update(metadata)
             go_res["metadata"] = go_meta
+            go_res["memory_limit_bytes"] = mem_limit_bytes
             go_res["caveats"] = list(go_res.get("caveats") or []) + caveats
             validate_result_dict(go_res)
-            result_path.write_text(json.dumps(go_res, indent=2) + "\n", encoding="utf-8")
+            _atomic_write_text(result_path, json.dumps(go_res, indent=2) + "\n")
             return 0 if go_res.get("status") == "ok" else 1
         payload = sr.to_dict()
         validate_result_dict(payload)
-        result_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
         return 0
 
-    adapter = build_adapter(engine_spec)
+    adapter = build_adapter(engine_spec, durability_mode=args.durability_mode)
     adapter_caveats = list(getattr(adapter, "caveats", []) or [])
     caveats.extend(adapter_caveats)
     swap_before = read_vmstat_swap()
@@ -647,13 +946,16 @@ def _run_worker(args: argparse.Namespace) -> int:
     error_msg: str | None = None
     reopen_mode = reopen_mode_default
     version = adapter.engine_version()
+    effective_stage_cache_state = cache_state
 
     try:
         if stage == "stage_1_load":
             load_sec = adapter.load(parquet_path, work_dir, durability_mode=durability_mode)
             timings["load_seconds"] = load_sec
+            _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
         elif stage == "stage_2_compact":
-            if work_dir.exists() and any(work_dir.iterdir()):
+            if _has_work_dir_contents(work_dir):
+                _verify_input_manifest(work_dir, expected_sig)
                 try:
                     reopen_sec = adapter.reopen(work_dir)
                 except RuntimeError:
@@ -661,113 +963,74 @@ def _run_worker(args: argparse.Namespace) -> int:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
+                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
                 else:
                     timings["reopen_seconds"] = reopen_sec
             else:
                 timings["load_seconds"] = adapter.load(
                     parquet_path, work_dir, durability_mode=durability_mode
                 )
+                _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
             compact_sec = adapter.compact()
             timings["compact_seconds"] = compact_sec
             if compact_sec is None:
                 metadata["compact_note"] = "no-op for engine mode"
+            _write_input_manifest(work_dir, expected_sig, stage_2_compacted=True)
         elif stage == "stage_3a_queries":
-            if work_dir.exists() and any(work_dir.iterdir()):
+            if _has_work_dir_contents(work_dir):
+                _verify_input_manifest(work_dir, expected_sig)
                 try:
                     reopen_sec = adapter.reopen(work_dir)
                 except RuntimeError:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
+                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
                 else:
                     timings["reopen_seconds"] = reopen_sec
             else:
                 timings["load_seconds"] = adapter.load(
                     parquet_path, work_dir, durability_mode=durability_mode
                 )
+                _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
 
             if hasattr(adapter, "reopen_mode"):
                 metadata["adapter_reopen_mode"] = str(getattr(adapter, "reopen_mode"))
 
             qids = _select_query_ids(args.queries)
-            query_secs_by_id: dict[str, float] = {}
-            total_sec = 0.0
-            for qid in qids:
-                sql = CLICKBENCH_QUERIES[qid]
-                try:
-                    samples: list[float] = []
-                    last_rows: list[tuple[Any, ...]] = []
-                    last_cols: list[str] | None = None
-                    for _ in range(max(1, int(args.tries))):
-                        t0 = time.perf_counter()
-                        last_rows, last_cols = adapter.run_query(qid, sql)
-                        samples.append(time.perf_counter() - t0)
-                    median_sec = float(statistics.median(samples))
-                    digest = canonical_result_sha256(
-                        last_rows,
-                        columns=last_cols,
-                        sort_rows=True,
-                        coerce_numeric_strings=True,
-                    )
-                    queries_out.append(
-                        QueryOutcome(
-                            id=qid,
-                            status="ok",
-                            elapsed_seconds=median_sec,
-                            row_count=len(last_rows),
-                            result_sha256=digest,
-                            offset_tie_sensitive=is_offset_tie_sensitive(qid),
-                            cache_state=cache_state,
-                            error=None,
-                        )
-                    )
-                    query_secs_by_id[qid] = median_sec
-                    total_sec += median_sec
-                except NotImplementedError as exc:
-                    queries_out.append(
-                        QueryOutcome(
-                            id=qid,
-                            status="skipped_unsupported",
-                            elapsed_seconds=None,
-                            row_count=None,
-                            result_sha256=None,
-                            offset_tie_sensitive=is_offset_tie_sensitive(qid),
-                            cache_state=cache_state,
-                            error=str(exc),
-                        )
-                    )
-                except Exception as exc:
-                    queries_out.append(
-                        QueryOutcome(
-                            id=qid,
-                            status="error",
-                            elapsed_seconds=None,
-                            row_count=None,
-                            result_sha256=None,
-                            offset_tie_sensitive=is_offset_tie_sensitive(qid),
-                            cache_state=cache_state,
-                            error=f"{type(exc).__name__}: {exc}",
-                        )
-                    )
-                    status = "error"
-                    error_msg = error_msg or f"Query {qid} failed: {exc}"
+            (
+                queries_out,
+                query_secs_by_id,
+                total_sec,
+                status,
+                error_msg,
+                effective_stage_cache_state,
+                q_caveats,
+            ) = _execute_query_loop(
+                adapter,
+                qids=qids,
+                tries=int(args.tries),
+                initial_cache_state=cache_state,
+                cold_drop_performed=cold_drop_performed,
+            )
+            caveats.extend(q_caveats)
             timings["query_total_seconds"] = total_sec
             timings["query_seconds_by_id"] = query_secs_by_id
-            if queries_out and all(q.status == "skipped_unsupported" for q in queries_out):
-                status = "skipped_unsupported"
-                error_msg = "All selected queries returned skipped_unsupported"
         elif stage == "stage_3b_extract":
-            if work_dir.exists() and any(work_dir.iterdir()):
+            if _has_work_dir_contents(work_dir):
+                _verify_input_manifest(work_dir, expected_sig)
                 try:
                     timings["reopen_seconds"] = adapter.reopen(work_dir)
                 except RuntimeError:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
+                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
             else:
                 timings["load_seconds"] = adapter.load(
                     parquet_path, work_dir, durability_mode=durability_mode
                 )
+                _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
             row_limit = stage_3b_row_limit_for_tier(tier)
             res_3b = dict(adapter.run_stage_3b(STAGE_3B_COLUMNS, row_limit=row_limit))
             status = str(res_3b.get("status", "ok"))
@@ -778,20 +1041,65 @@ def _run_worker(args: argparse.Namespace) -> int:
                 timings["extract_seconds"] = float(res_3b["extract_seconds"])
             metadata["stage_3b"] = res_3b
         elif stage == "stage_4a_secondary":
-            status = "skipped_unsupported"
-            error_msg = "Stage 4A secondary configuration runs are configured via explicit engine specs (e.g. duckdb:compacted_zstd_sorted, polars:sorted_zstd)"
+            if not _is_secondary_stage_4a_spec(engine_spec, args.memory_limit_gb):
+                status = "skipped_unsupported"
+                error_msg = (
+                    "Stage 4A executes secondary configurations (e.g. duckdb:compacted_zstd_sorted, "
+                    "polars:sorted_zstd, sqlite:wal_off, treedb:no_wal_fast) or any engine with --memory-limit-gb"
+                )
+            else:
+                metadata["stage_4a_mode"] = engine_spec
+                if _has_work_dir_contents(work_dir):
+                    _verify_input_manifest(work_dir, expected_sig)
+                    try:
+                        timings["reopen_seconds"] = adapter.reopen(work_dir)
+                    except RuntimeError:
+                        timings["load_seconds"] = adapter.load(
+                            parquet_path, work_dir, durability_mode=durability_mode
+                        )
+                        _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+                else:
+                    timings["load_seconds"] = adapter.load(
+                        parquet_path, work_dir, durability_mode=durability_mode
+                    )
+                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+                compact_sec = adapter.compact()
+                if compact_sec is not None:
+                    timings["compact_seconds"] = compact_sec
+                qids = _select_query_ids(args.queries)
+                (
+                    queries_out,
+                    query_secs_by_id,
+                    total_sec,
+                    status,
+                    error_msg,
+                    effective_stage_cache_state,
+                    q_caveats,
+                ) = _execute_query_loop(
+                    adapter,
+                    qids=qids,
+                    tries=int(args.tries),
+                    initial_cache_state=cache_state,
+                    cold_drop_performed=cold_drop_performed,
+                )
+                caveats.extend(q_caveats)
+                timings["query_total_seconds"] = total_sec
+                timings["query_seconds_by_id"] = query_secs_by_id
         elif stage == "stage_4b_oltp":
-            if work_dir.exists() and any(work_dir.iterdir()):
+            if _has_work_dir_contents(work_dir):
+                _verify_input_manifest(work_dir, expected_sig)
                 try:
                     timings["reopen_seconds"] = adapter.reopen(work_dir)
                 except RuntimeError:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
+                    _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
             else:
                 timings["load_seconds"] = adapter.load(
                     parquet_path, work_dir, durability_mode=durability_mode
                 )
+                _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
             res_4b = dict(
                 adapter.run_stage_4b(
                     num_lookups=int(args.oltp_lookups),
@@ -820,6 +1128,7 @@ def _run_worker(args: argparse.Namespace) -> int:
     finally:
         adapter.close()
 
+    effective_durability = _effective_adapter_durability(adapter, durability_mode)
     swap_after = read_vmstat_swap()
     swap_in, swap_out = swap_delta(swap_before, swap_after)
     wal_excl, total_bytes = _resolve_disk_sizes(adapter, work_dir, engine_spec)
@@ -829,8 +1138,8 @@ def _run_worker(args: argparse.Namespace) -> int:
         tier=tier,
         engine=engine_spec,
         engine_version=version,
-        durability_mode=durability_mode,
-        cache_state=cache_state,
+        durability_mode=effective_durability,
+        cache_state=effective_stage_cache_state,
         git_shas=git_shas,
         hardware=hardware,
         timings=timings,
@@ -852,7 +1161,7 @@ def _run_worker(args: argparse.Namespace) -> int:
     )
     payload = sr.to_dict()
     validate_result_dict(payload)
-    result_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
     return 0 if status in ("ok", "skipped_unsupported", "warm_only_no_root") else 1
 
 
@@ -861,17 +1170,17 @@ def _run_worker(args: argparse.Namespace) -> int:
 LIMIT_TIE_SENSITIVE_QUERY_IDS: frozenset[str] = frozenset({"Q18", "Q32"})
 
 
-def verify_parity(
+def evaluate_parity(
     stage_3a_results: Sequence[Mapping[str, Any]],
     *,
     reference_engine: str = "duckdb",
     fail_on_tie_sensitive: bool = False,
-) -> list[str]:
-    """Verify canonical query SHA-256 parity across engines vs. DuckDB reference.
+) -> dict[str, Any]:
+    """Evaluate canonical query SHA-256 parity across engines vs. reference.
 
-    Returns a list of tie-sensitive mismatch warnings. Raises ``ParityError``
-    loudly on any row-count mismatch, any non-tie-sensitive digest mismatch, or
-    any mismatch when ``fail_on_tie_sensitive=True``.
+    Returns a structured dict with ``parity_status`` (``"passed"`` | ``"failed"``
+    | ``"not_checked"``), ``parity_ok`` (``True`` | ``False`` | ``None``),
+    ``compared_queries``, ``missing_coverage``, ``warnings``, and ``error``.
     """
     ref_result: Mapping[str, Any] | None = None
     for res in stage_3a_results:
@@ -880,27 +1189,57 @@ def verify_parity(
             ref_result = res
             break
     if ref_result is None:
-        return []
+        return {
+            "parity_status": "not_checked",
+            "parity_ok": None,
+            "compared_queries": 0,
+            "missing_coverage": [f"reference engine {reference_engine!r} absent"],
+            "warnings": [],
+            "error": None,
+        }
 
     ref_queries: dict[str, Mapping[str, Any]] = {
         str(q["id"]): q for q in ref_result.get("queries", []) if q.get("status") == "ok"
     }
     if not ref_queries:
-        return []
+        return {
+            "parity_status": "not_checked",
+            "parity_ok": None,
+            "compared_queries": 0,
+            "missing_coverage": [f"reference engine {ref_result['engine']!r} has 0 ok queries"],
+            "warnings": [],
+            "error": None,
+        }
+
+    other_results = [res for res in stage_3a_results if res is not ref_result]
+    if not other_results:
+        return {
+            "parity_status": "not_checked",
+            "parity_ok": None,
+            "compared_queries": 0,
+            "missing_coverage": ["no non-reference engines to compare against"],
+            "warnings": [],
+            "error": None,
+        }
 
     mismatches: list[str] = []
     warnings: list[str] = []
-    for res in stage_3a_results:
-        if res is ref_result:
-            continue
+    missing_coverage: list[str] = []
+    compared_queries = 0
+
+    for res in other_results:
         eng = str(res.get("engine", ""))
+        eng_compared = 0
         for q in res.get("queries", []):
             if q.get("status") != "ok":
                 continue
             qid = str(q["id"])
             ref_q = ref_queries.get(qid)
             if ref_q is None:
+                missing_coverage.append(f"{eng}:{qid} missing in reference")
                 continue
+            compared_queries += 1
+            eng_compared += 1
             ref_sha = ref_q.get("result_sha256")
             eng_sha = q.get("result_sha256")
             ref_rows = ref_q.get("row_count")
@@ -926,9 +1265,57 @@ def verify_parity(
                     warnings.append(f"[tie-sensitive] {msg}")
                 else:
                     mismatches.append(msg)
+        if eng_compared == 0:
+            missing_coverage.append(f"{eng}: 0 queries compared")
+
     if mismatches:
-        raise ParityError("\n".join(mismatches))
-    return warnings
+        return {
+            "parity_status": "failed",
+            "parity_ok": False,
+            "compared_queries": compared_queries,
+            "missing_coverage": missing_coverage,
+            "warnings": warnings,
+            "error": "\n".join(mismatches),
+        }
+    if compared_queries == 0:
+        return {
+            "parity_status": "not_checked",
+            "parity_ok": None,
+            "compared_queries": 0,
+            "missing_coverage": missing_coverage or ["0 queries compared across engines"],
+            "warnings": warnings,
+            "error": None,
+        }
+    return {
+        "parity_status": "passed",
+        "parity_ok": True,
+        "compared_queries": compared_queries,
+        "missing_coverage": missing_coverage,
+        "warnings": warnings,
+        "error": None,
+    }
+
+
+def verify_parity(
+    stage_3a_results: Sequence[Mapping[str, Any]],
+    *,
+    reference_engine: str = "duckdb",
+    fail_on_tie_sensitive: bool = False,
+) -> list[str]:
+    """Verify canonical query SHA-256 parity across engines vs. DuckDB reference.
+
+    Returns a list of tie-sensitive mismatch warnings. Raises ``ParityError``
+    loudly on any row-count mismatch, any non-tie-sensitive digest mismatch, or
+    any mismatch when ``fail_on_tie_sensitive=True``.
+    """
+    evaluation = evaluate_parity(
+        stage_3a_results,
+        reference_engine=reference_engine,
+        fail_on_tie_sensitive=fail_on_tie_sensitive,
+    )
+    if evaluation["parity_status"] == "failed":
+        raise ParityError(str(evaluation["error"]))
+    return list(evaluation["warnings"])
 
 
 def _sanitize_name(raw: str) -> str:
@@ -973,6 +1360,8 @@ def _build_worker_cmd(
         str(args.oltp_lookups),
         "--oltp-inserts",
         str(args.oltp_inserts),
+        "--synthetic-rows",
+        str(args.synthetic_rows),
     ]
     if args.durability_mode:
         base_cmd.extend(["--durability-mode", args.durability_mode])
@@ -1030,6 +1419,7 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
         synthetic_rows=args.synthetic_rows,
     )
     input_parquet_bytes = parquet_path.stat().st_size
+    expected_sig = _input_signature(parquet_path, args.tier, int(args.synthetic_rows))
 
     engines = parse_engines(args.engines)
     stages = parse_stages(args.stages)
@@ -1045,6 +1435,7 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
 
     all_results: list[dict[str, Any]] = []
     stage_3a_results: list[dict[str, Any]] = []
+    current_run_result_files: list[str] = []
     any_error = False
 
     for engine_spec in engines:
@@ -1052,6 +1443,9 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
         eng_work_dir = work_root / safe_eng
         for stage in stages:
             result_path = results_dir / f"{safe_eng}__{stage}.json"
+            # Always unlink any stale result JSON before running this stage so
+            # a crashed worker can never cause a previous run's JSON to be accepted.
+            result_path.unlink(missing_ok=True)
             if mem_unsupported_reason is not None:
                 sr = _make_skipped_result(
                     tier=args.tier,
@@ -1078,9 +1472,46 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
                 )
                 payload = sr.to_dict()
                 validate_result_dict(payload)
-                result_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
+                current_run_result_files.append(result_path.name)
                 all_results.append(payload)
                 continue
+
+            if stage == "stage_4c_go_control":
+                prereq_ok, prereq_reason = _check_stage_4c_prerequisite(
+                    engine_spec, eng_work_dir, expected_sig
+                )
+                if not prereq_ok:
+                    sr = _make_skipped_result(
+                        tier=args.tier,
+                        engine_spec=engine_spec,
+                        stage=stage,
+                        reason=prereq_reason or "Stage 4C prerequisite not satisfied",
+                        input_parquet_bytes=input_parquet_bytes,
+                        git_shas=git_shas,
+                        hardware=hardware,
+                        cache_state="warm" if args.drop_caches == "off" else "warm_only_no_root",
+                        memory_limit_bytes=(int(args.memory_limit_gb) << 30)
+                        if args.memory_limit_gb is not None
+                        else None,
+                        caveats=(
+                            ["Repository working tree was dirty (--allow-dirty); ineligible for retained evidence."]
+                            if is_dirty
+                            else []
+                        ),
+                        metadata={
+                            "worker_pid": None,
+                            "parent_pid": os.getpid(),
+                            "git_dirty": is_dirty,
+                            "retained_evidence_eligible": not is_dirty,
+                        },
+                    )
+                    payload = sr.to_dict()
+                    validate_result_dict(payload)
+                    _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
+                    current_run_result_files.append(result_path.name)
+                    all_results.append(payload)
+                    continue
 
             cmd = _build_worker_cmd(
                 engine_spec=engine_spec,
@@ -1092,7 +1523,35 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
                 use_systemd=use_systemd,
             )
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if not result_path.exists():
+            payload: dict[str, Any] | None = None
+            if result_path.exists():
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                validate_result_dict(payload)
+                if proc.returncode != 0:
+                    any_error = True
+                    if payload.get("status") not in ("error", "oom"):
+                        err_text = (proc.stderr or proc.stdout or f"worker exited {proc.returncode}").strip()
+                        sr = _make_skipped_result(
+                            tier=args.tier,
+                            engine_spec=engine_spec,
+                            stage=stage,
+                            reason=f"Worker exited nonzero (rc={proc.returncode}): {err_text}",
+                            input_parquet_bytes=input_parquet_bytes,
+                            git_shas=git_shas,
+                            hardware=hardware,
+                            cache_state="warm",
+                            memory_limit_bytes=(int(args.memory_limit_gb) << 30)
+                            if args.memory_limit_gb is not None
+                            else None,
+                            metadata={"git_dirty": is_dirty, "retained_evidence_eligible": not is_dirty},
+                            status="oom" if proc.returncode in (137, -9) else "error",
+                        )
+                        payload = sr.to_dict()
+                        validate_result_dict(payload)
+                        _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
+                elif payload.get("status") in ("error", "oom"):
+                    any_error = True
+            else:
                 err_text = (proc.stderr or proc.stdout or f"worker exited {proc.returncode}").strip()
                 sr = _make_skipped_result(
                     tier=args.tier,
@@ -1111,53 +1570,54 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
                 )
                 payload = sr.to_dict()
                 validate_result_dict(payload)
-                result_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
                 any_error = True
-            else:
-                payload = json.loads(result_path.read_text(encoding="utf-8"))
-                validate_result_dict(payload)
-                if payload.get("status") in ("error", "oom"):
-                    any_error = True
 
+            current_run_result_files.append(result_path.name)
             all_results.append(payload)
             if stage == "stage_3a_queries":
                 stage_3a_results.append(payload)
 
-    parity_warnings: list[str] = []
-    parity_ok = True
-    parity_error: str | None = None
-    if stage_3a_results:
-        try:
-            parity_warnings = verify_parity(stage_3a_results, reference_engine="duckdb")
-        except ParityError as exc:
-            parity_ok = False
-            parity_error = str(exc)
-            any_error = True
-            print(f"ERROR: Parity verification failed:\n{parity_error}", file=sys.stderr)
+    parity_eval = evaluate_parity(stage_3a_results, reference_engine="duckdb")
+    parity_status: str = str(parity_eval["parity_status"])
+    parity_ok: bool | None = parity_eval["parity_ok"]
+    parity_error: str | None = parity_eval["error"]
+    parity_warnings: list[str] = list(parity_eval["warnings"])
+    compared_queries: int = int(parity_eval["compared_queries"])
+    missing_coverage: list[str] = list(parity_eval["missing_coverage"])
+    if parity_status == "failed":
+        any_error = True
+        print(f"ERROR: Parity verification failed:\n{parity_error}", file=sys.stderr)
 
+    invocation = [sys.executable, "-E", "-s", *sys.argv]
     summary: dict[str, Any] = {
         "schema_version": "treedb_python_embedded_summary/v1",
         "tier": args.tier,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "parquet_path": str(parquet_path),
         "input_parquet_bytes": input_parquet_bytes,
+        "synthetic_rows": int(args.synthetic_rows) if args.tier == "synthetic" else None,
         "engines": engines,
         "stages": stages,
         "queries": args.queries,
         "tries": int(args.tries),
         "drop_caches": args.drop_caches,
         "memory_limit_gb": args.memory_limit_gb,
+        "durability_mode": args.durability_mode,
         "git_shas": git_shas,
         "git_dirty": is_dirty,
-        "retained_evidence_eligible": (not is_dirty) and parity_ok and (not any_error),
+        "retained_evidence_eligible": (not is_dirty) and (parity_status != "failed") and (not any_error),
         "hardware": hardware,
+        "parity_status": parity_status,
         "parity_ok": parity_ok,
+        "compared_queries": compared_queries,
+        "missing_coverage": missing_coverage,
         "parity_error": parity_error,
         "parity_warnings": parity_warnings,
-        "result_files": sorted(p.name for p in results_dir.glob("*.json")),
-        "command": sys.argv,
+        "result_files": sorted(current_run_result_files),
+        "command": invocation,
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
 
     return 1 if any_error else 0
 

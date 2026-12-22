@@ -166,16 +166,23 @@ def test_runner_rejects_non_isolated_invocation(tmp_path: Path) -> None:
     assert "-E -s" in proc.stderr
 
 
+@pytest.mark.parametrize("is_dirty", [True, False])
 def test_runner_memory_limit_skips_when_systemd_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    is_dirty: bool,
 ) -> None:
+    monkeypatch.setattr(
+        runner_mod,
+        "collect_git_info",
+        lambda _root=None: ({"treedb_bench": "a" * 40}, is_dirty),
+    )
     monkeypatch.setattr(
         runner_mod,
         "check_systemd_memory_limit_support",
         lambda _gb: (False, "systemd-run cgroup v2 delegation unavailable (test)"),
     )
-    out_dir = tmp_path / "mem_out"
+    out_dir = tmp_path / f"mem_out_{is_dirty}"
     rc = runner_mod.main(
         [
             "--tier",
@@ -200,7 +207,7 @@ def test_runner_memory_limit_skips_when_systemd_unavailable(
     assert payload["status"] == "skipped_unsupported"
     assert payload["memory_limit_bytes"] == 4 << 30
     assert "systemd" in (payload["error"] or "").lower()
-    assert payload["metadata"]["retained_evidence_eligible"] is False
+    assert payload["metadata"]["retained_evidence_eligible"] is (not is_dirty)
 
 
 def test_report_module_generates_valid_payload(tmp_path: Path) -> None:
@@ -241,3 +248,278 @@ def test_report_module_generates_valid_payload(tmp_path: Path) -> None:
     assert payload_path.exists()
     payload = json.loads(payload_path.read_text(encoding="utf-8"))
     runner_mod.validate_site_payload(payload)
+    report_md = report_path.read_text(encoding="utf-8")
+    assert "Example only" in report_md
+    assert "not_checked" in report_md
+
+
+def test_runner_stale_result_unlinked_and_nonzero_worker_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir = tmp_path / "stale_out"
+    results_dir = out_dir / "results"
+    results_dir.mkdir(parents=True)
+    stale_ok = {
+        "schema_version": "treedb_python_embedded_result/v1",
+        "tier": "synthetic",
+        "engine": "duckdb",
+        "engine_version": "1.0.0",
+        "stage": "stage_1_load",
+        "durability_mode": "strict_durable",
+        "cache_state": "warm",
+        "git_shas": {"treedb_bench": "abcdef1"},
+        "hardware": {
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_count": 4,
+            "total_memory_bytes": 1024,
+        },
+        "timings": {"load_seconds": 0.1},
+        "disk_wal_excluded_bytes": 10,
+        "disk_total_bytes": 10,
+        "input_parquet_bytes": 10,
+        "peak_rss_bytes": 10,
+        "swap_in_delta": 0,
+        "swap_out_delta": 0,
+        "memory_limit_bytes": None,
+        "reopen_mode": "warm_reopen",
+        "status": "ok",
+        "error": None,
+        "parity_sha256": None,
+    }
+    (results_dir / "duckdb__stage_1_load.json").write_text(json.dumps(stale_ok), encoding="utf-8")
+    (results_dir / "unselected__stage_2_compact.json").write_text(json.dumps(stale_ok), encoding="utf-8")
+
+    monkeypatch.setattr(
+        runner_mod,
+        "collect_git_info",
+        lambda _root=None: ({"treedb_bench": "a" * 40}, False),
+    )
+
+    def _crash_worker(*_args, **_kwargs):
+        return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="boom")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", _crash_worker)
+
+    rc = runner_mod.main(
+        [
+            "--tier",
+            "synthetic",
+            "--engines",
+            "duckdb",
+            "--stages",
+            "1",
+            "--allow-non-isolated",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 1
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["result_files"] == ["duckdb__stage_1_load.json"]
+    assert summary["retained_evidence_eligible"] is False
+    payload = json.loads((results_dir / "duckdb__stage_1_load.json").read_text(encoding="utf-8"))
+    assert payload["status"] == "error"
+    assert "boom" in (payload["error"] or "")
+
+    # report.py must load ONLY summary.json's result_files (ignoring stale unselected file).
+    _summary, loaded = report_mod.load_run_artifacts(out_dir)
+    assert len(loaded) == 1
+    assert loaded[0]["engine"] == "duckdb"
+
+
+def test_input_manifest_blocks_mismatched_reopen_and_synthetic_rows_keyed(tmp_path: Path) -> None:
+    pq_50 = runner_mod._ensure_dataset_parquet(
+        "synthetic",
+        data_dir=tmp_path / "data",
+        explicit_parquet=None,
+        out_dir=tmp_path / "out",
+        synthetic_rows=50,
+    )
+    pq_75 = runner_mod._ensure_dataset_parquet(
+        "synthetic",
+        data_dir=tmp_path / "data",
+        explicit_parquet=None,
+        out_dir=tmp_path / "out",
+        synthetic_rows=75,
+    )
+    assert pq_50 != pq_75
+    assert pq_50.exists() and pq_75.exists()
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "hits.duckdb").write_text("dummy", encoding="utf-8")
+    sig_50 = runner_mod._input_signature(pq_50, "synthetic", 50)
+    sig_75 = runner_mod._input_signature(pq_75, "synthetic", 75)
+    runner_mod._write_input_manifest(work_dir, sig_50, stage_2_compacted=False)
+    runner_mod._verify_input_manifest(work_dir, sig_50)
+    with pytest.raises(RuntimeError, match="different input"):
+        runner_mod._verify_input_manifest(work_dir, sig_75)
+
+
+def test_evaluate_parity_not_checked_without_reference() -> None:
+    ev_empty = runner_mod.evaluate_parity([], reference_engine="duckdb")
+    assert ev_empty["parity_status"] == "not_checked"
+    assert ev_empty["parity_ok"] is None
+    assert ev_empty["compared_queries"] == 0
+
+    only_sqlite = [
+        {
+            "engine": "sqlite",
+            "queries": [{"id": "Q00", "status": "ok", "row_count": 1, "result_sha256": "a" * 64}],
+        }
+    ]
+    ev_no_ref = runner_mod.evaluate_parity(only_sqlite, reference_engine="duckdb")
+    assert ev_no_ref["parity_status"] == "not_checked"
+    assert ev_no_ref["parity_ok"] is None
+    assert ev_no_ref["missing_coverage"]
+
+
+def test_cold_drop_with_repeated_queries_labels_warm(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeAdapter:
+        def run_query(self, _qid: str, _sql: str):
+            return [(1,)], ["c"]
+
+    q_out, _by_id, _total, status, err, eff_state, caveats = runner_mod._execute_query_loop(
+        _FakeAdapter(),  # type: ignore[arg-type]
+        qids=["Q00", "Q01"],
+        tries=2,
+        initial_cache_state="cold",
+        cold_drop_performed=True,
+    )
+    assert status == "ok" and err is None
+    assert eff_state == "warm"
+    assert all(q.cache_state == "warm" for q in q_out)
+    assert any("cold_drop_performed=true" in c for c in caveats)
+
+
+def test_stage_4c_default_spotlight_and_prereq_and_memory_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import go_control.run_control as gc_mod
+
+    pq_path = runner_mod._ensure_dataset_parquet(
+        "synthetic",
+        data_dir=tmp_path / "data",
+        explicit_parquet=None,
+        out_dir=tmp_path / "out",
+        synthetic_rows=20,
+    )
+    sig = runner_mod._input_signature(pq_path, "synthetic", 20)
+    work_dir = tmp_path / "work" / "treedb"
+    work_dir.mkdir(parents=True)
+    (work_dir / "index.db").write_text("x", encoding="utf-8")
+
+    # Reject non-TreeDB engine.
+    ok, reason = runner_mod._check_stage_4c_prerequisite("duckdb", work_dir, sig)
+    assert not ok and "TreeDB" in (reason or "")
+
+    # Reject uncompacted TreeDB dir.
+    runner_mod._write_input_manifest(work_dir, sig, stage_2_compacted=False)
+    ok, reason = runner_mod._check_stage_4c_prerequisite("treedb", work_dir, sig)
+    assert not ok and "Stage 2" in (reason or "")
+
+    # Accept compacted TreeDB dir.
+    runner_mod._write_input_manifest(work_dir, sig, stage_2_compacted=True)
+    ok, reason = runner_mod._check_stage_4c_prerequisite("treedb", work_dir, sig)
+    assert ok and reason is None
+
+    captured: dict = {}
+
+    def _fake_run_go_control(*_args, **kwargs):
+        captured.update(kwargs)
+        return {
+            "schema_version": "treedb_python_embedded_result/v1",
+            "tier": "synthetic",
+            "engine": "treedb_go_control",
+            "engine_version": "test",
+            "stage": "stage_4c_go_control",
+            "durability_mode": "strict_durable",
+            "cache_state": kwargs["cache_state"],
+            "git_shas": kwargs["git_shas"],
+            "hardware": kwargs["hardware"],
+            "timings": {"query_total_seconds": 0.1, "query_seconds_by_id": {"Q00": 0.1}},
+            "disk_wal_excluded_bytes": 1,
+            "disk_total_bytes": 1,
+            "input_parquet_bytes": kwargs["input_parquet_bytes"],
+            "peak_rss_bytes": None,
+            "swap_in_delta": None,
+            "swap_out_delta": None,
+            "memory_limit_bytes": 8 << 30,
+            "reopen_mode": "warm_reopen",
+            "status": "ok",
+            "error": None,
+            "parity_sha256": None,
+            "metadata": {},
+            "caveats": [],
+        }
+
+    monkeypatch.setattr(gc_mod, "run_go_control", _fake_run_go_control)
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda _r=None: ({"treedb_bench": "a" * 40}, False))
+    res_path = tmp_path / "out" / "results" / "treedb__stage_4c_go_control.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "treedb",
+            "--stage",
+            "stage_4c_go_control",
+            "--parquet",
+            str(pq_path),
+            "--work-dir",
+            str(work_dir),
+            "--result-path",
+            str(res_path),
+            "--synthetic-rows",
+            "20",
+            "--memory-limit-gb",
+            "4",
+            "--drop-caches",
+            "off",
+            "--go-control-binary",
+            "/bin/echo",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 0
+    expected_go_q = ",".join(str(int(q[1:])) for q in runner_mod.SPOTLIGHT_QUERY_IDS)
+    assert captured["queries"] == expected_go_q
+    payload = json.loads(res_path.read_text(encoding="utf-8"))
+    runner_mod.validate_result_dict(payload)
+    assert payload["memory_limit_bytes"] == 4 << 30
+    assert payload["metadata"]["go_sql_max_memory_bytes"] == 8 << 30
+
+
+def test_stage_4a_executes_secondary_duckdb_mode(tmp_path: Path) -> None:
+    out_dir = tmp_path / "s4a_out"
+    proc = _run_isolated(
+        RUNNER_SCRIPT,
+        "--tier",
+        "synthetic",
+        "--engines",
+        "duckdb:compacted_zstd_sorted",
+        "--stages",
+        "4a",
+        "--queries",
+        "Q00,Q01",
+        "--tries",
+        "1",
+        "--synthetic-rows",
+        "50",
+        "--drop-caches",
+        "off",
+        "--allow-dirty",
+        "--out",
+        str(out_dir),
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    res_path = out_dir / "results" / "duckdb_compacted_zstd_sorted__stage_4a_secondary.json"
+    payload = json.loads(res_path.read_text(encoding="utf-8"))
+    runner_mod.validate_result_dict(payload)
+    assert payload["status"] == "ok"
+    assert payload["metadata"]["stage_4a_mode"] == "duckdb:compacted_zstd_sorted"
+    assert len(payload["queries"]) == 2

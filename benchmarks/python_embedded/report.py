@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -60,7 +61,11 @@ def _fmt_bytes(value: Any) -> str:
 
 
 def load_run_artifacts(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Load ``summary.json`` (if present) and all ``results/*.json`` records."""
+    """Load ``summary.json`` (if present) and the result JSON records for that run.
+
+    When ``summary.json`` specifies ``result_files``, only those manifest files
+    are loaded so stale files from unselected engines/stages are excluded.
+    """
     summary_path = run_dir / "summary.json"
     summary: dict[str, Any] = {}
     if summary_path.exists():
@@ -68,6 +73,17 @@ def load_run_artifacts(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, An
 
     results_dir = run_dir / "results"
     results: list[dict[str, Any]] = []
+    manifest_files = summary.get("result_files")
+    if isinstance(manifest_files, list):
+        for name in manifest_files:
+            path = results_dir / str(name)
+            if not path.exists():
+                raise FileNotFoundError(
+                    f"Result file {name!r} listed in summary.json not found under {results_dir}"
+                )
+            results.append(json.loads(path.read_text(encoding="utf-8")))
+        return summary, results
+
     if results_dir.exists():
         for path in sorted(results_dir.glob("*.json")):
             results.append(json.loads(path.read_text(encoding="utf-8")))
@@ -225,6 +241,25 @@ def _render_stage_table(short: str, entries: Sequence[Mapping[str, Any]]) -> lis
         lines.append("")
         return lines
 
+    if short == "4A":
+        lines = [
+            "| Engine | Durability | Cache | Status | Compact (s) | Query Total (s) | Queries OK | Peak RSS | Notes |",
+            "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+        ]
+        for r in entries:
+            t = r.get("timings", {})
+            qlist = r.get("queries", [])
+            ok_cnt = sum(1 for q in qlist if q.get("status") == "ok")
+            q_label = f"{ok_cnt}/{len(qlist)}" if qlist else "n/a"
+            lines.append(
+                f"| `{r['engine']}` | `{r['durability_mode']}` | `{r['cache_state']}` | "
+                f"`{r['status']}` | {_fmt_num(t.get('compact_seconds'), 's')} | "
+                f"{_fmt_num(t.get('query_total_seconds'), 's')} | {q_label} | "
+                f"{_fmt_bytes(r.get('peak_rss_bytes'))} | {r.get('error') or ''} |"
+            )
+        lines.append("")
+        return lines
+
     lines = [
         "| Engine | Status | Notes |",
         "| --- | --- | --- |",
@@ -246,13 +281,22 @@ def render_report_md(
     grouped = _group_by_stage(results)
     eligible = summary.get("retained_evidence_eligible", False)
 
+    parity_status = summary.get("parity_status")
+    if parity_status is None:
+        raw_ok = summary.get("parity_ok")
+        parity_status = "passed" if raw_ok is True else ("failed" if raw_ok is False else "not_checked")
+    parity_ok = summary.get("parity_ok")
+    compared_queries = summary.get("compared_queries", 0)
+    missing_coverage = summary.get("missing_coverage") or []
+
     lines: list[str] = [
         f"# TreeDB Embedded Python Benchmark Report (`{site_payload['tier']}`)",
         "",
         f"- **Generated:** `{site_payload['generated_at']}`",
         f"- **Tier:** `{site_payload['tier']}`",
         f"- **Retained evidence eligible:** `{eligible}`",
-        f"- **Parity OK:** `{summary.get('parity_ok', True)}`",
+        f"- **Parity status:** `{parity_status}` (compared queries: `{compared_queries}`)",
+        f"- **Parity OK:** `{parity_ok}`",
         f"- **Repos / SHAs:** " + ", ".join(f"`{k}={v}`" for k, v in repos.items()),
         f"- **Hardware:** `{hw.get('os', 'unknown')}/{hw.get('arch', 'unknown')}`, "
         f"`{hw.get('cpu_count', '?')}` CPUs (`{hw.get('cpu_model', 'unknown')}`), "
@@ -262,6 +306,9 @@ def render_report_md(
         f"Python `{hw.get('python_version', 'unknown')}`",
         "",
     ]
+    if missing_coverage:
+        lines.append(f"- **Parity missing coverage:** " + ", ".join(f"`{m}`" for m in missing_coverage))
+        lines.append("")
 
     for full, short, title in CANONICAL_STAGES:
         lines.append(f"## {title}")
@@ -274,30 +321,82 @@ def render_report_md(
         lines.append(f"- {cav}")
     lines.append("")
 
-    tier = site_payload["tier"]
-    engines = ",".join(summary.get("engines") or ["duckdb", "polars", "sqlite"])
-    queries = summary.get("queries") or "spotlight"
-    tries = summary.get("tries") or 3
-    lines.extend(
-        [
-            "## Reproduction Commands",
-            "",
-            "```sh",
-            f"python3 -E -s benchmarks/python_embedded/runner.py \\",
-            f"  --tier {tier} \\",
-            f"  --engines {engines} \\",
-            f"  --stages 1,2,3a,3b,4b \\",
-            f"  --queries {queries} \\",
-            f"  --tries {tries} \\",
-            f"  --out ./out_pybench",
-            "",
-            "python3 -E -s benchmarks/python_embedded/report.py \\",
-            "  --input ./out_pybench \\",
-            "  --out ./out_pybench",
-            "```",
-            "",
-        ]
-    )
+    recorded_cmd = summary.get("command")
+    if isinstance(recorded_cmd, list) and recorded_cmd and all(isinstance(c, str) for c in recorded_cmd):
+        runner_cmd_str = shlex.join(recorded_cmd)
+        out_dir_arg = None
+        for idx, tok in enumerate(recorded_cmd):
+            if tok == "--out" and idx + 1 < len(recorded_cmd):
+                out_dir_arg = recorded_cmd[idx + 1]
+            elif tok.startswith("--out="):
+                out_dir_arg = tok.split("=", 1)[1]
+        rep_out = out_dir_arg or "./out_pybench"
+        report_cmd_str = shlex.join(
+            ["python3", "-E", "-s", "benchmarks/python_embedded/report.py", "--input", rep_out, "--out", rep_out]
+        )
+        lines.extend(
+            [
+                "## Reproduction Commands",
+                "",
+                "```sh",
+                runner_cmd_str,
+                "",
+                report_cmd_str,
+                "```",
+                "",
+            ]
+        )
+    else:
+        tier = site_payload["tier"]
+        engines = ",".join(summary.get("engines") or ["duckdb", "polars", "sqlite"])
+        queries = summary.get("queries") or "spotlight"
+        tries = summary.get("tries") or 3
+        example_cmd = shlex.join(
+            [
+                "python3",
+                "-E",
+                "-s",
+                "benchmarks/python_embedded/runner.py",
+                "--tier",
+                str(tier),
+                "--engines",
+                str(engines),
+                "--stages",
+                "1,2,3a,3b,4b",
+                "--queries",
+                str(queries),
+                "--tries",
+                str(tries),
+                "--out",
+                "./out_pybench",
+            ]
+        )
+        example_rep = shlex.join(
+            [
+                "python3",
+                "-E",
+                "-s",
+                "benchmarks/python_embedded/report.py",
+                "--input",
+                "./out_pybench",
+                "--out",
+                "./out_pybench",
+            ]
+        )
+        lines.extend(
+            [
+                "## Reproduction Commands",
+                "",
+                "_Example only (no invocation command was recorded in `summary.json`):_",
+                "",
+                "```sh",
+                example_cmd,
+                "",
+                example_rep,
+                "```",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
