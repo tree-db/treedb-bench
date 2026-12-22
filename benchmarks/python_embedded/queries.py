@@ -35,11 +35,12 @@ SPOTLIGHT_QUERY_IDS: tuple[str, ...] = (
 )
 
 OFFSET_TIE_SENSITIVE_QUERY_IDS: tuple[str, ...] = (
+    "Q09",
+    "Q17",
     "Q38",
     "Q39",
     "Q40",
     "Q41",
-    "Q42",
 )
 
 STAGE_3B_COLUMNS: tuple[str, ...] = (
@@ -213,14 +214,21 @@ def _format_canonical_float(value: float, rel_tol: float = DEFAULT_FLOAT_REL_TOL
     return f"{value:.{sig_digits}g}"
 
 
+def _format_canonical_datetime(value: dt.datetime) -> str:
+    if value.tzinfo is not None:
+        value = value.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    if value.microsecond:
+        return value.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0")
+    return value.strftime("%Y-%m-%dT%H:%M:%S")
+
+
 def _normalize_temporal_string(value: str) -> str:
     text = value.strip()
-    # Normalize "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DDTHH:MM:SSZ" to "YYYY-MM-DDTHH:MM:SS"
-    if len(text) >= 19 and text[4] == "-" and text[7] == "-" and text[10] in (" ", "T"):
-        iso = text[:10] + "T" + text[11:19]
+    candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+    if len(candidate) >= 19 and candidate[4] == "-" and candidate[7] == "-" and candidate[10] in (" ", "T"):
         try:
-            dt.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%S")
-            return iso
+            parsed = dt.datetime.fromisoformat(candidate.replace(" ", "T", 1))
+            return _format_canonical_datetime(parsed)
         except ValueError:
             return text
     if len(text) == 10 and text[4] == "-" and text[7] == "-":
@@ -237,7 +245,7 @@ def normalize_value(
     *,
     rel_tol: float = DEFAULT_FLOAT_REL_TOL,
     column_name: str | None = None,
-    coerce_numeric_strings: bool = True,
+    coerce_numeric_strings: bool = False,
 ) -> Any:
     """Normalize a single scalar cell for cross-engine canonical digest comparison."""
     if value is None:
@@ -245,9 +253,7 @@ def normalize_value(
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, dt.datetime):
-        if value.tzinfo is not None:
-            value = value.astimezone(dt.timezone.utc).replace(tzinfo=None)
-        return value.strftime("%Y-%m-%dT%H:%M:%S")
+        return _format_canonical_datetime(value)
     if isinstance(value, dt.date):
         return value.isoformat()
     if isinstance(value, bytes):
@@ -265,7 +271,6 @@ def normalize_value(
     if isinstance(value, int):
         col = (column_name or "").lower()
         if col == "eventdate" and value >= 0:
-            # Handle ClickBench/Arrow days-since-epoch integer encoding.
             return (dt.date(1970, 1, 1) + dt.timedelta(days=value)).isoformat()
         if col == "eventtime" and value >= 0:
             return dt.datetime.fromtimestamp(value, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
@@ -303,7 +308,7 @@ def normalize_row(
     *,
     columns: Sequence[str] | None = None,
     rel_tol: float = DEFAULT_FLOAT_REL_TOL,
-    coerce_numeric_strings: bool = True,
+    coerce_numeric_strings: bool = False,
 ) -> list[Any]:
     """Normalize a single result row."""
     out: list[Any] = []
@@ -330,7 +335,7 @@ def normalize_rows(
     columns: Sequence[str] | None = None,
     sort_rows: bool = True,
     rel_tol: float = DEFAULT_FLOAT_REL_TOL,
-    coerce_numeric_strings: bool = True,
+    coerce_numeric_strings: bool = False,
 ) -> list[list[Any]]:
     """Normalize a sequence of result rows and optionally sort deterministically."""
     normalized = [
@@ -353,7 +358,7 @@ def canonical_result_sha256(
     columns: Sequence[str] | None = None,
     sort_rows: bool = True,
     rel_tol: float = DEFAULT_FLOAT_REL_TOL,
-    coerce_numeric_strings: bool = True,
+    coerce_numeric_strings: bool = False,
 ) -> str:
     """Compute a deterministic SHA-256 hex digest for a query result set."""
     normalized = normalize_rows(
@@ -367,26 +372,111 @@ def canonical_result_sha256(
     return hashlib.sha256(payload).hexdigest()
 
 
+def _is_exact_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _to_exact_int_if_possible(val: Any, *, coerce_numeric_strings: bool) -> int | None:
+    if isinstance(val, bool):
+        return int(val)
+    if _is_exact_int(val):
+        return val
+    if isinstance(val, decimal.Decimal) and val.is_finite() and val == val.to_integral_value():
+        return int(val)
+    if coerce_numeric_strings and isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s[0] in "+-" and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
 def values_equal(
     a: Any,
     b: Any,
     *,
     rel_tol: float = DEFAULT_FLOAT_REL_TOL,
     column_name: str | None = None,
+    coerce_numeric_strings: bool = False,
 ) -> bool:
-    """Compare two scalar values with type-affinity coercion and float tolerance."""
-    na = normalize_value(a, rel_tol=rel_tol, column_name=column_name)
-    nb = normalize_value(b, rel_tol=rel_tol, column_name=column_name)
-    if na == nb:
-        return True
-    if na is None or nb is None:
-        return False
-    try:
-        fa = float(na)
-        fb = float(nb)
+    """Compare two scalar values preserving exact integers/text and applying tolerance only to floats."""
+    if a is None or b is None:
+        return a is None and b is None
+    ia = _to_exact_int_if_possible(a, coerce_numeric_strings=coerce_numeric_strings)
+    ib = _to_exact_int_if_possible(b, coerce_numeric_strings=coerce_numeric_strings)
+    if ia is not None and ib is not None:
+        return ia == ib
+    if isinstance(a, float) or isinstance(b, float) or isinstance(a, decimal.Decimal) or isinstance(b, decimal.Decimal):
+        try:
+            fa = float(a)
+            fb = float(b)
+        except (TypeError, ValueError):
+            return False
+        if math.isnan(fa) and math.isnan(fb):
+            return True
+        if math.isinf(fa) or math.isinf(fb):
+            return fa == fb
         return math.isclose(fa, fb, rel_tol=rel_tol, abs_tol=rel_tol)
-    except (TypeError, ValueError):
+    if (
+        isinstance(a, (dt.datetime, dt.date))
+        or isinstance(b, (dt.datetime, dt.date))
+        or (column_name or "").lower() in ("eventdate", "eventtime")
+    ):
+        return normalize_value(a, rel_tol=rel_tol, column_name=column_name, coerce_numeric_strings=coerce_numeric_strings) == normalize_value(
+            b, rel_tol=rel_tol, column_name=column_name, coerce_numeric_strings=coerce_numeric_strings
+        )
+    if isinstance(a, bytes):
+        a = a.decode("utf-8", errors="replace")
+    if isinstance(b, bytes):
+        b = b.decode("utf-8", errors="replace")
+    return a == b
+
+
+def _rows_equal(
+    ra: Sequence[Any],
+    rb: Sequence[Any],
+    *,
+    columns: Sequence[str] | None = None,
+    rel_tol: float = DEFAULT_FLOAT_REL_TOL,
+    coerce_numeric_strings: bool = False,
+) -> bool:
+    if len(ra) != len(rb):
         return False
+    for idx, (va, vb) in enumerate(zip(ra, rb)):
+        col_name = columns[idx] if columns and idx < len(columns) else None
+        if not values_equal(
+            va,
+            vb,
+            rel_tol=rel_tol,
+            column_name=col_name,
+            coerce_numeric_strings=coerce_numeric_strings,
+        ):
+            return False
+    return True
+
+
+def _is_approx_value(v: Any) -> bool:
+    return isinstance(v, (float, decimal.Decimal))
+
+
+def _row_exact_key(
+    row: Sequence[Any],
+    *,
+    columns: Sequence[str] | None = None,
+    rel_tol: float = DEFAULT_FLOAT_REL_TOL,
+    coerce_numeric_strings: bool = False,
+) -> str:
+    parts = [
+        None
+        if _is_approx_value(v)
+        else normalize_value(
+            v,
+            rel_tol=rel_tol,
+            column_name=(columns[idx] if columns and idx < len(columns) else None),
+            coerce_numeric_strings=coerce_numeric_strings,
+        )
+        for idx, v in enumerate(row)
+    ]
+    return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
 
 
 def results_match(
@@ -396,19 +486,45 @@ def results_match(
     columns: Sequence[str] | None = None,
     sort_rows: bool = True,
     rel_tol: float = DEFAULT_FLOAT_REL_TOL,
+    coerce_numeric_strings: bool = False,
 ) -> bool:
-    """Return True if two result sets match under normalization and float tolerance."""
-    norm_a = normalize_rows(rows_a, columns=columns, sort_rows=sort_rows, rel_tol=rel_tol)
-    norm_b = normalize_rows(rows_b, columns=columns, sort_rows=sort_rows, rel_tol=rel_tol)
-    if len(norm_a) != len(norm_b):
+    """Return True if two result sets match using exact integer/text equality and raw float tolerance."""
+    if len(rows_a) != len(rows_b):
         return False
-    for ra, rb in zip(norm_a, norm_b):
-        if len(ra) != len(rb):
+    if not sort_rows:
+        return all(
+            _rows_equal(
+                ra,
+                rb,
+                columns=columns,
+                rel_tol=rel_tol,
+                coerce_numeric_strings=coerce_numeric_strings,
+            )
+            for ra, rb in zip(rows_a, rows_b)
+        )
+    buckets_b: dict[str, list[Sequence[Any]]] = {}
+    for rb in rows_b:
+        key = _row_exact_key(rb, columns=columns, rel_tol=rel_tol, coerce_numeric_strings=coerce_numeric_strings)
+        buckets_b.setdefault(key, []).append(rb)
+    for ra in rows_a:
+        key = _row_exact_key(ra, columns=columns, rel_tol=rel_tol, coerce_numeric_strings=coerce_numeric_strings)
+        candidates = buckets_b.get(key)
+        if not candidates:
             return False
-        for idx, (va, vb) in enumerate(zip(ra, rb)):
-            col_name = columns[idx] if columns and idx < len(columns) else None
-            if not values_equal(va, vb, rel_tol=rel_tol, column_name=col_name):
-                return False
+        matched_idx = -1
+        for i, rb in enumerate(candidates):
+            if _rows_equal(
+                ra,
+                rb,
+                columns=columns,
+                rel_tol=rel_tol,
+                coerce_numeric_strings=coerce_numeric_strings,
+            ):
+                matched_idx = i
+                break
+        if matched_idx < 0:
+            return False
+        candidates.pop(matched_idx)
     return True
 
 

@@ -223,16 +223,46 @@ def test_canonical_digest_invariance_float_and_type_affinity() -> None:
         (2, decimal.Decimal("42.0000001"), dt.date(2013, 7, 15), "2013-07-15T08:00:00Z"),
     ]
     cols = ["id", "metric", "EventDate", "EventTime"]
-    dig_a = canonical_result_sha256(rows_a, columns=cols)
-    dig_b = canonical_result_sha256(rows_b, columns=cols)
+    dig_a = canonical_result_sha256(rows_a, columns=cols, coerce_numeric_strings=True)
+    dig_b = canonical_result_sha256(rows_b, columns=cols, coerce_numeric_strings=True)
     assert dig_a == dig_b
-    assert results_match(rows_a, rows_b, columns=cols)
+    assert results_match(rows_a, rows_b, columns=cols, coerce_numeric_strings=True)
 
     # Different value must produce a different digest.
     rows_c = list(rows_a)
     rows_c[0] = (1, 1235.0, dt.date(2013, 7, 14), dt.datetime(2013, 7, 14, 12, 30, 0))
-    assert canonical_result_sha256(rows_c, columns=cols) != dig_a
-    assert not results_match(rows_a, rows_c, columns=cols)
+    assert canonical_result_sha256(rows_c, columns=cols, coerce_numeric_strings=True) != dig_a
+    assert not results_match(rows_a, rows_c, columns=cols, coerce_numeric_strings=True)
+
+    # Exact integer comparisons must never apply float tolerance.
+    assert not results_match([(100000000,)], [(100000050,)])
+    assert not results_match([(435090932899640449,)], [(435090932899640450,)])
+    # Raw float tolerance before rounding: 1.234565 vs 1.2345651 (<1e-7) matches; 1.234561 vs 1.234564 (>1e-6) fails.
+    assert results_match([(1.234565,)], [(1.2345651,)])
+    assert not results_match([(1.234561,)], [(1.234564,)])
+    # Numeric-looking SQL text must be preserved by default.
+    assert not results_match([("001",)], [("1",)])
+    # Timestamp offsets and fractional seconds must be preserved.
+    assert not results_match(
+        [("2013-07-14T12:00:00+01:00",)],
+        [("2013-07-14T12:00:00Z",)],
+        columns=["EventTime"],
+    )
+    assert results_match(
+        [("2013-07-14T12:00:00+01:00",)],
+        [("2013-07-14T11:00:00Z",)],
+        columns=["EventTime"],
+    )
+    assert not results_match(
+        [(dt.datetime(2013, 7, 14, 12, 0, 0, 100000, tzinfo=dt.timezone.utc),)],
+        [(dt.datetime(2013, 7, 14, 12, 0, 0, 200000, tzinfo=dt.timezone.utc),)],
+        columns=["EventTime"],
+    )
+    # Approximate-value boundary swap with exact keys must still match.
+    assert results_match(
+        [("A", 1.234565), ("B", 1.2345651)],
+        [("B", 1.2345650), ("A", 1.2345652)],
+    )
 
 
 def test_synthetic_fixture_deterministic_and_non_empty_july_2013_counter62(tmp_path: Path) -> None:
@@ -242,8 +272,10 @@ def test_synthetic_fixture_deterministic_and_non_empty_july_2013_counter62(tmp_p
     generate_synthetic_dataset(p2)
 
     assert sha256_file(p1) == sha256_file(p2)
+    import pyarrow as pa
     table = pq.read_table(p1)
     assert table.num_rows == 1000
+    assert pa.types.is_timestamp(table.schema.field("EventTime").type)
     for col in STAGE_3B_COLUMNS:
         assert col in table.column_names
 

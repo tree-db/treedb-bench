@@ -140,22 +140,92 @@ def try_drop_caches(drop_caches_path: Path | str = "/proc/sys/vm/drop_caches") -
         return "warm_only_no_root"
 
 
+def _parse_cgroup_limit_file(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if raw and raw != "max":
+            val = int(raw)
+            # Ignore sentinel "unlimited" values near 2^63.
+            if 0 < val < (1 << 60):
+                return val
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _tightest_hierarchy_limit(mount_root: Path, rel_path: str, filename: str) -> int | None:
+    best: int | None = None
+    cur = mount_root / rel_path.lstrip("/")
+    while True:
+        val = _parse_cgroup_limit_file(cur / filename)
+        if val is not None and (best is None or val < best):
+            best = val
+        if cur == mount_root or cur == cur.parent:
+            break
+        cur = cur.parent
+    return best
+
+
 def detect_memory_limit_bytes() -> int | None:
     """Best-effort detection of process/cgroup memory limit in bytes."""
-    for cgroup_file in (
-        Path("/sys/fs/cgroup/memory.max"),
-        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-    ):
-        if cgroup_file.exists():
-            try:
-                raw = cgroup_file.read_text(encoding="utf-8").strip()
-                if raw and raw != "max":
-                    val = int(raw)
-                    # Ignore sentinel "unlimited" values near 2^63.
-                    if 0 < val < (1 << 60):
-                        return val
-            except (OSError, ValueError):
-                pass
+    best: int | None = None
+    cgroup_proc = Path("/proc/self/cgroup")
+    mountinfo_proc = Path("/proc/self/mountinfo")
+    v2_rel: str | None = None
+    v1_mem_rel: str | None = None
+    if cgroup_proc.exists():
+        try:
+            for line in cgroup_proc.read_text(encoding="utf-8").splitlines():
+                parts = line.split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hier, controllers, rel = parts
+                if hier == "0" and controllers == "":
+                    v2_rel = rel
+                elif "memory" in controllers.split(","):
+                    v1_mem_rel = rel
+        except OSError:
+            pass
+    v2_mount: Path | None = None
+    v1_mount: Path | None = None
+    if mountinfo_proc.exists():
+        try:
+            for line in mountinfo_proc.read_text(encoding="utf-8").splitlines():
+                left, _, right = line.partition(" - ")
+                if not right:
+                    continue
+                left_fields = left.split()
+                right_fields = right.split()
+                if len(left_fields) < 5 or len(right_fields) < 3:
+                    continue
+                fstype = right_fields[0]
+                mount_point = Path(left_fields[4])
+                if fstype == "cgroup2" and v2_mount is None:
+                    v2_mount = mount_point
+                elif fstype == "cgroup" and "memory" in right_fields[2].split(",") and v1_mount is None:
+                    v1_mount = mount_point
+        except OSError:
+            pass
+    if v2_mount is not None and v2_rel is not None:
+        val = _tightest_hierarchy_limit(v2_mount, v2_rel, "memory.max")
+        if val is not None:
+            best = val if best is None else min(best, val)
+    if v1_mount is not None and v1_mem_rel is not None:
+        val = _tightest_hierarchy_limit(v1_mount, v1_mem_rel, "memory.limit_in_bytes")
+        if val is not None:
+            best = val if best is None else min(best, val)
+    if best is None:
+        for cgroup_file in (
+            Path("/sys/fs/cgroup/memory.max"),
+            Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        ):
+            val = _parse_cgroup_limit_file(cgroup_file)
+            if val is not None:
+                best = val if best is None else min(best, val)
+    if best is not None:
+        return best
     try:
         soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
         if soft > 0 and soft != resource.RLIM_INFINITY:

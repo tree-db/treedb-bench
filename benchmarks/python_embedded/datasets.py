@@ -83,17 +83,32 @@ def atomic_download(
     dest = Path(dest_path)
     tmp_path = _atomic_temp_path(dest)
     h = hashlib.sha256()
+    bytes_written = 0
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "treedb-bench/0.1"})
         with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out:
+            content_length_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+            expected_length: int | None = None
+            if content_length_raw is not None:
+                try:
+                    parsed_len = int(content_length_raw.strip())
+                    if parsed_len >= 0:
+                        expected_length = parsed_len
+                except ValueError:
+                    expected_length = None
             while True:
                 chunk = resp.read(_HASH_CHUNK_BYTES)
                 if not chunk:
                     break
                 h.update(chunk)
                 out.write(chunk)
+                bytes_written += len(chunk)
             out.flush()
             os.fsync(out.fileno())
+        if expected_length is not None and bytes_written != expected_length:
+            raise ValueError(
+                f"Incomplete download for {url}: expected {expected_length} bytes (Content-Length), got {bytes_written}"
+            )
         if expected_sha256 is not None:
             actual = h.hexdigest()
             expected = expected_sha256.strip().lower()
@@ -363,7 +378,7 @@ def generate_synthetic_dataset(
         cols["JavaEnable"].append(1)
         cols["Title"].append(title)
         cols["GoodEvent"].append(1)
-        cols["EventTime"].append(epoch_sec)
+        cols["EventTime"].append(dt.datetime.fromtimestamp(epoch_sec, tz=dt.timezone.utc))
         cols["EventDate"].append(event_date)
         cols["CounterID"].append(counter_id)
         cols["ClientIP"].append(10_000 + (i % 64))
@@ -470,7 +485,7 @@ def generate_synthetic_dataset(
             ("JavaEnable", pa.int16()),
             ("Title", pa.string()),
             ("GoodEvent", pa.int16()),
-            ("EventTime", pa.int64()),
+            ("EventTime", pa.timestamp("s", tz="UTC")),
             ("EventDate", pa.date32()),
             ("CounterID", pa.int32()),
             ("ClientIP", pa.int32()),
