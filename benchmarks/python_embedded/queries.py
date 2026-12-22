@@ -429,7 +429,15 @@ def values_equal(
     ib = _to_exact_int_if_possible(b, coerce_numeric_strings=coerce_numeric_strings)
     if ia is not None and ib is not None:
         return ia == ib
-    if isinstance(a, float) or isinstance(b, float) or isinstance(a, decimal.Decimal) or isinstance(b, decimal.Decimal):
+    is_approx_pair = isinstance(a, (float, decimal.Decimal)) or isinstance(b, (float, decimal.Decimal))
+    if not is_approx_pair and coerce_numeric_strings and isinstance(a, str) and isinstance(b, str):
+        try:
+            float(a.strip())
+            float(b.strip())
+            is_approx_pair = True
+        except ValueError:
+            pass
+    if is_approx_pair:
         try:
             fa = float(a)
             fb = float(b)
@@ -541,6 +549,14 @@ def _bipartite_rows_match(
             for v in row:
                 if isinstance(v, (float, decimal.Decimal)):
                     return True
+                if coerce_numeric_strings and isinstance(v, str):
+                    s = v.strip()
+                    if s and _to_exact_int_if_possible(s, coerce_numeric_strings=True) is None:
+                        try:
+                            float(s)
+                            return True
+                        except ValueError:
+                            pass
         return False
 
     # Use O(n) exact Counter matching when no approximate float/Decimal values exist

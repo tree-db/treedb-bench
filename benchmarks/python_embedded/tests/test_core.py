@@ -273,6 +273,9 @@ def test_canonical_digest_invariance_float_and_type_affinity() -> None:
     assert results_match([(435090932899640449,)] * 1200, [(435090932899640449,)] * 1200)
     # Exactly equal float pair must still be reassignable during augmenting-path search.
     assert results_match([(1.234565,), (1.234564,)], [(1.234565,), (1.2345662,)])
+    # Coerced decimal strings must use raw float tolerance, never rounded exact signatures.
+    assert not results_match([("1.234561",)], [("1.234564",)], coerce_numeric_strings=True)
+    assert results_match([("1.234565",)], [("1.2345651",)], coerce_numeric_strings=True)
     assert is_offset_tie_sensitive("Q08") and is_offset_tie_sensitive("Q23") and is_offset_tie_sensitive("Q32")
 
 
