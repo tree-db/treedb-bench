@@ -50,3 +50,20 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  python-embedded-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Create isolated venv and install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install './benchmarks/python_embedded[duckdb,polars,arrow,dev]'
+      - name: Run python_embedded tests (isolated -E -s)
+        run: |
+          .venv/bin/python -E -s -m pytest benchmarks/python_embedded/tests/ -v
