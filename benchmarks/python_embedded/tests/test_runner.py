@@ -107,6 +107,7 @@ def test_runner_synthetic_isolation_schema_parity_and_report(tmp_path: Path) -> 
                     and q["id"] not in runner_mod.LIMIT_TIE_SENSITIVE_QUERY_IDS
                 ):
                     q["result_sha256"] = "0" * 64
+                    res.get("metadata", {}).get("parity_rows_by_id", {}).pop(q["id"], None)
                     injected = True
                     break
         if injected:
@@ -919,3 +920,85 @@ def test_report_preserves_eligibility_parity_distinct_4c_and_interpreter(tmp_pat
     assert all(rec["metadata"]["retained_evidence_eligible"] is False for rec in s4c.values())
     report_md = report_path.read_text(encoding="utf-8")
     assert "/opt/venv/bin/python -E -s benchmarks/python_embedded/report.py" in report_md
+
+
+def test_evaluate_parity_uses_float_tolerance_when_digests_differ_at_rounding_boundary() -> None:
+    results = [
+        {
+            "engine": "duckdb",
+            "queries": [
+                {"id": "Q13", "status": "ok", "row_count": 1, "result_sha256": "a" * 64},
+            ],
+            "metadata": {
+                "parity_rows_by_id": {
+                    "Q13": {"columns": ["avg_val"], "rows": [[1.2345649]]},
+                }
+            },
+        },
+        {
+            "engine": "polars",
+            "queries": [
+                {"id": "Q13", "status": "ok", "row_count": 1, "result_sha256": "b" * 64},
+            ],
+            "metadata": {
+                "parity_rows_by_id": {
+                    "Q13": {"columns": ["avg_val"], "rows": [[1.2345651]]},
+                }
+            },
+        },
+    ]
+    ev = runner_mod.evaluate_parity(results, reference_engine="duckdb")
+    assert ev["parity_status"] == "passed"
+    assert ev["parity_ok"] is True
+    assert ev["compared_queries"] == 1
+    assert ev["error"] is None
+
+
+def test_stage_3b_after_load_with_cold_drop_labeled_warm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pq = tmp_path / "hits.parquet"
+    pq.write_bytes(b"PARQ")
+
+    class _SimpleExtractAdapter:
+        def engine_version(self) -> str:
+            return "1.0"
+
+        def load(self, *_a, **_kw) -> float:
+            return 0.01
+
+        def run_stage_3b(self, _cols, row_limit=1000):
+            return {"status": "ok", "elapsed_seconds": 0.02, "row_count": 10}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "build_adapter", lambda *_a, **_kw: _SimpleExtractAdapter())
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    monkeypatch.setattr(runner_mod, "_resolve_cache_state", lambda _mode: ("cold", None))
+    res_path = tmp_path / "out" / "results" / "duckdb__stage_3b_extract.json"
+    args = runner_mod.build_parser().parse_args(
+        [
+            "--worker",
+            "--tier",
+            "synthetic",
+            "--engine",
+            "duckdb",
+            "--stage",
+            "stage_3b_extract",
+            "--parquet",
+            str(pq),
+            "--work-dir",
+            str(tmp_path / "work_fresh_3b"),
+            "--result-path",
+            str(res_path),
+            "--drop-caches",
+            "auto",
+        ]
+    )
+    rc = runner_mod._run_worker(args)
+    assert rc == 0
+    payload = json.loads(res_path.read_text(encoding="utf-8"))
+    assert payload["cache_state"] == "warm"
+    assert payload["metadata"]["cold_drop_performed"] is True

@@ -53,6 +53,7 @@ from queries import (  # noqa: E402
     STAGE_4B_DEFAULT_SEED,
     canonical_result_sha256,
     is_offset_tie_sensitive,
+    results_match,
     stage_3b_row_limit_for_tier,
 )
 
@@ -738,6 +739,15 @@ def _aggregate_parity_sha256(outcomes: Sequence[QueryOutcome]) -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _json_safe_cell(value: Any) -> Any:
+    """Serialize a query result cell to JSON while preserving int/float/str/bool/None types."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
 def _execute_query_loop(
     adapter: EmbeddedAdapter,
     *,
@@ -745,6 +755,8 @@ def _execute_query_loop(
     tries: int,
     initial_cache_state: str,
     cold_drop_performed: bool,
+    parity_rows_out: dict[str, dict[str, Any]] | None = None,
+    max_parity_rows: int = 1000,
 ) -> tuple[list[QueryOutcome], dict[str, float], float, str, str | None, str, list[str]]:
     """Run ``qids`` on a single open adapter with honest cache-state labeling."""
     queries_out: list[QueryOutcome] = []
@@ -800,6 +812,13 @@ def _execute_query_loop(
             )
             query_secs_by_id[qid] = median_sec
             total_sec += median_sec
+            if parity_rows_out is not None and len(last_rows) <= max_parity_rows:
+                parity_rows_out[qid] = {
+                    "columns": list(last_cols) if last_cols is not None else None,
+                    "rows": [
+                        [_json_safe_cell(cell) for cell in row] for row in last_rows
+                    ],
+                }
         except NotImplementedError as exc:
             queries_out.append(
                 QueryOutcome(
@@ -1204,6 +1223,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                 )
 
             qids = _select_query_ids(args.queries)
+            parity_rows_3a: dict[str, dict[str, Any]] = {}
             (
                 queries_out,
                 query_secs_by_id,
@@ -1218,11 +1238,15 @@ def _run_worker(args: argparse.Namespace) -> int:
                 tries=int(args.tries),
                 initial_cache_state=q_initial_cache,
                 cold_drop_performed=q_cold_drop,
+                parity_rows_out=parity_rows_3a,
             )
+            if parity_rows_3a:
+                metadata["parity_rows_by_id"] = parity_rows_3a
             caveats.extend(q_caveats)
             timings["query_total_seconds"] = total_sec
             timings["query_seconds_by_id"] = query_secs_by_id
         elif stage == "stage_3b_extract":
+            did_load_3b = False
             if _has_work_dir_contents(work_dir):
                 _verify_input_manifest(work_dir, expected_sig)
                 try:
@@ -1231,12 +1255,20 @@ def _run_worker(args: argparse.Namespace) -> int:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
                     )
+                    did_load_3b = True
                     _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
             else:
                 timings["load_seconds"] = adapter.load(
                     parquet_path, work_dir, durability_mode=durability_mode
                 )
+                did_load_3b = True
                 _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+            if did_load_3b and cold_drop_performed:
+                effective_stage_cache_state = "warm"
+                caveats.append(
+                    "Pre-stage page-cache drop was performed (cold_drop_performed=true) before load(), "
+                    "which warmed the database pages; extract timing is labeled 'warm'."
+                )
             row_limit = stage_3b_row_limit_for_tier(tier)
             res_3b = dict(adapter.run_stage_3b(STAGE_3B_COLUMNS, row_limit=row_limit))
             status = str(res_3b.get("status", "ok"))
@@ -1304,6 +1336,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                     )
 
                 qids = _select_query_ids(args.queries)
+                parity_rows_4a: dict[str, dict[str, Any]] = {}
                 (
                     queries_out,
                     query_secs_by_id,
@@ -1318,7 +1351,10 @@ def _run_worker(args: argparse.Namespace) -> int:
                     tries=int(args.tries),
                     initial_cache_state=q_initial_cache,
                     cold_drop_performed=q_cold_drop,
+                    parity_rows_out=parity_rows_4a,
                 )
+                if parity_rows_4a:
+                    metadata["parity_rows_by_id"] = parity_rows_4a
                 caveats.extend(q_caveats)
                 timings["query_total_seconds"] = total_sec
                 timings["query_seconds_by_id"] = query_secs_by_id
@@ -1464,9 +1500,19 @@ def evaluate_parity(
     missing_coverage: list[str] = []
     compared_queries = 0
 
+    ref_parity_rows = (
+        ref_result.get("metadata", {}).get("parity_rows_by_id", {})
+        if isinstance(ref_result.get("metadata"), Mapping)
+        else {}
+    )
     for res in other_results:
         eng = str(res.get("engine", ""))
         eng_queries = res.get("queries", [])
+        eng_parity_rows = (
+            res.get("metadata", {}).get("parity_rows_by_id", {})
+            if isinstance(res.get("metadata"), Mapping)
+            else {}
+        )
         seen_qids: set[str] = set()
         eng_compared = 0
         for q in eng_queries:
@@ -1492,6 +1538,20 @@ def evaluate_parity(
                 )
                 continue
             if ref_sha != eng_sha:
+                ref_payload = ref_parity_rows.get(qid) if isinstance(ref_parity_rows, Mapping) else None
+                eng_payload = eng_parity_rows.get(qid) if isinstance(eng_parity_rows, Mapping) else None
+                if (
+                    isinstance(ref_payload, Mapping)
+                    and isinstance(eng_payload, Mapping)
+                    and results_match(
+                        ref_payload.get("rows", []),
+                        eng_payload.get("rows", []),
+                        columns=ref_payload.get("columns"),
+                        sort_rows=True,
+                        coerce_numeric_strings=True,
+                    )
+                ):
+                    continue
                 msg = (
                     f"Parity mismatch for {eng} query {qid}: "
                     f"expected {ref_result['engine']}={ref_sha} (rows={ref_rows}), "
