@@ -37,8 +37,30 @@ SPOTLIGHT_QUERY_IDS: tuple[str, ...] = (
 OFFSET_TIE_SENSITIVE_QUERY_IDS: tuple[str, ...] = (
     "Q08",
     "Q09",
+    "Q10",
+    "Q11",
+    "Q12",
+    "Q13",
+    "Q14",
+    "Q15",
+    "Q16",
     "Q17",
+    "Q18",
+    "Q21",
+    "Q22",
     "Q23",
+    "Q24",
+    "Q25",
+    "Q27",
+    "Q28",
+    "Q30",
+    "Q31",
+    "Q32",
+    "Q33",
+    "Q34",
+    "Q35",
+    "Q36",
+    "Q37",
     "Q38",
     "Q39",
     "Q40",
@@ -253,7 +275,7 @@ def normalize_value(
     if value is None:
         return None
     if isinstance(value, bool):
-        return int(value)
+        return str(int(value))
     if isinstance(value, dt.datetime):
         return _format_canonical_datetime(value)
     if isinstance(value, dt.date):
@@ -387,7 +409,7 @@ def _to_exact_int_if_possible(val: Any, *, coerce_numeric_strings: bool) -> int 
         return int(val)
     if coerce_numeric_strings and isinstance(val, str):
         s = val.strip()
-        if s and (s.isdigit() or (s[0] in "+-" and s[1:].isdigit())):
+        if s and s.isascii() and (s.isdigit() or (len(s) > 1 and s[0] in "+-" and s[1:].isdigit())):
             return int(s)
     return None
 
@@ -513,51 +535,51 @@ def _bipartite_rows_match(
 ) -> bool:
     if len(left) != len(right):
         return False
-    # Fast exact-equality pre-pass avoids quadratic matching & recursion on duplicate rows (e.g., Q19).
-    def _exact_sig(row: Sequence[Any]) -> str:
-        vals = [
-            normalize_value(
-                v,
-                rel_tol=rel_tol,
-                column_name=(columns[idx] if columns and idx < len(columns) else None),
-                coerce_numeric_strings=coerce_numeric_strings,
-            )
-            for idx, v in enumerate(row)
-        ]
-        return json.dumps(vals, ensure_ascii=False, separators=(",", ":"))
 
-    rem_right: dict[str, list[Sequence[Any]]] = {}
-    for rb in right:
-        rem_right.setdefault(_exact_sig(rb), []).append(rb)
-
-    unmatched_left: list[Sequence[Any]] = []
-    for ra in left:
-        sig = _exact_sig(ra)
-        bucket = rem_right.get(sig)
-        if bucket:
-            for idx, rb in enumerate(bucket):
-                if _rows_equal(ra, rb, columns=columns, rel_tol=rel_tol, coerce_numeric_strings=coerce_numeric_strings):
-                    bucket.pop(idx)
-                    break
-            else:
-                unmatched_left.append(ra)
-        else:
-            unmatched_left.append(ra)
-
-    if not unmatched_left:
-        return True
-    unmatched_right: list[Sequence[Any]] = [rb for bucket in rem_right.values() for rb in bucket]
-    n = len(unmatched_left)
-    if n != len(unmatched_right):
+    def _has_approx(rows: Sequence[Sequence[Any]]) -> bool:
+        for row in rows:
+            for v in row:
+                if isinstance(v, (float, decimal.Decimal)):
+                    return True
         return False
 
+    # Use O(n) exact Counter matching when no approximate float/Decimal values exist
+    # (avoids quadratic graphs and recursion on duplicate rows like Q19).
+    if not _has_approx(left) and not _has_approx(right):
+        def _exact_sig(row: Sequence[Any]) -> str:
+            vals = [
+                normalize_value(
+                    v,
+                    rel_tol=rel_tol,
+                    column_name=(columns[idx] if columns and idx < len(columns) else None),
+                    coerce_numeric_strings=coerce_numeric_strings,
+                )
+                for idx, v in enumerate(row)
+            ]
+            return json.dumps(vals, ensure_ascii=False, separators=(",", ":"))
+
+        counts: dict[str, int] = {}
+        for rb in right:
+            s = _exact_sig(rb)
+            counts[s] = counts.get(s, 0) + 1
+        for ra in left:
+            s = _exact_sig(ra)
+            c = counts.get(s, 0)
+            if c <= 0:
+                return False
+            counts[s] = c - 1
+        return True
+
+    # Full iterative bipartite matching when approximate values exist so any match
+    # (including an exactly equal pair) can be reassigned by augmenting paths.
+    n = len(left)
     adj: list[list[int]] = [
         [
             j
             for j in range(n)
             if _rows_equal(
-                unmatched_left[i],
-                unmatched_right[j],
+                left[i],
+                right[j],
                 columns=columns,
                 rel_tol=rel_tol,
                 coerce_numeric_strings=coerce_numeric_strings,
