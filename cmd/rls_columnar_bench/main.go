@@ -275,14 +275,18 @@ func runBurst(dataset, mode string, concurrent, chartsPerTenant int, fn func(ctx
 	routes := make([]string, total)
 	var docsTotal atomic.Int64
 	var errs atomic.Int64
-	var wg sync.WaitGroup
+	var (
+		wg      sync.WaitGroup
+		readyWG sync.WaitGroup
+	)
 	startGate := make(chan struct{})
-	t0 := time.Now()
 	for w := 0; w < concurrent; w++ {
 		wg.Add(1)
+		readyWG.Add(1)
 		go func(tid int) {
 			defer wg.Done()
 			ctx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: formatTenant(tid)})
+			readyWG.Done()
 			<-startGate
 			for c := 0; c < chartsPerTenant; c++ {
 				idx := tid*chartsPerTenant + c
@@ -297,6 +301,8 @@ func runBurst(dataset, mode string, concurrent, chartsPerTenant int, fn func(ctx
 			}
 		}(w)
 	}
+	readyWG.Wait()
+	t0 := time.Now()
 	close(startGate)
 	wg.Wait()
 	wall := time.Since(t0)
@@ -759,17 +765,18 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 	const numOrders = 40
 	oIDs := make([][]byte, numOrders)
 	oDocs := make([][]byte, numOrders)
-	wantMatches := 0
+	wantPairs := make(map[string]int)
 	for i := 0; i < numOrders; i++ {
 		acctID := i * 101 // coprime to 300 so matches span tenants
 		if i < 10 {
 			acctID = i*numTenants + 42 // guaranteed authorized matches for targetTID
 		}
+		acctKey := fmt.Sprintf("acct_%05d", acctID)
 		if acctID%numTenants == 42 {
-			wantMatches++
+			wantPairs[fmt.Sprintf("%d:%s", i, acctKey)]++
 		}
 		oIDs[i] = []byte(fmt.Sprintf("o_%03d", i))
-		oDocs[i] = []byte(fmt.Sprintf(`{"seq":%d,"acct_key":"acct_%05d"}`, i, acctID))
+		oDocs[i] = []byte(fmt.Sprintf(`{"seq":%d,"acct_key":%q}`, i, acctKey))
 	}
 	if _, err := ordersCol.InsertBatch(oIDs, oDocs); err != nil {
 		return err
@@ -809,6 +816,50 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 		},
 	}
 
+	checkJoinPairs := func(label string, rows []query.Row) error {
+		got := make(map[string]int, len(rows))
+		extractObj := func(seq int64, obj query.Value) error {
+			for i := 0; i+1 < len(obj.Elems); i += 2 {
+				if obj.Elems[i].Kind == query.KindString && string(obj.Elems[i].Bytes) == "acct_key" {
+					pair := fmt.Sprintf("%d:%s", seq, string(obj.Elems[i+1].Bytes))
+					got[pair]++
+					return nil
+				}
+			}
+			return fmt.Errorf("%s: row seq=%d missing acct_key field", label, seq)
+		}
+		for _, r := range rows {
+			if len(r.Values) < 2 {
+				return fmt.Errorf("%s: expected 2 projected values, got %d", label, len(r.Values))
+			}
+			seq := r.Values[0].I64
+			acct := r.Values[1]
+			switch acct.Kind {
+			case query.KindObject:
+				if err := extractObj(seq, acct); err != nil {
+					return err
+				}
+			case query.KindArray:
+				for _, elem := range acct.Elems {
+					if err := extractObj(seq, elem); err != nil {
+						return err
+					}
+				}
+			default:
+				return fmt.Errorf("%s: row seq=%d unexpected acct kind=%v", label, seq, acct.Kind)
+			}
+		}
+		if len(got) != len(wantPairs) {
+			return fmt.Errorf("%s: got pairs=%v, want=%v", label, got, wantPairs)
+		}
+		for k, w := range wantPairs {
+			if got[k] != w {
+				return fmt.Errorf("%s: pair %q count=%d, want %d (got=%v)", label, k, got[k], w, got)
+			}
+		}
+		return nil
+	}
+
 	acctsCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	cpRLS, err := query.Compile(ordersCol, mgr, joinPlan, query.QueryOptions{})
 	if err != nil {
@@ -819,8 +870,11 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 	if err != nil {
 		return err
 	}
-	if len(decRes.Rows) != wantMatches || wantMatches == 0 {
-		return fmt.Errorf("join declarative RLS got %d rows, want %d non-zero authorized matches", len(decRes.Rows), wantMatches)
+	if len(wantPairs) == 0 {
+		return fmt.Errorf("join seed produced zero expected authorized matches")
+	}
+	if err := checkJoinPairs("join_declarative_rls", decRes.Rows); err != nil {
+		return err
 	}
 	rep.Queries = append(rep.Queries, timePlan(ctx, cpRLS, warmup, iters, ds, "LookupSemiJoin_ColumnarRLS"))
 
@@ -841,8 +895,8 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 	if err != nil {
 		return err
 	}
-	if len(opRes.Rows) != len(decRes.Rows) {
-		return fmt.Errorf("join parity mismatch: declarative=%d opaque=%d", len(decRes.Rows), len(opRes.Rows))
+	if err := checkJoinPairs("join_opaque_fallback", opRes.Rows); err != nil {
+		return err
 	}
 	rep.Queries = append(rep.Queries, timePlan(ctx, cpRLS, warmup, iters, ds, "LookupSemiJoin_OpaqueFallback"))
 	return nil
@@ -979,6 +1033,9 @@ func main() {
 		fmt.Printf("\nWrote report to %s\n", *outPath)
 	}
 	if hasFailure {
+		if cleanupRoot {
+			_ = os.RemoveAll(root)
+		}
 		fmt.Fprintln(os.Stderr, "benchmark recorded one or more query or burst errors")
 		os.Exit(1)
 	}
