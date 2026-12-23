@@ -185,6 +185,8 @@ github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINE
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+github.com/prince776/go-dst-kit v0.4.0 h1:KIBnLBHhvc18ZRA94wG+U8QoatSJ1Tn0j//k0UZ4aJA=
+github.com/prince776/go-dst-kit v0.4.0/go.mod h1:tIPbnYTmMvBEICpHbzTam6GG5sPchDXstzGcGv+4v/c=
 github.com/prometheus/client_golang v1.15.0 h1:5fCgGYogn0hFdhyhLbw7hEsWxufKtY9klyvdNfFlFhM=
 github.com/prometheus/client_golang v1.15.0/go.mod h1:e9yaBhRPU2pPNsZwE+JdQl0KEt1N9XgF6zxWmaC0xOk=
 github.com/prometheus/client_model v0.3.0 h1:UBgGFHqYdG/TPFD1B1ogZywDqEkwp3fBMvqdiQ7Xew4=
@@ -367,5 +369,5 @@ gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 honnef.co/go/tools v0.1.3/go.mod h1:NgwopIslSNH47DimFoV78dnkksY2EFtX0ajyb3K/las=
 rsc.io/pdf v0.1.1 h1:k1MczvYDUvJBe93bYd7wrZLLUEcLZAuF824/I4e5Xr4=
 rsc.io/pdf v0.1.1/go.mod h1:n8OzWcQ6Sp37PL01nO98y4iUCRdTGarVfzxY20ICaU4=
-treedb.dev v0.1.24 h1:vBT304Phmg3Dq7xEdw8m0fJC5HhJSB2SYpn/OijunyE=
-treedb.dev v0.1.24/go.mod h1:0LEf4U1C40DmmiqgLLtbjjlG1GKukCZb6BM+xZqOa6Q=
+treedb.dev v0.1.25-0.20261223210520-6de680df7841 h1:Ar9LAkeElVDDWSFnW4h4Z5dbzI02KHWpYm6oBoUaNhg=
+treedb.dev v0.1.25-0.20261223210520-6de680df7841/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=

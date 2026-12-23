@@ -1,0 +1,431 @@
+{
+  "timestamp": "2026-12-23T21:11:12Z",
+  "go_version": "go1.26.0",
+  "goos": "linux",
+  "goarch": "amd64",
+  "num_cpu": 10,
+  "scale_rows": 300000,
+  "scale_1m_rows": 1000200,
+  "queries": [
+    {
+      "dataset": "mt_interleaved",
+      "mode": "NoRLS_ExplicitTenant",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 300000,
+      "docs_read": 0,
+      "avg_ms": 0.416625,
+      "min_ms": 0.298
+    },
+    {
+      "dataset": "mt_interleaved",
+      "mode": "MixedResidual_IsNull_NoRLS",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 300000,
+      "docs_read": 0,
+      "avg_ms": 0.3985,
+      "min_ms": 0.317
+    },
+    {
+      "dataset": "mt_interleaved",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 1000,
+      "docs_read": 0,
+      "avg_ms": 1.15225,
+      "min_ms": 1.102
+    },
+    {
+      "dataset": "mt_interleaved",
+      "mode": "RLS_MultiOrg_TenantIDs",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 3000,
+      "docs_read": 0,
+      "avg_ms": 1.41875,
+      "min_ms": 1.231
+    },
+    {
+      "dataset": "mt_interleaved",
+      "mode": "RLS_Declarative_ReadFilter",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 45,
+      "docs_read": 0,
+      "avg_ms": 1.045125,
+      "min_ms": 0.884
+    },
+    {
+      "dataset": "mt_interleaved",
+      "mode": "RLS_CustomABAC_Closure",
+      "route": "parallel_projected_scan",
+      "rows": 8,
+      "examined": 45,
+      "docs_read": 45,
+      "avg_ms": 62.529333333333334,
+      "min_ms": 61.614
+    },
+    {
+      "dataset": "mt_interleaved",
+      "mode": "RLS_Sidecar_GroupCount",
+      "route": "query_ready_base_delta",
+      "rows": 8,
+      "examined": 0,
+      "docs_read": 0,
+      "avg_ms": 1.859125,
+      "min_ms": 1.854
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "NoRLS_ExplicitTenant",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 5000,
+      "docs_read": 0,
+      "avg_ms": 0.274375,
+      "min_ms": 0.231
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "MixedResidual_IsNull_NoRLS",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 5000,
+      "docs_read": 0,
+      "avg_ms": 0.2845,
+      "min_ms": 0.245
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 1000,
+      "docs_read": 0,
+      "avg_ms": 0.36075,
+      "min_ms": 0.314
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "RLS_MultiOrg_TenantIDs",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 3000,
+      "docs_read": 0,
+      "avg_ms": 0.439,
+      "min_ms": 0.411
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "RLS_Declarative_ReadFilter",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 45,
+      "docs_read": 0,
+      "avg_ms": 0.380625,
+      "min_ms": 0.349
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "RLS_CustomABAC_Closure",
+      "route": "parallel_projected_scan",
+      "rows": 8,
+      "examined": 45,
+      "docs_read": 45,
+      "avg_ms": 62.30466666666666,
+      "min_ms": 61.919
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "RLS_Sidecar_GroupCount",
+      "route": "query_ready_base_delta",
+      "rows": 8,
+      "examined": 0,
+      "docs_read": 0,
+      "avg_ms": 0.133625,
+      "min_ms": 0.089
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "NoRLS_ExplicitTenant",
+      "route": "indexed_row_scan",
+      "rows": 8,
+      "examined": 1000,
+      "docs_read": 1000,
+      "avg_ms": 10.643625,
+      "min_ms": 10.163
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "MixedResidual_IsNull_NoRLS",
+      "route": "indexed_row_scan",
+      "rows": 8,
+      "examined": 1000,
+      "docs_read": 1000,
+      "avg_ms": 11.05325,
+      "min_ms": 10.857
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "route": "indexed_row_scan",
+      "rows": 8,
+      "examined": 1000,
+      "docs_read": 1000,
+      "avg_ms": 10.51675,
+      "min_ms": 10.149
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "RLS_MultiOrg_TenantIDs",
+      "route": "indexed_row_scan",
+      "rows": 8,
+      "examined": 3000,
+      "docs_read": 3000,
+      "avg_ms": 30.578625,
+      "min_ms": 30.21
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "RLS_Declarative_ReadFilter",
+      "route": "indexed_row_scan",
+      "rows": 8,
+      "examined": 45,
+      "docs_read": 45,
+      "avg_ms": 10.12325,
+      "min_ms": 9.961
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "RLS_CustomABAC_Closure",
+      "route": "parallel_projected_scan",
+      "rows": 8,
+      "examined": 45,
+      "docs_read": 45,
+      "avg_ms": 58.461333333333336,
+      "min_ms": 55.904
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "RLS_Sidecar_GroupCount",
+      "route": "query_ready_base_delta",
+      "rows": 8,
+      "examined": 0,
+      "docs_read": 0,
+      "avg_ms": 1.859375,
+      "min_ms": 1.854
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "NoRLS_ExplicitTenant",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 5000,
+      "docs_read": 0,
+      "avg_ms": 0.519875,
+      "min_ms": 0.465
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "MixedResidual_IsNull_NoRLS",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 5000,
+      "docs_read": 0,
+      "avg_ms": 0.567875,
+      "min_ms": 0.514
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 3334,
+      "docs_read": 0,
+      "avg_ms": 0.56075,
+      "min_ms": 0.459
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "RLS_MultiOrg_TenantIDs",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 10002,
+      "docs_read": 0,
+      "avg_ms": 0.788875,
+      "min_ms": 0.73
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "RLS_Declarative_ReadFilter",
+      "route": "columnar_scan",
+      "rows": 8,
+      "examined": 176,
+      "docs_read": 0,
+      "avg_ms": 0.74175,
+      "min_ms": 0.677
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "RLS_CustomABAC_Closure",
+      "route": "parallel_projected_scan",
+      "rows": 8,
+      "examined": 176,
+      "docs_read": 176,
+      "avg_ms": 209.756,
+      "min_ms": 206.907
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "RLS_Sidecar_GroupCount",
+      "route": "query_ready_base_delta",
+      "rows": 8,
+      "examined": 0,
+      "docs_read": 0,
+      "avg_ms": 0.296625,
+      "min_ms": 0.262
+    },
+    {
+      "dataset": "pure_tenant_parts_colonly",
+      "mode": "RLS_PurePart_AggMetadata",
+      "route": "column_metadata_direct",
+      "rows": 1,
+      "examined": 1000,
+      "docs_read": 0,
+      "avg_ms": 0.161125,
+      "min_ms": 0.144,
+      "note": "parts_scanned=1"
+    },
+    {
+      "dataset": "covering_count_rowschema",
+      "mode": "RLS_CoveringIndex_Count",
+      "route": "covering=true",
+      "rows": 1,
+      "examined": 200,
+      "docs_read": 0,
+      "avg_ms": 0.007,
+      "min_ms": 0.006,
+      "note": "count=200"
+    },
+    {
+      "dataset": "join_semijoin_rls",
+      "mode": "LookupSemiJoin_ColumnarRLS",
+      "route": "parallel_projected_scan",
+      "rows": 0,
+      "examined": 57,
+      "docs_read": 40,
+      "avg_ms": 0.1795,
+      "min_ms": 0.139
+    },
+    {
+      "dataset": "join_semijoin_rls",
+      "mode": "LookupSemiJoin_OpaqueFallback",
+      "route": "parallel_projected_scan",
+      "rows": 0,
+      "examined": 40,
+      "docs_read": 374,
+      "avg_ms": 11.826,
+      "min_ms": 10.287
+    }
+  ],
+  "bursts": [
+    {
+      "dataset": "mt_interleaved",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 100.127,
+      "qps": 1198.475395479902,
+      "p50_ms": 24.713,
+      "p95_ms": 64.143,
+      "max_ms": 91.151,
+      "errors": 0
+    },
+    {
+      "dataset": "mt_interleaved",
+      "mode": "RLS_Sidecar_GroupCount",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 26.373,
+      "qps": 4550.023872458584,
+      "p50_ms": 1.866,
+      "p95_ms": 4.927,
+      "max_ms": 5.915,
+      "errors": 0
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 11.308,
+      "qps": 10611.516023963986,
+      "p50_ms": 3.64,
+      "p95_ms": 8.075,
+      "max_ms": 8.476,
+      "errors": 0
+    },
+    {
+      "dataset": "mt_clustered",
+      "mode": "RLS_Sidecar_GroupCount",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 2.992,
+      "qps": 40100.371229186654,
+      "p50_ms": 0.428,
+      "p95_ms": 1.92,
+      "max_ms": 2.85,
+      "errors": 0
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 102.366,
+      "qps": 1172.2542654669426,
+      "p50_ms": 17.685,
+      "p95_ms": 78.977,
+      "max_ms": 96.409,
+      "errors": 0
+    },
+    {
+      "dataset": "mt_interleaved_idx",
+      "mode": "RLS_Sidecar_GroupCount",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 25.555,
+      "qps": 4695.636106671235,
+      "p50_ms": 1.821,
+      "p95_ms": 3.428,
+      "max_ms": 16.351,
+      "errors": 0
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "RLS_DefaultEq_QueryExecute",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 33.588,
+      "qps": 3572.670287012254,
+      "p50_ms": 13.912,
+      "p95_ms": 25.653,
+      "max_ms": 27.629,
+      "errors": 0
+    },
+    {
+      "dataset": "mt_1m_clustered",
+      "mode": "RLS_Sidecar_GroupCount",
+      "queries": 120,
+      "concurrent": 60,
+      "wall_ms": 7.435,
+      "qps": 16139.722655005897,
+      "p50_ms": 1.039,
+      "p95_ms": 4.614,
+      "max_ms": 6.127,
+      "errors": 0
+    }
+  ]
+}
