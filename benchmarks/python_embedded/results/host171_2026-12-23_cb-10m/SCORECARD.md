@@ -1,79 +1,64 @@
-# A14 Qualification Scorecard — `host171` (2026-12-23)
+# A14 Qualification Scorecard — `host171` (2026-12-23, post-`A4b` raw official `hits.parquet`)
 
-> **Status: HOLD (`B9` hold remains ACTIVE — do NOT start `B10`–`B13`).**
+> **Status: HOLD (`B9` hold remains ACTIVE — do NOT start `B10`–`B13` until owner approves lifting `#88`).**
 
 ## Frozen SHAs & Build Metadata
 
-- **`tree-db/treedb`**: `bc9008b830b8d3757e12d5c410304330d79caefc` (`A1`–`A11` merged)
+- **`tree-db/treedb`**: `cb763b8c49d0f46be8be25634f1ee492f8b8d02f` (`A1`–`A11` + `A4b` `#1096` merged)
 - **`tree-db/treedb-integrations`**: `b47f854aef6acdc9548692dd27cfe4adaf4f6ab0` (Draft PR `#30`; temp remote-only `replace treedb.dev` for build only — never committed)
 - **`tree-db/treedb-bench`**: `0720d987a6615ad368f5dca6dd4e8013c8333c7a` (`A13` merged)
-- **Wheel SHA-256**: `07a8602b67b311c5450f1982663502b279cb034cb474fab5f06a5545d4d988a3` (`treedb_embedded-0.1.0-cp39-abi3-manylinux_2_34_x86_64.whl`)
+- **Wheel SHA-256**: `5dcb4589a7c18c0e7b1146eda85d5d8c58068fc3ecd11fca5a4b698dd0b78f8d` (`treedb_embedded-0.1.0-cp39-abi3-manylinux_2_34_x86_64.whl`)
 - **Host**: `mikers-CyberPowerPC` (`host171`, Intel Core Ultra 5 225F, 10c, 30.4 GiB RAM, NVMe, Linux 7.0.0-48, Python 3.14.4)
-- **Execution**: Sequential & isolated (`tries=3`, `cache_state=warm_only_no_root`, `TREEDB_COLUMN_BLOCK_CACHE_MB=512`, `GOMEMLIMIT=8GiB`)
-- **Comparators**: `duckdb 2.0.1`, `polars 2.2.0` (`pyarrow 27.0.0`)
+- **Datasets**: **Raw unmodified official ClickBench `hits.parquet`** slices (`hits_cb-1m.parquet`, `hits_cb-10m.parquet`) — **zero ISO rewrite**
+- **Execution**: Single unified `runner.py --engines treedb,duckdb,polars` invocation per tier (sequential & isolated child processes, `tries=3`, `cache_state=warm_only_no_root`, `TREEDB_COLUMN_BLOCK_CACHE_MB=512`, `GOMEMLIMIT=8GiB`)
+- **Evidence**: Unified `summary.json`, `site_payload.json`, and `report.md` in both `host171_2026-12-23_cb-1m/` and `host171_2026-12-23_cb-10m/` retain all 3 engines (`treedb`, `duckdb`, `polars`) with `parity_status: "passed"` (`compared_queries: 86`, `missing_coverage: []`).
 
-## Raw Official `hits.parquet` Blocker (`FAIL`)
+## `cb-1m` Results (raw `hits_cb-1m.parquet`, 43/43 parity passed)
 
-`treedb` Stage 1 load on **raw unmodified `hits_cb-1m.parquet`** failed immediately:
-
-```
-SQLError: collections: /home/mikers/pybench-b6/data/hits_cb-1m.parquet (row group 8, row 1): column "EventTime" expects string, got parquet INT64
-```
-
-**Root cause:** `collections/ingest_parquet.go:820` in `tree-db/treedb@bc9008b8`:
-```go
-temporalTargets := buildParquetTemporalTargets(schema)
-```
-For `ENGINE = column` tables, `schema == nil` and `declared != nil`, so `buildParquetTemporalTargets(schema)` always returns `nil`. Consequently `n.temporalTarget` is always `pqTemporalNone` in `decodeParquetLeafToDeclaredValue` (line 5497) for column tables.
-
-Full ISO-typed (`hits_cb-1m_iso.parquet` / `hits_cb-10m_iso.parquet`) runs were executed right after to measure `A1`–`A13` performance across all stages.
-
-## `cb-1m` Results (ISO-typed `hits_cb-1m_iso.parquet`, 43/43 parity passed)
-
-| Stage / Metric | B9 Baseline | A14 (`bc9008b8` + `b47f854a`) | DuckDB `2.0.1` | Polars `2.2.0` | Delta vs B9 |
+| Stage / Metric | B9 Baseline | A14 (`cb763b8c` + `b47f854a`) | DuckDB `2.0.1` | Polars `2.2.0` | Delta vs B9 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **1. Load** (wall / RSS) | `7.97s` / `5xx MiB` *(B7: `4.388s`)* | **`1.759s`** / `2.49 GiB` (`2,676.7 MB`) | `3.098s` / `1.66 GiB` | `0.0001s` *(lazy)* | **4.53× faster** (vs B9), **1.76× faster than DuckDB** |
-| **2. Compact** (wall / WAL-excl) | `1.22s` / `82.6 MiB` | `1.232s` / **`78.6 MiB`** (`82.40 MB`) | n/a / `144.8 MiB` | n/a *(ephemeral)* | **1.84× smaller than DuckDB** |
-| **3A. 10 Spotlight** *(warm)* | `0.0671s` | **`0.0668s`** | `0.1202s` | `0.4570s` | **1.80× faster than DuckDB** |
-| **3A. All 43Q** *(warm)* | n/a | **`0.1709s`** *(Go 4C: `0.1466s`)* | `0.2499s` | `1.1687s` | **1.46× faster than DuckDB** |
-| **3A. `Q00` / `Q22`** | n/a | **`0.000250s`** / **`0.00468s`** | `0.000315s` / `0.00781s` | `0.000482s` / `0.01571s` | Fastest on both |
-| **3B. 1M × 8-col Extract** | `0.6867s` | **`0.0894s`** (`arrow_c_stream`, `526.6 MB` RSS) | `0.0180s` | `0.0214s` | **7.68× faster** (4.97× DuckDB) |
+| **1. Load** (wall / RSS) | `7.97s` *(B7: `4.388s`)* | **`1.840s`** / `2.73 GiB` (`2,794.9 MiB`) | `2.852s` / `1.50 GiB` | `0.0001s` *(lazy)* | **4.33× faster**, **1.55× faster than DuckDB** |
+| **2. Compact** (wall / WAL-excl) | `1.22s` / `82.6 MiB` | `1.303s` / **`78.94 MiB`** | n/a / `138.26 MiB` | n/a *(ephemeral)* | **1.75× smaller than DuckDB** |
+| **3A. 10 Spotlight** *(warm)* | `0.0671s` | **`0.0624s`** | `0.1196s` | `0.1148s` | **1.92× faster than DuckDB** |
+| **3A. All 43Q** *(warm)* | n/a | **`0.1684s`** | `0.2460s` | `0.3201s` | **1.46× faster than DuckDB**, **1.90× faster than Polars** |
+| **3A. `Q00` / `Q22`** | n/a | **`0.000260s`** / **`0.00470s`** | `0.000264s` / `0.00802s` | `0.000481s` / `0.01490s` | Fastest overall on both |
+| **3B. 1M × 8-col Extract** | `0.6867s` | **`0.0789s`** (`arrow_c_stream`, `500.0 MiB` RSS) | `0.0189s` | `0.0252s` | **8.70× faster** (`4.17×` DuckDB) |
 | **4B. OLTP `CREATE INDEX`** | n/a | **`true`** (`command_wal_v2`, no caveat) | n/a | unsupported | Passed cleanly |
-| **4B. OLTP Lookup / Insert (1k)** | `0.0176s` / `0.1771s` | **`0.0206s`** / **`0.1745s`** | `0.2546s` / `0.8880s` | unsupported | **12.3× / 5.1× faster than DuckDB** |
-| **`--memory-limit-gb 4`** | n/a | `skipped_unsupported` *(cgroup v2 auth)* | n/a | n/a | Host limitation |
+| **4B. OLTP Lookup / Insert (1k)** | `0.0176s` / `0.1771s` | **`0.0195s`** / **`0.1756s`** | `0.2531s` / `0.8957s` | unsupported | **13.0× / 5.1× faster than DuckDB** |
+| **4C. `go_control`** | `0.0617s` *(10Q)* | `error` *(stale `v0.1.24` binary)* | skipped | skipped | Not rebuilt for `cb763b8c` |
 
-## `cb-10m` Results (ISO-typed `hits_cb-10m_iso.parquet`, 43/43 parity exact)
+## `cb-10m` Results (raw `hits_cb-10m.parquet`, 43/43 parity passed)
 
-| Stage / Metric | B9 Baseline | A14 (`bc9008b8` + `b47f854a`) | DuckDB `2.0.1` | Polars `2.2.0` | Delta vs B9 |
+| Stage / Metric | B9 Baseline | A14 (`cb763b8c` + `b47f854a`) | DuckDB `2.0.1` | Polars `2.2.0` | Delta vs B9 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **1. Load** (wall / RSS) | `208.38s` / `5.61 GiB` | **`15.087s`** / **`4.44 GiB`** (`4,544.8 MiB`) | `12.824s` / `8.16 GiB` | `0.0020s` *(lazy)* | **13.8× faster!**, **1.84× less RAM than DuckDB** |
-| **2. Compact** (wall / WAL-excl) | `11.10s` / `1.06 GiB` | `9.801s` / **`1.01 GiB`** (`1,031.49 MiB`) | n/a / `1.74 GiB` | n/a *(ephemeral)* | **1.13× faster**, **1.73× smaller than DuckDB** |
-| **3A. 10 Spotlight** *(warm)* | `0.2153s` | **`0.2241s`** | `0.9006s` | `1.8042s` | **4.02× faster than DuckDB** |
-| **3A. All 43Q** *(warm)* | n/a | **`0.7046s`** | `1.6799s` | `4.9315s` | **2.38× faster than DuckDB** |
-| **3A. `Q00` / `Q22`** | `0.0011s` / n/a | **`0.000233s`** / `0.13661s` | `0.000353s` / `0.06153s` | `0.000526s` / `0.11301s` | `Q00` **4.7× faster** than B9 (fastest overall) |
-| **3B. 1M × 8-col Extract** | `0.8582s` | **`0.1906s`** (`arrow_c_stream`, `435.9 MiB` RSS) | `0.0731s` | `0.0290s` | **4.50× faster** (2.61× DuckDB) |
+| **1. Load** (wall / RSS) | `208.38s` / `5.61 GiB` | **`15.152s`** / **`4.34 GiB`** (`4,448.2 MiB`) | `9.538s` / `8.35 GiB` | `0.0001s` *(lazy)* | **13.8× faster!**, **1.92× less RAM than DuckDB** |
+| **2. Compact** (wall / WAL-excl) | `11.10s` / `1.06 GiB` | `9.848s` / **`1.01 GiB`** (`1,031.60 MiB`) | n/a / `1.67 GiB` (`1,715.01 MiB`) | n/a *(ephemeral)* | **1.13× faster**, **1.66× smaller than DuckDB** |
+| **3A. 10 Spotlight** *(warm)* | `0.2153s` | **`0.2229s`** | `0.8856s` | `0.9099s` | **3.97× faster than DuckDB**, **4.08× faster than Polars** |
+| **3A. All 43Q** *(warm)* | n/a | **`0.6913s`** | `1.6611s` | `2.4229s` | **2.40× faster than DuckDB**, **3.50× faster than Polars** |
+| **3A. `Q00` / `Q22`** | `0.0011s` / n/a | **`0.000214s`** / `0.13799s` | `0.000309s` / `0.05952s` | `0.000544s` / `0.11681s` | `Q00` **5.1× faster** than B9 (fastest overall) |
+| **3B. 1M × 8-col Extract** | `0.8582s` | **`0.1923s`** (`arrow_c_stream`, `469.0 MiB` RSS) | `0.0680s` | `0.0261s` | **4.46× faster** (`2.83×` DuckDB) |
 | **4B. OLTP `CREATE INDEX`** | n/a | **`true`** (`command_wal_v2`, no caveat) | n/a | unsupported | Passed cleanly |
-| **4B. OLTP Lookup / Insert (1k)** | n/a | **`0.0195s`** / **`0.1836s`** | `0.2576s` / `0.8848s` | unsupported | **13.2× / 4.82× faster than DuckDB** |
+| **4B. OLTP Lookup / Insert (1k)** | n/a | **`0.0203s`** / **`0.1820s`** | `0.2567s` / `0.8915s` | unsupported | **12.7× / 4.90× faster than DuckDB** |
 
 ### Top Slowest `cb-10m` Queries (warm median of 3)
 
-`Q22`: `0.13661s` (DuckDB `0.06153s`, 0.45×) | `Q18`: `0.04873s` (1.54×) | `Q28`: `0.04385s` (13.09×) | `Q32`: `0.04047s` (3.26×) | `Q34`: `0.03895s` (3.33×) | `Q33`: `0.03718s` (3.23×) | `Q09`: `0.03112s` (0.96×) | `Q23`: `0.02444s` (1.51×) | `Q20`: `0.02115s` (1.83×) | `Q16`: `0.01986s` (2.10×)
+`Q22`: `0.13799s` (DuckDB `0.05952s`, 0.43×) | `Q18`: `0.05209s` (1.46×) | `Q28`: `0.04808s` (11.73×) | `Q32`: `0.04279s` (3.05×) | `Q33`: `0.03979s` (2.92×) | `Q34`: `0.03661s` (3.54×) | `Q09`: `0.02667s` (1.08×) | `Q13`: `0.02132s` (2.05×) | `Q16`: `0.02013s` (2.10×) | `Q23`: `0.01954s` (1.79×)
 
 ## Issue #95 Exit Criteria Checklist
 
 | Exit Criterion | Status | Observed |
 | --- | :---: | --- |
-| `cb-10m` Load isolated `<= 45s` | **PASS** | `15.087s` (CPU/TotalAlloc not emitted by `runner.py`) |
-| `cb-1m` Load Peak RSS `<= 2.0 GiB` | **FAIL** | `2.49 GiB` (`2,676.7 MB`) |
-| `cb-1m` `--memory-limit-gb 4` survival (zero OOM) | **SKIPPED** | `skipped_unsupported` (systemd cgroup v2 requires interactive auth on `host171`) |
-| Raw official `hits.parquet` 10/10 & 43/43 parity | **FAIL** | `EventTime expects string, got parquet INT64` (`ingest_parquet.go:820` `schema == nil` for column tables); ISO copy passes 43/43 on both `cb-1m` & `cb-10m` |
-| `cb-10m` Compact `<= 6.0s` | **FAIL** | `9.801s` |
-| `cb-10m` Compact disk WAL-excl `<= 1.06 GiB` | **PASS** | `1.01 GiB` (`1,031.49 MiB`) |
-| `cb-10m` `Q00 <= 0.00020s` (Go) | **PARTIAL** | Python+CABI measured `0.000233s` (beats DuckDB `0.000353s`); Go-native `cb-10m` not built/run |
-| `cb-10m` `Q22 <= 0.055s` | **FAIL** | `0.13661s` |
-| `cb-10m` All-43 warm sum `<= 0.45s` | **FAIL** | `0.7046s` (still **2.38× faster** than DuckDB `1.6799s`) |
-| `cb-1m` Stage 3B 1M × 8-col `<= 0.08s` (`<= 4×` DuckDB) | **FAIL** | `0.0894s` (`4.97×` DuckDB `0.0180s`) |
-| `stage3b` live heap / RSS `<= 768 MB` under `BLOCK_CACHE_MB=512` | **PASS** | `cb-1m` RSS `526.6 MB`; `cb-10m` RSS `435.9 MiB` |
+| `cb-10m` Load isolated `<= 45s` | **PASS** | `15.152s` (CPU/TotalAlloc not emitted by `runner.py`) |
+| `cb-1m` Load Peak RSS `<= 2.0 GiB` | **FAIL** | `2.73 GiB` (`2,794.9 MiB`) |
+| `cb-1m` `--memory-limit-gb 4` survival (zero OOM) | **SKIPPED** | `skipped_unsupported` on `host171` (systemd cgroup v2 delegation requires interactive auth) |
+| Raw official `hits.parquet` 10/10 & 43/43 parity | **PASS** | **Fixed by `A4b` (`cb763b8c`)!** `cb-1m`: `passed` (`86/86`, `0` missing); `cb-10m`: `passed` (`86/86`, `0` missing) |
+| `cb-10m` Compact `<= 6.0s` | **FAIL** | `9.848s` |
+| `cb-10m` Compact disk WAL-excl `<= 1.06 GiB` | **PASS** | `1.01 GiB` (`1,031.60 MiB`) |
+| `cb-10m` `Q00 <= 0.00020s` (Go) | **PARTIAL** | Python+CABI measured `0.000214s` (fastest overall, beats DuckDB `0.000309s`); Go-native `cb-10m` not run |
+| `cb-10m` `Q22 <= 0.055s` | **FAIL** | `0.13799s` |
+| `cb-10m` All-43 warm sum `<= 0.45s` | **FAIL** | `0.6913s` (still **2.40× faster** than DuckDB `1.6611s`) |
+| `cb-1m` Stage 3B 1M × 8-col `<= 0.08s` (`<= 4×` DuckDB) | **PARTIAL** | **`0.0789s` (`<= 0.08s` PASS!)**, `4.17×` DuckDB `0.0189s` |
+| `stage3b` live heap / RSS `<= 768 MB` under `BLOCK_CACHE_MB=512` | **PASS** | `cb-1m` RSS `500.0 MiB`; `cb-10m` RSS `469.0 MiB` |
 | `cb-1m` Stage 4B `CREATE INDEX` under `command_wal_v2` | **PASS** | `secondary_index_created: true` (`secondary_index_caveat: null`) on both `cb-1m` and `cb-10m` |
-| Commit compact artifacts via PR, clean `host171`, release lease | **PASS** | This PR |
+| Commit compact artifacts via PR, clean `host171`, release lease | **PASS** | This PR (all 3 engines retained in `summary.json`, `site_payload.json`, `report.md`) |
 | HOLD before `B10`–`B13` until owner approves lifting `#88` | **HOLD** | Active |
