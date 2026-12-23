@@ -53,8 +53,10 @@ type queryResultRow struct {
 type burstResultRow struct {
 	Dataset    string  `json:"dataset"`
 	Mode       string  `json:"mode"`
+	Route      string  `json:"route"`
 	Queries    int     `json:"queries"`
 	Concurrent int     `json:"concurrent"`
+	DocsRead   int64   `json:"docs_read"`
 	WallMS     float64 `json:"wall_ms"`
 	QPS        float64 `json:"qps"`
 	P50MS      float64 `json:"p50_ms"`
@@ -63,16 +65,26 @@ type burstResultRow struct {
 	Errors     int64   `json:"errors"`
 }
 
+type baselineRef struct {
+	Repo        string            `json:"repo"`
+	BaselineSHA string            `json:"baseline_sha"`
+	PostSHA     string            `json:"post_sha"`
+	Hardware    string            `json:"hardware"`
+	Notes       string            `json:"notes"`
+	Metrics     map[string]string `json:"metrics"`
+}
+
 type report struct {
-	Timestamp string           `json:"timestamp"`
-	GoVersion string           `json:"go_version"`
-	GOOS      string           `json:"goos"`
-	GOARCH    string           `json:"goarch"`
-	NumCPU    int              `json:"num_cpu"`
-	ScaleRows int              `json:"scale_rows"`
-	Scale1M   int              `json:"scale_1m_rows"`
-	Queries   []queryResultRow `json:"queries"`
-	Bursts    []burstResultRow `json:"bursts"`
+	Timestamp   string           `json:"timestamp"`
+	GoVersion   string           `json:"go_version"`
+	GOOS        string           `json:"goos"`
+	GOARCH      string           `json:"goarch"`
+	NumCPU      int              `json:"num_cpu"`
+	ScaleRows   int              `json:"scale_rows"`
+	Scale1M     int              `json:"scale_1m_rows"`
+	BaselineRef *baselineRef     `json:"baseline_ref,omitempty"`
+	Queries     []queryResultRow `json:"queries"`
+	Bursts      []burstResultRow `json:"bursts"`
 }
 
 func splitmix64(x uint64) uint64 {
@@ -162,8 +174,13 @@ func loadEvents(col *collections.Collection, totalRows int, clustered bool, flus
 
 	if clustered {
 		perTenant := totalRows / numTenants
+		rem := totalRows % numTenants
 		for tIdx := 0; tIdx < numTenants; tIdx++ {
-			for s := 0; s < perTenant; s++ {
+			count := perTenant
+			if tIdx < rem {
+				count++
+			}
+			for s := 0; s < count; s++ {
 				ids = append(ids, []byte(fmt.Sprintf("e_%04d_%06d", tIdx, s)))
 				docs = append(docs, makeEventJSON(tIdx, s))
 				if len(ids) == batchSize {
@@ -238,10 +255,25 @@ func timePlan(ctx context.Context, cp *query.CompiledPlan, warmup, iters int, da
 	}
 }
 
-func runBurst(dataset, mode string, concurrent, chartsPerTenant int, fn func(ctx context.Context, chart int) error) burstResultRow {
+func q2CountOnlyPlan(colName string, filter *query.Expr) query.QueryPlan {
+	return query.QueryPlan{
+		CollectionName: colName,
+		Filter:         filter,
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "category", Expr: query.Field("category")}},
+			Aggs: []query.AggSpec{
+				{Name: "cnt", Op: query.AggCountStar},
+			},
+		},
+	}
+}
+
+func runBurst(dataset, mode string, concurrent, chartsPerTenant int, fn func(ctx context.Context, chart int) (route string, docsRead int64, err error)) burstResultRow {
 	runtime.GC()
 	total := concurrent * chartsPerTenant
 	lats := make([]time.Duration, total)
+	routes := make([]string, total)
+	var docsTotal atomic.Int64
 	var errs atomic.Int64
 	var wg sync.WaitGroup
 	startGate := make(chan struct{})
@@ -255,16 +287,39 @@ func runBurst(dataset, mode string, concurrent, chartsPerTenant int, fn func(ctx
 			for c := 0; c < chartsPerTenant; c++ {
 				idx := tid*chartsPerTenant + c
 				q0 := time.Now()
-				if err := fn(ctx, c); err != nil {
+				rt, dr, err := fn(ctx, c)
+				lats[idx] = time.Since(q0)
+				routes[idx] = rt
+				docsTotal.Add(dr)
+				if err != nil {
 					errs.Add(1)
 				}
-				lats[idx] = time.Since(q0)
 			}
 		}(w)
 	}
 	close(startGate)
 	wg.Wait()
 	wall := time.Since(t0)
+	routeSet := make(map[string]struct{}, 2)
+	for _, rt := range routes {
+		if rt != "" {
+			routeSet[rt] = struct{}{}
+		}
+	}
+	routeList := make([]string, 0, len(routeSet))
+	for rt := range routeSet {
+		routeList = append(routeList, rt)
+	}
+	sort.Strings(routeList)
+	routeSummary := ""
+	if len(routeList) == 1 {
+		routeSummary = routeList[0]
+	} else if len(routeList) > 1 {
+		routeSummary = "mixed:" + routeList[0]
+		for _, rt := range routeList[1:] {
+			routeSummary += "," + rt
+		}
+	}
 	sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
 	p50 := lats[len(lats)/2]
 	p95Idx := (len(lats) * 95) / 100
@@ -276,8 +331,10 @@ func runBurst(dataset, mode string, concurrent, chartsPerTenant int, fn func(ctx
 	return burstResultRow{
 		Dataset:    dataset,
 		Mode:       mode,
+		Route:      routeSummary,
 		Queries:    total,
 		Concurrent: concurrent,
+		DocsRead:   docsTotal.Load(),
 		WallMS:     float64(wall.Microseconds()) / 1000.0,
 		QPS:        float64(total) / wall.Seconds(),
 		P50MS:      float64(p50.Microseconds()) / 1000.0,
@@ -342,9 +399,27 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 	}
 	rep.Queries = append(rep.Queries, timePlan(context.Background(), mixedPlan, warmup, iters, name, "MixedResidual_IsNull_NoRLS"))
 
+	// 2b. Mixed residual WHERE + IS NOT NULL (NoRLS baseline)
+	mixedNotNullFilter := query.And(
+		query.Eq(query.Field("tenant_id"), query.Lit(query.StringValue(targetTID))),
+		query.And(
+			query.IsNotNull(query.Field("opt_note")),
+			query.Gt(query.Bin(query.OpMul, query.Field("amount"), query.Field("denom")), query.Lit(query.Int64Value(2000))),
+		),
+	)
+	mixedNotNullPlan, err := query.Compile(col, mgr, q2GroupPlan(name, mixedNotNullFilter), query.QueryOptions{})
+	if err != nil {
+		return err
+	}
+	rep.Queries = append(rep.Queries, timePlan(context.Background(), mixedNotNullPlan, warmup, iters, name, "MixedResidual_IsNotNull_NoRLS"))
+
 	// 3. RLS_DefaultEq_QueryExecute
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	rlsPlan, err := query.Compile(col, mgr, q2GroupPlan(name, nil), query.QueryOptions{})
+	if err != nil {
+		return err
+	}
+	rlsCountPlan, err := query.Compile(col, mgr, q2CountOnlyPlan(name, nil), query.QueryOptions{})
 	if err != nil {
 		return err
 	}
@@ -384,7 +459,7 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 			return m.TenantID == p.TenantID && m.Region == "us-east" && m.Dept == "eng", nil
 		},
 	})
-	rep.Queries = append(rep.Queries, timePlan(ctxSingle, rlsPlan, warmup, 3, name, "RLS_CustomABAC_Closure"))
+	rep.Queries = append(rep.Queries, timePlan(ctxSingle, rlsPlan, warmup, iters, name, "RLS_CustomABAC_Closure"))
 
 	// 7. Sidecar group-count comparison
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
@@ -426,20 +501,55 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 		})
 	}
 
-	// 8. Monday-morning bursts (GC-isolated)
-	rep.Bursts = append(rep.Bursts, runBurst(name, "RLS_DefaultEq_QueryExecute", burstConc, 2, func(ctx context.Context, _ int) error {
-		_, err := rlsPlan.Execute(ctx)
-		return err
+	// 8. Verify count-only QueryExecute and Sidecar return identical per-category counts, then run GC-isolated bursts.
+	if scErr == nil {
+		cntRes, err := rlsCountPlan.Execute(ctxSingle)
+		if err != nil {
+			return fmt.Errorf("%s rlsCountPlan parity: %w", name, err)
+		}
+		qCounts := make(map[string]int64, len(cntRes.Rows))
+		for _, r := range cntRes.Rows {
+			qCounts[string(r.Values[0].Bytes)] = r.Values[1].I64
+		}
+		sCounts := make(map[string]int64, len(scRes.Groups))
+		for _, g := range scRes.Groups {
+			sCounts[g.Key] = int64(g.Count)
+		}
+		if len(qCounts) != len(sCounts) {
+			return fmt.Errorf("%s parity mismatch: query groups=%d sidecar groups=%d", name, len(qCounts), len(sCounts))
+		}
+		for k, v := range qCounts {
+			if sCounts[k] != v {
+				return fmt.Errorf("%s parity mismatch for %q: query=%d sidecar=%d", name, k, v, sCounts[k])
+			}
+		}
+	}
+	rep.Bursts = append(rep.Bursts, runBurst(name, "RLS_DefaultEq_CountSum", burstConc, 2, func(ctx context.Context, _ int) (string, int64, error) {
+		r, err := rlsPlan.Execute(ctx)
+		if err != nil {
+			return "", 0, err
+		}
+		return string(r.Stats.Route), r.Stats.PrimaryDocsRead, nil
+	}))
+	rep.Bursts = append(rep.Bursts, runBurst(name, "RLS_CountOnly_QueryExecute", burstConc, 2, func(ctx context.Context, _ int) (string, int64, error) {
+		r, err := rlsCountPlan.Execute(ctx)
+		if err != nil {
+			return "", 0, err
+		}
+		return string(r.Stats.Route), r.Stats.PrimaryDocsRead, nil
 	}))
 	if scErr == nil {
-		rep.Bursts = append(rep.Bursts, runBurst(name, "RLS_Sidecar_GroupCount", burstConc, 2, func(ctx context.Context, _ int) error {
+		rep.Bursts = append(rep.Bursts, runBurst(name, "RLS_Sidecar_GroupCount", burstConc, 2, func(ctx context.Context, _ int) (string, int64, error) {
 			p, _ := collections.PrincipalFromContext(ctx)
 			req := sidecarReq
 			req.Predicates = []collections.ColumnPhysicalQueryPredicate{
 				{Column: "tenant_id", Kind: collections.ColumnPhysicalQueryPredicateEqual, Value: p.TenantID},
 			}
-			_, err := col.RunColumnAnalyticalQuery(ctx, req)
-			return err
+			r, err := col.RunColumnAnalyticalQuery(ctx, req)
+			if err != nil {
+				return "", 0, err
+			}
+			return string(r.Diagnostics.StorageSource), 0, nil
 		}))
 	}
 	return nil
@@ -643,12 +753,23 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 		return err
 	}
 
+	// Seed both authorized (targetTID, id%300 == 42) and unauthorized foreign
+	// matches so the benchmark measures real match materialization and verifies
+	// route equivalence outside the timed loop.
 	const numOrders = 40
 	oIDs := make([][]byte, numOrders)
 	oDocs := make([][]byte, numOrders)
+	wantMatches := 0
 	for i := 0; i < numOrders; i++ {
+		acctID := i * 101 // coprime to 300 so matches span tenants
+		if i < 10 {
+			acctID = i*numTenants + 42 // guaranteed authorized matches for targetTID
+		}
+		if acctID%numTenants == 42 {
+			wantMatches++
+		}
 		oIDs[i] = []byte(fmt.Sprintf("o_%03d", i))
-		oDocs[i] = []byte(fmt.Sprintf(`{"seq":%d,"acct_key":"acct_%05d"}`, i, i*100))
+		oDocs[i] = []byte(fmt.Sprintf(`{"seq":%d,"acct_key":"acct_%05d"}`, i, acctID))
 	}
 	if _, err := ordersCol.InsertBatch(oIDs, oDocs); err != nil {
 		return err
@@ -694,6 +815,13 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 		return err
 	}
 	ctx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: targetTID})
+	decRes, err := cpRLS.Execute(ctx)
+	if err != nil {
+		return err
+	}
+	if len(decRes.Rows) != wantMatches || wantMatches == 0 {
+		return fmt.Errorf("join declarative RLS got %d rows, want %d non-zero authorized matches", len(decRes.Rows), wantMatches)
+	}
 	rep.Queries = append(rep.Queries, timePlan(ctx, cpRLS, warmup, iters, ds, "LookupSemiJoin_ColumnarRLS"))
 
 	acctsCol.SetRLSPolicy(collections.RLSPolicy{
@@ -709,7 +837,14 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 			return m.TenantID == p.TenantID, nil
 		},
 	})
-	rep.Queries = append(rep.Queries, timePlan(ctx, cpRLS, warmup, 3, ds, "LookupSemiJoin_OpaqueFallback"))
+	opRes, err := cpRLS.Execute(ctx)
+	if err != nil {
+		return err
+	}
+	if len(opRes.Rows) != len(decRes.Rows) {
+		return fmt.Errorf("join parity mismatch: declarative=%d opaque=%d", len(decRes.Rows), len(opRes.Rows))
+	}
+	rep.Queries = append(rep.Queries, timePlan(ctx, cpRLS, warmup, iters, ds, "LookupSemiJoin_OpaqueFallback"))
 	return nil
 }
 
@@ -724,6 +859,27 @@ func main() {
 		workDir   = flag.String("work-dir", "", "optional temp dir root (auto-cleaned if empty)")
 	)
 	flag.Parse()
+
+	if *iters < 1 {
+		fmt.Fprintf(os.Stderr, "invalid -iters=%d: must be >= 1\n", *iters)
+		os.Exit(2)
+	}
+	if *warmup < 0 {
+		fmt.Fprintf(os.Stderr, "invalid -warmup=%d: must be >= 0\n", *warmup)
+		os.Exit(2)
+	}
+	if *scaleRows < numTenants {
+		fmt.Fprintf(os.Stderr, "invalid -rows=%d: must be >= %d\n", *scaleRows, numTenants)
+		os.Exit(2)
+	}
+	if *scale1M != 0 && *scale1M < numTenants {
+		fmt.Fprintf(os.Stderr, "invalid -rows-1m=%d: must be 0 or >= %d\n", *scale1M, numTenants)
+		os.Exit(2)
+	}
+	if *burstConc < 1 || *burstConc > numTenants {
+		fmt.Fprintf(os.Stderr, "invalid -burst-conc=%d: must be between 1 and %d\n", *burstConc, numTenants)
+		os.Exit(2)
+	}
 
 	root := *workDir
 	cleanupRoot := false
@@ -747,6 +903,20 @@ func main() {
 		NumCPU:    runtime.NumCPU(),
 		ScaleRows: *scaleRows,
 		Scale1M:   *scale1M,
+		BaselineRef: &baselineRef{
+			Repo:        "tree-db/treedb",
+			BaselineSHA: "079673ad373cd64ae139bf0639149b7d7bf366fa",
+			PostSHA:     "6de680df7841bfc48fdecbdb12a2a182989a26a4",
+			Hardware:    "host171 (Intel Core Ultra 5 225F 10c, 30GiB RAM, NVMe, Go 1.26.0)",
+			Notes:       "Historical pre-sprint baseline captured on host171 prior to P1-P5 and #1198.",
+			Metrics: map[string]string{
+				"mt_interleaved.RLS_DefaultEq_QueryExecute":  "21.528 ms (parallel_projected_scan, docs=1000)",
+				"mt_clustered.RLS_DefaultEq_QueryExecute":    "21.072 ms (parallel_projected_scan, docs=1000)",
+				"mt_1m_clustered.RLS_DefaultEq_QueryExecute": "87.003 ms (parallel_projected_scan, docs=3334)",
+				"mt_1m_clustered.burst_60x2_DefaultEq":       "28491 ms (4.2 QPS, p50=13534 ms)",
+				"mt_1m_clustered.burst_60x2_Sidecar":         "1218 ms (98.5 QPS, carryover GC)",
+			},
+		},
 	}
 
 	if err := runEventsDataset(root, "mt_interleaved", *scaleRows, false, false, *warmup, *iters, *burstConc, &rep); err != nil {
@@ -784,9 +954,18 @@ func main() {
 	}
 
 	fmt.Println("\n=== MONDAY-MORNING BURST RESULTS ===")
-	fmt.Printf("%-26s %-28s %5s %9s %10s %9s %9s %9s %4s\n", "DATASET", "MODE", "Q", "WALL_MS", "QPS", "P50_MS", "P95_MS", "MAX_MS", "ERR")
+	fmt.Printf("%-26s %-28s %-24s %5s %8s %9s %10s %9s %9s %9s %4s\n", "DATASET", "MODE", "ROUTE", "Q", "DOCS", "WALL_MS", "QPS", "P50_MS", "P95_MS", "MAX_MS", "ERR")
+	hasFailure := false
+	for _, r := range rep.Queries {
+		if r.Err != "" {
+			hasFailure = true
+		}
+	}
 	for _, b := range rep.Bursts {
-		fmt.Printf("%-26s %-28s %5d %9.2f %10.1f %9.3f %9.3f %9.3f %4d\n", b.Dataset, b.Mode, b.Queries, b.WallMS, b.QPS, b.P50MS, b.P95MS, b.MaxMS, b.Errors)
+		if b.Errors > 0 {
+			hasFailure = true
+		}
+		fmt.Printf("%-26s %-28s %-24s %5d %8d %9.2f %10.1f %9.3f %9.3f %9.3f %4d\n", b.Dataset, b.Mode, b.Route, b.Queries, b.DocsRead, b.WallMS, b.QPS, b.P50MS, b.P95MS, b.MaxMS, b.Errors)
 	}
 
 	if *outPath != "" {
@@ -798,5 +977,9 @@ func main() {
 			panic(err)
 		}
 		fmt.Printf("\nWrote report to %s\n", *outPath)
+	}
+	if hasFailure {
+		fmt.Fprintln(os.Stderr, "benchmark recorded one or more query or burst errors")
+		os.Exit(1)
 	}
 }
