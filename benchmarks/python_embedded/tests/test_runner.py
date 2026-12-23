@@ -1335,3 +1335,284 @@ def test_report_surfaces_all43_q22_worst5_arrow_mode_and_mem_limit(tmp_path: Pat
     assert "read_only_v1" in md
     assert "OOM" in md
     assert "swap" in md.lower()
+
+
+def test_runner_reopen_read_only_only_for_3a_and_3b_and_records_3b_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datasets import generate_synthetic_dataset
+
+    pq = generate_synthetic_dataset(tmp_path / "hits.parquet", num_rows=10)
+    work_dir = tmp_path / "work_ro"
+    work_dir.mkdir()
+    sig = runner_mod._input_signature(pq, "synthetic", 10)
+    runner_mod._write_input_manifest(work_dir, sig, stage_2_compacted=False)
+    (work_dir / "marker").write_text("ok", encoding="utf-8")
+
+    seen_calls: list[tuple[str, bool]] = []
+
+    class _TrackingAdapter:
+        engine_id = "treedb"
+
+        def __init__(self) -> None:
+            self.reopen_mode = "writable_v1"
+            self._read_only = False
+
+        def engine_version(self) -> str:
+            return "v0.1.25"
+
+        def load(self, *_a, **_kw) -> float:
+            self._read_only = False
+            self.reopen_mode = "writable_v1"
+            return 0.01
+
+        def reopen(self, _wd: Path, *, read_only: bool = False) -> float:
+            self._read_only = read_only
+            self.reopen_mode = "read_only_v1" if read_only else "writable_v1"
+            return 0.01
+
+        def compact(self) -> float:
+            if self._read_only:
+                raise RuntimeError("cannot compact on read-only handle")
+            return 0.01
+
+        def run_query(self, _qid: str, _sql: str):
+            return ([(10,)], ["c"])
+
+        def run_stage_3b(self, _cols, row_limit=None):
+            return {
+                "status": "ok",
+                "row_count": 10,
+                "extract_seconds": 0.02,
+                "extract_format": "arrow_c_stream",
+                "schema_cast_source": "arrow_c_stream",
+            }
+
+        def run_stage_4b(self, **_kw):
+            if self._read_only:
+                raise RuntimeError("cannot write OLTP on read-only handle")
+            return {"status": "ok", "oltp_lookup_seconds": 0.01, "oltp_insert_seconds": 0.01}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runner_mod, "collect_git_info", lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False))
+    monkeypatch.setattr(runner_mod, "_resolve_cache_state", lambda _mode: ("warm", None))
+
+    stage_to_expect_ro = {
+        "stage_2_compact": False,
+        "stage_3a_queries": True,
+        "stage_3b_extract": True,
+        "stage_4b_oltp": False,
+    }
+    out_dir = tmp_path / "out_ro"
+    results_dir = out_dir / "results"
+    results_dir.mkdir(parents=True)
+
+    for stage, expect_ro in stage_to_expect_ro.items():
+        adapter = _TrackingAdapter()
+        monkeypatch.setattr(runner_mod, "build_adapter", lambda *_a, _ad=adapter, **_kw: _ad)
+        res_path = results_dir / f"treedb__{stage}.json"
+        args = runner_mod.build_parser().parse_args(
+            [
+                "--worker",
+                "--tier",
+                "synthetic",
+                "--engine",
+                "treedb",
+                "--stage",
+                stage,
+                "--queries",
+                "Q00",
+                "--tries",
+                "1",
+                "--synthetic-rows",
+                "10",
+                "--parquet",
+                str(pq),
+                "--work-dir",
+                str(work_dir),
+                "--result-path",
+                str(res_path),
+                "--drop-caches",
+                "off",
+            ]
+        )
+        rc = runner_mod._run_worker(args)
+        assert rc == 0, f"stage {stage} failed: {res_path.read_text(encoding='utf-8') if res_path.exists() else 'no json'}"
+        seen_calls.append((stage, adapter._read_only))
+        assert adapter._read_only is expect_ro, f"stage {stage} expected read_only={expect_ro}"
+        if stage == "stage_3b_extract":
+            payload = json.loads(res_path.read_text(encoding="utf-8"))
+            assert payload["metadata"]["adapter_reopen_mode"] == "read_only_v1"
+
+    # Verify report.py displays the recorded Stage 3B adapter_reopen_mode.
+    rep_path, _ = report_mod.generate_reports(out_dir, out_dir)
+    md = rep_path.read_text(encoding="utf-8")
+    assert "| `treedb` | `read_only_v1` | `ok` |" in md
+
+
+def test_report_uses_duckdb_variant_when_plain_duckdb_has_no_ok_queries(tmp_path: Path) -> None:
+    out_dir = tmp_path / "rep_duck_variant"
+    results_dir = out_dir / "results"
+    results_dir.mkdir(parents=True)
+
+    base = {
+        "schema_version": "treedb_python_embedded_result/v1",
+        "tier": "synthetic",
+        "durability_mode": "strict_durable",
+        "cache_state": "warm",
+        "git_shas": {"treedb_bench": "abcdef1"},
+        "hardware": {"os": "linux", "arch": "x86_64", "cpu_count": 4, "total_memory_bytes": 1 << 30},
+        "disk_wal_excluded_bytes": 0,
+        "disk_total_bytes": 0,
+        "input_parquet_bytes": 100,
+        "peak_rss_bytes": 100,
+        "swap_in_delta": 0,
+        "swap_out_delta": 0,
+        "memory_limit_bytes": None,
+        "reopen_mode": "warm_reopen",
+        "stage": "stage_3a_queries",
+        "error": None,
+        "parity_sha256": None,
+        "engine_version": "1.0.0",
+    }
+    plain_duck = {**base, "engine": "duckdb", "status": "skipped_unsupported", "timings": {}, "queries": []}
+    sorted_duck = {
+        **base,
+        "engine": "duckdb:compacted_zstd_sorted",
+        "status": "ok",
+        "timings": {"query_total_seconds": 0.1},
+        "queries": [{"id": "Q22", "status": "ok", "elapsed_seconds": 0.1, "row_count": 1, "result_sha256": "a" * 64, "error": None}],
+    }
+    treedb_row = {
+        **base,
+        "engine": "treedb",
+        "status": "ok",
+        "timings": {"query_total_seconds": 0.35},
+        "queries": [{"id": "Q22", "status": "ok", "elapsed_seconds": 0.35, "row_count": 1, "result_sha256": "a" * 64, "error": None}],
+    }
+    (results_dir / "duckdb__stage_3a_queries.json").write_text(json.dumps(plain_duck), encoding="utf-8")
+    (results_dir / "duckdb_sorted__stage_3a_queries.json").write_text(json.dumps(sorted_duck), encoding="utf-8")
+    (results_dir / "treedb__stage_3a_queries.json").write_text(json.dumps(treedb_row), encoding="utf-8")
+
+    rep_path, _ = report_mod.generate_reports(out_dir, out_dir)
+    md = rep_path.read_text(encoding="utf-8")
+    assert "(+0.2500s)" in md
+
+
+def test_polars_sql_null_semantics_for_count_distinct_sum_and_sort(tmp_path: Path) -> None:
+    import datetime as dt
+
+    duckdb = pytest.importorskip("duckdb")
+    pl = pytest.importorskip("polars")
+    from adapters.polars_adapter import PolarsAdapter
+    from queries import CLICKBENCH_QUERIES
+
+    # 1. Nullable Parquet covering COUNT(DISTINCT), SUM(all-null group), and Q24/Q26 >10 rows with NULL EventTime.
+    n = 15
+    df = pl.DataFrame(
+        {
+            "UserID": [None, 1, 1, 2, None, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            "RegionID": [1] * n,
+            "AdvEngineID": [None] * n,
+            "ResolutionWidth": [None] * n,
+            "SearchPhrase": [f"p{i:02d}" for i in range(n)],
+            "SearchEngineID": [1] * n,
+            "ClientIP": [10] * n,
+            "WatchID": [100] * n,
+            "IsRefresh": [None] * n,
+            "Title": ["Google news"] * n,
+            "URL": ["https://example.org/a"] * n,
+            "MobilePhoneModel": ["iPhone"] * n,
+            "MobilePhone": [1] * n,
+            "EventTime": [
+                None,
+                dt.datetime(2013, 7, 1, 0, 5),
+                None,
+                dt.datetime(2013, 7, 1, 0, 2),
+                dt.datetime(2013, 7, 1, 0, 1),
+                dt.datetime(2013, 7, 1, 0, 3),
+                dt.datetime(2013, 7, 1, 0, 4),
+                dt.datetime(2013, 7, 1, 0, 6),
+                dt.datetime(2013, 7, 1, 0, 7),
+                dt.datetime(2013, 7, 1, 0, 8),
+                dt.datetime(2013, 7, 1, 0, 9),
+                dt.datetime(2013, 7, 1, 0, 10),
+                dt.datetime(2013, 7, 1, 0, 11),
+                dt.datetime(2013, 7, 1, 0, 12),
+                dt.datetime(2013, 7, 1, 0, 13),
+            ],
+        },
+        schema={
+            "UserID": pl.Int64,
+            "RegionID": pl.Int32,
+            "AdvEngineID": pl.Int16,
+            "ResolutionWidth": pl.Int16,
+            "SearchPhrase": pl.String,
+            "SearchEngineID": pl.Int16,
+            "ClientIP": pl.Int32,
+            "WatchID": pl.Int64,
+            "IsRefresh": pl.Int16,
+            "Title": pl.String,
+            "URL": pl.String,
+            "MobilePhoneModel": pl.String,
+            "MobilePhone": pl.Int16,
+            "EventTime": pl.Datetime("us"),
+        },
+    )
+    pq_path = tmp_path / "nullable.parquet"
+    df.write_parquet(str(pq_path))
+
+    con = duckdb.connect()
+    con.execute(f"CREATE TABLE hits AS SELECT * FROM read_parquet('{pq_path}')")
+    adapter = PolarsAdapter()
+    adapter.load(pq_path, tmp_path / "pl_work")
+
+    # COUNT(DISTINCT UserID) excludes NULLs (Q08, Q10, Q11, Q13, Q22)
+    for qid in ("Q08", "Q10", "Q11"):
+        p_rows, _ = adapter.run_query(qid, CLICKBENCH_QUERIES[qid])
+        d_rows = con.execute(CLICKBENCH_QUERIES[qid]).fetchall()
+        assert p_rows == d_rows, f"{qid}: polars={p_rows} duckdb={d_rows}"
+
+    p13, _ = adapter.run_query("Q13", CLICKBENCH_QUERIES["Q13"])
+    d13 = con.execute(CLICKBENCH_QUERIES["Q13"]).fetchall()
+    assert len(p13) == len(d13) == 10
+    assert sorted(r[1] for r in p13) == sorted(r[1] for r in d13)
+    assert all(r[0] not in ("p00", "p04") for r in p13) or len([r for r in p13 if r[1] == 0]) == 0
+
+    # Q22: all rows match except UserID has NULLs -> distinct_users must be 0 for p00/p04 (NULL UserID) and 1 otherwise.
+    p22, _ = adapter.run_query("Q22", CLICKBENCH_QUERIES["Q22"])
+    d22 = con.execute(CLICKBENCH_QUERIES["Q22"]).fetchall()
+    assert len(p22) == len(d22) == 10
+    for phrase, _url, _title, cnt, du in p22:
+        expected_du = 0 if phrase in ("p00", "p04") else 1
+        assert cnt == 1 and du == expected_du, f"Q22 {phrase}: cnt={cnt} du={du}"
+
+    # SUM returns NULL (None) on all-null groups (Q02, Q29, Q30, Q31)
+    p02, _ = adapter.run_query("Q02", CLICKBENCH_QUERIES["Q02"])
+    assert p02[0][0] is None
+    p29, _ = adapter.run_query("Q29", CLICKBENCH_QUERIES["Q29"])
+    assert all(v is None for v in p29[0])
+    p30, _ = adapter.run_query("Q30", CLICKBENCH_QUERIES["Q30"])
+    assert p30[0][3] is None
+    p31, _ = adapter.run_query("Q31", CLICKBENCH_QUERIES["Q31"])
+    assert p31[0][3] is None
+
+    # Q24 and Q26 put NULL EventTime last (matching DuckDB)
+    for qid in ("Q24", "Q26"):
+        p_rows, _ = adapter.run_query(qid, CLICKBENCH_QUERIES[qid])
+        d_rows = con.execute(CLICKBENCH_QUERIES[qid]).fetchall()
+        assert p_rows == d_rows, f"{qid}: polars={p_rows} duckdb={d_rows}"
+
+    # Empty input: Q02 and Q29 return NULL sums
+    empty_pq = tmp_path / "empty.parquet"
+    df.head(0).write_parquet(str(empty_pq))
+    adapter.load(empty_pq, tmp_path / "pl_empty")
+    p02_empty, _ = adapter.run_query("Q02", CLICKBENCH_QUERIES["Q02"])
+    assert p02_empty[0][0] is None
+    p29_empty, _ = adapter.run_query("Q29", CLICKBENCH_QUERIES["Q29"])
+    assert all(v is None for v in p29_empty[0])
+    adapter.close()
+    con.close()

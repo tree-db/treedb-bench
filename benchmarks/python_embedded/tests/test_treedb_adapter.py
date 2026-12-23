@@ -220,9 +220,16 @@ def test_mock_adapter_full_lifecycle(tmp_path: Path) -> None:
     }
     assert any(entry[0] == "compact_storage" for entry in fake_mod.log)
 
-    # Reopen prefers read_only_v1 when supported by the wheel.
+    # Default reopen stays writable (for mutating stages 2, 4A, 4B).
     reopen_sec = adapter.reopen(db_dir)
     assert reopen_sec >= 0.0
+    assert adapter.reopen_mode == REOPEN_MODE_WRITABLE_V1
+    reopen_calls = [entry for entry in fake_mod.log if entry[0] == "open"]
+    assert reopen_calls[-1][2]["read_only"] is False
+
+    # Opt-in read_only=True reopen (used by Stages 3A/3B) prefers read_only_v1.
+    reopen_ro_sec = adapter.reopen(db_dir, read_only=True)
+    assert reopen_ro_sec >= 0.0
     assert adapter.reopen_mode == REOPEN_MODE_READ_ONLY_V1
     reopen_calls = [entry for entry in fake_mod.log if entry[0] == "open"]
     assert reopen_calls[-1][2]["read_only"] is True
@@ -644,7 +651,7 @@ def test_reopen_falls_back_to_writable_on_kv_only_wheel(tmp_path: Path) -> None:
 
     adapter = TreeDBAdapter(treedb_module=_LegacyMod())
     adapter.load(parquet_path, tmp_path / "db")
-    adapter.reopen(tmp_path / "db")
+    adapter.reopen(tmp_path / "db", read_only=True)
     assert adapter.reopen_mode == REOPEN_MODE_WRITABLE_V1
     open_calls = [entry[2]["read_only"] for entry in log if entry[0] == "open"]
     assert open_calls == [False, True, False]
@@ -699,6 +706,7 @@ def test_stage_3b_prefers_execute_arrow_and_falls_back_to_execute_columns(tmp_pa
     adapter.close()
 
     # 2. Wheel without execute_arrow() but with execute_columns().
+    # Includes CounterID (logical INTEGER -> int32) stored physically as int64.
     class _ColumnsDB(_FakeDB):
         def execute_columns(self, sql: str, params: Any = None) -> dict[str, Any]:
             self._log.append(("execute_columns", sql, params))
@@ -711,6 +719,14 @@ def test_stage_3b_prefers_execute_arrow_and_falls_back_to_execute_columns(tmp_pa
                         "kind": "int64",
                         "null_bitmap": None,
                         "data": struct.pack("<2q", 11, 22),
+                        "offsets": None,
+                    },
+                    {
+                        "name": "CounterID",
+                        "type": "INTEGER",
+                        "kind": "int64",
+                        "null_bitmap": None,
+                        "data": struct.pack("<2q", 62, 101),
                         "offsets": None,
                     },
                     {
@@ -738,12 +754,14 @@ def test_stage_3b_prefers_execute_arrow_and_falls_back_to_execute_columns(tmp_pa
     cols_mod = _ColumnsMod()
     col_adapter = TreeDBAdapter(treedb_module=cols_mod)
     col_adapter.load(parquet_path, tmp_path / "cols_db")
-    s3b_cols = col_adapter.run_stage_3b(["WatchID", "SearchPhrase"])
+    s3b_cols = col_adapter.run_stage_3b(["WatchID", "CounterID", "SearchPhrase"])
     assert s3b_cols["status"] == "ok"
     assert s3b_cols["row_count"] == 2
     assert s3b_cols["extract_format"] == "execute_columns"
     assert s3b_cols["schema_cast_source"] == "database_type_name"
     assert s3b_cols["pyarrow_available"] is True
+    # WatchID: 2*8=16B, CounterID casted int64->int32: 2*4=8B (un-casted int64 would be +8B = 45B).
+    assert s3b_cols["arrow_nbytes"] == 37
     assert any(entry[0] == "execute_columns" for entry in cols_mod.log)
     col_adapter.close()
 

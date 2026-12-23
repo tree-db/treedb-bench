@@ -208,7 +208,16 @@ def _render_query_delta_summary(entries: Sequence[Mapping[str, Any]]) -> list[st
         "### Query Totals (`all43`) & Delta vs DuckDB",
         "",
     ]
-    duck_entry = next((r for r in entries if r.get("engine") == "duckdb"), None)
+    ref_candidates = [
+        r
+        for r in entries
+        if str(r.get("engine", "")) == "duckdb"
+        or str(r.get("engine", "")).startswith("duckdb:")
+    ]
+    duck_entry = next(
+        (r for r in ref_candidates if any(q.get("status") == "ok" for q in r.get("queries", []))),
+        ref_candidates[0] if ref_candidates else None,
+    )
     duck_times: dict[str, float] = {}
     if duck_entry is not None:
         for q in duck_entry.get("queries", []):
@@ -234,14 +243,14 @@ def _render_query_delta_summary(entries: Sequence[Mapping[str, Any]]) -> list[st
 
         q22_str = "n/a"
         if "Q22" in ok_times:
-            if "Q22" in duck_times and r.get("engine") != "duckdb":
+            if "Q22" in duck_times and r is not duck_entry:
                 d22 = ok_times["Q22"] - duck_times["Q22"]
                 q22_str = f"{ok_times['Q22']:.4f}s ({d22:+.4f}s)"
             else:
                 q22_str = f"{ok_times['Q22']:.4f}s"
 
         worst5_str = "n/a"
-        if duck_times and r.get("engine") != "duckdb":
+        if duck_times and r is not duck_entry:
             deltas: list[tuple[float, str]] = []
             for qid, t_eng in ok_times.items():
                 if qid in duck_times:

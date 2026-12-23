@@ -514,6 +514,21 @@ def _convert_columns_batch_to_arrow(
             ]
             arr = pa.array(values, type=pa_type)
 
+        if sql_type and kind != "mixed":
+            target_type = _sql_type_to_pyarrow(pa, sql_type)
+            if target_type != pa_type:
+                if pa.types.is_timestamp(target_type) or pa.types.is_date(target_type):
+                    if pa.types.is_integer(pa_type) and pa.types.is_date(target_type):
+                        arr = arr.cast(pa.int32()).cast(target_type)
+                    elif pa.types.is_integer(pa_type) and pa.types.is_timestamp(target_type):
+                        arr = arr.cast(pa.timestamp("s", tz="UTC"))
+                    else:
+                        values = [_coerce_value_for_sql_type(v, sql_type) for v in arr.to_pylist()]
+                        arr = pa.array(values, type=target_type)
+                else:
+                    arr = arr.cast(target_type)
+                pa_type = target_type
+
         arrays.append(arr)
         fields.append(pa.field(name, pa_type))
 
@@ -663,11 +678,14 @@ class TreeDBAdapter(EmbeddedAdapter):
             self._db.checkpoint()
         return time.perf_counter() - t0
 
-    def reopen(self, work_dir: Path) -> float:
-        """Close and reopen ``work_dir``, preferring ``read_only_v1`` when supported.
+    def reopen(self, work_dir: Path, *, read_only: bool = False) -> float:
+        """Close and reopen ``work_dir``.
 
-        Falls back gracefully to ``writable_v1`` on older wheels where
-        ``read_only=True`` is KV-only or rejected for SQL/columnar handles.
+        Defaults to writable reopen (``writable_v1``) so mutating stages
+        (Stages 2, 4A, 4B) always receive a writable handle. Read-only stages
+        (Stages 3A, 3B) opt in via ``read_only=True``, preferring
+        ``read_only_v1`` and falling back gracefully to ``writable_v1`` on
+        older wheels where ``read_only=True`` is KV-only.
         """
         db_dir = Path(work_dir)
         copy_roots = self._active_copy_roots or (
@@ -677,37 +695,42 @@ class TreeDBAdapter(EmbeddedAdapter):
         self._work_dir = db_dir
 
         t0 = time.perf_counter()
-        ro_db: Any | None = None
-        fallback_reason: str | None = None
-        try:
-            ro_db = self._open_db(db_dir, copy_roots=copy_roots, read_only=True)
-            # On older TDB_CABI_V1 wheels, open(read_only=True) succeeds for KV
-            # and rejects SQL/collections on first call.
-            ro_db.execute("SELECT 1")
-            self._db = ro_db
-            self.reopen_mode = REOPEN_MODE_READ_ONLY_V1
-            return time.perf_counter() - t0
-        except Exception as exc:
-            if not _is_unsupported_error(exc):
+        if read_only:
+            ro_db: Any | None = None
+            fallback_reason: str | None = None
+            try:
+                ro_db = self._open_db(db_dir, copy_roots=copy_roots, read_only=True)
+                # On older TDB_CABI_V1 wheels, open(read_only=True) succeeds for KV
+                # and rejects SQL/collections on first call.
+                ro_db.execute("SELECT 1")
+                self._db = ro_db
+                self.reopen_mode = REOPEN_MODE_READ_ONLY_V1
+                return time.perf_counter() - t0
+            except Exception as exc:
+                if not _is_unsupported_error(exc):
+                    if ro_db is not None:
+                        try:
+                            ro_db.close()
+                        except Exception:
+                            pass
+                    raise
+                fallback_reason = str(exc)
                 if ro_db is not None:
                     try:
                         ro_db.close()
                     except Exception:
                         pass
-                raise
-            fallback_reason = str(exc)
-            if ro_db is not None:
-                try:
-                    ro_db.close()
-                except Exception:
-                    pass
+
+            self._db = self._open_db(db_dir, copy_roots=copy_roots, read_only=False)
+            self.reopen_mode = REOPEN_MODE_WRITABLE_V1
+            if fallback_reason:
+                note = f"reopen_mode={REOPEN_MODE_WRITABLE_V1}: fallback from read_only=True ({fallback_reason})"
+                if note not in self.caveats:
+                    self.caveats.append(note)
+            return time.perf_counter() - t0
 
         self._db = self._open_db(db_dir, copy_roots=copy_roots, read_only=False)
         self.reopen_mode = REOPEN_MODE_WRITABLE_V1
-        if fallback_reason:
-            note = f"reopen_mode={REOPEN_MODE_WRITABLE_V1}: fallback from read_only=True ({fallback_reason})"
-            if note not in self.caveats:
-                self.caveats.append(note)
         return time.perf_counter() - t0
 
     def disk_usage(self, work_dir: Path | None = None) -> DirSize:

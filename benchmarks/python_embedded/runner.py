@@ -543,6 +543,17 @@ def _effective_adapter_durability(adapter: EmbeddedAdapter, fallback: str) -> st
     return fallback
 
 
+def _reopen_adapter(adapter: Any, work_dir: Path, *, read_only: bool = False) -> float:
+    """Reopen ``adapter``, opting into ``read_only=True`` only when supported."""
+    if read_only:
+        try:
+            return float(adapter.reopen(work_dir, read_only=True))
+        except TypeError as exc:
+            if "read_only" not in str(exc):
+                raise
+    return float(adapter.reopen(work_dir))
+
+
 def _is_secondary_stage_4a_spec(engine_spec: str, memory_limit_gb: int | None) -> bool:
     """Return True if ``(engine_spec, memory_limit_gb)`` qualifies for Stage 4A."""
     if memory_limit_gb is not None:
@@ -1188,7 +1199,7 @@ def _run_worker(args: argparse.Namespace) -> int:
             if _has_work_dir_contents(work_dir):
                 _verify_input_manifest(work_dir, expected_sig)
                 try:
-                    reopen_sec = adapter.reopen(work_dir)
+                    reopen_sec = _reopen_adapter(adapter, work_dir, read_only=True)
                 except RuntimeError:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
@@ -1255,7 +1266,7 @@ def _run_worker(args: argparse.Namespace) -> int:
             if _has_work_dir_contents(work_dir):
                 _verify_input_manifest(work_dir, expected_sig)
                 try:
-                    timings["reopen_seconds"] = adapter.reopen(work_dir)
+                    timings["reopen_seconds"] = _reopen_adapter(adapter, work_dir, read_only=True)
                 except RuntimeError:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
@@ -1268,6 +1279,8 @@ def _run_worker(args: argparse.Namespace) -> int:
                 )
                 did_load_3b = True
                 _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+            if hasattr(adapter, "reopen_mode"):
+                metadata["adapter_reopen_mode"] = str(getattr(adapter, "reopen_mode"))
             if did_load_3b and cold_drop_performed:
                 effective_stage_cache_state = "warm"
                 caveats.append(
