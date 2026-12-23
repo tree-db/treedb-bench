@@ -98,14 +98,25 @@ func formatTenant(i int) string {
 	return fmt.Sprintf("tenant_%04d", i)
 }
 
-func makeEventJSON(tenantIdx int, seq int) []byte {
+type eventAgg struct {
+	cnt int64
+	sum int64
+}
+
+func makeEventFields(tenantIdx int, seq int) (cat, reg, dept string, amount, denom int64, isNull bool) {
 	h := splitmix64(uint64(tenantIdx)*1000003 + uint64(seq))
-	cat := categories[h%uint64(len(categories))]
-	reg := regions[(h>>8)%uint64(len(regions))]
-	dept := depts[(h>>16)%uint64(len(depts))]
-	amount := int64(10 + (h>>24)%990)
-	denom := int64(1 + (h>>40)%9)
-	if (h>>48)%2 == 0 {
+	cat = categories[h%uint64(len(categories))]
+	reg = regions[(h>>8)%uint64(len(regions))]
+	dept = depts[(h>>16)%uint64(len(depts))]
+	amount = int64(10 + (h>>24)%990)
+	denom = int64(1 + (h>>40)%9)
+	isNull = (h>>48)%2 == 0
+	return cat, reg, dept, amount, denom, isNull
+}
+
+func makeEventJSON(tenantIdx int, seq int) []byte {
+	cat, reg, dept, amount, denom, isNull := makeEventFields(tenantIdx, seq)
+	if isNull {
 		return []byte(fmt.Sprintf(
 			`{"tenant_id":%q,"category":%q,"region":%q,"dept":%q,"amount":%d,"denom":%d,"opt_note":null}`,
 			formatTenant(tenantIdx), cat, reg, dept, amount, denom,
@@ -115,6 +126,56 @@ func makeEventJSON(tenantIdx int, seq int) []byte {
 		`{"tenant_id":%q,"category":%q,"region":%q,"dept":%q,"amount":%d,"denom":%d,"opt_note":"ok"}`,
 		formatTenant(tenantIdx), cat, reg, dept, amount, denom,
 	))
+}
+
+func expectedEventGroups(totalRows int, tenantSet map[int]bool, matchFn func(reg, dept string, amount, denom int64, isNull bool) bool) map[string]eventAgg {
+	want := make(map[string]eventAgg)
+	perTenant := totalRows / numTenants
+	rem := totalRows % numTenants
+	for tIdx := range tenantSet {
+		count := perTenant
+		if tIdx < rem {
+			count++
+		}
+		for s := 0; s < count; s++ {
+			cat, reg, dept, amount, denom, isNull := makeEventFields(tIdx, s)
+			if matchFn != nil && !matchFn(reg, dept, amount, denom, isNull) {
+				continue
+			}
+			a := want[cat]
+			a.cnt++
+			a.sum += amount
+			want[cat] = a
+		}
+	}
+	return want
+}
+
+func assertGroupAggs(ctx context.Context, cp *query.CompiledPlan, dataset, mode string, want map[string]eventAgg) error {
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		return fmt.Errorf("%s/%s verify execute: %w", dataset, mode, err)
+	}
+	got := make(map[string]eventAgg, len(res.Rows))
+	for _, r := range res.Rows {
+		if len(r.Values) < 3 {
+			return fmt.Errorf("%s/%s verify: expected 3 columns (category,cnt,sum), got %d", dataset, mode, len(r.Values))
+		}
+		k := string(r.Values[0].Bytes)
+		if _, dup := got[k]; dup {
+			return fmt.Errorf("%s/%s verify: duplicate group key %q", dataset, mode, k)
+		}
+		got[k] = eventAgg{cnt: r.Values[1].I64, sum: r.Values[2].I64}
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("%s/%s verify: got %d groups %v, want %d %v", dataset, mode, len(got), got, len(want), want)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			return fmt.Errorf("%s/%s verify: group %q got=%+v, want=%+v", dataset, mode, k, got[k], w)
+		}
+	}
+	return nil
 }
 
 func openBenchDB(dir string) (*collections.CollectionManager, func(), error) {
@@ -383,10 +444,25 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 	}
 	fmt.Printf("[%s] loaded %d rows in %s\n", name, totalRows, time.Since(tLoad).Round(time.Millisecond))
 
+	wantSingle := expectedEventGroups(totalRows, map[int]bool{42: true}, nil)
+	wantMulti := expectedEventGroups(totalRows, map[int]bool{42: true, 107: true, 213: true}, nil)
+	wantMixedNull := expectedEventGroups(totalRows, map[int]bool{42: true}, func(_, _ string, amount, denom int64, isNull bool) bool {
+		return isNull && amount*denom > 2000
+	})
+	wantMixedNotNull := expectedEventGroups(totalRows, map[int]bool{42: true}, func(_, _ string, amount, denom int64, isNull bool) bool {
+		return !isNull && amount*denom > 2000
+	})
+	wantABAC := expectedEventGroups(totalRows, map[int]bool{42: true}, func(reg, dept string, _, _ int64, _ bool) bool {
+		return reg == "us-east" && dept == "eng"
+	})
+
 	// 1. NoRLS_ExplicitTenant
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: false})
 	explicitPlan, err := query.Compile(col, mgr, q2GroupPlan(name, query.Eq(query.Field("tenant_id"), query.Lit(query.StringValue(targetTID)))), query.QueryOptions{})
 	if err != nil {
+		return err
+	}
+	if err := assertGroupAggs(context.Background(), explicitPlan, name, "NoRLS_ExplicitTenant", wantSingle); err != nil {
 		return err
 	}
 	rep.Queries = append(rep.Queries, timePlan(context.Background(), explicitPlan, warmup, iters, name, "NoRLS_ExplicitTenant"))
@@ -403,6 +479,9 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 	if err != nil {
 		return err
 	}
+	if err := assertGroupAggs(context.Background(), mixedPlan, name, "MixedResidual_IsNull_NoRLS", wantMixedNull); err != nil {
+		return err
+	}
 	rep.Queries = append(rep.Queries, timePlan(context.Background(), mixedPlan, warmup, iters, name, "MixedResidual_IsNull_NoRLS"))
 
 	// 2b. Mixed residual WHERE + IS NOT NULL (NoRLS baseline)
@@ -415,6 +494,9 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 	)
 	mixedNotNullPlan, err := query.Compile(col, mgr, q2GroupPlan(name, mixedNotNullFilter), query.QueryOptions{})
 	if err != nil {
+		return err
+	}
+	if err := assertGroupAggs(context.Background(), mixedNotNullPlan, name, "MixedResidual_IsNotNull_NoRLS", wantMixedNotNull); err != nil {
 		return err
 	}
 	rep.Queries = append(rep.Queries, timePlan(context.Background(), mixedNotNullPlan, warmup, iters, name, "MixedResidual_IsNotNull_NoRLS"))
@@ -430,10 +512,16 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 		return err
 	}
 	ctxSingle := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: targetTID})
+	if err := assertGroupAggs(ctxSingle, rlsPlan, name, "RLS_DefaultEq_QueryExecute", wantSingle); err != nil {
+		return err
+	}
 	rep.Queries = append(rep.Queries, timePlan(ctxSingle, rlsPlan, warmup, iters, name, "RLS_DefaultEq_QueryExecute"))
 
 	// 4. RLS_MultiOrg_TenantIDs (3 tenants)
 	ctxMulti := collections.WithPrincipal(context.Background(), collections.Principal{TenantIDs: []string{multiTID1, multiTID2, multiTID3}})
+	if err := assertGroupAggs(ctxMulti, rlsPlan, name, "RLS_MultiOrg_TenantIDs", wantMulti); err != nil {
+		return err
+	}
 	rep.Queries = append(rep.Queries, timePlan(ctxMulti, rlsPlan, warmup, iters, name, "RLS_MultiOrg_TenantIDs"))
 
 	// 5. RLS_Declarative_ReadFilter (region='us-east' AND dept='eng')
@@ -447,6 +535,9 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 			}, true
 		},
 	})
+	if err := assertGroupAggs(ctxSingle, rlsPlan, name, "RLS_Declarative_ReadFilter", wantABAC); err != nil {
+		return err
+	}
 	rep.Queries = append(rep.Queries, timePlan(ctxSingle, rlsPlan, warmup, iters, name, "RLS_Declarative_ReadFilter"))
 
 	// 6. RLS_CustomABAC_Closure (row-level fallback)
@@ -465,6 +556,9 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 			return m.TenantID == p.TenantID && m.Region == "us-east" && m.Dept == "eng", nil
 		},
 	})
+	if err := assertGroupAggs(ctxSingle, rlsPlan, name, "RLS_CustomABAC_Closure", wantABAC); err != nil {
+		return err
+	}
 	rep.Queries = append(rep.Queries, timePlan(ctxSingle, rlsPlan, warmup, iters, name, "RLS_CustomABAC_Closure"))
 
 	// 7. Sidecar group-count comparison
@@ -604,6 +698,18 @@ func runPurePartMetadataBench(rootDir string, warmup, iters int, rep *report) er
 		{Op: collections.ColumnMetadataAggCountStar},
 		{Op: collections.ColumnMetadataAggSum, Column: "amount"},
 	}
+	var wantSum int64
+	for s := 0; s < rowsPerPart; s++ {
+		_, _, _, amount, _, _ := makeEventFields(42, s)
+		wantSum += amount
+	}
+	checkRes, err := col.QueryColumnMetadataAggregates(ctx, specs)
+	if err != nil {
+		return fmt.Errorf("%s verify: %w", name, err)
+	}
+	if len(checkRes.Values) != 2 || checkRes.Values[0].Int64 != rowsPerPart || checkRes.Values[1].Int64 != wantSum {
+		return fmt.Errorf("%s verify mismatch: got=%+v, want count=%d sum=%d", name, checkRes.Values, rowsPerPart, wantSum)
+	}
 	var total time.Duration
 	var minD time.Duration = time.Duration(math.MaxInt64)
 	var last collections.ColumnMetadataAggResult
@@ -690,6 +796,14 @@ func runCoveringCountBench(rootDir string, warmup, iters int, rep *report) error
 	}
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	ctx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: targetTID})
+	const wantCovCount = int64(rows / numTenants)
+	checkCov, err := col.CountDocuments(ctx, collections.DocumentFilter{}, collections.CountOptions{})
+	if err != nil {
+		return fmt.Errorf("%s verify: %w", name, err)
+	}
+	if checkCov.Count != wantCovCount {
+		return fmt.Errorf("%s verify mismatch: got count=%d, want %d", name, checkCov.Count, wantCovCount)
+	}
 	var total time.Duration
 	var minD time.Duration = time.Duration(math.MaxInt64)
 	var last collections.CountResult
@@ -840,6 +954,9 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 					return err
 				}
 			case query.KindArray:
+				if len(acct.Elems) == 0 {
+					return fmt.Errorf("%s: row seq=%d returned empty acct array on INNER JOIN", label, seq)
+				}
 				for _, elem := range acct.Elems {
 					if err := extractObj(seq, elem); err != nil {
 						return err
