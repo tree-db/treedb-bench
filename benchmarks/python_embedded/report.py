@@ -32,8 +32,8 @@ STAGE_KEY_TO_SHORT: dict[str, str] = {full: short for full, short, _ in CANONICA
 REQUIRED_REPORT_CAVEATS: tuple[str, ...] = (
     "Durability labels: strict_durable (WAL+fsync), relaxed_sync, disable_wal, and ephemeral (read-only Parquet scan) are reported explicitly per row.",
     "TSV vs Parquet (Stage 4C): cmd/clickbench_treedb is TSV-only, so Stage 4C always runs with -skip-load against the compacted Stage 2 DB directory (Stage 1 Parquet load is skipped_unsupported on go_control).",
-    "Reopen mode (TreeDB C ABI): read_only=true is KV-only in TDB_CABI_V1, so TreeDB columnar reopen uses writable_v1 (recorded in metadata.adapter_reopen_mode).",
-    "Stage 3B schema casting: treedb.dev v0.1.24 omits RowsColumnTypeDatabaseTypeName, so TreeDB Stage 3B casts fetchall() columns explicitly using the frozen ClickBench schema.",
+    "Reopen mode (TreeDB C ABI): prefers read_only_v1 (read_only=True) when supported by the installed wheel, falling back to writable_v1 on older TDB_CABI_V1 wheels where read_only=true is KV-only (recorded in metadata.adapter_reopen_mode).",
+    "Stage 3B extract mode: prefers zero-copy arrow_c_stream via execute_arrow(), falling back to execute_columns() and fetchall() on older wheels; uses native DatabaseTypeName() when populated or explicit ClickBench schema casting otherwise.",
     "OFFSET tie-sensitivity: queries using LIMIT ... OFFSET ... without full tie-breaking (Q08, Q09, Q17, Q23, Q38-Q41) may differ across engines when equal-count ties occur.",
     "Cache state: warm_only_no_root indicates Linux /proc/sys/vm/drop_caches was unavailable or denied without root.",
 )
@@ -181,6 +181,92 @@ def _build_site_payload(
     return payload
 
 
+def _fmt_mem_limit_status(entry: Mapping[str, Any]) -> str:
+    limit_bytes = entry.get("memory_limit_bytes")
+    if limit_bytes is None:
+        return "none"
+    limit_gib = limit_bytes / float(1 << 30)
+    status = str(entry.get("status") or "")
+    if status == "oom":
+        outcome = "OOM"
+    elif status == "skipped_unsupported":
+        outcome = "skipped"
+    elif status == "error":
+        outcome = "error"
+    else:
+        outcome = "pass"
+    swap_in = entry.get("swap_in_delta")
+    swap_out = entry.get("swap_out_delta")
+    swap_str = f"swap={swap_in}/{swap_out}" if (swap_in is not None or swap_out is not None) else "swap=n/a"
+    return f"{limit_gib:.0f}G:{outcome} ({swap_str})"
+
+
+def _render_query_delta_summary(entries: Sequence[Mapping[str, Any]]) -> list[str]:
+    if not entries:
+        return []
+    lines: list[str] = [
+        "### Query Totals (`all43`) & Delta vs DuckDB",
+        "",
+    ]
+    ref_candidates = [
+        r
+        for r in entries
+        if str(r.get("engine", "")) == "duckdb"
+        or str(r.get("engine", "")).startswith("duckdb:")
+    ]
+    duck_entry = next(
+        (r for r in ref_candidates if any(q.get("status") == "ok" for q in r.get("queries", []))),
+        ref_candidates[0] if ref_candidates else None,
+    )
+    duck_times: dict[str, float] = {}
+    if duck_entry is not None:
+        for q in duck_entry.get("queries", []):
+            if q.get("status") == "ok" and isinstance(q.get("elapsed_seconds"), (int, float)):
+                duck_times[str(q["id"])] = float(q["elapsed_seconds"])
+
+    lines.extend(
+        [
+            "| Engine | Scope | Sum (s) | OK | Memory Limit / Swap | Q22 (s / Δ vs DuckDB) | Worst-5 Δ vs DuckDB |",
+            "| --- | --- | ---: | ---: | --- | --- | --- |",
+        ]
+    )
+    for r in entries:
+        qlist = r.get("queries", [])
+        ok_qs = [
+            q for q in qlist
+            if q.get("status") == "ok" and isinstance(q.get("elapsed_seconds"), (int, float))
+        ]
+        ok_times = {str(q["id"]): float(q["elapsed_seconds"]) for q in ok_qs}
+        total_sum = sum(ok_times.values()) if ok_times else (r.get("timings", {}).get("query_total_seconds"))
+        scope = "all43" if len(qlist) == 43 else f"{len(qlist)}Q"
+        mem_status = _fmt_mem_limit_status(r)
+
+        q22_str = "n/a"
+        if "Q22" in ok_times:
+            if "Q22" in duck_times and r is not duck_entry:
+                d22 = ok_times["Q22"] - duck_times["Q22"]
+                q22_str = f"{ok_times['Q22']:.4f}s ({d22:+.4f}s)"
+            else:
+                q22_str = f"{ok_times['Q22']:.4f}s"
+
+        worst5_str = "n/a"
+        if duck_times and r is not duck_entry:
+            deltas: list[tuple[float, str]] = []
+            for qid, t_eng in ok_times.items():
+                if qid in duck_times:
+                    deltas.append((t_eng - duck_times[qid], qid))
+            if deltas:
+                deltas.sort(key=lambda item: item[0], reverse=True)
+                worst5_str = ", ".join(f"{qid} ({delta:+.4f}s)" for delta, qid in deltas[:5])
+
+        lines.append(
+            f"| `{r['engine']}` | `{scope}` | {_fmt_num(total_sum, 's')} | "
+            f"{len(ok_qs)}/{len(qlist)} | {mem_status} | {q22_str} | {worst5_str} |"
+        )
+    lines.append("")
+    return lines
+
+
 def _render_stage_table(short: str, entries: Sequence[Mapping[str, Any]]) -> list[str]:
     if not entries:
         return ["_No results recorded for this stage in this run._", ""]
@@ -218,8 +304,8 @@ def _render_stage_table(short: str, entries: Sequence[Mapping[str, Any]]) -> lis
 
     if short in ("3A", "4C"):
         lines = [
-            "| Engine | Durability | Reopen | Cache | Status | Query Total (s) | Queries OK | Peak RSS |",
-            "| --- | --- | --- | --- | --- | ---: | ---: | ---: |",
+            "| Engine | Durability | Reopen | Cache | Status | Query Total (s) | Queries OK | Peak RSS | Memory Limit / Swap |",
+            "| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |",
         ]
         for r in entries:
             t = r.get("timings", {})
@@ -230,23 +316,28 @@ def _render_stage_table(short: str, entries: Sequence[Mapping[str, Any]]) -> lis
             lines.append(
                 f"| `{r['engine']}` | `{r['durability_mode']}` | `{reopen_label}` | "
                 f"`{r['cache_state']}` | `{r['status']}` | {_fmt_num(t.get('query_total_seconds'), 's')} | "
-                f"{ok_cnt}/{len(qlist)} | {_fmt_bytes(r.get('peak_rss_bytes'))} |"
+                f"{ok_cnt}/{len(qlist)} | {_fmt_bytes(r.get('peak_rss_bytes'))} | {_fmt_mem_limit_status(r)} |"
             )
         lines.append("")
+        if short == "3A":
+            lines.extend(_render_query_delta_summary(entries))
         return lines
 
     if short == "3B":
         lines = [
-            "| Engine | Status | Extract (s) | Rows | Peak RSS | Notes |",
-            "| --- | --- | ---: | ---: | ---: | --- |",
+            "| Engine | Reopen | Status | Extract (s) | Rows | Mode | Peak RSS | Notes |",
+            "| --- | --- | --- | ---: | ---: | --- | ---: | --- |",
         ]
         for r in entries:
             t = r.get("timings", {})
-            s3b = (r.get("metadata") or {}).get("stage_3b") or {}
-            note = str(r.get("error") or s3b.get("extract_format") or s3b.get("schema_cast_source") or "")
+            meta = r.get("metadata") or {}
+            s3b = meta.get("stage_3b") or {}
+            reopen_label = str(meta.get("adapter_reopen_mode") or r.get("reopen_mode"))
+            mode_label = str(s3b.get("extract_format") or s3b.get("schema_cast_source") or "n/a")
+            note = str(r.get("error") or s3b.get("schema_cast_source") or "")
             lines.append(
-                f"| `{r['engine']}` | `{r['status']}` | {_fmt_num(t.get('extract_seconds'), 's')} | "
-                f"{_fmt_num(s3b.get('row_count'))} | {_fmt_bytes(r.get('peak_rss_bytes'))} | {note} |"
+                f"| `{r['engine']}` | `{reopen_label}` | `{r['status']}` | {_fmt_num(t.get('extract_seconds'), 's')} | "
+                f"{_fmt_num(s3b.get('row_count'))} | `{mode_label}` | {_fmt_bytes(r.get('peak_rss_bytes'))} | {note} |"
             )
         lines.append("")
         return lines

@@ -17,6 +17,7 @@ if str(PKG_DIR) not in sys.path:
 
 from adapters import treedb_adapter  # noqa: E402
 from adapters.treedb_adapter import (  # noqa: E402
+    REOPEN_MODE_READ_ONLY_V1,
     REOPEN_MODE_WRITABLE_V1,
     TreeDBAdapter,
     build_hits_create_table_ddl,
@@ -219,10 +220,19 @@ def test_mock_adapter_full_lifecycle(tmp_path: Path) -> None:
     }
     assert any(entry[0] == "compact_storage" for entry in fake_mod.log)
 
-    # Reopen records writable_v1.
+    # Default reopen stays writable (for mutating stages 2, 4A, 4B).
     reopen_sec = adapter.reopen(db_dir)
     assert reopen_sec >= 0.0
     assert adapter.reopen_mode == REOPEN_MODE_WRITABLE_V1
+    reopen_calls = [entry for entry in fake_mod.log if entry[0] == "open"]
+    assert reopen_calls[-1][2]["read_only"] is False
+
+    # Opt-in read_only=True reopen (used by Stages 3A/3B) prefers read_only_v1.
+    reopen_ro_sec = adapter.reopen(db_dir, read_only=True)
+    assert reopen_ro_sec >= 0.0
+    assert adapter.reopen_mode == REOPEN_MODE_READ_ONLY_V1
+    reopen_calls = [entry for entry in fake_mod.log if entry[0] == "open"]
+    assert reopen_calls[-1][2]["read_only"] is True
 
     # Disk usage excludes wal/.
     (db_dir / "wal").mkdir(exist_ok=True)
@@ -237,10 +247,11 @@ def test_mock_adapter_full_lifecycle(tmp_path: Path) -> None:
     assert rows == [(1000,)]
     assert cols == ["COUNT(*)"]
 
-    # Stage 3B projected extract with explicit PyArrow schema cast.
+    # Stage 3B projected extract falls back cleanly to fetchall() on legacy fake handle.
     s3b = adapter.run_stage_3b(STAGE_3B_COLUMNS)
     assert s3b["status"] == "ok"
     assert s3b["row_count"] == 1
+    assert s3b["extract_format"] == "fetchall"
     assert s3b["schema_cast_source"] == "manifest_explicit"
     assert s3b["pyarrow_available"] is True
 
@@ -511,7 +522,7 @@ def test_live_treedb_adapter_synthetic_end_to_end(tmp_path: Path) -> None:
 
         reopen_sec = adapter.reopen(db_dir)
         assert reopen_sec >= 0.0
-        assert adapter.reopen_mode == REOPEN_MODE_WRITABLE_V1
+        assert adapter.reopen_mode in (REOPEN_MODE_READ_ONLY_V1, REOPEN_MODE_WRITABLE_V1)
 
         usage = adapter.disk_usage()
         assert usage.total_bytes >= usage.wal_excluded_bytes
@@ -614,3 +625,171 @@ def test_go_control_main_returns_nonzero_on_error(tmp_path: Path, monkeypatch: p
     assert code == 1
     assert out_file.exists()
     assert json.loads(out_file.read_text(encoding="utf-8"))["status"] == "error"
+
+
+def test_reopen_falls_back_to_writable_on_kv_only_wheel(tmp_path: Path) -> None:
+    parquet_path = generate_synthetic_dataset(tmp_path / "hits_synthetic_1k.parquet", num_rows=5)
+    log: list[tuple[str, Any]] = []
+
+    class _KVOnlyReadOnlyDB(_FakeDB):
+        def execute(self, sql: str, params: Any = None) -> _FakeQueryResult:
+            if sql.strip().upper() == "SELECT 1":
+                raise RuntimeError(
+                    "treedb: collections and SQL require a writable database in v1 (read_only=true is KV-only)"
+                )
+            return super().execute(sql, params)
+
+    class _LegacyMod:
+        def engine_version(self) -> str:
+            return "v0.1.24"
+
+        def open(self, path: str, **kwargs: Any) -> _FakeDB:
+            log.append(("open", path, dict(kwargs)))
+            if kwargs.get("read_only"):
+                return _KVOnlyReadOnlyDB(log)
+            return _FakeDB(log)
+
+    adapter = TreeDBAdapter(treedb_module=_LegacyMod())
+    adapter.load(parquet_path, tmp_path / "db")
+    adapter.reopen(tmp_path / "db", read_only=True)
+    assert adapter.reopen_mode == REOPEN_MODE_WRITABLE_V1
+    open_calls = [entry[2]["read_only"] for entry in log if entry[0] == "open"]
+    assert open_calls == [False, True, False]
+    adapter.close()
+
+
+def test_stage_3b_prefers_execute_arrow_and_falls_back_to_execute_columns(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    import struct
+
+    parquet_path = generate_synthetic_dataset(tmp_path / "hits_synthetic_1k.parquet", num_rows=5)
+
+    # 1. Wheel with execute_arrow() returns Arrow C stream.
+    class _ArrowDB(_FakeDB):
+        def execute_arrow(self, sql: str, params: Any = None) -> Any:
+            self._log.append(("execute_arrow", sql, params))
+            return pa.table(
+                {
+                    "WatchID": pa.array([5000000000], type=pa.int64()),
+                    "EventTime": pa.array([dt.datetime(2013, 7, 14, 12, 0, tzinfo=dt.timezone.utc)], type=pa.timestamp("s", tz="UTC")),
+                    "EventDate": pa.array([dt.date(2013, 7, 14)], type=pa.date32()),
+                    "CounterID": pa.array([62], type=pa.int32()),
+                    "UserID": pa.array([435090932899640449], type=pa.int64()),
+                    "RegionID": pa.array([213], type=pa.int32()),
+                    "SearchPhrase": pa.array(["treedb"], type=pa.string()),
+                    "URL": pa.array(["https://example.com"], type=pa.string()),
+                }
+            )
+
+    class _ArrowMod:
+        def __init__(self) -> None:
+            self.log: list[tuple[str, Any]] = []
+
+        def engine_version(self) -> str:
+            return "v0.1.25"
+
+        def open(self, path: str, **kwargs: Any) -> _FakeDB:
+            self.log.append(("open", path, dict(kwargs)))
+            return _ArrowDB(self.log)
+
+    arrow_mod = _ArrowMod()
+    adapter = TreeDBAdapter(treedb_module=arrow_mod)
+    adapter.load(parquet_path, tmp_path / "arrow_db")
+    s3b = adapter.run_stage_3b(STAGE_3B_COLUMNS)
+    assert s3b["status"] == "ok"
+    assert s3b["row_count"] == 1
+    assert s3b["extract_format"] == "arrow_c_stream"
+    assert s3b["schema_cast_source"] == "arrow_c_stream"
+    assert s3b["pyarrow_available"] is True
+    assert s3b["arrow_nbytes"] and s3b["arrow_nbytes"] > 0
+    assert any(entry[0] == "execute_arrow" for entry in arrow_mod.log)
+    adapter.close()
+
+    # 2. Wheel without execute_arrow() but with execute_columns().
+    # Includes CounterID (logical INTEGER -> int32) stored physically as int64.
+    class _ColumnsDB(_FakeDB):
+        def execute_columns(self, sql: str, params: Any = None) -> dict[str, Any]:
+            self._log.append(("execute_columns", sql, params))
+            return {
+                "num_rows": 2,
+                "columns": [
+                    {
+                        "name": "WatchID",
+                        "type": "BIGINT",
+                        "kind": "int64",
+                        "null_bitmap": None,
+                        "data": struct.pack("<2q", 11, 22),
+                        "offsets": None,
+                    },
+                    {
+                        "name": "CounterID",
+                        "type": "INTEGER",
+                        "kind": "int64",
+                        "null_bitmap": None,
+                        "data": struct.pack("<2q", 62, 101),
+                        "offsets": None,
+                    },
+                    {
+                        "name": "SearchPhrase",
+                        "type": "TEXT",
+                        "kind": "utf8",
+                        "null_bitmap": None,
+                        "data": b"abxyz",
+                        "offsets": struct.pack("<3I", 0, 2, 5),
+                    },
+                ],
+            }
+
+    class _ColumnsMod:
+        def __init__(self) -> None:
+            self.log: list[tuple[str, Any]] = []
+
+        def engine_version(self) -> str:
+            return "v0.1.24"
+
+        def open(self, path: str, **kwargs: Any) -> _FakeDB:
+            self.log.append(("open", path, dict(kwargs)))
+            return _ColumnsDB(self.log)
+
+    cols_mod = _ColumnsMod()
+    col_adapter = TreeDBAdapter(treedb_module=cols_mod)
+    col_adapter.load(parquet_path, tmp_path / "cols_db")
+    s3b_cols = col_adapter.run_stage_3b(["WatchID", "CounterID", "SearchPhrase"])
+    assert s3b_cols["status"] == "ok"
+    assert s3b_cols["row_count"] == 2
+    assert s3b_cols["extract_format"] == "execute_columns"
+    assert s3b_cols["schema_cast_source"] == "database_type_name"
+    assert s3b_cols["pyarrow_available"] is True
+    # WatchID: 2*8=16B, CounterID casted int64->int32: 2*4=8B (un-casted int64 would be +8B = 45B).
+    assert s3b_cols["arrow_nbytes"] == 37
+    assert any(entry[0] == "execute_columns" for entry in cols_mod.log)
+    col_adapter.close()
+
+    # 3. Wheel with fetchall() only, but native DatabaseTypeName populated in res.columns.
+    class _TypedRowsDB(_FakeDB):
+        def execute(self, sql: str, params: Any = None) -> _FakeQueryResult:
+            if sql.strip().upper().startswith("SELECT WATCHID, COUNTERID"):
+                return _FakeQueryResult(
+                    [(100, 62)],
+                    [("WatchID", "BIGINT"), ("CounterID", "INTEGER")],
+                )
+            return super().execute(sql, params)
+
+    class _TypedMod:
+        def __init__(self) -> None:
+            self.log: list[tuple[str, Any]] = []
+
+        def engine_version(self) -> str:
+            return "v0.1.25"
+
+        def open(self, path: str, **kwargs: Any) -> _FakeDB:
+            self.log.append(("open", path, dict(kwargs)))
+            return _TypedRowsDB(self.log)
+
+    typed_adapter = TreeDBAdapter(treedb_module=_TypedMod())
+    typed_adapter.load(parquet_path, tmp_path / "typed_db")
+    s3b_typed = typed_adapter.run_stage_3b(["WatchID", "CounterID"])
+    assert s3b_typed["status"] == "ok"
+    assert s3b_typed["extract_format"] == "fetchall"
+    assert s3b_typed["schema_cast_source"] == "database_type_name"
+    typed_adapter.close()

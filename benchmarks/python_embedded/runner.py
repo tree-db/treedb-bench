@@ -543,6 +543,17 @@ def _effective_adapter_durability(adapter: EmbeddedAdapter, fallback: str) -> st
     return fallback
 
 
+def _reopen_adapter(adapter: Any, work_dir: Path, *, read_only: bool = False) -> float:
+    """Reopen ``adapter``, opting into ``read_only=True`` only when supported."""
+    if read_only:
+        try:
+            return float(adapter.reopen(work_dir, read_only=True))
+        except TypeError as exc:
+            if "read_only" not in str(exc):
+                raise
+    return float(adapter.reopen(work_dir))
+
+
 def _is_secondary_stage_4a_spec(engine_spec: str, memory_limit_gb: int | None) -> bool:
     """Return True if ``(engine_spec, memory_limit_gb)`` qualifies for Stage 4A."""
     if memory_limit_gb is not None:
@@ -1188,7 +1199,7 @@ def _run_worker(args: argparse.Namespace) -> int:
             if _has_work_dir_contents(work_dir):
                 _verify_input_manifest(work_dir, expected_sig)
                 try:
-                    reopen_sec = adapter.reopen(work_dir)
+                    reopen_sec = _reopen_adapter(adapter, work_dir, read_only=True)
                 except RuntimeError:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
@@ -1255,7 +1266,7 @@ def _run_worker(args: argparse.Namespace) -> int:
             if _has_work_dir_contents(work_dir):
                 _verify_input_manifest(work_dir, expected_sig)
                 try:
-                    timings["reopen_seconds"] = adapter.reopen(work_dir)
+                    timings["reopen_seconds"] = _reopen_adapter(adapter, work_dir, read_only=True)
                 except RuntimeError:
                     timings["load_seconds"] = adapter.load(
                         parquet_path, work_dir, durability_mode=durability_mode
@@ -1268,6 +1279,8 @@ def _run_worker(args: argparse.Namespace) -> int:
                 )
                 did_load_3b = True
                 _write_input_manifest(work_dir, expected_sig, stage_2_compacted=False)
+            if hasattr(adapter, "reopen_mode"):
+                metadata["adapter_reopen_mode"] = str(getattr(adapter, "reopen_mode"))
             if did_load_3b and cold_drop_performed:
                 effective_stage_cache_state = "warm"
                 caveats.append(
@@ -1796,29 +1809,61 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
             # a crashed worker can never cause a previous run's JSON to be accepted.
             result_path.unlink(missing_ok=True)
             if mem_unsupported_reason is not None:
-                sr = _make_skipped_result(
-                    tier=args.tier,
-                    engine_spec=engine_spec,
-                    stage=stage,
-                    reason=mem_unsupported_reason,
-                    input_parquet_bytes=input_parquet_bytes,
-                    git_shas=git_shas,
-                    hardware=hardware,
-                    cache_state="warm" if args.drop_caches == "off" else "warm_only_no_root",
-                    memory_limit_bytes=int(args.memory_limit_gb) << 30,
-                    caveats=(
-                        ["Repository working tree was dirty (--allow-dirty); ineligible for retained evidence."]
-                        if is_dirty
-                        else []
-                    ),
-                    metadata={
-                        "worker_pid": None,
-                        "parent_pid": os.getpid(),
-                        "git_dirty": is_dirty,
-                        "retained_evidence_eligible": not is_dirty,
-                        "memory_limit_skipped_reason": mem_unsupported_reason,
-                    },
-                )
+                if args.require_memory_limit:
+                    any_error = True
+                    print(
+                        f"ERROR: --require-memory-limit set but memory limit unavailable: {mem_unsupported_reason}",
+                        file=sys.stderr,
+                    )
+                    sr = _make_skipped_result(
+                        tier=args.tier,
+                        engine_spec=engine_spec,
+                        stage=stage,
+                        reason=mem_unsupported_reason,
+                        input_parquet_bytes=input_parquet_bytes,
+                        git_shas=git_shas,
+                        hardware=hardware,
+                        cache_state="warm" if args.drop_caches == "off" else "warm_only_no_root",
+                        memory_limit_bytes=int(args.memory_limit_gb) << 30,
+                        status="error",
+                        caveats=(
+                            ["Repository working tree was dirty (--allow-dirty); ineligible for retained evidence."]
+                            if is_dirty
+                            else []
+                        ),
+                        metadata={
+                            "worker_pid": None,
+                            "parent_pid": os.getpid(),
+                            "git_dirty": is_dirty,
+                            "retained_evidence_eligible": False,
+                            "memory_limit_required": True,
+                            "memory_limit_skipped_reason": mem_unsupported_reason,
+                        },
+                    )
+                else:
+                    sr = _make_skipped_result(
+                        tier=args.tier,
+                        engine_spec=engine_spec,
+                        stage=stage,
+                        reason=mem_unsupported_reason,
+                        input_parquet_bytes=input_parquet_bytes,
+                        git_shas=git_shas,
+                        hardware=hardware,
+                        cache_state="warm" if args.drop_caches == "off" else "warm_only_no_root",
+                        memory_limit_bytes=int(args.memory_limit_gb) << 30,
+                        caveats=(
+                            ["Repository working tree was dirty (--allow-dirty); ineligible for retained evidence."]
+                            if is_dirty
+                            else []
+                        ),
+                        metadata={
+                            "worker_pid": None,
+                            "parent_pid": os.getpid(),
+                            "git_dirty": is_dirty,
+                            "retained_evidence_eligible": not is_dirty,
+                            "memory_limit_skipped_reason": mem_unsupported_reason,
+                        },
+                    )
                 payload = sr.to_dict()
                 validate_result_dict(payload)
                 _atomic_write_text(result_path, json.dumps(payload, indent=2) + "\n")
@@ -1982,6 +2027,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tries", type=int, default=3, help="Timed tries per query in Stage 3A")
     parser.add_argument("--drop-caches", choices=("auto", "require", "off"), default="auto")
     parser.add_argument("--memory-limit-gb", type=int, default=None, help="Linux systemd-run MemoryMax=<N>G")
+    parser.add_argument(
+        "--require-memory-limit",
+        action="store_true",
+        help="Fail closed (exit 1) when --memory-limit-gb is requested and systemd cgroup v2 delegation is unavailable",
+    )
     parser.add_argument("--allow-dirty", action="store_true", help="Allow dirty git tree (ineligible for retained evidence)")
     parser.add_argument("--allow-non-isolated", action="store_true", help="Bypass -E -s check (unit tests only)")
     parser.add_argument("--out", required=False, help="Output directory for results and summary")
