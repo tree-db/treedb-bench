@@ -107,15 +107,28 @@ class DuckDBAdapter(EmbeddedAdapter):
         quoted = _sql_quote_str(str(parquet_path))
         desc_rows = conn.execute(f"DESCRIBE SELECT * FROM read_parquet({quoted})").fetchall()
         event_time_type = None
+        event_date_type = None
         for row in desc_rows:
-            if row and str(row[0]).lower() == "eventtime":
+            if not row:
+                continue
+            col_name = str(row[0]).lower()
+            if col_name == "eventtime":
                 event_time_type = str(row[1]).upper()
-                break
-        if event_time_type and ("INT" in event_time_type or "HUGEINT" in event_time_type):
-            return (
-                f"SELECT * REPLACE (to_timestamp(EventTime)::TIMESTAMP AS EventTime) "
-                f"FROM read_parquet({quoted})"
-            )
+            elif col_name == "eventdate":
+                event_date_type = str(row[1]).upper()
+        replacements: list[str] = []
+        if event_time_type:
+            if "INT" in event_time_type or "HUGEINT" in event_time_type:
+                replacements.append("to_timestamp(EventTime)::TIMESTAMP AS EventTime")
+            elif "CHAR" in event_time_type or "TEXT" in event_time_type or "STRING" in event_time_type:
+                replacements.append("CAST(EventTime AS TIMESTAMP) AS EventTime")
+        if event_date_type:
+            if "INT" in event_date_type or "HUGEINT" in event_date_type:
+                replacements.append("(DATE '1970-01-01' + CAST(EventDate AS INTEGER)) AS EventDate")
+            elif "CHAR" in event_date_type or "TEXT" in event_date_type or "STRING" in event_date_type:
+                replacements.append("CAST(EventDate AS DATE) AS EventDate")
+        if replacements:
+            return f"SELECT * REPLACE ({', '.join(replacements)}) FROM read_parquet({quoted})"
         return f"SELECT * FROM read_parquet({quoted})"
 
     def load(

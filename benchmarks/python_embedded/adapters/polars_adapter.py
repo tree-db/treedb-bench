@@ -97,7 +97,18 @@ class PolarsAdapter(EmbeddedAdapter):
         dtype = schema.get("EventTime")
         if dtype is not None and dtype.is_integer():
             return p.from_epoch(p.col("EventTime"), time_unit="s")
+        if dtype is not None and dtype == p.String:
+            return p.col("EventTime").str.to_datetime(strict=False)
         return p.col("EventTime")
+
+    def _event_date_expr(self, schema: Mapping[str, Any]) -> Any:
+        p = self._require_polars()
+        dtype = schema.get("EventDate")
+        if dtype is not None and dtype.is_integer():
+            return p.col("EventDate").cast(p.Int32).cast(p.Date)
+        if dtype is not None and dtype == p.String:
+            return p.col("EventDate").str.to_date(strict=False)
+        return p.col("EventDate")
 
     def _scan(self, parquet_path: Path) -> Any:
         p = self._require_polars()
@@ -168,6 +179,7 @@ class PolarsAdapter(EmbeddedAdapter):
         lf = self._require_lf()
         schema = lf.collect_schema()
         ev_time = self._event_time_expr(schema)
+        ev_date = self._event_date_expr(schema)
 
         if query_id == "Q00":
             return lf.select(p.len().alias("count"))
@@ -248,8 +260,8 @@ class PolarsAdapter(EmbeddedAdapter):
             return (
                 lf.filter(
                     (p.col("CounterID") == 62)
-                    & (p.col("EventDate") >= dt.date(2013, 7, 1))
-                    & (p.col("EventDate") <= dt.date(2013, 7, 31))
+                    & (ev_date >= dt.date(2013, 7, 1))
+                    & (ev_date <= dt.date(2013, 7, 31))
                     & (p.col("DontCountHits") == 0)
                     & (p.col("IsRefresh") == 0)
                     & (p.col("URL") != "")
@@ -263,8 +275,8 @@ class PolarsAdapter(EmbeddedAdapter):
             return (
                 lf.filter(
                     (p.col("CounterID") == 62)
-                    & (p.col("EventDate") >= dt.date(2013, 7, 14))
-                    & (p.col("EventDate") <= dt.date(2013, 7, 15))
+                    & (ev_date >= dt.date(2013, 7, 14))
+                    & (ev_date <= dt.date(2013, 7, 15))
                     & (p.col("IsRefresh") == 0)
                     & (p.col("DontCountHits") == 0)
                 )
