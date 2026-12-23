@@ -58,7 +58,7 @@
     "swap_out_delta": { "type": ["integer", "null"] },
     "memory_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
     "reopen_mode": {
-      "enum": ["none", "cold_reopen", "warm_reopen", "in_memory"]
+      "enum": ["none", "cold_reopen", "warm_reopen", "in_memory", "read_only_v1", "writable_v1"]
     },
     "status": {
       "enum": ["ok", "skipped_unsupported", "warm_only_no_root", "oom", "error"]

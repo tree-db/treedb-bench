@@ -174,6 +174,11 @@ class PolarsAdapter(EmbeddedAdapter):
             raise RuntimeError("No work_dir available for disk_sizes()")
         return dir_size_bytes(target, engine="generic")
 
+    def _sql_sum(self, expr: Any, alias: str | None = None) -> Any:
+        p = self._require_polars()
+        out = p.when(expr.count() > 0).then(expr.sum()).otherwise(None)
+        return out.alias(alias) if alias is not None else out
+
     def _run_spotlight_query(self, query_id: str) -> Any:
         p = self._require_polars()
         lf = self._require_lf()
@@ -285,6 +290,308 @@ class PolarsAdapter(EmbeddedAdapter):
                 .agg(p.len().alias("PageViews"))
                 .sort("M")
                 .slice(1000, 10)
+            )
+        if query_id == "Q01":
+            return lf.filter(p.col("AdvEngineID") != 0).select(p.len().alias("count"))
+        if query_id == "Q02":
+            return lf.select(
+                [
+                    self._sql_sum(p.col("AdvEngineID"), "sum_adv"),
+                    p.len().alias("count"),
+                    p.col("ResolutionWidth").mean().alias("avg_rw"),
+                ]
+            )
+        if query_id == "Q03":
+            return lf.select(p.col("UserID").mean().alias("avg_user_id"))
+        if query_id == "Q05":
+            return lf.select(p.col("SearchPhrase").drop_nulls().n_unique().alias("distinct_phrases"))
+        if query_id == "Q06":
+            return lf.select(
+                [
+                    ev_date.min().alias("min_date"),
+                    ev_date.max().alias("max_date"),
+                ]
+            )
+        if query_id == "Q07":
+            return (
+                lf.filter(p.col("AdvEngineID") != 0)
+                .group_by("AdvEngineID")
+                .agg(p.len().alias("c"))
+                .sort("c", descending=True)
+            )
+        if query_id == "Q08":
+            return (
+                lf.group_by("RegionID")
+                .agg(p.col("UserID").drop_nulls().n_unique().alias("u"))
+                .sort("u", descending=True)
+                .head(10)
+            )
+        if query_id == "Q10":
+            return (
+                lf.filter(p.col("MobilePhoneModel") != "")
+                .group_by("MobilePhoneModel")
+                .agg(p.col("UserID").drop_nulls().n_unique().alias("u"))
+                .sort("u", descending=True)
+                .head(10)
+            )
+        if query_id == "Q11":
+            return (
+                lf.filter(p.col("MobilePhoneModel") != "")
+                .group_by(["MobilePhone", "MobilePhoneModel"])
+                .agg(p.col("UserID").drop_nulls().n_unique().alias("u"))
+                .sort("u", descending=True)
+                .head(10)
+            )
+        if query_id == "Q13":
+            return (
+                lf.filter(p.col("SearchPhrase") != "")
+                .group_by("SearchPhrase")
+                .agg(p.col("UserID").drop_nulls().n_unique().alias("u"))
+                .sort("u", descending=True)
+                .head(10)
+            )
+        if query_id == "Q14":
+            return (
+                lf.filter(p.col("SearchPhrase") != "")
+                .group_by(["SearchEngineID", "SearchPhrase"])
+                .agg(p.len().alias("c"))
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q15":
+            return (
+                lf.group_by("UserID")
+                .agg(p.len().alias("c"))
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q16":
+            return (
+                lf.group_by(["UserID", "SearchPhrase"])
+                .agg(p.len().alias("c"))
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q17":
+            return (
+                lf.group_by(["UserID", "SearchPhrase"])
+                .agg(p.len().alias("c"))
+                .head(10)
+            )
+        if query_id == "Q19":
+            return lf.filter(p.col("UserID") == 435090932899640449).select("UserID")
+        if query_id == "Q20":
+            return lf.filter(p.col("URL").str.contains("google", literal=True)).select(
+                p.len().alias("count")
+            )
+        if query_id == "Q21":
+            return (
+                lf.filter(
+                    p.col("URL").str.contains("google", literal=True)
+                    & (p.col("SearchPhrase") != "")
+                )
+                .group_by("SearchPhrase")
+                .agg([p.col("URL").min().alias("min_url"), p.len().alias("c")])
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q22":
+            return (
+                lf.filter(
+                    p.col("Title").str.contains("Google", literal=True)
+                    & (~p.col("URL").str.contains(".google.", literal=True))
+                    & (p.col("SearchPhrase") != "")
+                )
+                .group_by("SearchPhrase")
+                .agg(
+                    [
+                        p.col("URL").min().alias("min_url"),
+                        p.col("Title").min().alias("min_title"),
+                        p.len().alias("c"),
+                        p.col("UserID").drop_nulls().n_unique().alias("distinct_users"),
+                    ]
+                )
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q24":
+            return (
+                lf.filter(p.col("SearchPhrase") != "")
+                .with_columns(ev_time.alias("_et"))
+                .sort("_et", nulls_last=True)
+                .select("SearchPhrase")
+                .head(10)
+            )
+        if query_id == "Q25":
+            return (
+                lf.filter(p.col("SearchPhrase") != "")
+                .sort("SearchPhrase")
+                .select("SearchPhrase")
+                .head(10)
+            )
+        if query_id == "Q26":
+            return (
+                lf.filter(p.col("SearchPhrase") != "")
+                .with_columns(ev_time.alias("_et"))
+                .sort(["_et", "SearchPhrase"], nulls_last=True)
+                .select("SearchPhrase")
+                .head(10)
+            )
+        if query_id == "Q27":
+            return (
+                lf.filter(p.col("URL") != "")
+                .group_by("CounterID")
+                .agg(
+                    [
+                        p.col("URL").str.len_chars().mean().alias("l"),
+                        p.len().alias("c"),
+                    ]
+                )
+                .filter(p.col("c") > 100000)
+                .sort("l", descending=True)
+                .head(25)
+            )
+        if query_id == "Q29":
+            rw = p.col("ResolutionWidth").cast(p.Int64)
+            return lf.select([self._sql_sum(rw + i, f"s{i}") for i in range(90)])
+        if query_id == "Q30":
+            return (
+                lf.filter(p.col("SearchPhrase") != "")
+                .group_by(["SearchEngineID", "ClientIP"])
+                .agg(
+                    [
+                        p.len().alias("c"),
+                        self._sql_sum(p.col("IsRefresh"), "sum_refresh"),
+                        p.col("ResolutionWidth").mean().alias("avg_rw"),
+                    ]
+                )
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q31":
+            return (
+                lf.filter(p.col("SearchPhrase") != "")
+                .group_by(["WatchID", "ClientIP"])
+                .agg(
+                    [
+                        p.len().alias("c"),
+                        self._sql_sum(p.col("IsRefresh"), "sum_refresh"),
+                        p.col("ResolutionWidth").mean().alias("avg_rw"),
+                    ]
+                )
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q33":
+            return (
+                lf.group_by("URL")
+                .agg(p.len().alias("c"))
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q34":
+            return (
+                lf.with_columns(p.lit(1).alias("_one"))
+                .group_by(["_one", "URL"])
+                .agg(p.len().alias("c"))
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q35":
+            cip = p.col("ClientIP").cast(p.Int64)
+            return (
+                lf.with_columns(
+                    [
+                        (cip - 1).alias("cip1"),
+                        (cip - 2).alias("cip2"),
+                        (cip - 3).alias("cip3"),
+                    ]
+                )
+                .group_by(["ClientIP", "cip1", "cip2", "cip3"])
+                .agg(p.len().alias("c"))
+                .sort("c", descending=True)
+                .head(10)
+            )
+        if query_id == "Q37":
+            return (
+                lf.filter(
+                    (p.col("CounterID") == 62)
+                    & (ev_date >= dt.date(2013, 7, 1))
+                    & (ev_date <= dt.date(2013, 7, 31))
+                    & (p.col("DontCountHits") == 0)
+                    & (p.col("IsRefresh") == 0)
+                    & (p.col("Title") != "")
+                )
+                .group_by("Title")
+                .agg(p.len().alias("PageViews"))
+                .sort("PageViews", descending=True)
+                .head(10)
+            )
+        if query_id == "Q38":
+            return (
+                lf.filter(
+                    (p.col("CounterID") == 62)
+                    & (ev_date >= dt.date(2013, 7, 1))
+                    & (ev_date <= dt.date(2013, 7, 31))
+                    & (p.col("IsRefresh") == 0)
+                    & (p.col("IsLink") != 0)
+                    & (p.col("IsDownload") == 0)
+                )
+                .group_by("URL")
+                .agg(p.len().alias("PageViews"))
+                .sort("PageViews", descending=True)
+                .slice(1000, 10)
+            )
+        if query_id == "Q39":
+            src_expr = (
+                p.when((p.col("SearchEngineID") == 0) & (p.col("AdvEngineID") == 0))
+                .then(p.col("Referer"))
+                .otherwise(p.lit(""))
+                .alias("Src")
+            )
+            return (
+                lf.filter(
+                    (p.col("CounterID") == 62)
+                    & (ev_date >= dt.date(2013, 7, 1))
+                    & (ev_date <= dt.date(2013, 7, 31))
+                    & (p.col("IsRefresh") == 0)
+                )
+                .with_columns([src_expr, p.col("URL").alias("Dst")])
+                .group_by(["TraficSourceID", "SearchEngineID", "AdvEngineID", "Src", "Dst"])
+                .agg(p.len().alias("PageViews"))
+                .sort("PageViews", descending=True)
+                .slice(1000, 10)
+            )
+        if query_id == "Q40":
+            return (
+                lf.filter(
+                    (p.col("CounterID") == 62)
+                    & (ev_date >= dt.date(2013, 7, 1))
+                    & (ev_date <= dt.date(2013, 7, 31))
+                    & (p.col("IsRefresh") == 0)
+                    & p.col("TraficSourceID").is_in([-1, 6])
+                    & (p.col("RefererHash") == 3594120000172545465)
+                )
+                .with_columns(ev_date.alias("EventDate"))
+                .group_by(["URLHash", "EventDate"])
+                .agg(p.len().alias("PageViews"))
+                .sort("PageViews", descending=True)
+                .slice(100, 10)
+            )
+        if query_id == "Q41":
+            return (
+                lf.filter(
+                    (p.col("CounterID") == 62)
+                    & (ev_date >= dt.date(2013, 7, 1))
+                    & (ev_date <= dt.date(2013, 7, 31))
+                    & (p.col("IsRefresh") == 0)
+                    & (p.col("DontCountHits") == 0)
+                    & (p.col("URLHash") == 2868770270353813622)
+                )
+                .group_by(["WindowClientWidth", "WindowClientHeight"])
+                .agg(p.len().alias("PageViews"))
+                .sort("PageViews", descending=True)
+                .slice(10000, 10)
             )
         raise PolarsUnsupportedQueryError(
             f"skipped_unsupported: query {query_id} has no native Polars LazyFrame translation"
