@@ -10,10 +10,15 @@ Follows the B1 contract (tree-db/treedb-integrations PR #26):
 - Stage 2 compaction runs ``col.compact_column_store(..., run_asset_gc=True)``
   followed by ``db.compact_storage()`` and fails loudly on non-empty
   ``asset_gc_error``.
-- Stage 3A records ``reopen_mode="writable_v1"`` because ``read_only=true`` is
+- Stage 3A prefers ``reopen_mode="read_only_v1"`` (``read_only=True``) when
+  supported by the installed wheel, falling back gracefully to
+  ``reopen_mode="writable_v1"`` on older wheels where ``read_only=true`` is
   KV-only in ``TDB_CABI_V1``.
-- Stage 3B casts ``fetchall()`` columns explicitly using the frozen ClickBench
-  schema because ``treedb.dev v0.1.24`` omits ``RowsColumnTypeDatabaseTypeName``.
+- Stage 3B prefers zero-copy Arrow streaming via ``pyarrow.table(db.execute_arrow(...))``
+  (``extract_format="arrow_c_stream"``), falling back to ``execute_columns()``
+  and then legacy ``fetchall()`` on older wheels. Native ``DatabaseTypeName()``
+  column types are used when populated; otherwise columns are cast explicitly
+  using the frozen ClickBench schema.
 - Stage 4B opens ``hits_oltp`` with ``ENGINE = row`` under ``sizing="columnar"``
   (chosen so both columnar and row tables share the same backend handle without
   switching presets; ``ENGINE = row`` works on both ``columnar`` and
@@ -59,6 +64,7 @@ try:
 except ImportError:  # pragma: no cover - exercised in non-wheel CI
     _treedb = None
 
+REOPEN_MODE_READ_ONLY_V1 = "read_only_v1"
 REOPEN_MODE_WRITABLE_V1 = "writable_v1"
 DEFAULT_SIZING = "columnar"
 DEFAULT_PROFILE = "command_wal_durable"
@@ -407,6 +413,114 @@ def convert_rows_to_arrow(
     return pa.Table.from_arrays(arrays, schema=pa.schema(fields))
 
 
+def _is_unsupported_error(exc: Exception) -> bool:
+    if isinstance(exc, (AttributeError, NotImplementedError)):
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "unsupported",
+            "not supported",
+            "kv-only",
+            "require a writable",
+            "read_only=true",
+            "read-only",
+        )
+    )
+
+
+def _convert_columns_batch_to_arrow(
+    batch: Mapping[str, Any],
+    fallback_columns: Sequence[str],
+    schema_types: Mapping[str, str] | None = None,
+) -> tuple[Any, list[str], str]:
+    """Convert a ``treedb.execute_columns()`` dict payload to a PyArrow Table.
+
+    Returns ``(table, column_names, schema_cast_source)``.
+    """
+    import pyarrow as pa  # type: ignore
+
+    num_rows = int(batch.get("num_rows", 0))
+    raw_cols = list(batch.get("columns") or [])
+    type_map = dict(_CLICKBENCH_SQL_TYPES)
+    if schema_types:
+        type_map.update(schema_types)
+
+    arrays: list[Any] = []
+    fields: list[Any] = []
+    col_names: list[str] = []
+    all_native_types = bool(raw_cols)
+
+    for idx, col in enumerate(raw_cols):
+        name = str(col.get("name") or (fallback_columns[idx] if idx < len(fallback_columns) else f"col_{idx}"))
+        col_names.append(name)
+        native_type = str(col.get("type") or "").strip()
+        if not native_type:
+            all_native_types = False
+        sql_type = native_type or type_map.get(name, "")
+        kind = str(col.get("kind") or "mixed")
+        null_bitmap = col.get("null_bitmap")
+        validity_buf = pa.py_buffer(null_bitmap) if null_bitmap is not None else None
+
+        if kind == "int64":
+            arr = pa.Array.from_buffers(
+                pa.int64(),
+                num_rows,
+                [validity_buf, pa.py_buffer(col.get("data") or b"")],
+            )
+            pa_type = pa.int64()
+        elif kind == "float64":
+            arr = pa.Array.from_buffers(
+                pa.float64(),
+                num_rows,
+                [validity_buf, pa.py_buffer(col.get("data") or b"")],
+            )
+            pa_type = pa.float64()
+        elif kind == "bool":
+            arr = pa.Array.from_buffers(
+                pa.bool_(),
+                num_rows,
+                [validity_buf, pa.py_buffer(col.get("data") or b"")],
+            )
+            pa_type = pa.bool_()
+        elif kind == "utf8":
+            arr = pa.Array.from_buffers(
+                pa.string(),
+                num_rows,
+                [
+                    validity_buf,
+                    pa.py_buffer(col.get("offsets") or b""),
+                    pa.py_buffer(col.get("data") or b""),
+                ],
+            )
+            pa_type = pa.string()
+        elif kind == "bytes":
+            arr = pa.Array.from_buffers(
+                pa.binary(),
+                num_rows,
+                [
+                    validity_buf,
+                    pa.py_buffer(col.get("offsets") or b""),
+                    pa.py_buffer(col.get("data") or b""),
+                ],
+            )
+            pa_type = pa.binary()
+        else:
+            pa_type = _sql_type_to_pyarrow(pa, sql_type or "TEXT")
+            values = [
+                _coerce_value_for_sql_type(v, sql_type or "TEXT")
+                for v in (col.get("values") or [])
+            ]
+            arr = pa.array(values, type=pa_type)
+
+        arrays.append(arr)
+        fields.append(pa.field(name, pa_type))
+
+    cast_source = "database_type_name" if all_native_types else "manifest_explicit"
+    return pa.Table.from_arrays(arrays, schema=pa.schema(fields)), col_names, cast_source
+
+
 class TreeDBAdapter(EmbeddedAdapter):
     """Embedded Python adapter for ``treedb-embedded``."""
 
@@ -441,10 +555,7 @@ class TreeDBAdapter(EmbeddedAdapter):
         self.last_compact_stats: dict[str, Any] | None = None
         self.last_compact_storage_result: str | None = None
         self.last_ddl_canonical_105: bool | None = None
-        self.caveats: list[str] = [
-            f"reopen_mode={REOPEN_MODE_WRITABLE_V1}: read_only=true is KV-only in TDB_CABI_V1",
-            "Stage 3B casts fetchall() columns explicitly from manifest/ClickBench schema because treedb.dev v0.1.24 omits RowsColumnTypeDatabaseTypeName",
-        ]
+        self.caveats: list[str] = []
 
     def _module(self) -> Any:
         if self._treedb_override is not None:
@@ -464,6 +575,7 @@ class TreeDBAdapter(EmbeddedAdapter):
         copy_roots: Sequence[str],
         sizing: str | None = None,
         profile: str | None = None,
+        read_only: bool = False,
     ) -> Any:
         mod = self._module()
         effective_roots = [str(Path(r).resolve()) for r in copy_roots]
@@ -476,7 +588,7 @@ class TreeDBAdapter(EmbeddedAdapter):
             str(work_dir),
             profile=effective_profile,
             sizing=effective_sizing,
-            read_only=False,
+            read_only=read_only,
             allow_copy_from_file=True,
             copy_from_roots=effective_roots,
         )
@@ -552,17 +664,50 @@ class TreeDBAdapter(EmbeddedAdapter):
         return time.perf_counter() - t0
 
     def reopen(self, work_dir: Path) -> float:
-        """Close and reopen ``work_dir`` in ``writable_v1`` columnar mode."""
+        """Close and reopen ``work_dir``, preferring ``read_only_v1`` when supported.
+
+        Falls back gracefully to ``writable_v1`` on older wheels where
+        ``read_only=True`` is KV-only or rejected for SQL/columnar handles.
+        """
         db_dir = Path(work_dir)
         copy_roots = self._active_copy_roots or (
             list(self._copy_from_roots) if self._copy_from_roots else [str(db_dir.resolve())]
         )
         self.close()
         self._work_dir = db_dir
-        self.reopen_mode = REOPEN_MODE_WRITABLE_V1
 
         t0 = time.perf_counter()
-        self._db = self._open_db(db_dir, copy_roots=copy_roots)
+        ro_db: Any | None = None
+        fallback_reason: str | None = None
+        try:
+            ro_db = self._open_db(db_dir, copy_roots=copy_roots, read_only=True)
+            # On older TDB_CABI_V1 wheels, open(read_only=True) succeeds for KV
+            # and rejects SQL/collections on first call.
+            ro_db.execute("SELECT 1")
+            self._db = ro_db
+            self.reopen_mode = REOPEN_MODE_READ_ONLY_V1
+            return time.perf_counter() - t0
+        except Exception as exc:
+            if not _is_unsupported_error(exc):
+                if ro_db is not None:
+                    try:
+                        ro_db.close()
+                    except Exception:
+                        pass
+                raise
+            fallback_reason = str(exc)
+            if ro_db is not None:
+                try:
+                    ro_db.close()
+                except Exception:
+                    pass
+
+        self._db = self._open_db(db_dir, copy_roots=copy_roots, read_only=False)
+        self.reopen_mode = REOPEN_MODE_WRITABLE_V1
+        if fallback_reason:
+            note = f"reopen_mode={REOPEN_MODE_WRITABLE_V1}: fallback from read_only=True ({fallback_reason})"
+            if note not in self.caveats:
+                self.caveats.append(note)
         return time.perf_counter() - t0
 
     def disk_usage(self, work_dir: Path | None = None) -> DirSize:
@@ -588,7 +733,12 @@ class TreeDBAdapter(EmbeddedAdapter):
         *,
         row_limit: int | None = None,
     ) -> Mapping[str, Any]:
-        """Run Stage 3B projected ``fetchall()`` extract and explicit PyArrow cast."""
+        """Run Stage 3B projected extract.
+
+        Prefers A12's zero-copy Arrow stream (``pyarrow.table(db.execute_arrow(...))``),
+        falling back cleanly to ``execute_columns()`` and then legacy ``fetchall()``
+        on older wheels. Uses native ``DatabaseTypeName()`` types when populated.
+        """
         if self._db is None:
             raise RuntimeError("Database is not open; cannot run Stage 3B")
         col_list = ", ".join(columns)
@@ -596,6 +746,67 @@ class TreeDBAdapter(EmbeddedAdapter):
         if row_limit is not None:
             sql += f" LIMIT {int(row_limit)}"
 
+        try:
+            import pyarrow as _pa  # type: ignore
+        except ImportError:
+            _pa = None
+        arrow_available = _pa is not None
+
+        # 1. Preferred path: zero-copy Arrow C stream (A12).
+        if arrow_available and hasattr(self._db, "execute_arrow"):
+            t0 = time.perf_counter()
+            try:
+                stream_obj = self._db.execute_arrow(sql)
+                table = _pa.table(stream_obj)
+                extract_seconds = time.perf_counter() - t0
+                return {
+                    "status": "ok",
+                    "columns": list(table.column_names),
+                    "row_count": int(table.num_rows),
+                    "row_limit": row_limit,
+                    "extract_seconds": extract_seconds,
+                    "fetchall_seconds": None,
+                    "arrow_convert_seconds": 0.0,
+                    "pyarrow_available": True,
+                    "arrow_nbytes": int(table.nbytes),
+                    "extract_format": "arrow_c_stream",
+                    "schema_cast_source": "arrow_c_stream",
+                }
+            except Exception as exc:
+                if not _is_unsupported_error(exc):
+                    raise
+                note = f"Stage 3B execute_arrow fallback: {exc}"
+                if note not in self.caveats:
+                    self.caveats.append(note)
+
+        # 2. Secondary fallback: binary execute_columns() batch.
+        if arrow_available and hasattr(self._db, "execute_columns"):
+            t0 = time.perf_counter()
+            try:
+                col_batch = self._db.execute_columns(sql)
+                table, out_cols, cast_source = _convert_columns_batch_to_arrow(col_batch, columns)
+                extract_seconds = time.perf_counter() - t0
+                return {
+                    "status": "ok",
+                    "columns": out_cols,
+                    "row_count": int(table.num_rows),
+                    "row_limit": row_limit,
+                    "extract_seconds": extract_seconds,
+                    "fetchall_seconds": None,
+                    "arrow_convert_seconds": 0.0,
+                    "pyarrow_available": True,
+                    "arrow_nbytes": int(table.nbytes),
+                    "extract_format": "execute_columns",
+                    "schema_cast_source": cast_source,
+                }
+            except Exception as exc:
+                if not _is_unsupported_error(exc):
+                    raise
+                note = f"Stage 3B execute_columns fallback: {exc}"
+                if note not in self.caveats:
+                    self.caveats.append(note)
+
+        # 3. Legacy fallback: fetchall() with native DatabaseTypeName() when populated.
         t0 = time.perf_counter()
         res = self._db.execute(sql)
         rows = list(res.fetchall())
@@ -604,17 +815,21 @@ class TreeDBAdapter(EmbeddedAdapter):
         raw_cols = getattr(res, "columns", None)
         out_cols = [c[0] for c in raw_cols] if raw_cols and len(raw_cols) == len(columns) else list(columns)
 
+        native_types: dict[str, str] = {}
+        if raw_cols:
+            for col in raw_cols:
+                if isinstance(col, (tuple, list)) and len(col) >= 2:
+                    cname, ctype = str(col[0]), str(col[1] or "").strip()
+                    if ctype:
+                        native_types[cname] = ctype
+        has_all_native_types = bool(out_cols) and all(c in native_types for c in out_cols)
+        schema_cast_source = "database_type_name" if has_all_native_types else "manifest_explicit"
+
         arrow_seconds: float | None = None
         arrow_nbytes: int | None = None
-        arrow_available = False
-        try:
-            import pyarrow as _pa  # noqa: F401
-        except ImportError:
-            _pa = None
         if _pa is not None:
-            arrow_available = True
             t_arrow = time.perf_counter()
-            table = convert_rows_to_arrow(rows, out_cols)
+            table = convert_rows_to_arrow(rows, out_cols, schema_types=native_types or None)
             arrow_seconds = time.perf_counter() - t_arrow
             arrow_nbytes = int(table.nbytes)
 
@@ -629,7 +844,8 @@ class TreeDBAdapter(EmbeddedAdapter):
             "arrow_convert_seconds": arrow_seconds,
             "pyarrow_available": arrow_available,
             "arrow_nbytes": arrow_nbytes,
-            "schema_cast_source": "manifest_explicit",
+            "extract_format": "fetchall",
+            "schema_cast_source": schema_cast_source,
         }
 
     def run_stage_4b(

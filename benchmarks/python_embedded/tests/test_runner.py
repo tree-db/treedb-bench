@@ -1160,3 +1160,178 @@ def test_evaluate_parity_skips_empty_duckdb_reference_for_populated_secondary() 
     assert ev["parity_ok"] is False
     assert ev["compared_queries"] == 1
     assert "duckdb:compacted_zstd_sorted" in (ev["error"] or "")
+
+
+def test_runner_require_memory_limit_fails_closed_when_systemd_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        runner_mod,
+        "collect_git_info",
+        lambda *_a, **_kw: ({"treedb_bench": "a" * 40}, False),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "check_systemd_memory_limit_support",
+        lambda _gb: (False, "systemd-run cgroup v2 delegation unavailable (test)"),
+    )
+    out_dir = tmp_path / "mem_req_out"
+    rc = runner_mod.main(
+        [
+            "--tier",
+            "synthetic",
+            "--engines",
+            "duckdb",
+            "--stages",
+            "1",
+            "--memory-limit-gb",
+            "4",
+            "--require-memory-limit",
+            "--allow-dirty",
+            "--allow-non-isolated",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 1
+    res_files = list((out_dir / "results").glob("*.json"))
+    assert len(res_files) == 1
+    payload = json.loads(res_files[0].read_text(encoding="utf-8"))
+    runner_mod.validate_result_dict(payload)
+    assert payload["status"] == "error"
+    assert payload["memory_limit_bytes"] == 4 << 30
+    assert "systemd" in (payload["error"] or "").lower()
+
+
+def test_polars_queries_all_executes_43_queries(tmp_path: Path) -> None:
+    pytest.importorskip("polars")
+    pytest.importorskip("duckdb")
+    out_dir = tmp_path / "all43_out"
+    proc = _run_isolated(
+        RUNNER_SCRIPT,
+        "--tier",
+        "synthetic",
+        "--engines",
+        "duckdb,polars",
+        "--stages",
+        "1,3a",
+        "--queries",
+        "all",
+        "--tries",
+        "1",
+        "--drop-caches",
+        "off",
+        "--allow-dirty",
+        "--out",
+        str(out_dir),
+    )
+    assert proc.returncode == 0, f"runner failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    polars_3a = json.loads((out_dir / "results" / "polars__stage_3a_queries.json").read_text(encoding="utf-8"))
+    assert polars_3a["status"] == "ok"
+    assert len(polars_3a["queries"]) == 43
+    assert all(q["status"] == "ok" for q in polars_3a["queries"]), [
+        q for q in polars_3a["queries"] if q["status"] != "ok"
+    ]
+
+
+def test_report_surfaces_all43_q22_worst5_arrow_mode_and_mem_limit(tmp_path: Path) -> None:
+    out_dir = tmp_path / "rep_a13"
+    results_dir = out_dir / "results"
+    results_dir.mkdir(parents=True)
+
+    duck_qs = [
+        {
+            "id": f"Q{i:02d}",
+            "status": "ok",
+            "elapsed_seconds": 0.1,
+            "row_count": 1,
+            "result_sha256": "a" * 64,
+            "error": None,
+        }
+        for i in range(43)
+    ]
+    treedb_qs = [
+        {
+            "id": f"Q{i:02d}",
+            "status": "ok",
+            "elapsed_seconds": 0.1 + (0.5 if i == 22 else (0.05 * (i % 7))),
+            "row_count": 1,
+            "result_sha256": "a" * 64,
+            "error": None,
+        }
+        for i in range(43)
+    ]
+    base_hw = {
+        "os": "linux",
+        "arch": "x86_64",
+        "cpu_count": 4,
+        "total_memory_bytes": 16 << 30,
+    }
+    duck_3a = {
+        "schema_version": "treedb_python_embedded_result/v1",
+        "tier": "cb-1m",
+        "engine": "duckdb",
+        "engine_version": "1.0.0",
+        "stage": "stage_3a_queries",
+        "durability_mode": "strict_durable",
+        "cache_state": "warm",
+        "git_shas": {"treedb_bench": "abcdef1"},
+        "hardware": base_hw,
+        "timings": {"query_total_seconds": sum(q["elapsed_seconds"] for q in duck_qs)},
+        "disk_wal_excluded_bytes": 100,
+        "disk_total_bytes": 120,
+        "input_parquet_bytes": 500,
+        "peak_rss_bytes": 1 << 30,
+        "swap_in_delta": 0,
+        "swap_out_delta": 0,
+        "memory_limit_bytes": 4 << 30,
+        "reopen_mode": "warm_reopen",
+        "status": "ok",
+        "error": None,
+        "parity_sha256": "a" * 64,
+        "queries": duck_qs,
+    }
+    treedb_3a = {
+        **duck_3a,
+        "engine": "treedb",
+        "engine_version": "v0.1.25",
+        "reopen_mode": "read_only_v1",
+        "timings": {"query_total_seconds": sum(q["elapsed_seconds"] for q in treedb_qs)},
+        "swap_in_delta": 12,
+        "swap_out_delta": 4,
+        "status": "oom",
+        "error": "oom killed",
+        "queries": treedb_qs,
+    }
+    treedb_3b = {
+        **duck_3a,
+        "engine": "treedb",
+        "stage": "stage_3b_extract",
+        "reopen_mode": "read_only_v1",
+        "timings": {"extract_seconds": 0.25},
+        "queries": [],
+        "metadata": {
+            "stage_3b": {
+                "extract_format": "arrow_c_stream",
+                "schema_cast_source": "arrow_c_stream",
+                "row_count": 1000000,
+            }
+        },
+    }
+    runner_mod.validate_result_dict(duck_3a)
+    runner_mod.validate_result_dict(treedb_3a)
+    runner_mod.validate_result_dict(treedb_3b)
+
+    (results_dir / "duckdb__stage_3a_queries.json").write_text(json.dumps(duck_3a), encoding="utf-8")
+    (results_dir / "treedb__stage_3a_queries.json").write_text(json.dumps(treedb_3a), encoding="utf-8")
+    (results_dir / "treedb__stage_3b_extract.json").write_text(json.dumps(treedb_3b), encoding="utf-8")
+
+    report_path, _payload_path = report_mod.generate_reports(out_dir, out_dir)
+    md = report_path.read_text(encoding="utf-8")
+    assert "all43" in md
+    assert "Q22" in md
+    assert "arrow_c_stream" in md
+    assert "read_only_v1" in md
+    assert "OOM" in md
+    assert "swap" in md.lower()
