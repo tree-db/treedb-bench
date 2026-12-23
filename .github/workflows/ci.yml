@@ -44,6 +44,13 @@ jobs:
           go test -trimpath -tags sqlite_bench ./collections_comparators -run 'TestSQLite|TestParseSQLite'
           go test -trimpath -count=1 -timeout=5m ./cmd/treedb_text_hybrid_scale ./cmd/treedb_vector_partition_bench
           go build -trimpath ./cmd/treedb_cluster_bench ./cmd/unified_bench ./cmd/benchprof ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb
+      - name: Vet, Build, and Smoke-Test RLS Columnar Benchmark Submodule
+        working-directory: cmd/rls_columnar_bench
+        run: |
+          go vet -trimpath .
+          go build -trimpath -o /tmp/rls_columnar_bench .
+          /tmp/rls_columnar_bench -rows 3000 -rows-1m 0 -warmup 1 -iters 2 -burst-conc 10
+          rm -f /tmp/rls_columnar_bench
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
