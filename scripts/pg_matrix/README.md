@@ -109,7 +109,10 @@ Never rank a partial group.
   uses unsupported multi-table operations and storage options. Report
   account_rows and scale separately from the requested size. Minimum
   scale one means 100,000 accounts. Check transaction counts, history and
-  balances. Keep aborted runs out of comparisons.
+  balances. A zero exit can include failed transactions. The runner checks
+  completed, planned and failed counts before parsing latencies. See the
+  failed cell's reason and its pgbench.log and pgbench_log.* files. Keep
+  aborted or incomplete runs out of comparisons.
 - process_cpu_seconds covers the whole cell including setup and shutdown.
   max_child_rss_kib is the largest child high-water mark, not a simultaneous
   sum. Disk bytes include the private cluster or service data directories,
@@ -120,3 +123,39 @@ Never rank a partial group.
   pgbench the runner measures before server shutdown. These measures
   cannot be attributed solely to timed operations. Allocation evidence
   requires the separate focused Go benchmarks.
+
+## Comparing engine revisions
+
+Use fresh output directories for both revisions. Supply all shards of one
+revision together. Keep failed attempts separately and document the reason
+for any replacement run. The [diagnostic baseline](../../docs/benchmarks/pg17-baseline/README.md)
+illustrates the difference between compatibility and throughput evidence.
+
+```sh
+python3 -B scripts/pg_matrix/report.py --before "$work"/baseline-* \
+  --after "$work"/candidate-* >"$work/comparison.json"
+```
+
+The tool requires distinct engine revisions and the same harness, host,
+settings and cell keys. It rejects duplicate cells, mixed builds, group
+splits and results recorded outside plan order. Keep each job in the canonical
+order from the unfiltered plan. Check SQL update digests for matching arms
+and matching before/after repetitions. The SQL replay varies the trace by
+repetition. YCSB repeats the same seed and trace. The final report requires matching Go build stamps and recorded
+SHA-256 digests for every program and installed FDW file. Results include the
+median, minimum and maximum of the three repetitions. The range describes
+run-to-run variation. Each p99 summary is the median of three reported
+p99 values. YCSB latency estimates use histogram bucket upper bounds.
+The reader checks the raw YCSB engine, client, workload, durability, load
+acknowledgments, warmup trace, verification counts and checksums against
+each passing record. It rejects failed cleanup, errors and timeouts.
+The report recomputes YCSB throughput and p50, p95 and p99 from the
+client's elapsed time, completed operations and log2 histogram. It checks
+that disk usage agrees with the positive sample taken before cleanup.
+Use the emitted raw records for operation counts, trace hashes and errors.
+
+Exit status zero requires both full plans, 100,000 requested operations,
+and all applicable cells passing. Incomplete captures produce a nonzero
+status. An unmatched group has no performance ratios. The before and after
+exclusion lists include unsupported cells and failures. Never use a
+partial set of arms or substitute timings from another host.

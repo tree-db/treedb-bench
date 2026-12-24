@@ -1,0 +1,54 @@
+./doc-plan-1EZv
+INSERT 0 2000
+INSERT 0 2000
+INSERT 0 2000
+INSERT 0 2000
+INSERT 0 2000
+INSERT 0 2000
+INSERT 0 2000
+Timing is on.
+ count(*)
+----------
+    64000
+(1 row)
+
+Time: 43.568 ms
+  engine  |          route          | selected_indexes | pushed_predicates |                                                                                notes
+----------+-------------------------+------------------+-------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------
+ document | parallel_projected_scan |                  |                   | lowered onto Collection.ScanBorrowedDocumentsParallel + RowFieldProjector; columnar_path=RowScan aggregate_metadata=auto parts_total=0 parts_pruned=
+(1 row)
+
+Time: 0.309 ms
+ id | bucket | payload
+----+--------+---------
+ 42 | 42     |
+(1 row)
+
+Time: 45.455 ms
+  engine  |          route          | selected_indexes | pushed_predicates |                                                                                notes
+----------+-------------------------+------------------+-------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------
+ document | parallel_projected_scan |                  |                   | lowered onto Collection.ScanBorrowedDocumentsParallel + RowFieldProjector; columnar_path=RowScan aggregate_metadata=auto parts_total=0 parts_pruned=
+(1 row)
+
+Time: 0.185 ms
+ id | bucket | payload
+----+--------+---------
+ 42 | 42     |
+ 43 | 43     |
+ 44 | 44     |
+ 45 | 45     |
+ 46 | 46     |
+ 47 | 47     |
+ 48 | 48     |
+ 49 | 49     |
+(8 rows)
+
+Time: 78.296 ms
+UPDATE 1
+Time: 46.129 ms
+ id | bucket | payload
+----+--------+---------
+ 42 | 42     | \x11"3
+(1 row)
+
+Time: 48.480 ms

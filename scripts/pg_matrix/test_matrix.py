@@ -9,6 +9,44 @@ class Matrix(unittest.TestCase):
                            completed=100, planned=100, errors=0, verified=True, qps=10,
                            warmup_trace="456", trace="123", checksum="verified")
 
+    def test_pgbench_failed_transactions_are_not_latencies(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import run
+
+        args = SimpleNamespace(pg_bindir=Path("."), ops=2, seed=42, timeout=60)
+        cell = run.Cell("pgbench", "tpcb-like", 1000, 1, 1, "pgwire-row")
+        cluster = MagicMock()
+        conn = cluster.connection.return_value.__enter__.return_value
+        with TemporaryDirectory() as tmp, patch("run.load_text"), patch("run.subprocess.run") as invoke:
+            out = Path(tmp)
+            log = out / "pgbench_log.1"
+            for marker, failures, message in [
+                ("failed", 1, "pgbench completed 1/2 transactions, 1 failed"),
+                ("serialization", 1, "pgbench completed 1/2 transactions, 1 failed"),
+                ("failed", 0, "invalid pgbench transaction log"),
+                ("12", 0, None),
+            ]:
+                with self.subTest(marker=marker, failures=failures):
+                    conn.scalar.side_effect = [100000, 2, 8, 8, 8, 8]
+                    log.write_text(f"0 1 23 0 1 2\n0 2 {marker} 0 1 3\n")
+
+                    def respond(cmd, **kwargs):
+                        kwargs["stdout"].write(
+                            f"number of transactions actually processed: {2-failures}/2\n"
+                            f"number of failed transactions: {failures} (0.000%)\ntps = 5.0\n")
+                        return SimpleNamespace(returncode=0)
+
+                    invoke.side_effect = respond
+                    if message:
+                        with self.assertRaisesRegex(ValueError, message):
+                            run.pgbench(args, cluster, cell, {}, out)
+                    else:
+                        result = run.pgbench(args, cluster, cell, {}, out)
+                        self.assertEqual((result["status"], result["completed"]), ("passed", 2))
+
     def test_disk_sample_precedes_client_cleanup(self):
         from run import ycsb_disk
         self.assertEqual(ycsb_disk({"disk_bytes_before_cleanup": 137}), 137)

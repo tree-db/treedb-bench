@@ -1,0 +1,44 @@
+File: X7.test
+Build ID: 78237af90e90a22e0da5c33241e086c47d0318ec
+Type: cpu
+Time: 2026-12-15 19:00:01 HST
+Duration: 55.29s, Total samples = 102.49s (185.37%)
+Showing nodes accounting for 81.35s, 79.37% of 102.49s total
+Dropped 593 nodes (cum <= 0.51s)
+Showing top 35 nodes out of 86
+      flat  flat%   sum%        cum   cum%
+     8.71s  8.50%  8.50%    100.52s 98.08%  treedb.dev/query.(*CompiledPlan).execParallelProjectedScan.func1
+     8.36s  8.16% 16.66%     25.82s 25.19%  treedb.dev/query.(*CompiledExpr).Eval
+     6.99s  6.82% 23.48%     12.99s 12.67%  treedb.dev/collections.(*RowFieldProjector).scanBSONObject
+     4.97s  4.85% 28.32%      4.97s  4.85%  treedb.dev/collections.readBSONElementFast
+     4.74s  4.62% 32.95%     24.06s 23.48%  treedb.dev/query.(*CompiledExpr).evalBinary
+     4.16s  4.06% 37.01%     10.95s 10.68%  treedb.dev/query.(*CompiledExpr).evalFunc
+     3.60s  3.51% 40.52%      9.49s  9.26%  treedb.dev/collections.(*Collection).StorageLayoutSummary
+     3.22s  3.14% 43.66%      5.87s  5.73%  treedb.dev/collections.storageLayoutSummaryForMeta
+     3.05s  2.98% 46.64%      3.99s  3.89%  go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore.ReadElement
+     2.66s  2.60% 49.23%      3.93s  3.83%  treedb.dev/internal/node.(*Node).leafEntryKeyAt
+     2.42s  2.36% 51.60%      2.42s  2.36%  strings.TrimSpace
+     1.81s  1.77% 53.36%      1.81s  1.77%  strings.ToUpper
+     1.70s  1.66% 55.02%      1.70s  1.66%  indexbytebody
+     1.67s  1.63% 56.65%      2.78s  2.71%  treedb.dev/internal/node.(*Node).GetLeafValueView
+     1.57s  1.53% 58.18%     21.92s 21.39%  treedb.dev/query.extractStructuredFieldValue
+     1.55s  1.51% 59.69%     27.74s 27.07%  treedb.dev/query.(*CompiledExpr).EvalBool
+     1.55s  1.51% 61.21%      4.86s  4.74%  treedb.dev/query.EvalCastValue
+     1.52s  1.48% 62.69%      1.69s  1.65%  treedb.dev/internal/node.(*Node).leafEntryLayoutAt
+     1.38s  1.35% 64.04%      4.37s  4.26%  treedb.dev/query.bsonCoreValueToQueryValueOpts
+     1.32s  1.29% 65.32%     15.29s 14.92%  treedb.dev/collections.runParallelPrimaryRanges.func2.3
+     1.30s  1.27% 66.59%      1.63s  1.59%  treedb.dev/collections.storageLayoutSummaryBase
+     1.29s  1.26% 67.85%      1.29s  1.26%  runtime.memmove
+     1.20s  1.17% 69.02%      3.02s  2.95%  go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore.Element.KeyBytesErr
+     1.15s  1.12% 70.14%      1.15s  1.12%  treedb.dev/query.ValueFromProjectedScalar
+     1.09s  1.06% 71.21%      5.12s  5.00%  treedb.dev/internal/node.(*Node).GetLeafKeyFlagsView
+     1.07s  1.04% 72.25%      1.12s  1.09%  go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore.valueLength
+     0.96s  0.94% 73.19%      0.96s  0.94%  treedb.dev/query.Value.IsNullOrMissing (inline)
+     0.90s  0.88% 74.07%     10.39s 10.14%  treedb.dev/query.(*CompiledPlan).makeRowMeta
+     0.86s  0.84% 74.90%      2.92s  2.85%  runtime.mallocgcSmallScanNoHeader
+     0.84s  0.82% 75.72%      1.70s  1.66%  treedb.dev/query.CompareValues
+     0.82s   0.8% 76.52%      5.45s  5.32%  strings.genSplit
+     0.79s  0.77% 77.30%      0.79s  0.77%  runtime.memclrNoHeapPointers
+     0.75s  0.73% 78.03%      0.75s  0.73%  internal/bytealg.IndexByte
+     0.71s  0.69% 78.72%      0.71s  0.69%  memeqbody
+     0.67s  0.65% 79.37%      2.69s  2.62%  bytes.IndexByte (inline)

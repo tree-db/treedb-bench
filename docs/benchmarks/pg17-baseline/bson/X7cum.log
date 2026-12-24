@@ -1,0 +1,48 @@
+File: X7.test
+Build ID: 78237af90e90a22e0da5c33241e086c47d0318ec
+Type: alloc_space
+Time: 2026-12-15 19:00:56 HST
+Showing nodes accounting for 3971.74MB, 67.47% of 5886.40MB total
+Dropped 319 nodes (cum <= 29.43MB)
+Showing top 40 nodes out of 103
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%  3979.85MB 67.61%  treedb.dev/collections.runParallelPrimaryRanges.func2
+         0     0%     0%  3979.85MB 67.61%  treedb.dev/query.(*CompiledPlan).execParallelProjectedScan.func1
+         0     0%     0%  3832.56MB 65.11%  strings.Split (inline)
+ 3832.56MB 65.11% 65.11%  3832.56MB 65.11%  strings.genSplit
+         0     0% 65.11%  3826.28MB 65.00%  treedb.dev/query.extractStructuredFieldValue
+         0     0% 65.11%  3822.56MB 64.94%  treedb.dev/query.splitUnnestPath
+    0.50MB 0.0085% 65.12%  1642.56MB 27.90%  treedb.dev/protocol/pgwire.(*Server).serveConn
+         0     0% 65.12%  1632.28MB 27.73%  treedb.dev/protocol/pgwire.(*connHandler).runLoop
+         0     0% 65.12%  1282.21MB 21.78%  treedb.dev/protocol/pgwire.(*connHandler).handleExecute
+         0     0% 65.12%  1274.18MB 21.65%  database/sql.withLock
+         0     0% 65.12%  1016.81MB 17.27%  database/sql.(*DB).execDC
+         0     0% 65.12%  1016.81MB 17.27%  database/sql.(*DB).execDC.func2
+         0     0% 65.12%  1015.77MB 17.26%  database/sql.(*Tx).ExecContext
+         0     0% 65.12%  1015.77MB 17.26%  treedb.dev/protocol/pgwire.(*connHandler).execPrepared
+         0     0% 65.12%   987.03MB 16.77%  database/sql.ctxDriverExec
+         0     0% 65.12%   987.03MB 16.77%  treedb.dev/sql.(*sqlConn).ExecContext
+         0     0% 65.12%   987.03MB 16.77%  treedb.dev/sql.(*sqlConn).execDMLAST
+         0     0% 65.12%   985.49MB 16.74%  treedb.dev/sql.(*sqlConn).execDMLASTInTx
+         0     0% 65.12%   832.12MB 14.14%  treedb.dev/sql.(*sqlConn).withTriggerStmtSavepoint
+         0     0% 65.12%   831.62MB 14.13%  treedb.dev/sql.(*sqlConn).execDMLASTInTx.func1
+         0     0% 65.12%   831.11MB 14.12%  treedb.dev/sql.execInsertInTx
+   31.62MB  0.54% 65.65%   356.68MB  6.06%  treedb.dev/sql.prepareInsertDocsWithMgr
+      14MB  0.24% 65.89%   309.16MB  5.25%  treedb.dev/collections.(*Transaction).Insert
+       3MB 0.051% 65.94%   264.44MB  4.49%  treedb.dev/sql.(*Connector).StreamSelectParams
+         0     0% 65.94%   255.87MB  4.35%  database/sql.(*Tx).Commit
+         0     0% 65.94%   255.87MB  4.35%  database/sql.(*Tx).Commit.func1
+         0     0% 65.94%   255.87MB  4.35%  treedb.dev/collections.(*Transaction).Commit (inline)
+   63.33MB  1.08% 67.02%   255.87MB  4.35%  treedb.dev/collections.(*Transaction).commitLegacyLocked
+         0     0% 67.02%   255.87MB  4.35%  treedb.dev/collections.(*Transaction).commitWithCommandWALIntent
+         0     0% 67.02%   255.87MB  4.35%  treedb.dev/protocol/pgwire.(*connHandler).commitImplicitTx
+         0     0% 67.02%   255.87MB  4.35%  treedb.dev/sql.(*sqlConn).commitActiveTx
+         0     0% 67.02%   255.87MB  4.35%  treedb.dev/sql.(*sqlTx).Commit
+         0     0% 67.02%   255.68MB  4.34%  testing.(*B).runN
+         0     0% 67.02%   214.08MB  3.64%  testing.(*B).run1.func1
+         0     0% 67.02%   196.91MB  3.35%  treedb.dev/query.(*CompiledPlan).Stream
+         0     0% 67.02%   191.84MB  3.26%  treedb.dev/query.(*CompiledPlan).Execute
+       1MB 0.017% 67.04%   191.84MB  3.26%  treedb.dev/query.(*CompiledPlan).executeUnchecked
+   20.22MB  0.34% 67.38%   190.84MB  3.24%  treedb.dev/query.(*CompiledPlan).execParallelProjectedScan
+         0     0% 67.38%   177.49MB  3.02%  treedb.dev/protocol/pgwire.benchBSONInt64
+    5.50MB 0.093% 67.47%   176.99MB  3.01%  treedb.dev/protocol/pgwire.seedBSONInt64
