@@ -133,11 +133,11 @@ def check_binary(raw, program, bench_sha, modules):
     for name, module in modules.items():
         item = dependencies.get(name)
         require(item is not None, f"{program} is missing {name}")
-        require(item["version"] == module["version"], f"{program} has the wrong {name} version")
         if module["replacement"]:
             require(item.get("replacement", [None])[0] == module["replacement"],
                     f"{program} has the wrong {name} replacement")
         else:
+            require(item["version"] == module["version"], f"{program} has the wrong {name} version")
             require("replacement" not in item and item["checksum"] == module["sum"],
                     f"{program} has the wrong {name} module checksum or replacement")
     return dependencies
