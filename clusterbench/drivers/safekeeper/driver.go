@@ -589,26 +589,26 @@ func (d *Driver) executeMutation(ctx context.Context, cmd shared.Command) (share
 	if err != nil {
 		// Frame IS committed in Safekeeper quorum, so return ambiguous rather
 		// than claiming failure.
-		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+		return shared.CommandResult{}, fmt.Errorf("%w: ensure live owner: %v", clusterbench.ErrAmbiguousWrite, err)
 	}
 	owner.closeMu.RLock()
 	defer owner.closeMu.RUnlock()
 	if owner.closed {
-		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+		return shared.CommandResult{}, fmt.Errorf("%w: owner closed", clusterbench.ErrAmbiguousWrite)
 	}
 	ps := owner.part(cmd.Partition)
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	if err := d.catchUpOwnerPartition(ctx, owner, cmd.Partition, lsn); err != nil {
-		return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+		return shared.CommandResult{}, fmt.Errorf("%w: catch up owner partition %d to lsn %d: %v", clusterbench.ErrAmbiguousWrite, cmd.Partition, lsn, err)
 	}
 	if cmd.Op == shared.CmdCAS || cmd.Op == shared.CmdTxnAppend {
 		res, ok := ps.propResults[propID]
 		if !ok {
 			// Owner changed / compacted past lsn before caller consumed result;
 			// report ambiguous rather than fabricating a false result.
-			return shared.CommandResult{}, clusterbench.ErrAmbiguousWrite
+			return shared.CommandResult{}, fmt.Errorf("%w: missing proposal result for propID %d", clusterbench.ErrAmbiguousWrite, propID)
 		}
 		delete(ps.propResults, propID)
 		return res, nil
@@ -2844,9 +2844,13 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 
 		g.rn.Advance(rd)
 		if !w.updateLeaderCache(g) {
-			for id, pw := range g.pendingProps {
-				pw.ch <- skPropReply{err: clusterbench.ErrAmbiguousWrite}
-				delete(g.pendingProps, id)
+			if len(g.pendingProps) > 0 {
+				st := g.rn.BasicStatus()
+				ambErr := fmt.Errorf("%w: leader lost (state=%v term=%d lead=%d)", clusterbench.ErrAmbiguousWrite, st.RaftState, st.GetTerm(), st.Lead)
+				for id, pw := range g.pendingProps {
+					pw.ch <- skPropReply{err: ambErr}
+					delete(g.pendingProps, id)
+				}
 			}
 			for id, rw := range g.pendingReads {
 				rw.ch <- skReadReply{err: errNotLeader}
