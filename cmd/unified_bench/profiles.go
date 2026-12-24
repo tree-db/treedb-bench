@@ -85,7 +85,7 @@ func init() {
 			Apply:       applyFast,
 		},
 		"wal_on_fast": {
-			Description: "Cross-DB relaxed-WAL preset. For TreeDB this selects command_wal_relaxed with verified read integrity and dictionary-free automatic value-log compression with ZSTD as the default block codec.",
+			Description: "Cross-DB relaxed-WAL preset. For TreeDB this selects command_wal_relaxed with verified read integrity and automatic value-log compression matching treedb.OptionsFor(ProfileCommandWALRelaxed).",
 			Apply:       applyWALOnFast,
 		},
 		"bench_unsafe": {
@@ -97,7 +97,7 @@ func init() {
 			Apply:       applyBenchUnsafe,
 		},
 		"durable": {
-			Description: "Cross-DB durable preset. For TreeDB this selects command_wal_durable with verified read integrity, index optimizations, and dictionary-free automatic value-log compression with ZSTD as the default block codec (live outer-leaf flushes use fast LZ4; CompactStorage repacks with ZSTD). Other supported adapters enable native synchronous writes. Explicit engine flags take precedence.",
+			Description: "Cross-DB durable preset. For TreeDB this selects command_wal_durable with verified read integrity, index optimizations, and automatic value-log compression matching treedb.OptionsFor(ProfileCommandWALDurable) (live outer-leaf flushes use fast codec; CompactStorage repacks for cold size). Other supported adapters enable native synchronous writes. Explicit engine flags take precedence.",
 			Apply: func(isSet map[string]bool) {
 				// TreeDB
 				applyTreeDBProfileIfUnset(treedb.ProfileCommandWALDurable, isSet)
