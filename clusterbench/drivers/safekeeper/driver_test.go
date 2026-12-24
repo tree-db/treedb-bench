@@ -386,9 +386,33 @@ func TestSafekeeper_LocalSnapshotPreservesCommittedSuffixOnRestart(t *testing.T)
 	}
 	defer func() { _ = drv.Close() }()
 
+	// putIdempotent retries transient ErrAmbiguousWrite outcomes on idempotent
+	// Put calls. Under -race with FSync: true on busy CI runners, a slow fsync
+	// or scheduling pause around PublishPartitionSnapshot can exceed the 200ms
+	// electionTick, causing the stale leader to step down in flushDirty right
+	// after accepting the proposal.
+	putIdempotent := func(key, val []byte) error {
+		const maxAttempts = 5
+		var err error
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			err = drv.Put(ctx, 1, key, val)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, clusterbench.ErrAmbiguousWrite) || attempt == maxAttempts {
+				return err
+			}
+			t.Logf("Put %q attempt %d/%d hit transient ambiguous write (retrying idempotent put): %v", key, attempt, maxAttempts, err)
+			if serr := clusterbench.SleepContext(ctx, 25*time.Millisecond); serr != nil {
+				return serr
+			}
+		}
+		return err
+	}
+
 	// 1. Write pre-snapshot keys and publish snapshot at snapLSN.
 	for i := 0; i < 4; i++ {
-		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("pre-%d", i)), []byte("before")); err != nil {
+		if err := putIdempotent([]byte(fmt.Sprintf("pre-%d", i)), []byte("before")); err != nil {
 			t.Fatalf("Put pre-%d: %v", i, err)
 		}
 	}
@@ -410,7 +434,7 @@ func TestSafekeeper_LocalSnapshotPreservesCommittedSuffixOnRestart(t *testing.T)
 
 	// 2. Write post-snapshot keys so WAL entries > snapLSN exist BEFORE compactLog!
 	for i := 0; i < 4; i++ {
-		if err := drv.Put(ctx, 1, []byte(fmt.Sprintf("post-%d", i)), []byte("after-snap")); err != nil {
+		if err := putIdempotent([]byte(fmt.Sprintf("post-%d", i)), []byte("after-snap")); err != nil {
 			t.Fatalf("Put post-%d: %v", i, err)
 		}
 	}
