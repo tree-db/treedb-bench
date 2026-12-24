@@ -630,6 +630,10 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 		wantTop := expectedTopAmounts(totalRows, 42, 10, func(amount, denom int64) bool {
 			return amount*denom > 2000
 		})
+		if topNRes.Stats.Route != query.RouteLateMaterializedTopN || topNRes.Stats.PrimaryDocsRead != int64(len(wantTop)) {
+			return fmt.Errorf("%s/MixedResidual_LateMatTopN_NoRLS: exec stats route=%s primary_docs_read=%d, want route=%s primary_docs_read=%d",
+				name, topNRes.Stats.Route, topNRes.Stats.PrimaryDocsRead, query.RouteLateMaterializedTopN, len(wantTop))
+		}
 		if len(topNRes.Rows) != len(wantTop) {
 			return fmt.Errorf("%s/MixedResidual_LateMatTopN_NoRLS: got %d rows, want %d", name, len(topNRes.Rows), len(wantTop))
 		}
@@ -739,6 +743,9 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 	if scErr != nil {
 		rep.Queries = append(rep.Queries, queryResultRow{Dataset: name, Mode: "RLS_Sidecar_GroupCount", Err: scErr.Error()})
 	} else {
+		if err := assertSidecarGroups(scRes, name, "RLS_Sidecar_GroupCount", wantSingle); err != nil {
+			return err
+		}
 		rep.Queries = append(rep.Queries, queryResultRow{
 			Dataset:  name,
 			Mode:     "RLS_Sidecar_GroupCount",
