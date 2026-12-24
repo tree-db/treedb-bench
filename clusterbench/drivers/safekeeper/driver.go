@@ -2844,11 +2844,13 @@ func (w *skWorker) flushDirty(dirty map[uint64]*skGroup) {
 
 		g.rn.Advance(rd)
 		if !w.updateLeaderCache(g) {
-			st := g.rn.BasicStatus()
-			ambErr := fmt.Errorf("%w: leader lost (state=%v term=%d lead=%d)", clusterbench.ErrAmbiguousWrite, st.RaftState, st.GetTerm(), st.Lead)
-			for id, pw := range g.pendingProps {
-				pw.ch <- skPropReply{err: ambErr}
-				delete(g.pendingProps, id)
+			if len(g.pendingProps) > 0 {
+				st := g.rn.BasicStatus()
+				ambErr := fmt.Errorf("%w: leader lost (state=%v term=%d lead=%d)", clusterbench.ErrAmbiguousWrite, st.RaftState, st.GetTerm(), st.Lead)
+				for id, pw := range g.pendingProps {
+					pw.ch <- skPropReply{err: ambErr}
+					delete(g.pendingProps, id)
+				}
 			}
 			for id, rw := range g.pendingReads {
 				rw.ch <- skReadReply{err: errNotLeader}
