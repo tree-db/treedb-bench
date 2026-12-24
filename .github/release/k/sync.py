@@ -10,11 +10,11 @@ import sys
 import time
 
 ENGINE = "tree-db/treedb"
-CLUSTER = "tree-db/treedb-cluster"
+CLUSTER = "tree-db/treedb-distributed"
 REPO = "tree-db/treedb-bench"
 KEY = "bench"
 SLOTS = ("bench-engine","bench-guardrails")
-CONTRACT = "afbddbab883ac5c7a258291c63108cb00e93b21ec8a6bfc8955acdb671491147"
+CONTRACT = "180fc0a998983ecbada3f16d6239fe227afd456b5de6a375a3581f842bdc1bdd"
 TAG = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
 
@@ -276,7 +276,7 @@ def version_order(v):
 
 
 def pins():
-    return {"treedb.dev": "engine","github.com/tree-db/treedb-cluster":"cluster"}
+    return {"treedb.dev": "engine","github.com/tree-db/treedb-distributed":"cluster"}
 
 
 def modules(request):
@@ -312,7 +312,7 @@ def propose(tag):
     if not prs:
         command("git", "switch", "-c", branch)
         command("git", "add", "go.mod", "go.sum")
-        command("git", "-c", "user.name=TreeDB sync", "-c", "user.email=sync@users.noreply.github.com",
+        command("git", "-c", "user.name=TreeDB sync", "-c", "user.email=sync@treedb.dev",
                 "commit", "-m", title)
         payload = command("gh", "auth", "token").strip()
         import base64

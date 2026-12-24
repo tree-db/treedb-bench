@@ -13,7 +13,7 @@ import time
 
 BENCH = "github.com/tree-db/treedb-bench"
 ENGINE = "treedb.dev"
-CLUSTER = "github.com/tree-db/treedb-cluster"
+CLUSTER = "github.com/tree-db/treedb-distributed"
 SLOT = "bench-engine"
 TESTS = {"module-pins", "vet", "race", "comparator-build", "bounded-smoke"}
 SHA = re.compile(r"[0-9a-f]{40}")

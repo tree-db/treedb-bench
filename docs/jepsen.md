@@ -3,7 +3,7 @@
 `tree-db/treedb-bench` integrates official [`jepsen-io/jepsen`](https://github.com/jepsen-io/jepsen) (**Knossos** register linearizability + **Elle** `list-append` strict serializability + offline EDN cross-verification + Phase 0/Phase 1 nemeses) as a permanent, opt-in verification service for both:
 
 - **Phase 0 (`clusterbench`):** In-process consensus drivers (`etcd-multiraft`, `safekeeper`, `s3cas`) exposed via `treedb-cluster-bench serve-jepsen` and controlled through `POST /v1/admin/nemesis`.
-- **Phase 1+ (`tree-db/treedb-cluster`):** Standalone multi-host / Docker daemon clusters implementing the exact same `/v1/*` JSON HTTP contract under real OS/container nemeses (`iptables`/`tc`, `SIGKILL`/`SIGSTOP`, clock skew).
+- **Phase 1+ (`tree-db/treedb-distributed`):** Standalone multi-host / Docker daemon clusters implementing the exact same `/v1/*` JSON HTTP contract under real OS/container nemeses (`iptables`/`tc`, `SIGKILL`/`SIGSTOP`, clock skew).
 
 Default Go CI (`.github/workflows/ci.yml`) remains fast and JVM/Docker-free (using pure-Go Porcupine + in-process Jepsen nemeses from `0A-1`). Official Clojure Jepsen, Knossos, and Elle run via opt-in `Makefile` targets (`jepsen-verify-edn`, `jepsen-docker-smoke`) or directly on leased Linux hosts (`host185` / `host111`) with Docker or Leiningen.
 
@@ -129,7 +129,7 @@ docker compose -f jepsen/docker/docker-compose.yml up --abort-on-container-exit 
 
 ---
 
-## Phase 0 → Phase 1 Reuse (`tree-db/treedb-cluster` OS/Container Nemeses)
+## Phase 0 → Phase 1 Reuse (`tree-db/treedb-distributed` OS/Container Nemeses)
 
 When Phase 1 standalone `treedb-cluster` daemons implement the `/v1/kv/{read,write,delete,cas}`, `/v1/txn/append`, `/v1/health`, and `/v1/admin/snapshot` endpoints:
 

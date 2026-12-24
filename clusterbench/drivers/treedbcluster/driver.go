@@ -1,4 +1,4 @@
-// Package treedbcluster integrates the production github.com/tree-db/treedb-cluster
+// Package treedbcluster integrates the production github.com/tree-db/treedb-distributed
 // storage, replication, and consensus engine into clusterbench as three
 // first-class ClusterDrivers:
 //
@@ -43,10 +43,10 @@ import (
 
 	"github.com/tree-db/treedb-bench/clusterbench"
 	"github.com/tree-db/treedb-bench/clusterbench/drivers/shared"
-	"github.com/tree-db/treedb-cluster/loglet/s3cas"
-	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
-	"github.com/tree-db/treedb-cluster/transport/tcp"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/loglet/s3cas"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 const (
@@ -123,7 +123,7 @@ type partState struct {
 
 // Driver implements ClusterDriver, CASDriver, AppendTxnDriver,
 // ReplicaVerifyDriver, LeaderAwareDriver, and PauseableDriver over production
-// github.com/tree-db/treedb-cluster packages. Mode-specific extensions
+// github.com/tree-db/treedb-distributed packages. Mode-specific extensions
 // (LinkMatrixDriver, S3FaultDriver) are exposed via MeshDriver, ColdDriver,
 // and HotDriver so unsupported fault domains are never advertised.
 type Driver struct {

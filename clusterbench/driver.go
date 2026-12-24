@@ -170,7 +170,7 @@ var (
 
 // ClusterDriver is the pluggable interface implemented by every consensus and
 // replication architecture evaluated in clusterbench. Future TreeDB cluster
-// implementations (e.g. tree-db/treedb-cluster, VRR, Multi-Paxos Loglets)
+// implementations (e.g. tree-db/treedb-distributed, VRR, Multi-Paxos Loglets)
 // register via RegisterDriver with a single init() call.
 type ClusterDriver interface {
 	Name() string
