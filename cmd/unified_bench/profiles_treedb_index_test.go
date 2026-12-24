@@ -676,8 +676,9 @@ func TestApplyProfile_FastAndWALOnFastEnableIndexOptimizations(t *testing.T) {
 	if got := *treedbVlogCompression; got != "default" {
 		t.Fatalf("expected fast profile to set treedb-vlog-compression=default, got %q", got)
 	}
-	if got := *treedbVlogBlockCodec; got != "lz4" {
-		t.Fatalf("expected fast profile to set treedb-vlog-block-codec=lz4, got %q", got)
+	fastDefaults := treedb.OptionsFor(treedb.ProfileNoWALFast, "")
+	if got, want := *treedbVlogBlockCodec, formatTreeDBVlogBlockCodec(fastDefaults.ValueLog.BlockCodec); got != want {
+		t.Fatalf("expected fast profile to set treedb-vlog-block-codec=%s, got %q", want, got)
 	}
 	if got := *treedbVlogAutoPolicy; got != "balanced" {
 		t.Fatalf("expected fast profile to set treedb-vlog-auto-policy=balanced, got %q", got)
@@ -711,8 +712,9 @@ func TestApplyProfile_FastAndWALOnFastEnableIndexOptimizations(t *testing.T) {
 	if got := *treedbVlogCompression; got != "default" {
 		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-compression=default, got %q", got)
 	}
-	if got := *treedbVlogBlockCodec; got != "zstd" {
-		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-block-codec=zstd, got %q", got)
+	walFastDefaults := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, "")
+	if got, want := *treedbVlogBlockCodec, formatTreeDBVlogBlockCodec(walFastDefaults.ValueLog.BlockCodec); got != want {
+		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-block-codec=%s, got %q", want, got)
 	}
 	if got := *treedbVlogAutoPolicy; got != "balanced" {
 		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-auto-policy=balanced, got %q", got)
@@ -873,8 +875,9 @@ func TestApplyProfile_FastKeepsImplicitCompressionPathForAutotuneOff(t *testing.
 	if opts.ValueLog.Compression != treedb.ValueLogCompressionAuto {
 		t.Fatalf("ValueLog.Compression = %v, want auto", opts.ValueLog.Compression)
 	}
-	if opts.ValueLog.BlockCodec != treedb.ValueLogBlockLZ4 {
-		t.Fatalf("ValueLog.BlockCodec = %v, want lz4", opts.ValueLog.BlockCodec)
+	fastDefaults := treedb.OptionsFor(treedb.ProfileNoWALFast, "")
+	if opts.ValueLog.BlockCodec != fastDefaults.ValueLog.BlockCodec {
+		t.Fatalf("ValueLog.BlockCodec = %v, want %v", opts.ValueLog.BlockCodec, fastDefaults.ValueLog.BlockCodec)
 	}
 	if opts.ValueLog.CompressionAutotune.Mode != treedb.AutotuneOff {
 		t.Fatalf("CompressionAutotune.Mode = %v, want off", opts.ValueLog.CompressionAutotune.Mode)
@@ -919,8 +922,9 @@ func TestApplyProfile_DurableAlignsWithProfileCommandWALDurable(t *testing.T) {
 	if got := *treedbVlogCompression; got != "default" {
 		t.Fatalf("expected durable profile to set treedb-vlog-compression=default, got %q", got)
 	}
-	if got := *treedbVlogBlockCodec; got != "zstd" {
-		t.Fatalf("expected durable profile to set treedb-vlog-block-codec=zstd, got %q", got)
+	durableDefaults := treedb.OptionsFor(treedb.ProfileCommandWALDurable, "")
+	if got, want := *treedbVlogBlockCodec, formatTreeDBVlogBlockCodec(durableDefaults.ValueLog.BlockCodec); got != want {
+		t.Fatalf("expected durable profile to set treedb-vlog-block-codec=%s, got %q", want, got)
 	}
 	if got := *treedbVlogAutoPolicy; got != "balanced" {
 		t.Fatalf("expected durable profile to set treedb-vlog-auto-policy=balanced, got %q", got)
@@ -983,8 +987,8 @@ func TestApplyProfile_DurableAlignsWithProfileCommandWALDurable(t *testing.T) {
 	if opts.ValueLog.AllowOuterLeafZSTD {
 		t.Fatalf("AllowOuterLeafZSTD=true want false so live outer-leaf flushes use fast LZ4")
 	}
-	if opts.ValueLog.Compression != treedb.ValueLogCompressionAuto || opts.ValueLog.BlockCodec != treedb.ValueLogBlockZSTD {
-		t.Fatalf("vlog compression=(%v,%v) want (auto,zstd)", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
+	if opts.ValueLog.Compression != durableDefaults.ValueLog.Compression || opts.ValueLog.BlockCodec != durableDefaults.ValueLog.BlockCodec {
+		t.Fatalf("vlog compression=(%v,%v) want (%v,%v)", opts.ValueLog.Compression, opts.ValueLog.BlockCodec, durableDefaults.ValueLog.Compression, durableDefaults.ValueLog.BlockCodec)
 	}
 }
 
@@ -1164,6 +1168,10 @@ func TestBuildTreeDBOptions_ExplicitInternalBaseDeltaEnabledWithPagerLeaves(t *t
 }
 
 func TestApplyProfile_ValueLogTrainingDefaultsAndOverrides(t *testing.T) {
+	fastTrainDefault := treedb.OptionsFor(treedb.ProfileNoWALFast, "").ValueLog.DictTrain.TrainBytes
+	walFastTrainDefault := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, "").ValueLog.DictTrain.TrainBytes
+	durableTrainDefault := treedb.OptionsFor(treedb.ProfileCommandWALDurable, "").ValueLog.DictTrain.TrainBytes
+	benchUnsafeTrainDefault := treedb.OptionsForBenchmark(treedb.ProfileBenchUnsafe, "").ValueLog.DictTrain.TrainBytes
 	for _, tc := range []struct {
 		name      string
 		profile   string
@@ -1173,11 +1181,11 @@ func TestApplyProfile_ValueLogTrainingDefaultsAndOverrides(t *testing.T) {
 		want      int
 	}{
 		{name: "balanced", profile: "balanced"},
-		{name: "fast", profile: "fast", want: -1},
-		{name: "wal_on_fast", profile: "wal_on_fast", want: -1},
-		{name: "durable", profile: "durable", want: -1},
-		{name: "bench_unsafe", profile: "bench_unsafe", want: -1},
-		{name: "explicit default", profile: "fast", mode: "default", want: -1},
+		{name: "fast", profile: "fast", want: fastTrainDefault},
+		{name: "wal_on_fast", profile: "wal_on_fast", want: walFastTrainDefault},
+		{name: "durable", profile: "durable", want: durableTrainDefault},
+		{name: "bench_unsafe", profile: "bench_unsafe", want: benchUnsafeTrainDefault},
+		{name: "explicit default", profile: "fast", mode: "default", want: fastTrainDefault},
 		{name: "explicit auto", profile: "fast", mode: "auto"},
 		{name: "explicit dict", profile: "durable", mode: "dict"},
 		{name: "explicit zero budget", profile: "fast", trainFlag: true},
