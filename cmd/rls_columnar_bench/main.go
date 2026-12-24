@@ -329,6 +329,106 @@ func q2CountOnlyPlan(colName string, filter *query.Expr) query.QueryPlan {
 	}
 }
 
+func sidecarDocsRead(diag collections.ColumnPhysicalQueryDiagnostics) int64 {
+	if diag.StorageSource == collections.ColumnPhysicalQueryStorageSourceRowScan {
+		return int64(diag.RowsScanned)
+	}
+	return 0
+}
+
+func validateBurstConcurrent(concurrent int, fn func(ctx context.Context, tid int) error) error {
+	var (
+		wg      sync.WaitGroup
+		readyWG sync.WaitGroup
+		errOnce sync.Once
+		first   error
+	)
+	startGate := make(chan struct{})
+	for w := 0; w < concurrent; w++ {
+		wg.Add(1)
+		readyWG.Add(1)
+		go func(tid int) {
+			defer wg.Done()
+			ctx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: formatTenant(tid)})
+			readyWG.Done()
+			<-startGate
+			if err := fn(ctx, tid); err != nil {
+				errOnce.Do(func() { first = err })
+			}
+		}(w)
+	}
+	readyWG.Wait()
+	close(startGate)
+	wg.Wait()
+	return first
+}
+
+func assertCountOnlyGroups(ctx context.Context, cp *query.CompiledPlan, dataset, mode string, want map[string]eventAgg) error {
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		return fmt.Errorf("%s/%s verify execute: %w", dataset, mode, err)
+	}
+	got := make(map[string]int64, len(res.Rows))
+	for _, r := range res.Rows {
+		if len(r.Values) < 2 {
+			return fmt.Errorf("%s/%s verify: expected 2 columns (category,cnt), got %d", dataset, mode, len(r.Values))
+		}
+		k := string(r.Values[0].Bytes)
+		if _, dup := got[k]; dup {
+			return fmt.Errorf("%s/%s verify: duplicate group key %q", dataset, mode, k)
+		}
+		got[k] = r.Values[1].I64
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("%s/%s verify: got %d groups %v, want %d %v", dataset, mode, len(got), got, len(want), want)
+	}
+	for k, w := range want {
+		if got[k] != w.cnt {
+			return fmt.Errorf("%s/%s verify: group %q got=%d, want=%d", dataset, mode, k, got[k], w.cnt)
+		}
+	}
+	return nil
+}
+
+func assertSidecarGroups(res collections.ColumnPhysicalQueryResult, dataset, mode string, want map[string]eventAgg) error {
+	got := make(map[string]int64, len(res.Groups))
+	for _, g := range res.Groups {
+		if _, dup := got[g.Key]; dup {
+			return fmt.Errorf("%s/%s verify: duplicate group key %q", dataset, mode, g.Key)
+		}
+		got[g.Key] = int64(g.Count)
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("%s/%s verify: got %d groups %v, want %d %v", dataset, mode, len(got), got, len(want), want)
+	}
+	for k, w := range want {
+		if got[k] != w.cnt {
+			return fmt.Errorf("%s/%s verify: group %q got=%d, want=%d", dataset, mode, k, got[k], w.cnt)
+		}
+	}
+	return nil
+}
+
+func expectedTopAmounts(totalRows int, tenantIdx int, limit int, matchFn func(amount, denom int64) bool) []int64 {
+	perTenant := totalRows / numTenants
+	count := perTenant
+	if tenantIdx < totalRows%numTenants {
+		count++
+	}
+	vals := make([]int64, 0, count)
+	for s := 0; s < count; s++ {
+		_, _, _, amount, denom, _ := makeEventFields(tenantIdx, s)
+		if matchFn(amount, denom) {
+			vals = append(vals, amount)
+		}
+	}
+	sort.Slice(vals, func(i, j int) bool { return vals[i] > vals[j] })
+	if len(vals) > limit {
+		vals = vals[:limit]
+	}
+	return vals
+}
+
 func runBurst(dataset, mode string, concurrent, chartsPerTenant int, fn func(ctx context.Context, chart int) (route string, docsRead int64, err error)) burstResultRow {
 	runtime.GC()
 	total := concurrent * chartsPerTenant
@@ -501,6 +601,54 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 	}
 	rep.Queries = append(rep.Queries, timePlan(context.Background(), mixedNotNullPlan, warmup, iters, name, "MixedResidual_IsNotNull_NoRLS"))
 
+	// 2c. Wave 2 W2-5: Mixed-filter RouteLateMaterializedTopN (SELECT * / _doc projection,
+	// no secondary index on tenant_id -> execLateMaterializedTopNColumnar with fast/residual split).
+	if !clustered && !withTenantIdx {
+		topNFilter := query.And(
+			query.Eq(query.Field("tenant_id"), query.Lit(query.StringValue(targetTID))),
+			query.Gt(query.Bin(query.OpMul, query.Field("amount"), query.Field("denom")), query.Lit(query.Int64Value(2000))),
+		)
+		topNPlan, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: name,
+			Filter:         topNFilter,
+			OrderBy:        []query.OrderBySpec{{Field: "amount", Desc: true}},
+			Limit:          10,
+			PostProject: []query.NamedExpr{
+				{Name: "_doc", Expr: query.Field("_doc")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			return err
+		}
+		if gotRoute := topNPlan.Explain().Route; gotRoute != query.RouteLateMaterializedTopN {
+			return fmt.Errorf("%s/MixedResidual_LateMatTopN_NoRLS: route=%s, want %s", name, gotRoute, query.RouteLateMaterializedTopN)
+		}
+		topNRes, err := topNPlan.Execute(context.Background())
+		if err != nil {
+			return fmt.Errorf("%s/MixedResidual_LateMatTopN_NoRLS verify: %w", name, err)
+		}
+		wantTop := expectedTopAmounts(totalRows, 42, 10, func(amount, denom int64) bool {
+			return amount*denom > 2000
+		})
+		if len(topNRes.Rows) != len(wantTop) {
+			return fmt.Errorf("%s/MixedResidual_LateMatTopN_NoRLS: got %d rows, want %d", name, len(topNRes.Rows), len(wantTop))
+		}
+		for i, r := range topNRes.Rows {
+			var doc struct {
+				TenantID string `json:"tenant_id"`
+				Amount   int64  `json:"amount"`
+				Denom    int64  `json:"denom"`
+			}
+			if err := json.Unmarshal(r.Values[0].Bytes, &doc); err != nil {
+				return fmt.Errorf("%s/MixedResidual_LateMatTopN_NoRLS unmarshal row[%d]: %w", name, i, err)
+			}
+			if doc.TenantID != targetTID || doc.Amount*doc.Denom <= 2000 || doc.Amount != wantTop[i] {
+				return fmt.Errorf("%s/MixedResidual_LateMatTopN_NoRLS row[%d]: got=%+v, want amount=%d", name, i, doc, wantTop[i])
+			}
+		}
+		rep.Queries = append(rep.Queries, timePlan(context.Background(), topNPlan, warmup, iters, name, "MixedResidual_LateMatTopN_NoRLS"))
+	}
+
 	// 3. RLS_DefaultEq_QueryExecute
 	col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
 	rlsPlan, err := query.Compile(col, mgr, q2GroupPlan(name, nil), query.QueryOptions{})
@@ -592,36 +740,45 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 		rep.Queries = append(rep.Queries, queryResultRow{Dataset: name, Mode: "RLS_Sidecar_GroupCount", Err: scErr.Error()})
 	} else {
 		rep.Queries = append(rep.Queries, queryResultRow{
-			Dataset: name,
-			Mode:    "RLS_Sidecar_GroupCount",
-			Route:   string(scRes.Diagnostics.StorageSource),
-			Rows:    len(scRes.Groups),
-			AvgMS:   float64(scTotal.Microseconds()) / float64(iters) / 1000.0,
-			MinMS:   float64(scMin.Microseconds()) / 1000.0,
+			Dataset:  name,
+			Mode:     "RLS_Sidecar_GroupCount",
+			Route:    string(scRes.Diagnostics.StorageSource),
+			Rows:     len(scRes.Groups),
+			DocsRead: sidecarDocsRead(scRes.Diagnostics),
+			AvgMS:    float64(scTotal.Microseconds()) / float64(iters) / 1000.0,
+			MinMS:    float64(scMin.Microseconds()) / 1000.0,
 		})
 	}
 
-	// 8. Verify count-only QueryExecute and Sidecar return identical per-category counts, then run GC-isolated bursts.
+	// 8. Precompute expected per-category groups for all burst tenants (0..burstConc-1) and run
+	// one untimed concurrent validation pass across all 3 burst modes before the timed bursts.
+	wantByTenant := make([]map[string]eventAgg, burstConc)
+	for w := 0; w < burstConc; w++ {
+		wantByTenant[w] = expectedEventGroups(totalRows, map[int]bool{w: true}, nil)
+	}
+	if err := validateBurstConcurrent(burstConc, func(ctx context.Context, tid int) error {
+		return assertGroupAggs(ctx, rlsPlan, name, fmt.Sprintf("burst_CountSum_t%04d", tid), wantByTenant[tid])
+	}); err != nil {
+		return err
+	}
+	if err := validateBurstConcurrent(burstConc, func(ctx context.Context, tid int) error {
+		return assertCountOnlyGroups(ctx, rlsCountPlan, name, fmt.Sprintf("burst_CountOnly_t%04d", tid), wantByTenant[tid])
+	}); err != nil {
+		return err
+	}
 	if scErr == nil {
-		cntRes, err := rlsCountPlan.Execute(ctxSingle)
-		if err != nil {
-			return fmt.Errorf("%s rlsCountPlan parity: %w", name, err)
-		}
-		qCounts := make(map[string]int64, len(cntRes.Rows))
-		for _, r := range cntRes.Rows {
-			qCounts[string(r.Values[0].Bytes)] = r.Values[1].I64
-		}
-		sCounts := make(map[string]int64, len(scRes.Groups))
-		for _, g := range scRes.Groups {
-			sCounts[g.Key] = int64(g.Count)
-		}
-		if len(qCounts) != len(sCounts) {
-			return fmt.Errorf("%s parity mismatch: query groups=%d sidecar groups=%d", name, len(qCounts), len(sCounts))
-		}
-		for k, v := range qCounts {
-			if sCounts[k] != v {
-				return fmt.Errorf("%s parity mismatch for %q: query=%d sidecar=%d", name, k, v, sCounts[k])
+		if err := validateBurstConcurrent(burstConc, func(ctx context.Context, tid int) error {
+			req := sidecarReq
+			req.Predicates = []collections.ColumnPhysicalQueryPredicate{
+				{Column: "tenant_id", Kind: collections.ColumnPhysicalQueryPredicateEqual, Value: formatTenant(tid)},
 			}
+			r, err := col.RunColumnAnalyticalQuery(ctx, req)
+			if err != nil {
+				return fmt.Errorf("%s/burst_Sidecar_t%04d: %w", name, tid, err)
+			}
+			return assertSidecarGroups(r, name, fmt.Sprintf("burst_Sidecar_t%04d", tid), wantByTenant[tid])
+		}); err != nil {
+			return err
 		}
 	}
 	rep.Bursts = append(rep.Bursts, runBurst(name, "RLS_DefaultEq_CountSum", burstConc, 2, func(ctx context.Context, _ int) (string, int64, error) {
@@ -649,7 +806,7 @@ func runEventsDataset(rootDir, name string, totalRows int, clustered, withTenant
 			if err != nil {
 				return "", 0, err
 			}
-			return string(r.Diagnostics.StorageSource), 0, nil
+			return string(r.Diagnostics.StorageSource), sidecarDocsRead(r.Diagnostics), nil
 		}))
 	}
 	return nil
@@ -739,6 +896,33 @@ func runPurePartMetadataBench(rootDir string, warmup, iters int, rep *report) er
 		MinMS:     float64(minD.Microseconds()) / 1000.0,
 		ExtraNote: fmt.Sprintf("parts_scanned=%d", last.PartsScanned),
 	})
+
+	// Wave 2 W2-3: Compiled-query RLS global metadata aggregate (SELECT COUNT(*), SUM(amount)).
+	compiledGlobalPlan, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: name,
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "cnt", Op: query.AggCountStar},
+				{Name: "sum_amt", Op: query.AggSum, Expr: query.Field("amount")},
+			},
+		},
+	}, query.QueryOptions{})
+	if err != nil {
+		return fmt.Errorf("%s compile global RLS plan: %w", name, err)
+	}
+	cgRes, err := compiledGlobalPlan.Execute(ctx)
+	if err != nil {
+		return fmt.Errorf("%s execute global RLS plan: %w", name, err)
+	}
+	if len(cgRes.Rows) != 1 || len(cgRes.Rows[0].Values) != 2 || cgRes.Rows[0].Values[0].I64 != rowsPerPart || cgRes.Rows[0].Values[1].I64 != wantSum {
+		return fmt.Errorf("%s global RLS plan verify mismatch: rows=%+v, want count=%d sum=%d", name, cgRes.Rows, rowsPerPart, wantSum)
+	}
+	if cgRes.Stats.Route != query.RouteColumnarScan || cgRes.Stats.PrimaryDocsRead != 0 || cgRes.Stats.PartsTotal != 1 || cgRes.Stats.PartsPruned != 1 {
+		return fmt.Errorf("%s global RLS plan did not activate metadata-direct path: stats=%+v", name, cgRes.Stats)
+	}
+	cgRow := timePlan(ctx, compiledGlobalPlan, warmup, iters, name, "RLS_PurePart_QueryExecute_Meta")
+	cgRow.ExtraNote = fmt.Sprintf("parts_total=%d parts_pruned=%d", cgRes.Stats.PartsTotal, cgRes.Stats.PartsPruned)
+	rep.Queries = append(rep.Queries, cgRow)
 	return nil
 }
 
@@ -993,6 +1177,9 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 	if err := checkJoinPairs("join_declarative_rls", decRes.Rows); err != nil {
 		return err
 	}
+	if decRes.Stats.PrimaryDocsRead != numOrders {
+		return fmt.Errorf("%s/LookupSemiJoin_ColumnarRLS: PrimaryDocsRead=%d, want %d (0 foreign docs read)", ds, decRes.Stats.PrimaryDocsRead, numOrders)
+	}
 	rep.Queries = append(rep.Queries, timePlan(ctx, cpRLS, warmup, iters, ds, "LookupSemiJoin_ColumnarRLS"))
 
 	acctsCol.SetRLSPolicy(collections.RLSPolicy{
@@ -1014,6 +1201,9 @@ func runJoinLookupBench(rootDir string, warmup, iters int, rep *report) error {
 	}
 	if err := checkJoinPairs("join_opaque_fallback", opRes.Rows); err != nil {
 		return err
+	}
+	if opRes.Stats.PrimaryDocsRead <= numOrders {
+		return fmt.Errorf("%s/LookupSemiJoin_OpaqueFallback: PrimaryDocsRead=%d, want > %d (foreign docs read on opaque fallback)", ds, opRes.Stats.PrimaryDocsRead, numOrders)
 	}
 	rep.Queries = append(rep.Queries, timePlan(ctx, cpRLS, warmup, iters, ds, "LookupSemiJoin_OpaqueFallback"))
 	return nil
@@ -1077,9 +1267,9 @@ func main() {
 		BaselineRef: &baselineRef{
 			Repo:        "tree-db/treedb",
 			BaselineSHA: "079673ad373cd64ae139bf0639149b7d7bf366fa",
-			PostSHA:     "6de680df7841bfc48fdecbdb12a2a182989a26a4",
+			PostSHA:     "371aa9a79e7bc1c4e3eaf12013792683c74e719d",
 			Hardware:    "host171 (Intel Core Ultra 5 225F 10c, 30GiB RAM, NVMe, Go 1.26.0)",
-			Notes:       "Historical pre-sprint baseline captured on host171 prior to P1-P5 and #1198.",
+			Notes:       "Wave 2 post-merge scorecard (treedb@371aa9a7, including #1250/#1244/#1246/#1248/#1247) compared against pre-sprint 079673ad and Wave 1 6de680df on host171.",
 			Metrics: map[string]string{
 				"mt_interleaved.RLS_DefaultEq_QueryExecute":  "21.528 ms (parallel_projected_scan, docs=1000)",
 				"mt_clustered.RLS_DefaultEq_QueryExecute":    "21.072 ms (parallel_projected_scan, docs=1000)",

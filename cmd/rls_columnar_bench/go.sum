@@ -80,5 +80,5 @@ google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fw
 google.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-treedb.dev v0.1.25-0.20261223210520-6de680df7841 h1:Ar9LAkeElVDDWSFnW4h4Z5dbzI02KHWpYm6oBoUaNhg=
-treedb.dev v0.1.25-0.20261223210520-6de680df7841/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
+treedb.dev v0.1.25-0.20261224032208-371aa9a79e7b h1:43Q01gUCJAbbhm4HYjFkEgb7ErH0wx8Kk3zMHVtV8oM=
+treedb.dev v0.1.25-0.20261224032208-371aa9a79e7b/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
