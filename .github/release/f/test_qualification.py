@@ -2,6 +2,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -61,7 +62,7 @@ class QualificationTest(unittest.TestCase):
         # while still compiling the exact pinned replacement directory.
         check_binary(build.replace(f"{ENGINE}\tv0.1.10", f"{ENGINE}\tv0.1.11-0.20261224000000-0123456789ab"),
                      program, BENCH_SHA, modules)
-        with self.assertRaisesRegex(ValueError, "wrong .*cluster replacement"):
+        with self.assertRaisesRegex(ValueError, rf"wrong {re.escape(CLUSTER)} replacement"):
             check_binary(build.replace("/pins/cluster", "/wrong/cluster"), program, BENCH_SHA, modules)
 
     def test_released_binary_requires_matching_module_sum_and_no_replacement(self):

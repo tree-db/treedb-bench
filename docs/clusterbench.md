@@ -2,7 +2,7 @@
 
 `clusterbench` is a permanent, reusable consensus, multi-tenant cluster benchmark, fault-injection, and Jepsen-grade linearizability harness for TreeDB-backed replication architectures.
 
-It serves both the **Phase 0 Track 0A consensus bake-off** (`tree-db/treedb#258`, `tree-db/treedb-bench#15`, `#16`, `#17`) and ongoing Phase 1/2/3 evaluations of `tree-db/treedb-cluster` and future consensus Loglets (e.g., VRR / Multi-Paxos).
+It serves both the **Phase 0 Track 0A consensus bake-off** (`tree-db/treedb#258`, `tree-db/treedb-bench#15`, `#16`, `#17`) and ongoing Phase 1/2/3 evaluations of `tree-db/treedb-distributed` and future consensus Loglets (e.g., VRR / Multi-Paxos).
 
 ---
 
@@ -73,7 +73,7 @@ Because `treedb-bench` must not downgrade `github.com/cockroachdb/pebble v1.1.5`
 
 ---
 
-## Plugging In Future Drivers (`tree-db/treedb-cluster`, VRR, Multi-Paxos)
+## Plugging In Future Drivers (`tree-db/treedb-distributed`, VRR, Multi-Paxos)
 
 Create a package implementing `clusterbench.ClusterDriver` (and optionally `CASDriver`, `AppendTxnDriver`, `LinkMatrixDriver`, `PauseableDriver`, `S3FaultDriver`, `LeaderAwareDriver`) and register it in `init()`:
 
