@@ -56,6 +56,11 @@ class QualificationTest(unittest.TestCase):
                  f"\tdep\t{CLUSTER}\tv0.0.0\n\t=>\t/pins/cluster\t(devel)\n"
                  f"\tbuild\tvcs.revision={BENCH_SHA}\n\tbuild\tvcs.modified=false\n")
         check_binary(build, program, BENCH_SHA, modules)
+        # In candidate-planned, MVS may advance the nominal version of a local
+        # replacement (e.g. when a replaced sibling requires a newer pseudo-version)
+        # while still compiling the exact pinned replacement directory.
+        check_binary(build.replace(f"{ENGINE}\tv0.1.10", f"{ENGINE}\tv0.1.11-0.20261224000000-0123456789ab"),
+                     program, BENCH_SHA, modules)
         with self.assertRaisesRegex(ValueError, "wrong .*cluster replacement"):
             check_binary(build.replace("/pins/cluster", "/wrong/cluster"), program, BENCH_SHA, modules)
 
