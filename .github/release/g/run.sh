@@ -30,15 +30,17 @@ for side in baseline candidate; do
     git archive HEAD | tar -x -C "$out/$side-bench"
     (
       cd "$out/$side-bench"
+      mod_mode="-mod=readonly"
       if [[ "$side" == candidate && "$MODE" == released ]]; then
         version="$(jq -er .module_versions.engine "$RUNNER_TEMP/request.json")"
         go mod download -json "treedb.dev@$version" | jq -e --arg sha "$sha" '.Origin.Hash == $sha'
         go list -mod=readonly -m -json treedb.dev | jq -e --arg v "$version" '.Version == $v and .Replace == null'
       else
+        mod_mode="-mod=mod"
         go mod edit -replace="treedb.dev=$root/$side"
-        go list -m -json treedb.dev | jq -e --arg dir "$root/$side" '.Replace.Dir == $dir'
+        go list "$mod_mode" -m -json treedb.dev | jq -e --arg dir "$root/$side" '.Replace.Dir == $dir'
       fi
-      go test -mod=readonly -trimpath -count=1 -timeout=5m -json -run '^TestRunBenchmark_ReadSnapshotAppendOnlyGuardrail$' ./cmd/unified_bench > "$out/$side-read.jsonl"
+      go test "$mod_mode" -trimpath -count=1 -timeout=5m -json -run '^TestRunBenchmark_ReadSnapshotAppendOnlyGuardrail$' ./cmd/unified_bench > "$out/$side-read.jsonl"
       jq -es 'any(.[]; .Action=="pass" and .Test=="TestRunBenchmark_ReadSnapshotAppendOnlyGuardrail")' "$out/$side-read.jsonl"
     )
   fi
