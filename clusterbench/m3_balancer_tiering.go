@@ -1029,7 +1029,7 @@ func (n *m3RangeNode) openJoinLoglet(ctx context.Context, rangeID rangedir.Range
 		Join:          true,
 		Transport:     n.transport,
 		TickInterval:  10 * time.Millisecond,
-		ElectionTick:  10,
+		ElectionTick:  50,
 		HeartbeatTick: 2,
 	})
 	if err != nil {
@@ -1079,7 +1079,7 @@ func (n *m3RangeNode) mountRange(ctx context.Context, rangeID rangedir.RangeID, 
 		Join:          join,
 		Transport:     n.transport,
 		TickInterval:  10 * time.Millisecond,
-		ElectionTick:  10,
+		ElectionTick:  50,
 		HeartbeatTick: 2,
 	}
 	if !join && len(voterIDs) == 1 {
@@ -2481,7 +2481,7 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					InitialCampaignNodeID: 1,
 					Transport:             nodes[0].transport,
 					TickInterval:          10 * time.Millisecond,
-					ElectionTick:          10,
+					ElectionTick:          50,
 					HeartbeatTick:         2,
 				})
 				if serr != nil {
@@ -2888,6 +2888,10 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 	stopFGWorkers()
 
 	// Final 100% readback verification of every committed foreground key.
+	// Retry transient leadership/ReadIndex errors across current voters (e.g.
+	// after a spontaneous election on a loaded 2-vCPU -race runner), while
+	// immediately counting any actual value/missing-key mismatch as a lost write.
+	errReadbackMismatch := errors.New("m3-g2 final readback value mismatch")
 	var lostWrites int64
 	verifiedKeys := 0
 	expectedMu.Lock()
@@ -2899,23 +2903,61 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 		}
 		lr := liveRanges[rIdx]
 		lr.mu.RLock()
-		hr := nodes[lr.primaryID-1].getRange(lr.rangeID)
+		primaryID := lr.primaryID
+		voters := append([]uint64(nil), lr.voters...)
 		lr.mu.RUnlock()
-		if hr == nil || hr.host == nil {
-			lostWrites++
-			continue
+
+		candidates := make([]uint64, 0, len(voters)+1)
+		if primaryID > 0 {
+			candidates = append(candidates, primaryID)
 		}
-		h := hr.host
-		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-		rerr := h.Read(rctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
-			got, gerr := db.Get([]byte(k))
-			if gerr != nil || string(got) != want.val {
-				return fmt.Errorf("final readback mismatch key %s: got=%q want=%q err=%v", k, string(got), want.val, gerr)
+		for _, vid := range voters {
+			if vid != primaryID {
+				candidates = append(candidates, vid)
 			}
-			return nil
-		})
-		rcancel()
-		if rerr != nil {
+		}
+
+		readDeadline := time.Now().Add(5 * time.Second)
+		verified := false
+		for !verified && ctx.Err() == nil && time.Now().Before(readDeadline) {
+			mismatch := false
+			for _, nid := range candidates {
+				if int(nid) < 1 || int(nid) > len(nodes) || nodes[nid-1] == nil {
+					continue
+				}
+				hr := nodes[nid-1].getRange(lr.rangeID)
+				if hr == nil || hr.host == nil {
+					continue
+				}
+				rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+				rerr := hr.host.Read(rctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
+					got, gerr := db.Get([]byte(k))
+					if gerr != nil || string(got) != want.val {
+						return fmt.Errorf("%w: key %s got=%q want=%q err=%v", errReadbackMismatch, k, string(got), want.val, gerr)
+					}
+					return nil
+				})
+				rcancel()
+				if rerr == nil {
+					verified = true
+					break
+				}
+				if errors.Is(rerr, errReadbackMismatch) {
+					mismatch = true
+					break
+				}
+			}
+			if mismatch {
+				break
+			}
+			if !verified {
+				select {
+				case <-ctx.Done():
+				case <-time.After(25 * time.Millisecond):
+				}
+			}
+		}
+		if !verified {
 			lostWrites++
 		} else {
 			verifiedKeys++
