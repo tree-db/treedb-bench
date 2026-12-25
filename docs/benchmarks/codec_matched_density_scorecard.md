@@ -11,10 +11,10 @@ This benchmark answers the three whitepaper Table 3 reviewer questions on a real
 1. **Structural vs. Codec Decomposition (Matched `64 KiB` blocks / ZSTD vs. Fast Codecs):**
    - **Matched ZSTD:** `pebble-zstd` (`0.968 GiB`, `0.3160x` raw) vs. `treedb-zstd-bounded` (`1.010 GiB`, `0.3299x` raw, `+4.4%` vs. Pebble ZSTD) and `treedb-zstd-unconstrained` (`1.021 GiB`, `0.3332x` raw, `+5.5%`). TreeDB ZSTD bounded completes rebuild+compact in **`31.63 s`** (`12.55 s` rebuild + `19.08 s` compact) — **`3.18x` faster end-to-end** (`7.92x` faster rebuild) than `pebble-zstd` (`100.49 s`: `99.43 s` rebuild + `1.06 s` compact).
    - **Matched Fast Codecs:** `pebble-snappy` (`1.180 GiB`, `17.17 s` total) vs. `treedb-minlz` (`1.271 GiB`, **`13.64 s` total** with **`0.59 s`** compact — fastest total time of all 6 cells) vs. `goleveldb-snappy` (`1.281 GiB`, `37.54 s` total).
-   - **Takeaway for Table 3A vs. 3B:** On a single-pass sorted offline rebuild (zero live overwrite churn), the ZSTD-vs-Snappy codec upgrade accounts for **`~18–20%`** (`-212 MiB` on Pebble, `-256 to -267 MiB` on TreeDB). TreeDB's offline advantage is delivering near-ZSTD-SST density (`+4.4%` of Pebble ZSTD) with `3.18x` faster total rebuild+compact time, `0.77%` `index.db` share (`8.00 MiB`), and zero multi-level SST amplification under live churn.
+   - **Takeaway for Table 3A vs. 3B:** On a single-pass sorted offline rebuild (zero live overwrite churn), the ZSTD-vs-Snappy codec upgrade accounts for **`~18–20%`** (`-217 MiB` on Pebble, `-257 to -267 MiB` on TreeDB). TreeDB's offline advantage is delivering near-ZSTD-SST density (`+4.4%` of Pebble ZSTD) with `3.18x` faster total rebuild+compact time, `0.77%` `index.db` share (`8.00 MiB`), and zero multi-level SST amplification under live churn.
 2. **Authoritative `G=32` Outer-Leaf Frame Compression (Real Blockchain State):**
-   - **Cold ZSTD `G=32` (`treedb-zstd-unconstrained`):** `17,064` frames (`17,057` at exact `K=32`, `avg K = 31.99`, `17,061` `zstd_dict` + `3` `zstd`), `545,939` outer-leaf pages. Exact `K=32` frames average **`129,598.7 B`** (`126.56 KiB`) stripped raw payload and compress to **`49,683.0 B`** (`48.52 KiB`) payload (`50,090.6 B` on disk including frame/record headers), achieving **$\rho_{\text{leaf}} = 0.3834$** vs. stripped raw (`0.3822` vs. logical 4 KiB pages; `1,552.6 B`/page).
-   - **Hot MinLZ (`treedb-minlz`, `CompressionGoalReadLatency`):** `69,591` frames (`67,813` MinLZ, `927` Snappy, `847` LZ4, `4` raw; `0` ZSTD), `avg K = 7.85` (`max K = 8`), `546,229` pages. Frames average **`31,778.5 B`** stripped raw and compress to **`14,376.1 B`** (`14,506.3 B` on disk; `1,831.6 B`/page), achieving **$\rho_{\text{leaf}} = 0.4524$** vs. stripped raw (`0.4512` vs. 4 KiB). Cold ZSTD `G=32` shrinks `leaf_vlog` by **`15.3%`** (`963.28 MiB -> 815.29 MiB`).
+   - **Cold ZSTD `G=32` (`treedb-zstd-unconstrained`):** `17,064` frames (`17,057` at exact `K=32`, `avg K = 31.99`, `17,061` `zstd_dict` + `3` `zstd`), `545,939` outer-leaf pages. Exact `K=32` frames average **`129,598.7 B`** (`126.56 KiB`) stripped raw payload and compress to **`49,683.0 B`** (`48.52 KiB`) payload (`50,090.6 B` on disk including frame/record headers), achieving **$\rho_{\text{leaf}} = 0.3834$** vs. stripped raw (`0.3822` vs. logical 4 KiB pages; `1,552.6 B`/page compressed payload, `1,565.6 B`/page on disk).
+   - **Hot MinLZ (`treedb-minlz`, `CompressionGoalReadLatency`):** `69,591` frames (`67,813` MinLZ, `927` Snappy, `847` LZ4, `4` raw; `0` ZSTD), `avg K = 7.85` (`max K = 8`), `546,229` pages. Frames average **`31,778.5 B`** stripped raw and compress to **`14,376.1 B`** (`14,506.3 B` on disk; `1,831.6 B`/page), achieving **$\rho_{\text{leaf}} = 0.4524$** vs. stripped raw (`0.4512` vs. 4 KiB). Cold ZSTD `G=32` shrinks `leaf_vlog` by **`15.4%`** (`963.28 MiB -> 815.29 MiB`).
 3. **Bounded Rebuild RSS (`-64.4%` / `2.81x` Lower Peak RSS, Faster Rebuild, Smaller Final Size):**
    - Setting `GOMEMLIMIT=1GiB` + `FlushThreshold=16MiB` + batch `10k`/`8MiB` (`treedb-zstd-bounded`) cuts isolated peak rebuild RSS from **`2.885 GiB`** down to **`1.028 GiB`** (`-64.4%`), while rebuilding **faster** (`12.55 s` vs. `13.14 s`) and landing **smaller** (`1.010 GiB` vs. `1.021 GiB`).
    - Peak heap `pprof` confirms `81.8%` of unconstrained peak `inuse_space` (`1,108.41 MB` Go heap) came from append-only memtable arenas (`714.8 MB`) and `50k`/`32MiB` command-WAL batch buffers (`192.0 MB`), dropping to `449.44 MB` Go heap under bounded settings.
@@ -71,7 +71,7 @@ All 6 cells achieved **100% verified parity** (`31,202,849` keys, `2,177,316` ze
 ### Structural vs. Codec Decomposition
 
 - **Effect of ZSTD vs. Fast Codec (within the same engine):**
-  - Pebble: `1.180 GiB` (Snappy) -> `0.968 GiB` (ZSTD) = **`-18.0%`** (`-212.1 MiB`), at a **`6.17x` rebuild slowdown** (`16.11 s -> 99.43 s`).
+  - Pebble: `1.180 GiB` (Snappy) -> `0.968 GiB` (ZSTD) = **`-18.0%`** (`-216.9 MiB`), at a **`6.17x` rebuild slowdown** (`16.11 s -> 99.43 s`).
   - TreeDB: `1.271 GiB` (MinLZ) -> `1.010 GiB` (ZSTD bounded) / `1.021 GiB` (ZSTD unconstrained) = **`-20.5%` / `-19.7%`** (`-267.2 MiB` / `-256.9 MiB`), with **zero rebuild slowdown** (`13.05 s -> 12.55 s`) because hot writes stay on MinLZ and ZSTD packing runs asynchronously or during `CompactStorageFull` (`17.90–19.08 s`).
 - **Codec-Matched Cross-Engine Comparison:**
   - Under **ZSTD**, `treedb-zstd-bounded` (`1.010 GiB`) is within **`+4.4%`** (`+43.7 MiB`) of `pebble-zstd` (`0.968 GiB`) while completing the entire rebuild+compact pipeline **`3.18x` faster** (`31.63 s` vs. `100.49 s`).
@@ -106,7 +106,7 @@ All 6 cells achieved **100% verified parity** (`31,202,849` keys, `2,177,316` ze
 | Cumulative Rebuild Allocations (`alloc_space`) | `26.83 GB` | `34.20 GB` | `+27.5%` (more frequent flush reachability scans) |
 | Rebuild Wall Time | `13.14 s` | **`12.55 s`** | **`-4.5%` faster** |
 | Compact Peak RSS (`ru_maxrss`) | `1.436 GiB` | `1.461 GiB` | `+1.7%` |
-| Final Compacted Size | `1.021 GiB` | **`1.010 GiB`** | **`-10.9 MiB` smaller** |
+| Final Compacted Size | `1.021 GiB` | **`1.010 GiB`** | **`-10.4 MiB` smaller** |
 
 ### Top Peak Rebuild `inuse_space` Contributors (`treedb-zstd-unconstrained`, `1,108.41 MB` total)
 
