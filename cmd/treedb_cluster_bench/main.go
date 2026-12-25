@@ -71,14 +71,18 @@ func run(args []string) int {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return runServeM2S3(ctx, args[1:])
+		case "run-m4-queryonly-worker":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return runM4QueryOnlyWorker(ctx, args[1:])
 		}
 	}
 
 	fs := flag.NewFlagSet("treedb-cluster-bench", flag.ContinueOnError)
 	var (
-		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4) | m3 (M3-G1..M3-G4 two-speed auto-balancer & S3/R2 cold-tiering)")
+		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4) | m3 (M3-G1..M3-G4 two-speed auto-balancer & S3/R2 cold-tiering) | m4 (M4-G1..M4-G5 distributed OLTP 1-RTT, qty=1 flash-sale & Elle, SI vs SSI, zero-copy CLONE DATABASE, query-only OLAP)")
 		driversFlag        = fs.String("drivers", "all", "Comma-separated driver names (etcd-multiraft, safekeeper, s3cas, treedb-cluster-hot, treedb-cluster-cold, treedb-cluster-selfhosted) or 'all'")
-		cellsFlag          = fs.String("cells", "", "Comma-separated benchmark cells (default: B1..B6 for default; M1-G1..M1-G4 for m1; M2-G1..M2-G4 for m2; M3-G1..M3-G4 for m3)")
+		cellsFlag          = fs.String("cells", "", "Comma-separated benchmark cells (default: B1..B6 for default; M1-G1..M1-G4 for m1; M2-G1..M2-G4 for m2; M3-G1..M3-G4 for m3; M4-G1..M4-G5 for m4)")
 		scaleFlag          = fs.String("scale", "smoke", "Benchmark scale: smoke | medium | full")
 		partitions         = fs.Int("partitions", 0, "Override partition count for applicable cells (0 = scale default)")
 		duration           = fs.Duration("duration", 0, "Override measurement duration for applicable cells (0 = scale default)")
@@ -138,6 +142,16 @@ func run(args []string) int {
 		m3TieringRanges    = fs.Int("m3-tiering-ranges", 0, "Override M3-G3/G4 range count (0 = scale default)")
 		m3ReclaimBytes     = fs.Int64("m3-reclaim-bytes", 0, "Override M3-G4 NVMe dataset size in bytes (0 = scale default, 4GiB for full)")
 		m3SoakCycles       = fs.Int("m3-soak-cycles", 0, "Override M3-G2 steady-state soak cycles (0 = scale default)")
+		m4Concurrency      = fs.Int("m4-concurrency", 0, "Override worker concurrency for -suite m4 (0 = scale default)")
+		m4Repeats          = fs.Int("m4-repeats", 1, "Number of repeated runs for median aggregation in -suite m4")
+		m4InjectedRTT      = fs.Duration("m4-injected-rtt", 0, "Override injected inter-shard consensus RTT for M4-G1 (0 = scale default, 40ms for medium/full)")
+		m4FlashTxns        = fs.Int("m4-flash-txns", 0, "Override M4-G2 contended cross-shard qty=1 flash-sale txn count (0 = scale default, 100000 for full)")
+		m4ElleTxns         = fs.Int("m4-elle-txns", 0, "Override M4-G2 Jepsen Elle txn count (0 = scale default)")
+		m4ElleEDN          = fs.String("m4-elle-edn", "", "Write M4-G2 Jepsen Elle EDN history to this path")
+		m4CloneBytes       = fs.Int64("m4-clone-bytes", 0, "Override M4-G4 source dataset size in bytes (0 = scale default, 4GiB for full)")
+		m4CloneRanges      = fs.Int("m4-clone-ranges", 0, "Override M4-G4 range count for zero-copy CLONE DATABASE (0 = scale default)")
+		m4Seed             = fs.Int64("m4-seed", 42, "Deterministic PRNG seed for -suite m4")
+		m4QueryOnlySubproc = fs.Bool("m4-queryonly-subprocess", true, "Run M4-G5 stateless --role=query-only worker in a separate OS subprocess (recommended for heap/GC isolation)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -167,7 +181,7 @@ func run(args []string) int {
 	defer stop()
 
 	suite := strings.ToLower(strings.TrimSpace(*suiteFlag))
-	if (suite == "m1" || suite == "m2" || suite == "m3") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
+	if (suite == "m1" || suite == "m2" || suite == "m3" || suite == "m4") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
 		fmt.Fprintf(os.Stderr, "error: -cpuprofile and -memprofile are not supported with -suite=%s; use -pprof-dir instead to coordinate CPU/alloc/mutex/block profiling\n", suite)
 		return 2
 	}
@@ -387,8 +401,83 @@ func run(args []string) int {
 		}
 		return 0
 	}
+	if suite == "m4" {
+		rawCells := strings.TrimSpace(*cellsFlag)
+		if rawCells == "" {
+			rawCells = "M4-G1,M4-G2,M4-G3,M4-G4,M4-G5"
+		}
+		cells, err := splitCSV(rawCells)
+		if err != nil || len(cells) == 0 {
+			fmt.Fprintf(os.Stderr, "error: -cells must specify at least one M4 cell (M4-G1..M4-G5)\n")
+			return 2
+		}
+		elleEDNPath := strings.TrimSpace(*m4ElleEDN)
+		if elleEDNPath == "" {
+			elleEDNPath = strings.TrimSpace(*jepsenEDN)
+		}
+		qoBin := ""
+		if *m4QueryOnlySubproc {
+			if exe, eerr := os.Executable(); eerr == nil {
+				qoBin = exe
+			}
+		}
+		report, err := clusterbench.RunM4Suite(ctx, clusterbench.M4Config{
+			Cells:              cells,
+			Scale:              scale,
+			Concurrency:        *m4Concurrency,
+			Duration:           *duration,
+			FSync:              *fsync,
+			DataRoot:           *dataRoot,
+			PprofDir:           *pprofDir,
+			Repeats:            *m4Repeats,
+			InjectedRTT:        *m4InjectedRTT,
+			FlashSaleTxns:      *m4FlashTxns,
+			ElleTxns:           *m4ElleTxns,
+			ElleEDNPath:        elleEDNPath,
+			CloneDatasetBytes:  *m4CloneBytes,
+			CloneRanges:        *m4CloneRanges,
+			S3PutLatency:       *s3Latency,
+			S3GetLatency:       *s3GetLatency,
+			Seed:               *m4Seed,
+			QueryOnlyWorkerBin: qoBin,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "clusterbench m4 suite error: %v\n", err)
+			if report != nil {
+				if *outJSON != "" {
+					if werr := report.WriteJSON(*outJSON); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, werr)
+					}
+				}
+				if *outMD != "" {
+					if werr := report.WriteMarkdown(*outMD); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, werr)
+					}
+				}
+				fmt.Print(report.RenderMarkdown())
+			}
+			return 1
+		}
+		if *outJSON != "" {
+			if err := report.WriteJSON(*outJSON); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, err)
+				return 1
+			}
+		}
+		if *outMD != "" {
+			if err := report.WriteMarkdown(*outMD); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, err)
+				return 1
+			}
+		}
+		fmt.Print(report.RenderMarkdown())
+		if !report.Passed {
+			return 1
+		}
+		return 0
+	}
 	if suite != "" && suite != "default" {
-		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, m2, or m3)\n", *suiteFlag)
+		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, m2, m3, or m4)\n", *suiteFlag)
 		return 2
 	}
 
@@ -1498,4 +1587,49 @@ func readLimitedM2KVBody(w http.ResponseWriter, r *http.Request, maxBytes int64)
 		return nil, http.StatusBadRequest, err
 	}
 	return body, http.StatusOK, nil
+}
+
+func runM4QueryOnlyWorker(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("run-m4-queryonly-worker", flag.ContinueOnError)
+	var (
+		s3URL         = fs.String("s3-url", "", "S3Sim HTTP base URL")
+		prefix        = fs.String("prefix", "m4-queryonly-olap", "Object-store prefix")
+		totalRows     = fs.Int("total-rows", 1000, "Total analytical rows in dataset")
+		snapTSWall    = fs.Int64("snap-ts-wall", 0, "Snapshot HLC wall time")
+		snapTSLogical = fs.Int("snap-ts-logical", 0, "Snapshot HLC logical counter")
+		workers       = fs.Int("workers", 2, "Concurrent OLAP GROUP BY worker goroutines")
+		cacheDir      = fs.String("cache-dir", "", "Local cold-cache/mount directory")
+		outJSON       = fs.String("out-json", "", "Path to write JSON worker summary")
+	)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*s3URL) == "" || strings.TrimSpace(*outJSON) == "" {
+		fmt.Fprintf(os.Stderr, "run-m4-queryonly-worker: -s3-url and -out-json are required\n")
+		return 2
+	}
+	dir := strings.TrimSpace(*cacheDir)
+	if dir == "" {
+		tmp, err := os.MkdirTemp("", "m4-qo-subproc-*")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "run-m4-queryonly-worker: %v\n", err)
+			return 1
+		}
+		dir = tmp
+		defer func() { _ = os.RemoveAll(tmp) }()
+	}
+	if err := clusterbench.RunM4QueryOnlySubprocessWorker(ctx, clusterbench.M4QueryOnlyWorkerConfig{
+		S3URL:         strings.TrimSpace(*s3URL),
+		Prefix:        strings.TrimSpace(*prefix),
+		TotalRows:     *totalRows,
+		SnapTSWall:    *snapTSWall,
+		SnapTSLogical: uint32(*snapTSLogical),
+		Workers:       *workers,
+		CacheDir:      dir,
+		OutJSON:       strings.TrimSpace(*outJSON),
+	}, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "run-m4-queryonly-worker: %v\n", err)
+		return 1
+	}
+	return 0
 }
