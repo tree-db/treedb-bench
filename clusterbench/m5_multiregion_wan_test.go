@@ -85,6 +85,22 @@ func TestValidateM5Config_RejectsInvalidFields(t *testing.T) {
 	if got := ResolveM5ElleEDNPath(explicitFile); got != explicitFile {
 		t.Fatalf("ResolveM5ElleEDNPath(file) = %q, want %q", got, explicitFile)
 	}
+	if got := m5RepeatEDNPath(explicitFile, 0, 1); got != explicitFile {
+		t.Fatalf("m5RepeatEDNPath(repeats=1) = %q, want %q", got, explicitFile)
+	}
+	if got := m5RepeatEDNPath(explicitFile, 0, 3); got != filepath.Join(tmpDir, "custom_run1.edn") {
+		t.Fatalf("m5RepeatEDNPath(run0, 3) = %q, want custom_run1.edn", got)
+	}
+	if got := m5RepeatEDNPath(explicitFile, 2, 3); got != filepath.Join(tmpDir, "custom_run3.edn") {
+		t.Fatalf("m5RepeatEDNPath(run2, 3) = %q, want custom_run3.edn", got)
+	}
+
+	// Cancelled context MUST fail closed and never return Passed=true.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if rep, err := RunM5Suite(cctx, M5Config{Cells: []string{"M5-G1"}, Scale: ScaleSmoke}); err == nil || (rep != nil && rep.Passed) {
+		t.Fatalf("RunM5Suite(cancelled) = (passed=%v, err=%v), want non-nil error and Passed=false", rep != nil && rep.Passed, err)
+	}
 }
 
 func TestM5WitnessDirectoryAudit_ZeroTreeDBDirsEnforced(t *testing.T) {
@@ -212,8 +228,8 @@ func TestM5Cells_ThreeRegionWANMatrixAndWitnessZeroDBCheck(t *testing.T) {
 	if !g3.RegionKillSurvived || g3.LostCommittedTxns != 0 {
 		t.Fatalf("M5-G3 region kill failover failed: survived=%v lost=%d", g3.RegionKillSurvived, g3.LostCommittedTxns)
 	}
-	if g3.ElleAnomalies != 0 || !g3.EllePassed || g3.ElleNemesisDuringWorkload <= 0 {
-		t.Fatalf("M5-G3 Elle check failed: anomalies=%d passed=%v nemesis_during=%d details=%v",
+	if g3.ElleAnomalies != 0 || !g3.EllePassed || g3.ElleNemesisDuringWorkload < 2 {
+		t.Fatalf("M5-G3 Elle check failed: anomalies=%d passed=%v nemesis_during=%d (want >=2) details=%v",
 			g3.ElleAnomalies, g3.EllePassed, g3.ElleNemesisDuringWorkload, g3.ElleAnomalyDetails)
 	}
 	ednBytes, err := os.ReadFile(g3.ElleEDNPath)

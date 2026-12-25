@@ -102,6 +102,16 @@ func ResolveM5ElleEDNPath(raw string) string {
 	return trimmed
 }
 
+func m5RepeatEDNPath(base string, runIdx, repeats int) string {
+	resolved := ResolveM5ElleEDNPath(base)
+	if resolved == "" || repeats <= 1 {
+		return resolved
+	}
+	ext := filepath.Ext(resolved)
+	stem := strings.TrimSuffix(resolved, ext)
+	return fmt.Sprintf("%s_run%d%s", stem, runIdx+1, ext)
+}
+
 // NormalizeM5CellName normalizes an M5 cell identifier ("M5-G1".."M5-G5").
 func NormalizeM5CellName(raw string) (string, error) {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
@@ -557,6 +567,9 @@ func RunM5Suite(ctx context.Context, cfg M5Config) (*M5SuiteReport, error) {
 				if runCfg.Seed != 0 {
 					runCfg.Seed += int64(i)
 				}
+				if strings.TrimSpace(cfg.ElleEDNPath) != "" {
+					runCfg.ElleEDNPath = m5RepeatEDNPath(cfg.ElleEDNPath, i, cfg.Repeats)
+				}
 				res, err := RunM5SurviveRegionWitnessCell(ctx, runCfg)
 				if err != nil {
 					firstErr = fmt.Errorf("M5-G3 run %d: %w", i+1, err)
@@ -620,6 +633,10 @@ func RunM5Suite(ctx context.Context, cfg M5Config) (*M5SuiteReport, error) {
 	if firstErr != nil {
 		report.Passed = false
 		return report, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		report.Passed = false
+		return report, err
 	}
 	if err := ValidateM5Report(report); err != nil {
 		report.Passed = false
@@ -1205,8 +1222,31 @@ func RunM5RegionalByRowCell(ctx context.Context, cfg M5Config) (*M5RegionalByRow
 			len(splitRes.RegionRanges), len(m5Regions))
 	}
 
-	// Verify PlanGeoPinnedPlacement pins all 3 voters + primary inside each HomeRegion.
+	// Refresh RangeCache after EnsureRegionPrefixSplits so every timed write routes
+	// through the live RangeCache descriptor lookup!
+	if err := cache.Refresh(ctx); err != nil {
+		return nil, fmt.Errorf("m5-g1 RangeCache.Refresh post-split: %w", err)
+	}
+
+	// Build deterministic 9-node ID <-> region map directly from cpState so
+	// m5WANTransport measures genuine cross-region hops from planned placements.
+	sortedNodeNames := make([]string, 0, len(cpState.Nodes))
+	for name := range cpState.Nodes {
+		sortedNodeNames = append(sortedNodeNames, name)
+	}
+	sort.Strings(sortedNodeNames)
+	nodeNameToRaftID := make(map[string]uint64, len(sortedNodeNames))
+	clusterNodeRegions := make(map[uint64]string, len(sortedNodeNames))
+	for idx, name := range sortedNodeNames {
+		rid := uint64(idx + 1)
+		nodeNameToRaftID[name] = rid
+		clusterNodeRegions[rid] = cpState.Nodes[name].EffectiveRegion()
+	}
+
+	// Verify PlanGeoPinnedPlacement pins all 3 voters + primary inside each HomeRegion
+	// and retain the actual solved plans to construct each regional Raft quorum!
 	geoCfg := controlplane.GeoPinConfig{RegionRTTs: params.rttMatrix}
+	plansByRegion := make(map[string]*controlplane.PlacementPlan, len(m5Regions))
 	for _, reg := range m5Regions {
 		rDesc := splitRes.RegionRanges[reg]
 		plan, perr := controlplane.PlanGeoPinnedPlacement(cpState, rDesc.RangeID.PartitionID(), *rbrPolicy, reg, geoCfg)
@@ -1226,6 +1266,7 @@ func RunM5RegionalByRowCell(ctx context.Context, cfg M5Config) (*M5RegionalByRow
 					vid, cpState.Nodes[vid].EffectiveRegion(), reg)
 			}
 		}
+		plansByRegion[reg] = plan
 	}
 
 	// Verify PlanFollowTheWorkload migrates a non-pinned regional range when
@@ -1263,16 +1304,19 @@ func RunM5RegionalByRowCell(ctx context.Context, cfg M5Config) (*M5RegionalByRow
 		fwVerified = true
 	}
 
-	// 2. Launch 3 live 3-node regional Raft quorums + PartitionHosts over WAN transport.
+	// 2. Launch 3 live 3-node regional Raft quorums + PartitionHosts derived directly
+	//    from PlanGeoPinnedPlacement voter/primary IDs over the full 9-node cluster WAN map.
 	type regionCluster struct {
 		region    string
+		rangeID   rangedir.RangeID
 		partID    string
 		transport *m5WANTransport
-		loglets   []*safekeeper.Loglet
+		loglets   map[uint64]*safekeeper.Loglet
 		wals      []*safekeeper.DiskWALStore
 		primary   *virtuallog.PartitionHost
 	}
 	clusters := make(map[string]*regionCluster, len(m5Regions))
+	clustersByRangeID := make(map[rangedir.RangeID]*regionCluster, len(m5Regions))
 	defer func() {
 		for _, rc := range clusters {
 			if rc.primary != nil {
@@ -1296,38 +1340,60 @@ func RunM5RegionalByRowCell(ctx context.Context, cfg M5Config) (*M5RegionalByRow
 
 	for rIdx, reg := range m5Regions {
 		rDesc := splitRes.RegionRanges[reg]
+		plan := plansByRegion[reg]
 		partID := fmt.Sprintf("orders-%s-%s", reg, rDesc.RangeID.PartitionID())
-		nodeIDs := []uint64{1, 2, 3}
-		nodeRegions := map[uint64]string{1: reg, 2: reg, 3: reg}
-		tr := newM5WANTransport(params.rttMatrix, nodeRegions)
+		nodeIDs := make([]uint64, 0, len(plan.VoterSafekeeperNodeIDs))
+		for _, vName := range plan.VoterSafekeeperNodeIDs {
+			rid, ok := nodeNameToRaftID[vName]
+			if !ok {
+				return nil, fmt.Errorf("m5-g1 region %s unknown planned voter %q", reg, vName)
+			}
+			nodeIDs = append(nodeIDs, rid)
+		}
+		sort.Slice(nodeIDs, func(i, j int) bool { return nodeIDs[i] < nodeIDs[j] })
+		primaryRaftID, ok := nodeNameToRaftID[plan.PrimaryNodeID]
+		if !ok {
+			return nil, fmt.Errorf("m5-g1 region %s unknown planned primary %q", reg, plan.PrimaryNodeID)
+		}
+
+		// Use the full 9-node clusterNodeRegions map so any misplaced voter in
+		// another region would incur real WAN RTT and increment CrossRegionRaftHops.
+		tr := newM5WANTransport(params.rttMatrix, clusterNodeRegions)
 		rc := &regionCluster{
 			region:    reg,
+			rangeID:   rDesc.RangeID,
 			partID:    partID,
 			transport: tr,
+			loglets:   make(map[uint64]*safekeeper.Loglet, len(nodeIDs)),
 		}
 		clusters[reg] = rc
+		clustersByRangeID[rDesc.RangeID] = rc
 
 		regDir := filepath.Join(workDir, fmt.Sprintf("reg-%d-%s", rIdx, reg))
 		for _, nid := range nodeIDs {
 			lg, w, oerr := openM5SafekeeperNode(
 				regDir, partID, 1, nid, nodeIDs, false, cfg.FSync, tr,
-				10*time.Millisecond, 10, 1, 100*time.Millisecond, 1,
+				10*time.Millisecond, 10, 1, 100*time.Millisecond, primaryRaftID,
 			)
 			if oerr != nil {
 				return nil, fmt.Errorf("m5-g1 region %s node %d: %w", reg, nid, oerr)
 			}
-			rc.loglets = append(rc.loglets, lg)
+			rc.loglets[nid] = lg
 			rc.wals = append(rc.wals, w)
 		}
-		leaderID, lerr := rc.loglets[0].WaitLeader(ctx)
+		leaderID, lerr := rc.loglets[primaryRaftID].WaitLeader(ctx)
 		if lerr != nil {
 			return nil, fmt.Errorf("m5-g1 region %s WaitLeader: %w", reg, lerr)
 		}
+		primaryLoglet := rc.loglets[primaryRaftID]
+		if lg, ok := rc.loglets[leaderID]; ok {
+			primaryLoglet = lg
+		}
 		primaryHost, perr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
 			PartitionID:            partID,
-			OwnerID:                fmt.Sprintf("%s-primary", reg),
+			OwnerID:                plan.PrimaryNodeID,
 			DBDir:                  filepath.Join(regDir, "primary-db"),
-			Loglet:                 rc.loglets[leaderID-1],
+			Loglet:                 primaryLoglet,
 			ApplyFunc:              applyM5KV,
 			AllowNoSnapshotBackend: true,
 		})
@@ -1336,10 +1402,15 @@ func RunM5RegionalByRowCell(ctx context.Context, cfg M5Config) (*M5RegionalByRow
 		}
 		rc.primary = primaryHost
 
-		// Warm up each regional quorum with 4 writes before timing.
+		// Warm up each regional quorum with 4 writes routed through RangeCache.
 		for w := 0; w < 4; w++ {
 			k := fmt.Sprintf("orders/%s/warmup-%d", reg, w)
-			if _, werr := primaryHost.Propose(ctx, fmt.Sprintf("wu-%s-%d", reg, w), encodeM5KV(k, "warm"), nil); werr != nil {
+			desc, found := cache.Lookup([]byte(k))
+			if !found || clustersByRangeID[desc.RangeID] != rc {
+				return nil, fmt.Errorf("m5-g1 warmup RangeCache.Lookup(%q) routed to wrong range (found=%v desc=%+v want=%d)",
+					k, found, desc, rc.rangeID)
+			}
+			if _, werr := rc.primary.Propose(ctx, fmt.Sprintf("wu-%s-%d", reg, w), encodeM5KV(k, "warm"), nil); werr != nil {
 				return nil, fmt.Errorf("m5-g1 region %s warmup: %w", reg, werr)
 			}
 		}
@@ -1400,7 +1471,13 @@ func RunM5RegionalByRowCell(ctx context.Context, cfg M5Config) (*M5RegionalByRow
 						key := fmt.Sprintf("orders/%s/k-%06d", reg, seq)
 						val := fmt.Sprintf("v-%s-%06d", reg, seq)
 						tStart := time.Now()
-						pr, perr := rc.primary.Propose(ctx, fmt.Sprintf("rbr-%s-%d", reg, seq), encodeM5KV(key, val), nil)
+						desc, found := cache.Lookup([]byte(key))
+						targetRC := clustersByRangeID[desc.RangeID]
+						if !found || targetRC == nil || desc.HomeRegion != reg {
+							errCount.Add(1)
+							continue
+						}
+						pr, perr := targetRC.primary.Propose(ctx, fmt.Sprintf("rbr-%s-%d", reg, seq), encodeM5KV(key, val), nil)
 						dt := time.Since(tStart)
 						if perr != nil {
 							errCount.Add(1)
@@ -1500,6 +1577,9 @@ func RunM5RegionalByRowCell(ctx context.Context, cfg M5Config) (*M5RegionalByRow
 	}
 	euToUS := measureCrossRegion(m5RegionEUCentral)
 	apToUS := measureCrossRegion(m5RegionAPNortheast)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	var totalWrites, totalCrossHops int64
 	allRegionsFast := true
@@ -1938,15 +2018,25 @@ func RunM5GlobalReadsCell(ctx context.Context, cfg M5Config) (*M5GlobalReadsResu
 	compSamples := 4
 	linLats := make([]time.Duration, 0, compSamples)
 	for i := 0; i < compSamples; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		tStart := time.Now()
 		if rerr := regionHosts[m5RegionEUCentral].Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
 			_, gerr := db.Get([]byte(keys[i%len(keys)]))
 			return gerr
-		}); rerr == nil {
-			linLats = append(linLats, time.Since(tStart))
+		}); rerr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
 		}
+		linLats = append(linLats, time.Since(tStart))
 	}
 	linSummary := ComputeM1LatencySummary(linLats)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	var totalWANRPCs int64
 	var maxP99 float64
@@ -2345,26 +2435,29 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 		histMu         sync.Mutex
 		elleHistory    = make([]M4ElleTxn, 0, totalElleTxns+16)
 		nemesisEvents  = make([]NemesisEvent, 0, 8)
-		nemDuringWork  atomic.Int64
 		baseTime       = time.Now()
 		failoverMS     float64
 		postLeaderReg  string
+		nemesisDone    atomic.Bool
+		partStartNS    atomic.Int64
+		partEndNS      atomic.Int64
+		killStartNS    atomic.Int64
+		killEndNS      atomic.Int64
 	)
 	nextVal.Store(100)
 
 	relNS := func() int64 { return time.Since(baseTime).Nanoseconds() }
-	recordNemesis := func(action, phase, detail string, active bool) {
+	recordNemesis := func(action, phase, detail string) int64 {
+		ts := relNS()
 		histMu.Lock()
 		nemesisEvents = append(nemesisEvents, NemesisEvent{
-			TimeNS: relNS(),
+			TimeNS: ts,
 			Action: action,
 			Phase:  phase,
 			Detail: detail,
 		})
 		histMu.Unlock()
-		if active {
-			nemDuringWork.Add(1)
-		}
+		return ts
 	}
 
 	soakCtx, soakCancel := context.WithCancel(ctx)
@@ -2400,8 +2493,16 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 					case <-failoverDoneCh:
 					}
 				}
+				// Keep workload active across both nemesis faults so overlap is genuine
+				// rather than finishing totalElleTxns before the nemesis fires.
+				if nemesisDone.Load() && int(nextTxnID.Load()) >= totalElleTxns {
+					return
+				}
 				tid := nextTxnID.Add(1)
-				if int(tid) > totalElleTxns {
+				if nemesisDone.Load() && int(tid) > totalElleTxns {
+					return
+				}
+				if int(tid) > totalElleTxns*3 {
 					return
 				}
 
@@ -2527,20 +2628,23 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 
 		// Nemesis 1: Asymmetric WAN partition blocking us-east -> ap-northeast witness
 		// while us-east(2) + eu-central(2) = 4/5 quorum continues committing smoothly!
-		recordNemesis("asymmetric-wan-partition", "start", "block us-east->ap-northeast", true)
+		pStart := recordNemesis("asymmetric-wan-partition", "start", "block us-east->ap-northeast")
+		partStartNS.Store(pStart)
 		tr1.BlockLink(1, 5, true)
 		tr1.BlockLink(2, 5, true)
 		select {
 		case <-soakCtx.Done():
 			return
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 		}
 		tr1.BlockLink(1, 5, false)
 		tr1.BlockLink(2, 5, false)
-		recordNemesis("asymmetric-wan-partition", "stop", "heal us-east->ap-northeast", true)
+		pEnd := recordNemesis("asymmetric-wan-partition", "stop", "heal us-east->ap-northeast")
+		partEndNS.Store(pEnd)
 
 		// Nemesis 2: FULL PRIMARY REGION KILL (100% of us-east nodes 1 & 2 killed!).
-		recordNemesis("kill-region", "start", "us-east (nodes 1,2 killed; surviving eu-central 3,4 + ap-northeast witness 5)", true)
+		kStart := recordNemesis("kill-region", "start", "us-east (nodes 1,2 killed; surviving eu-central 3,4 + ap-northeast witness 5)")
+		killStartNS.Store(kStart)
 		killStart := time.Now()
 		regionKilled.Store(true)
 
@@ -2564,16 +2668,33 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 			e1Loglets[2] = nil
 		}
 
-		// Surviving 3/5 quorum {3, 4 (eu-central) + 5 (ap-northeast WAL-only witness)}
-		// MUST elect a leader on Epoch 1 so Epoch 1 can be sealed & drained cleanly!
-		survLeader, lerr := e1Loglets[3].WaitLeader(soakCtx)
-		if lerr != nil {
-			nemesisErr = fmt.Errorf("m5-g3 surviving 2+1 quorum WaitLeader(epoch1): %w", lerr)
-			return
-		}
-		if survLeader != 3 && survLeader != 4 && survLeader != 5 {
-			nemesisErr = fmt.Errorf("m5-g3 unexpected surviving leader %d", survLeader)
-			return
+		// Poll surviving Epoch 1 nodes {3, 4, 5} until a SURVIVING leader (3, 4, or 5)
+		// is actually elected (never accept a stale cached leader ID 1 or 2 from WaitLeader!).
+		survDeadline := time.Now().Add(15 * time.Second)
+		var survLeader uint64
+		for {
+			for _, sid := range []uint64{3, 4, 5} {
+				if lg := e1Loglets[sid]; lg != nil {
+					if lid := lg.LeaderID(); lid == 3 || lid == 4 || lid == 5 {
+						survLeader = lid
+						break
+					}
+				}
+			}
+			if survLeader != 0 {
+				break
+			}
+			if time.Now().After(survDeadline) {
+				nemesisErr = fmt.Errorf("m5-g3 surviving 2+1 quorum failed to elect surviving leader (3/4/5) within 15s (node3 leader=%d node4 leader=%d)",
+					e1Loglets[3].LeaderID(), e1Loglets[4].LeaderID())
+				return
+			}
+			select {
+			case <-soakCtx.Done():
+				nemesisErr = soakCtx.Err()
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
 
 		// Open Epoch 2 Safekeeper quorum on surviving 3 nodes:
@@ -2624,13 +2745,16 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 		activeNodeID = promoteNode
 		activeHostMu.Unlock()
 		failoverReady.Store(true)
+		nemesisDone.Store(true)
 		failoverOnce.Do(func() { close(failoverDoneCh) })
-		recordNemesis("kill-region", "stop", fmt.Sprintf("failover complete to %s (node %d) in %.1fms", postLeaderReg, promoteNode, failoverMS), true)
+		kEnd := recordNemesis("kill-region", "stop", fmt.Sprintf("failover complete to %s (node %d) in %.1fms", postLeaderReg, promoteNode, failoverMS))
+		killEndNS.Store(kEnd)
 	}()
 
 	// Wait for nemesis and all concurrent Elle workers to drain before running
 	// any fallback post-kill txns so TxnID allocation is strictly disjoint.
 	nemesisWG.Wait()
+	nemesisDone.Store(true)
 	failoverOnce.Do(func() { close(failoverDoneCh) })
 	if nemesisErr != nil {
 		soakCancel()
@@ -2805,8 +2929,36 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 		savingsPct = (1.0 - float64(witnessDiskBytes)/float64(computeDiskAvg)) * 100.0
 	}
 
+	// Empirically count how many nemesis fault windows genuinely overlapped at
+	// least one live workload transaction [StartNS, EndNS] (never hardcoded!).
+	hasOverlap := func(wStart, wEnd int64) bool {
+		if wStart <= 0 || wEnd < wStart {
+			return false
+		}
+		for _, tx := range historyCopy {
+			if tx.FinalAudit {
+				continue
+			}
+			if tx.StartNS <= wEnd && tx.EndNS >= wStart {
+				return true
+			}
+		}
+		return false
+	}
+	nemesisDuringWorkload := 0
+	if hasOverlap(partStartNS.Load(), partEndNS.Load()) {
+		nemesisDuringWorkload++
+	}
+	if hasOverlap(killStartNS.Load(), killEndNS.Load()) {
+		nemesisDuringWorkload++
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	regionKillSurvived := failoverReady.Load() && postLeaderReg == m5RegionEUCentral && postKillComm.Load() > 0
-	ellePassed := len(anomalies) == 0 && committedCount.Load() > 0 && nemDuringWork.Load() > 0
+	ellePassed := len(anomalies) == 0 && committedCount.Load() > 0 && nemesisDuringWorkload >= 2
 	telemetryValid := errCount.Load() == 0 &&
 		witnessTreeDBDirs == 0 &&
 		regionKillSurvived &&
@@ -2835,7 +2987,7 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 		ElleCommittedTxns:         int(committedCount.Load()),
 		ElleAmbiguousTxns:         int(ambiguousCount.Load()),
 		ElleNemesisEvents:         len(nemCopy),
-		ElleNemesisDuringWorkload: int(nemDuringWork.Load()),
+		ElleNemesisDuringWorkload: nemesisDuringWorkload,
 		ElleAnomalies:             len(anomalies),
 		ElleAnomalyDetails:        anomalyDetails,
 		ElleEDNPath:               ednPath,
@@ -3152,6 +3304,7 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 		hbCollect      atomic.Bool
 		hbJitters      = make([]time.Duration, 0, 8192)
 		lastRecvByGrp  = make([]time.Time, numGroups)
+		hbCountByGrp   = make([]int64, numGroups)
 		missedDeadline atomic.Int64
 		hbReceived     atomic.Int64
 		bulkBytesRecv  atomic.Int64
@@ -3214,6 +3367,7 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 						}
 					}
 					lastRecvByGrp[grpIdx] = now
+					hbCountByGrp[grpIdx]++
 					hbJitters = append(hbJitters, jitter)
 					hbMu.Unlock()
 					hbReceived.Add(1)
@@ -3305,24 +3459,29 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 			scoped[g] = sender.ScopedTransport(fmt.Sprintf("grp-%03d", g))
 		}
 		var seq uint64
+		sendRound := func() {
+			seq++
+			ts := make([]byte, 8)
+			binary.BigEndian.PutUint64(ts, uint64(time.Now().UnixNano()))
+			for g := 0; g < numGroups; g++ {
+				_ = scoped[g].Send(floodCtx, &raftpb.Message{
+					Type:    raftpb.MsgHeartbeat.Enum(),
+					From:    proto.Uint64(1),
+					To:      proto.Uint64(2),
+					Term:    proto.Uint64(1),
+					Index:   proto.Uint64(seq),
+					Context: ts,
+				})
+			}
+		}
+		// Send an immediate initial round so short smoke floods still deliver heartbeats to all groups.
+		sendRound()
 		for {
 			select {
 			case <-floodCtx.Done():
 				return
 			case <-ticker.C:
-				seq++
-				ts := make([]byte, 8)
-				binary.BigEndian.PutUint64(ts, uint64(time.Now().UnixNano()))
-				for g := 0; g < numGroups; g++ {
-					_ = scoped[g].Send(floodCtx, &raftpb.Message{
-						Type:    raftpb.MsgHeartbeat.Enum(),
-						From:    proto.Uint64(1),
-						To:      proto.Uint64(2),
-						Term:    proto.Uint64(1),
-						Index:   proto.Uint64(seq),
-						Context: ts,
-					})
-				}
+				sendRound()
 			}
 		}
 	}()
@@ -3392,7 +3551,19 @@ floodLoop:
 	case <-time.After(45 * time.Second):
 		return nil, fmt.Errorf("m5-g4 bulk flood timed out: received=%d/%d", bulkBytesRecv.Load(), bulkTarget)
 	}
-	floodElapsed := time.Since(floodStart)
+	floodEnd := time.Now()
+	floodElapsed := floodEnd.Sub(floodStart)
+	// Audit EVERY Raft group through flood completion: fail if any group received
+	// 0 heartbeats OR went silent for > electionDeadline before flood completion!
+	hbMu.Lock()
+	for g := 0; g < numGroups; g++ {
+		if hbCountByGrp[g] == 0 {
+			missedDeadline.Add(1)
+		} else if floodEnd.Sub(lastRecvByGrp[g]) > electionDeadline {
+			missedDeadline.Add(1)
+		}
+	}
+	hbMu.Unlock()
 	floodCancel()
 	bgWG.Wait()
 	hbCollect.Store(false)
@@ -3418,6 +3589,9 @@ floodLoop:
 	// Phase C: Single-lane FIFO comparator (EnableWANLanes=false) over small burst
 	// to show head-of-line blocking avoided by dual-lane WAN mux.
 	singleLaneP99MS := measureM5SingleLaneComparator(ctx, oneWayDelay, params.wanLinkBps)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	telemetryValid := errCount.Load() == 0 &&
 		bulkBytesRecv.Load() >= bulkTarget &&
@@ -3767,10 +3941,16 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 		return nil, fmt.Errorf("m5-g5 mirror snapshots: %w", mirrorErr)
 	}
 
-	// Build expected balances at T_safe across all numRanges ranges.
+	// Build expected balances at T_safe across all numRanges ranges and explicitly
+	// track every acknowledged shipped commit <= T_safe for RPO=0 at T_safe proof.
 	expectedAtTSafe := make([]int64, numRanges*accountsPerRange)
-	for i := range expectedAtTSafe {
-		expectedAtTSafe[i] = initialBalance
+	ackedShippedAtTSafe := make(map[string]int64, numRanges*accountsPerRange)
+	for s := 0; s < numRanges; s++ {
+		for a := 0; a < accountsPerRange; a++ {
+			acct := s*accountsPerRange + a
+			expectedAtTSafe[acct] = initialBalance
+			ackedShippedAtTSafe[string(m5BankAcctKey(s, acct))] = initialBalance
+		}
 	}
 
 	t1a := hlc.Timestamp{WallTime: t0.WallTime + int64(10*time.Millisecond), Logical: 1}
@@ -3803,6 +3983,8 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 
 		expectedAtTSafe[srcAcct] -= 150
 		expectedAtTSafe[dstAcct] += 150
+		ackedShippedAtTSafe[string(kSrc)] = expectedAtTSafe[srcAcct]
+		ackedShippedAtTSafe[string(kDst)] = expectedAtTSafe[dstAcct]
 		ts := t1a
 		if (p/2)%2 == 1 {
 			ts = t1b
@@ -3856,6 +4038,8 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 		tid[15] = 0x77
 		expectedAtTSafe[srcAcct] -= 50
 		expectedAtTSafe[dstAcct] += 50
+		ackedShippedAtTSafe[string(kSrc)] = expectedAtTSafe[srcAcct]
+		ackedShippedAtTSafe[string(kDst)] = expectedAtTSafe[dstAcct]
 		for _, item := range []struct {
 			s int
 			e dr.WALEntry
@@ -3920,6 +4104,8 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 
 	// 3. Asymmetric shipping lag > T_safe: ONLY r000 ships a future committed debit
 	//    at t2Future while the credit range (rLast) NEVER ships before total death!
+	unshippedFutureKey := string(m5BankAcctKey(0, 3))
+	const unshippedFutureTornVal = int64(500)
 	{
 		kSrc := m5BankAcctKey(0, 3)
 		kDst := m5BankAcctKey(numRanges-1, (numRanges-1)*accountsPerRange+3)
@@ -3933,7 +4119,7 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 		}
 		if err := shipper.Enqueue(staged[0].rid, dr.WALEntry{
 			Kind: controlplane.WALEntryMVCCCommit, Index: allocIdx(0), RecordTS: t2Future, CommitTS: t2Future, TxnID: tornID,
-			Key: kSrc, Value: []byte("500"),
+			Key: kSrc, Value: []byte(strconv.FormatInt(unshippedFutureTornVal, 10)),
 		}); err != nil {
 			return nil, err
 		}
@@ -4003,17 +4189,19 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 		return nil, fmt.Errorf("m5-g5 ExecuteDRRecover: %w", err)
 	}
 
-	// 6. Exhaustive RPO=0 & Cross-Shard ACID Conservation Verification!
+	// 6. Exhaustive RPO=0 at T_safe & Cross-Shard ACID Conservation Verification!
 	tSafeMVCC, err := recRes.SafeHLC.ToMVCCUint64()
 	if err != nil {
 		return nil, err
 	}
 	var (
-		totalBalance int64
-		missingKeys  int
-		tornTxns     int
-		leakedInt    int
-		errCount     int64
+		totalBalance         int64
+		missingKeys          int
+		tornTxns             int
+		leakedInt            int
+		verifiedAckedCommits int
+		unshippedStripped    bool
+		errCount             int64
 	)
 	for s := 0; s < numRanges; s++ {
 		rid := staged[s].rid
@@ -4030,7 +4218,9 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 		ms := mvcc.New(rdb)
 		for a := 0; a < accountsPerRange; a++ {
 			acct := s*accountsPerRange + a
-			val, gerr := ms.GetAt(m5BankAcctKey(s, acct), tSafeMVCC)
+			kBytes := m5BankAcctKey(s, acct)
+			kStr := string(kBytes)
+			val, gerr := ms.GetAt(kBytes, tSafeMVCC)
 			if gerr != nil || val.State != mvcc.Present {
 				missingKeys++
 				continue
@@ -4040,8 +4230,14 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 				errCount++
 				continue
 			}
-			if bal != expectedAtTSafe[acct] {
+			wantBal, ok := ackedShippedAtTSafe[kStr]
+			if !ok || bal != wantBal || bal != expectedAtTSafe[acct] {
 				tornTxns++
+			} else {
+				verifiedAckedCommits++
+			}
+			if kStr == unshippedFutureKey && bal == wantBal && bal != unshippedFutureTornVal {
+				unshippedStripped = true
 			}
 			totalBalance += bal
 		}
@@ -4074,9 +4270,15 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 			shipper.IsFenced()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	bankConserved := totalBalance == expectedTotal
 	rpoZero := recRes.SafeHLC == t1Closed &&
 		len(recRes.Ranges) == numRanges &&
+		verifiedAckedCommits == len(ackedShippedAtTSafe) &&
+		unshippedStripped &&
 		missingKeys == 0 &&
 		tornTxns == 0 &&
 		leakedInt == 0 &&
@@ -4468,11 +4670,11 @@ func (r *M5SuiteReport) RenderMarkdown() string {
 	}
 
 	if g := r.DRCutover; g != nil {
-		fmt.Fprintf(&sb, "## Gate M5-G5: `< 10 s` `RPO=0` S3/R2 DR Cutover (%s)\n\n", passFail(g.GatePassed))
+		fmt.Fprintf(&sb, "## Gate M5-G5: `< 10 s` `RPO=0 at T_safe` S3/R2 DR Cutover (%s)\n\n", passFail(g.GatePassed))
 		fmt.Fprintf(&sb, "- **Storage Disclosure:** %s\n", g.StorageDisclosure)
 		fmt.Fprintf(&sb, "- **Cutover RTO:** **`%.2f ms`** (`%.3f s`, target `< 10.0 s`) across `%d/%d` ranges (`WALSegmentsReplayed=%d`, `IntentsRolledForward=%d`, `IntentsStripped=%d`)\n",
 			g.CutoverRTOMS, g.CutoverRTOMS/1000.0, g.RecoveredRanges, g.RangesConfigured, g.WALSegmentsReplayed, g.IntentsRolledForward, g.IntentsStripped)
-		fmt.Fprintf(&sb, "- **RPO=0 & Fencing:** `RPOZeroVerified=%v`, `BankBalanceConserved=%v`, `MissingKeys=%d`, `TornTxns=%d`, `LeakedIntents=%d`, `Errors=%d`, `FailoverCircuitTrips=%d`, `FailoverReads=%d`, `ZombieShipperFenced=%v`, `ZombieMetaFenced=%v`\n\n",
+		fmt.Fprintf(&sb, "- **RPO=0 at `T_safe` & Fencing:** `RPOZeroAtTSafeVerified=%v` (100%% of shipped-closed commits `<= T_safe` recovered; unshipped post-frontier asymmetric writes `> T_safe` stripped), `BankBalanceConserved=%v`, `MissingKeys=%d`, `TornTxns=%d`, `LeakedIntents=%d`, `Errors=%d`, `FailoverCircuitTrips=%d`, `FailoverReads=%d`, `ZombieShipperFenced=%v`, `ZombieMetaFenced=%v`\n\n",
 			g.RPOZeroVerified, g.BankBalanceConserved, g.MissingCommittedKeys, g.TornTransactions, g.LeakedIntents, g.Errors, g.FailoverCircuitTrips, g.FailoverReads, g.ZombieShipperFenced, g.ZombieMetaFenced)
 	}
 
