@@ -17,6 +17,7 @@ import (
 	"treedb.dev/engine/mvcc"
 	"treedb.dev/objstore"
 
+	"github.com/tree-db/treedb-distributed/distexec"
 	"github.com/tree-db/treedb-distributed/hlc"
 )
 
@@ -188,7 +189,7 @@ func TestM4Cells_FlashSaleInvariantAndElleExport(t *testing.T) {
 			Ops: []M4ElleOp{{Kind: M4ElleAppend, Key: "l/0", Val: 2}},
 		},
 		{
-			TxnID: 3, ClientID: 2, StartNS: 25, EndNS: 35, Committed: true,
+			TxnID: 3, ClientID: 2, StartNS: 25, EndNS: 35, Committed: true, FinalAudit: true,
 			Ops: []M4ElleOp{{Kind: M4ElleReadList, Key: "l/0", ObservedList: []int{2}}},
 		},
 	}
@@ -322,9 +323,9 @@ func TestM4Cells_FlashSaleInvariantAndElleExport(t *testing.T) {
 		t.Fatalf("M4-G2 flash-sale conservation failed: doubleSells=%d balanceLeaks=%d deadlocks=%d passed=%v",
 			g2.DoubleSells, g2.BalanceLeaks, g2.Deadlocks, g2.ConservationPassed)
 	}
-	if g2.ElleCommittedTxns <= 0 || g2.ElleAnomalies != 0 || !g2.EllePassed {
-		t.Fatalf("M4-G2 Elle check failed: committed=%d anomalies=%d passed=%v details=%v",
-			g2.ElleCommittedTxns, g2.ElleAnomalies, g2.EllePassed, g2.ElleAnomalyDetails)
+	if g2.ElleCommittedTxns <= 0 || g2.ElleNemesisDuringWorkload <= 0 || g2.ElleAnomalies != 0 || !g2.EllePassed {
+		t.Fatalf("M4-G2 Elle check failed: committed=%d nemesisDuringWorkload=%d anomalies=%d passed=%v details=%v",
+			g2.ElleCommittedTxns, g2.ElleNemesisDuringWorkload, g2.ElleAnomalies, g2.EllePassed, g2.ElleAnomalyDetails)
 	}
 	rawEDN, err := os.ReadFile(ednPath)
 	if err != nil || len(rawEDN) == 0 {
@@ -375,6 +376,9 @@ func TestM4Cells_FlashSaleInvariantAndElleExport(t *testing.T) {
 	if g5.OLTPPrimaryRPCs != 0 || g5.RaftVotes != 0 || g5.WALBytesWritten != 0 {
 		t.Fatalf("M4-G5 query-only touched OLTP plane: rpcs=%d votes=%d wal=%d",
 			g5.OLTPPrimaryRPCs, g5.RaftVotes, g5.WALBytesWritten)
+	}
+	if g5.OLTPRanges != 1 || g5.OLAPRanges != 4 {
+		t.Fatalf("M4-G5 range counts = (oltp=%d, olap=%d), want (1, 4)", g5.OLTPRanges, g5.OLAPRanges)
 	}
 	if g5.OLAPQueriesCompleted <= 0 || !g5.OLAPResultsVerified || !g5.WriteRedirectRejected || g5.Errors != 0 {
 		t.Fatalf("M4-G5 OLAP execution/verification failed: %+v", g5)
@@ -619,6 +623,226 @@ func TestM4QueryOnlySubprocessWorker_PipeLifecycle(t *testing.T) {
 	if !out.ResultsVerified || !out.WriteRedirectRejected || out.Errors != 0 {
 		t.Fatalf("worker verification/redirect failed: verified=%v redirect=%v errors=%d",
 			out.ResultsVerified, out.WriteRedirectRejected, out.Errors)
+	}
+}
+
+func TestCheckM4ElleHistory_CodeRabbitHardening(t *testing.T) {
+	// 1. Fixed-point ambiguous promotion: ambiguous A -> ambiguous B -> committed C
+	//    must promote both B and A without reporting A as an aborted read.
+	ambigChain := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Ambiguous: true,
+			Ops: []M4ElleOp{{Kind: M4ElleAppend, Key: "l/0", Val: 1}},
+		},
+		{
+			TxnID: 2, ClientID: 1, StartNS: 25, EndNS: 35, Ambiguous: true,
+			Ops: []M4ElleOp{
+				{Kind: M4ElleReadList, Key: "l/0", ObservedList: []int{1}},
+				{Kind: M4ElleAppend, Key: "l/0", Val: 2},
+			},
+		},
+		{
+			TxnID: 3, ClientID: 2, StartNS: 40, EndNS: 50, Committed: true, FinalAudit: true,
+			Ops: []M4ElleOp{{Kind: M4ElleReadList, Key: "l/0", ObservedList: []int{1, 2}}},
+		},
+	}
+	if anoms := CheckM4ElleHistory(ambigChain, true); len(anoms) != 0 {
+		t.Fatalf("fixed-point ambiguous chain falsely flagged: %+v", anoms)
+	}
+
+	// 2. Blind register writes strict real-time version ordering:
+	//    write r/0=1 [10,20]; write r/0=2 [30,40]; read r/0=1 [50,60] -> strict-1SR!
+	blindRegStale := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleWriteReg, Key: "r/0", Val: 1}},
+		},
+		{
+			TxnID: 2, ClientID: 1, StartNS: 30, EndNS: 40, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleWriteReg, Key: "r/0", Val: 2}},
+		},
+		{
+			TxnID: 3, ClientID: 2, StartNS: 50, EndNS: 60, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleReadReg, Key: "r/0", HasObservedReg: true, ObservedReg: 1}},
+		},
+	}
+	if !hasElleAnomalyKind(CheckM4ElleHistory(blindRegStale, true), "strict-1SR") {
+		t.Fatalf("expected strict-1SR anomaly for blind register stale read")
+	}
+
+	// Overlapping blind register writers must remain unordered (valid to serialize W2 before W1).
+	blindRegOverlap := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 35, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleWriteReg, Key: "r/0", Val: 1}},
+		},
+		{
+			TxnID: 2, ClientID: 1, StartNS: 20, EndNS: 40, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleWriteReg, Key: "r/0", Val: 2}},
+		},
+		{
+			TxnID: 3, ClientID: 2, StartNS: 50, EndNS: 60, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleReadReg, Key: "r/0", HasObservedReg: true, ObservedReg: 1}},
+		},
+	}
+	if anoms := CheckM4ElleHistory(blindRegOverlap, true); len(anoms) != 0 {
+		t.Fatalf("overlapping blind register writers falsely flagged: %+v", anoms)
+	}
+
+	// 3. Writer key & op-kind mismatch validation (including preventing mismatched promotion).
+	wrongKeyReg := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleWriteReg, Key: "r/0", Val: 1}},
+		},
+		{
+			TxnID: 2, ClientID: 1, StartNS: 30, EndNS: 40, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleReadReg, Key: "r/1", HasObservedReg: true, ObservedReg: 1}},
+		},
+	}
+	if !hasElleAnomalyKind(CheckM4ElleHistory(wrongKeyReg, true), "G1a") {
+		t.Fatalf("expected G1a anomaly when reading r/0 value on r/1")
+	}
+
+	wrongKindListToReg := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Ambiguous: true,
+			Ops: []M4ElleOp{{Kind: M4ElleAppend, Key: "r/0", Val: 1}},
+		},
+		{
+			TxnID: 2, ClientID: 1, StartNS: 30, EndNS: 40, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleReadReg, Key: "r/0", HasObservedReg: true, ObservedReg: 1}},
+		},
+	}
+	if !hasElleAnomalyKind(CheckM4ElleHistory(wrongKindListToReg, true), "G1a") {
+		t.Fatalf("expected G1a anomaly when reading list append value as register")
+	}
+
+	// 4. Transaction-internal read consistency (read-your-own-writes).
+	internalRegAbsent := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Committed: true,
+			Ops: []M4ElleOp{
+				{Kind: M4ElleWriteReg, Key: "r/0", Val: 1},
+				{Kind: M4ElleReadReg, Key: "r/0", HasObservedReg: false},
+			},
+		},
+	}
+	if !hasElleAnomalyKind(CheckM4ElleHistory(internalRegAbsent, true), "internal") {
+		t.Fatalf("expected internal anomaly for write r/0=1 followed by read r/0=absent in same txn")
+	}
+
+	internalListMissing := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Committed: true,
+			Ops: []M4ElleOp{
+				{Kind: M4ElleAppend, Key: "l/0", Val: 1},
+				{Kind: M4ElleReadList, Key: "l/0", ObservedList: nil},
+			},
+		},
+	}
+	if !hasElleAnomalyKind(CheckM4ElleHistory(internalListMissing, true), "internal") {
+		t.Fatalf("expected internal anomaly for append l/0=1 followed by empty list read in same txn")
+	}
+
+	// 5. Lost-append completeness applies ONLY to FinalAudit observations:
+	//    valid serial history append 1; read [1]; append 2 (no FinalAudit) must pass.
+	noFinalAuditSerial := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleAppend, Key: "l/0", Val: 1}},
+		},
+		{
+			TxnID: 2, ClientID: 1, StartNS: 25, EndNS: 35, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleReadList, Key: "l/0", ObservedList: []int{1}}},
+		},
+		{
+			TxnID: 3, ClientID: 2, StartNS: 40, EndNS: 50, Committed: true,
+			Ops: []M4ElleOp{{Kind: M4ElleAppend, Key: "l/0", Val: 2}},
+		},
+	}
+	if anoms := CheckM4ElleHistory(noFinalAuditSerial, true); len(anoms) != 0 {
+		t.Fatalf("valid serial history without FinalAudit falsely flagged: %+v", anoms)
+	}
+
+	// 6. Ambiguous transaction EndNS must NOT act as an RT predecessor upper bound
+	//    (neither in direct RT check nor interval-DAG RT check).
+	ambigRTValid := []M4ElleTxn{
+		{
+			TxnID: 1, ClientID: 0, StartNS: 10, EndNS: 20, Ambiguous: true,
+			Ops: []M4ElleOp{{Kind: M4ElleAppend, Key: "l/0", Val: 1}},
+		},
+		{
+			TxnID: 2, ClientID: 1, StartNS: 25, EndNS: 35, Committed: true,
+			Ops: []M4ElleOp{
+				{Kind: M4ElleReadList, Key: "l/0", ObservedList: nil},
+				{Kind: M4ElleWriteReg, Key: "r/0", Val: 10},
+			},
+		},
+		{
+			TxnID: 3, ClientID: 2, StartNS: 40, EndNS: 50, Committed: true,
+			Ops: []M4ElleOp{
+				{Kind: M4ElleReadReg, Key: "r/0", HasObservedReg: true, ObservedReg: 10},
+				{Kind: M4ElleAppend, Key: "l/1", Val: 2},
+			},
+		},
+		{
+			TxnID: 4, ClientID: 3, StartNS: 60, EndNS: 70, Committed: true, FinalAudit: true,
+			Ops: []M4ElleOp{
+				{Kind: M4ElleReadList, Key: "l/0", ObservedList: []int{1}},
+				{Kind: M4ElleReadList, Key: "l/1", ObservedList: []int{2}},
+			},
+		},
+	}
+	if anoms := CheckM4ElleHistory(ambigRTValid, true); len(anoms) != 0 {
+		t.Fatalf("ambiguous txn EndNS falsely used as RT upper bound: %+v", anoms)
+	}
+}
+
+func TestVerifyM4OLAPPlanResult_RejectsDuplicateCategories(t *testing.T) {
+	expCount := map[string]int64{"alpha": 2, "beta": 2, "gamma": 2}
+	expSum := map[string]float64{"alpha": 20, "beta": 40, "gamma": 60}
+
+	valid := distexec.PlanResult{
+		Rows: []map[string]any{
+			{"category": "alpha", "cnt": int64(2), "total_amount": 20.0, "avg_amount": 10.0},
+			{"category": "beta", "cnt": int64(2), "total_amount": 40.0, "avg_amount": 20.0},
+			{"category": "gamma", "cnt": int64(2), "total_amount": 60.0, "avg_amount": 30.0},
+		},
+	}
+	if !verifyM4OLAPPlanResult(valid, expCount, expSum) {
+		t.Fatalf("verifyM4OLAPPlanResult(valid) = false, want true")
+	}
+
+	dupAlpha := distexec.PlanResult{
+		Rows: []map[string]any{
+			{"category": "alpha", "cnt": int64(2), "total_amount": 20.0, "avg_amount": 10.0},
+			{"category": "alpha", "cnt": int64(2), "total_amount": 20.0, "avg_amount": 10.0},
+			{"category": "beta", "cnt": int64(2), "total_amount": 40.0, "avg_amount": 20.0},
+		},
+	}
+	if verifyM4OLAPPlanResult(dupAlpha, expCount, expSum) {
+		t.Fatalf("verifyM4OLAPPlanResult(duplicate alpha missing gamma) = true, want false")
+	}
+}
+
+func TestResolveM4ElleEDNPath_DirectoryAndFileSupport(t *testing.T) {
+	if got := ResolveM4ElleEDNPath("   "); got != "" {
+		t.Fatalf("ResolveM4ElleEDNPath(blank) = %q, want empty", got)
+	}
+	dir := t.TempDir()
+	wantDirFile := filepath.Join(dir, "m4_elle_history.edn")
+	if got := ResolveM4ElleEDNPath(dir); got != wantDirFile {
+		t.Fatalf("ResolveM4ElleEDNPath(existing dir) = %q, want %q", got, wantDirFile)
+	}
+	trailing := filepath.Join(dir, "newdir") + string(os.PathSeparator)
+	wantTrailing := filepath.Join(dir, "newdir", "m4_elle_history.edn")
+	if got := ResolveM4ElleEDNPath(trailing); got != wantTrailing {
+		t.Fatalf("ResolveM4ElleEDNPath(trailing slash dir) = %q, want %q", got, wantTrailing)
+	}
+	explicit := filepath.Join(dir, "custom.edn")
+	if got := ResolveM4ElleEDNPath(explicit); got != explicit {
+		t.Fatalf("ResolveM4ElleEDNPath(explicit file) = %q, want %q", got, explicit)
 	}
 }
 

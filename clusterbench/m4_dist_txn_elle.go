@@ -139,19 +139,20 @@ type M4ElleOp struct {
 // M4ElleTxn records one transactional invocation/completion for Elle checking
 // and Jepsen Elle EDN export.
 type M4ElleTxn struct {
-	TxnID     int64      `json:"txn_id"`
-	ClientID  int        `json:"client_id"`
-	StartNS   int64      `json:"start_ns"`
-	EndNS     int64      `json:"end_ns"`
-	Committed bool       `json:"committed"`
-	Ambiguous bool       `json:"ambiguous,omitempty"` // emits :info and retires :process
-	Ops       []M4ElleOp `json:"ops"`
+	TxnID      int64      `json:"txn_id"`
+	ClientID   int        `json:"client_id"`
+	StartNS    int64      `json:"start_ns"`
+	EndNS      int64      `json:"end_ns"`
+	Committed  bool       `json:"committed"`
+	Ambiguous  bool       `json:"ambiguous,omitempty"`   // emits :info and retires :process
+	FinalAudit bool       `json:"final_audit,omitempty"` // explicit end-of-run read-all audit for lost-append completeness
+	Ops        []M4ElleOp `json:"ops"`
 }
 
 // M4ElleAnomaly reports a detected transactional isolation or strict
 // serializability violation.
 type M4ElleAnomaly struct {
-	Kind   string `json:"kind"` // G0, G1a, G1b, G1c, G-single, G2, strict-1SR
+	Kind   string `json:"kind"` // G0, G1a, G1b, G1c, G-single, G2, strict-1SR, internal
 	Detail string `json:"detail"`
 }
 
@@ -165,7 +166,8 @@ const (
 )
 
 // CheckM4ElleHistory verifies Adya isolation anomalies (G0, G1a, G1b, G1c,
-// G-single, lost committed appends) and—when strictSSI is true—G2 write-skew
+// G-single, internal read-your-writes consistency, lost committed appends
+// against FinalAudit observations) and—when strictSSI is true—G2 write-skew
 // cycles and strict-1SR real-time order violations across combined rw-register
 // and list-append transactional histories.
 func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
@@ -211,24 +213,32 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 		}
 	}
 
-	// Promote ambiguous (:info) transactions whose writes were observed by a
-	// committed transaction (standard Jepsen Elle :info semantics).
-	for _, tx := range txns {
-		if !tx.Committed {
-			continue
-		}
-		for _, op := range tx.Ops {
-			switch op.Kind {
-			case M4ElleReadList:
-				for _, v := range op.ObservedList {
-					if wm, ok := writers[v]; ok && txns[wm.txnIdx].Ambiguous {
-						effectiveCommitted[wm.txnIdx] = true
+	// Promote ambiguous (:info) transactions whose writes were observed by an
+	// effectively committed transaction, iterating to a fixed point so chains
+	// (ambiguous A -> ambiguous B -> committed reader) are fully promoted.
+	// Validate both key and op kind so mismatched writes never promote an
+	// unrelated ambiguous transaction.
+	for changed := true; changed; {
+		changed = false
+		for i, tx := range txns {
+			if !effectiveCommitted[i] {
+				continue
+			}
+			for _, op := range tx.Ops {
+				switch op.Kind {
+				case M4ElleReadList:
+					for _, v := range op.ObservedList {
+						if wm, ok := writers[v]; ok && wm.key == op.Key && wm.isAppend && txns[wm.txnIdx].Ambiguous && !effectiveCommitted[wm.txnIdx] {
+							effectiveCommitted[wm.txnIdx] = true
+							changed = true
+						}
 					}
-				}
-			case M4ElleReadReg:
-				if op.HasObservedReg {
-					if wm, ok := writers[op.ObservedReg]; ok && txns[wm.txnIdx].Ambiguous {
-						effectiveCommitted[wm.txnIdx] = true
+				case M4ElleReadReg:
+					if op.HasObservedReg {
+						if wm, ok := writers[op.ObservedReg]; ok && wm.key == op.Key && !wm.isAppend && txns[wm.txnIdx].Ambiguous && !effectiveCommitted[wm.txnIdx] {
+							effectiveCommitted[wm.txnIdx] = true
+							changed = true
+						}
 					}
 				}
 			}
@@ -248,7 +258,21 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 
 	keyObservedLists := make(map[string][][]int)
 	regWritersByKey := make(map[string][]int)
-	regWW := make(map[string]map[int][]int)
+	regWriterSeen := make(map[txnKey]bool)
+	regWW := make(map[string]map[int]map[int]struct{})
+	addRegWW := func(key string, from, to int) {
+		if from == to || !effectiveCommitted[from] || !effectiveCommitted[to] {
+			return
+		}
+		addEdge(from, to, m4EdgeWW)
+		if regWW[key] == nil {
+			regWW[key] = make(map[int]map[int]struct{})
+		}
+		if regWW[key][from] == nil {
+			regWW[key][from] = make(map[int]struct{})
+		}
+		regWW[key][from][to] = struct{}{}
+	}
 
 	for i, tx := range txns {
 		if !effectiveCommitted[i] {
@@ -256,24 +280,56 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 		}
 		lastReadReg := make(map[string]int)
 		hasLastReadReg := make(map[string]bool)
+		ownRegVal := make(map[string]int)
+		hasOwnReg := make(map[string]bool)
+		ownAppends := make(map[string][]int)
+		ownAppendSet := make(map[string]map[int]bool)
+
 		for _, op := range tx.Ops {
 			switch op.Kind {
+			case M4ElleAppend:
+				ownAppends[op.Key] = append(ownAppends[op.Key], op.Val)
+				if ownAppendSet[op.Key] == nil {
+					ownAppendSet[op.Key] = make(map[int]bool)
+				}
+				ownAppendSet[op.Key][op.Val] = true
 			case M4ElleWriteReg:
-				regWritersByKey[op.Key] = append(regWritersByKey[op.Key], i)
+				if tk := (txnKey{txnIdx: i, key: op.Key}); !regWriterSeen[tk] {
+					regWriterSeen[tk] = true
+					regWritersByKey[op.Key] = append(regWritersByKey[op.Key], i)
+				}
 				if hasLastReadReg[op.Key] {
 					prevVal := lastReadReg[op.Key]
-					if wm, ok := writers[prevVal]; ok && wm.txnIdx != i {
-						addEdge(wm.txnIdx, i, m4EdgeWW)
-						if regWW[op.Key] == nil {
-							regWW[op.Key] = make(map[int][]int)
-						}
-						regWW[op.Key][wm.txnIdx] = append(regWW[op.Key][wm.txnIdx], i)
+					if wm, ok := writers[prevVal]; ok && wm.key == op.Key && !wm.isAppend && wm.txnIdx != i {
+						addRegWW(op.Key, wm.txnIdx, i)
 					}
 				}
+				ownRegVal[op.Key] = op.Val
+				hasOwnReg[op.Key] = true
 			case M4ElleReadList:
 				obsSet := make(map[int]bool, len(op.ObservedList))
 				for _, v := range op.ObservedList {
 					obsSet[v] = true
+				}
+				// Transaction-internal consistency: any prior appends by this txn
+				// to op.Key must appear as the suffix of op.ObservedList in order.
+				if own := ownAppends[op.Key]; len(own) > 0 {
+					consistent := len(op.ObservedList) >= len(own)
+					if consistent {
+						base := len(op.ObservedList) - len(own)
+						for k, v := range own {
+							if op.ObservedList[base+k] != v {
+								consistent = false
+								break
+							}
+						}
+					}
+					if !consistent {
+						anomalies = append(anomalies, M4ElleAnomaly{
+							Kind:   "internal",
+							Detail: fmt.Sprintf("txn %d list read %v on %s contradicts own prior appends %v", i, op.ObservedList, op.Key, own),
+						})
+					}
 				}
 				for idx, v := range op.ObservedList {
 					wm, ok := writers[v]
@@ -284,10 +340,23 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 						})
 						continue
 					}
+					if wm.key != op.Key || !wm.isAppend {
+						anomalies = append(anomalies, M4ElleAnomaly{
+							Kind:   "G1a",
+							Detail: fmt.Sprintf("txn %d read mismatched list value %d (written as append=%v on %s by txn %d) on %s", i, v, wm.isAppend, wm.key, wm.txnIdx, op.Key),
+						})
+						continue
+					}
 					if !effectiveCommitted[wm.txnIdx] {
 						anomalies = append(anomalies, M4ElleAnomaly{
 							Kind:   "G1a",
 							Detail: fmt.Sprintf("txn %d read aborted list value %d from txn %d on %s", i, v, wm.txnIdx, op.Key),
+						})
+					}
+					if wm.txnIdx == i && !ownAppendSet[op.Key][v] {
+						anomalies = append(anomalies, M4ElleAnomaly{
+							Kind:   "internal",
+							Detail: fmt.Sprintf("txn %d read its own future list append %d on %s before appending it", i, v, op.Key),
 						})
 					}
 					if wm.txnIdx != i && !wm.isFinal {
@@ -300,7 +369,7 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 					}
 					addEdge(wm.txnIdx, i, m4EdgeWR)
 					if idx > 0 {
-						if prevWM, pok := writers[op.ObservedList[idx-1]]; pok {
+						if prevWM, pok := writers[op.ObservedList[idx-1]]; pok && prevWM.key == op.Key && prevWM.isAppend {
 							addEdge(prevWM.txnIdx, wm.txnIdx, m4EdgeWW)
 						}
 					}
@@ -309,6 +378,17 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 					keyObservedLists[op.Key] = append(keyObservedLists[op.Key], append([]int(nil), op.ObservedList...))
 				}
 			case M4ElleReadReg:
+				// Transaction-internal consistency: reading after an earlier write
+				// to the same register in the same txn must observe that value.
+				if hasOwnReg[op.Key] {
+					want := ownRegVal[op.Key]
+					if !op.HasObservedReg || op.ObservedReg != want {
+						anomalies = append(anomalies, M4ElleAnomaly{
+							Kind:   "internal",
+							Detail: fmt.Sprintf("txn %d register read (present=%v val=%d) on %s contradicts own prior write %d", i, op.HasObservedReg, op.ObservedReg, op.Key, want),
+						})
+					}
+				}
 				if op.HasObservedReg {
 					lastReadReg[op.Key] = op.ObservedReg
 					hasLastReadReg[op.Key] = true
@@ -318,11 +398,22 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 							Kind:   "G1a",
 							Detail: fmt.Sprintf("txn %d read unknown register value %d on %s", i, op.ObservedReg, op.Key),
 						})
+					} else if wm.key != op.Key || wm.isAppend {
+						anomalies = append(anomalies, M4ElleAnomaly{
+							Kind:   "G1a",
+							Detail: fmt.Sprintf("txn %d read mismatched register value %d (written as append=%v on %s by txn %d) on %s", i, op.ObservedReg, wm.isAppend, wm.key, wm.txnIdx, op.Key),
+						})
 					} else {
 						if !effectiveCommitted[wm.txnIdx] {
 							anomalies = append(anomalies, M4ElleAnomaly{
 								Kind:   "G1a",
 								Detail: fmt.Sprintf("txn %d read aborted register value %d from txn %d on %s", i, op.ObservedReg, wm.txnIdx, op.Key),
+							})
+						}
+						if wm.txnIdx == i && (!hasOwnReg[op.Key] || ownRegVal[op.Key] != op.ObservedReg) {
+							anomalies = append(anomalies, M4ElleAnomaly{
+								Kind:   "internal",
+								Detail: fmt.Sprintf("txn %d read its own future register write %d on %s before writing it", i, op.ObservedReg, op.Key),
 							})
 						}
 						if wm.txnIdx != i && !wm.isFinal {
@@ -335,6 +426,53 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 					}
 				} else {
 					hasLastReadReg[op.Key] = false
+				}
+			}
+		}
+	}
+
+	// In strict mode, derive real-time WW version edges between non-overlapping
+	// register writers on the same key BEFORE deriving register RW edges so
+	// blind register writes (write r/0=1 [10,20]; write r/0=2 [30,40]; read r/0=1 [50,60])
+	// are caught as strict-1SR violations. Never use an ambiguous writer's EndNS
+	// as a commit-effect upper bound, and leave overlapping writers unordered.
+	if strictSSI {
+		for key, wList := range regWritersByKey {
+			if len(wList) < 2 {
+				continue
+			}
+			sortedW := append([]int(nil), wList...)
+			sort.Slice(sortedW, func(i, j int) bool {
+				return txns[sortedW[i]].StartNS < txns[sortedW[j]].StartNS
+			})
+			for _, a := range sortedW {
+				if txns[a].Ambiguous || txns[a].StartNS <= 0 || txns[a].EndNS < txns[a].StartNS {
+					continue
+				}
+				aEnd := txns[a].EndNS
+				// Scan minimal non-overlapping successors b (b.StartNS > aEnd) in
+				// ascending StartNS order; once b.StartNS exceeds the earliest
+				// non-ambiguous successor's EndNS, b is transitively reachable via
+				// that intermediate writer's own WW edges.
+				pos := sort.Search(len(sortedW), func(k int) bool {
+					return txns[sortedW[k]].StartNS > aEnd
+				})
+				var minNonAmbigEnd int64 = math.MaxInt64
+				for k := pos; k < len(sortedW); k++ {
+					b := sortedW[k]
+					if b == a || txns[b].StartNS <= 0 {
+						continue
+					}
+					if !txns[b].Ambiguous && txns[b].EndNS < txns[b].StartNS {
+						continue
+					}
+					if txns[b].StartNS > minNonAmbigEnd {
+						break
+					}
+					addRegWW(key, a, b)
+					if !txns[b].Ambiguous && txns[b].EndNS < minNonAmbigEnd {
+						minNonAmbigEnd = txns[b].EndNS
+					}
 				}
 			}
 		}
@@ -355,8 +493,8 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 				for _, wIdx := range regWritersByKey[op.Key] {
 					addEdge(i, wIdx, m4EdgeRW)
 				}
-			} else if wm, ok := writers[op.ObservedReg]; ok {
-				for _, wNext := range regWW[op.Key][wm.txnIdx] {
+			} else if wm, ok := writers[op.ObservedReg]; ok && wm.key == op.Key && !wm.isAppend {
+				for wNext := range regWW[op.Key][wm.txnIdx] {
 					addEdge(i, wNext, m4EdgeRW)
 				}
 			}
@@ -411,7 +549,7 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 			longest := longestByKey[op.Key]
 			if len(op.ObservedList) < len(longest) {
 				nextVal := longest[len(op.ObservedList)]
-				if wNext, ok := writers[nextVal]; ok {
+				if wNext, ok := writers[nextVal]; ok && wNext.key == op.Key && wNext.isAppend {
 					addEdge(i, wNext.txnIdx, m4EdgeRW)
 				}
 			} else if len(op.ObservedList) == 0 && len(longest) == 0 {
@@ -422,15 +560,29 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 		}
 	}
 
-	// Lost-update completeness: every committed append MUST appear in its key's
-	// final observed longest list (when the key has been observed).
-	longestSets := make(map[string]map[int]bool, len(longestByKey))
-	for key, l := range longestByKey {
-		s := make(map[int]bool, len(l))
-		for _, v := range l {
-			s[v] = true
+	// Lost-update completeness: every committed append MUST appear in any
+	// explicitly marked FinalAudit observation of its key (not arbitrary
+	// intermediate reads, so valid serial histories like append 1; read [1];
+	// append 2 without a final audit are not falsely flagged).
+	finalListByKey := make(map[string][]int)
+	finalListSets := make(map[string]map[int]bool)
+	for i, tx := range txns {
+		if !effectiveCommitted[i] || !tx.FinalAudit {
+			continue
 		}
-		longestSets[key] = s
+		for _, op := range tx.Ops {
+			if op.Kind != M4ElleReadList {
+				continue
+			}
+			if prev, ok := finalListByKey[op.Key]; !ok || len(op.ObservedList) >= len(prev) {
+				finalListByKey[op.Key] = op.ObservedList
+				s := make(map[int]bool, len(op.ObservedList))
+				for _, v := range op.ObservedList {
+					s[v] = true
+				}
+				finalListSets[op.Key] = s
+			}
+		}
 	}
 	for i, tx := range txns {
 		if !effectiveCommitted[i] {
@@ -438,10 +590,10 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 		}
 		for _, op := range tx.Ops {
 			if op.Kind == M4ElleAppend {
-				if lset, hasObs := longestSets[op.Key]; hasObs && !lset[op.Val] {
+				if lset, hasFinal := finalListSets[op.Key]; hasFinal && !lset[op.Val] {
 					anomalies = append(anomalies, M4ElleAnomaly{
 						Kind:   "G-single",
-						Detail: fmt.Sprintf("lost committed append %d from txn %d on %s (missing from final list %v)", op.Val, i, op.Key, longestByKey[op.Key]),
+						Detail: fmt.Sprintf("lost committed append %d from txn %d on %s (missing from final audit list %v)", op.Val, i, op.Key, finalListByKey[op.Key]),
 					})
 				}
 			}
@@ -531,16 +683,19 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 		}
 
 		// Strict-1SR real-time precedence check without O(N^2) dense edge blowup:
-		// Sort committed txns by EndNS. For every data-dependency edge (u -> v)
-		// in (ww|wr|rw), if txns[v].EndNS < txns[u].StartNS then v completed
-		// strictly before u started (direct 2-node RT cycle!). Furthermore, for
-		// compact histories (<= 2500 committed txns), add sparse predecessor RT
-		// chain edges (linking each txn to the latest-finishing txn before its
-		// StartNS) and check full (ww|wr|rw|rt) acyclicity!
+		// Never treat an ambiguous (:info) transaction's EndNS as a real-time
+		// commit-effect upper bound (only its StartNS is a valid lower bound).
 		committedOrder := make([]int, 0, len(txns))
+		completedPreds := make([]int, 0, len(txns))
 		for i := range txns {
-			if effectiveCommitted[i] && txns[i].StartNS > 0 && txns[i].EndNS >= txns[i].StartNS {
+			if !effectiveCommitted[i] || txns[i].StartNS <= 0 {
+				continue
+			}
+			if txns[i].Ambiguous {
 				committedOrder = append(committedOrder, i)
+			} else if txns[i].EndNS >= txns[i].StartNS {
+				committedOrder = append(committedOrder, i)
+				completedPreds = append(completedPreds, i)
 			}
 		}
 		directRTViolation := false
@@ -549,7 +704,7 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 				if ek&(m4EdgeWW|m4EdgeWR|m4EdgeRW) == 0 {
 					continue
 				}
-				if txns[v].EndNS > 0 && txns[u].StartNS > 0 && txns[v].EndNS < txns[u].StartNS {
+				if !txns[v].Ambiguous && txns[v].StartNS > 0 && txns[v].EndNS >= txns[v].StartNS && txns[u].StartNS > 0 && txns[v].EndNS < txns[u].StartNS {
 					anomalies = append(anomalies, M4ElleAnomaly{
 						Kind:   "strict-1SR",
 						Detail: fmt.Sprintf("real-time violation: txn %d ended (%d) before txn %d started (%d) yet %d -> %d", v, txns[v].EndNS, u, txns[u].StartNS, u, v),
@@ -562,19 +717,17 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 				break
 			}
 		}
-		if !directRTViolation && len(committedOrder) > 1 {
-			// Build transitive-reduction RT graph via end-time sorted spine:
-			// Every txn u connects to the immediate next txn in end-time order
-			// if needed, and to the latest txn finishing before u.StartNS.
-			// Actually, exact real-time precedence on intervals [s_i, e_i]:
-			// add edges from every committed txn a to b when a.EndNS < b.StartNS
-			// using interval-DAG nodes (one synthetic node per unique EndNS bucket)
-			// so the full RT graph has O(N) edges and detects ALL multi-hop RT cycles!
+		if !directRTViolation && len(completedPreds) > 0 && len(committedOrder) > 1 {
+			// Exact real-time precedence on intervals: add edges from every
+			// non-ambiguous completed txn a to every effectively committed txn b
+			// when a.EndNS < b.StartNS using interval-DAG nodes (one synthetic
+			// node per unique EndNS bucket) so the full RT graph has O(N) edges
+			// and detects ALL multi-hop RT cycles!
 			type endBucket struct {
 				endNS int64
 				txns  []int
 			}
-			byEnd := append([]int(nil), committedOrder...)
+			byEnd := append([]int(nil), completedPreds...)
 			sort.Slice(byEnd, func(i, j int) bool {
 				return txns[byEnd[i]].EndNS < txns[byEnd[j]].EndNS
 			})
@@ -608,7 +761,7 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 			}
 			for _, v := range committedOrder {
 				s := txns[v].StartNS
-				// Find largest bucket with endNS < s.
+				// Find largest non-ambiguous bucket with endNS < s.
 				pos := sort.Search(len(buckets), func(i int) bool {
 					return buckets[i].endNS >= s
 				}) - 1
@@ -644,6 +797,23 @@ func CheckM4ElleHistory(txns []M4ElleTxn, strictSSI bool) []M4ElleAnomaly {
 	}
 
 	return anomalies
+}
+
+// ResolveM4ElleEDNPath resolves an Elle EDN output path, preserving explicit
+// file paths while expanding existing directories (or paths ending in a path
+// separator) to <dir>/m4_elle_history.edn.
+func ResolveM4ElleEDNPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if strings.HasSuffix(p, string(os.PathSeparator)) || strings.HasSuffix(p, "/") {
+		return filepath.Join(p, "m4_elle_history.edn")
+	}
+	if info, err := os.Stat(p); err == nil && info.IsDir() {
+		return filepath.Join(p, "m4_elle_history.edn")
+	}
+	return p
 }
 
 // WriteM4ElleEDN writes a valid Jepsen Elle EDN history (one EDN map per line
@@ -987,38 +1157,39 @@ type M4ParallelCommitResult struct {
 // flash-sale inventory & wallet conservation + Jepsen Elle rw-register &
 // list-append strict serializability under range splits, shard fault, and HLC skew).
 type M4FlashSaleElleResult struct {
-	Shards              int                     `json:"shards"`
-	SKUs                int                     `json:"skus"`
-	Users               int                     `json:"users"`
-	Concurrency         int                     `json:"concurrency"`
-	AttemptedTxns       int64                   `json:"attempted_txns"`
-	SoldCount           int64                   `json:"sold_count"`
-	RestockedCount      int64                   `json:"restocked_count"`
-	OutOfStockCount     int64                   `json:"out_of_stock_count"`
-	ConflictAborts      int64                   `json:"conflict_aborts"`
-	Deadlocks           int64                   `json:"deadlocks"`
-	FatalErrors         int64                   `json:"fatal_errors"`
-	DoubleSells         int64                   `json:"double_sells"`
-	BalanceLeaks        int64                   `json:"balance_leaks"`
-	FlashSaleOpsPerSec  float64                 `json:"flash_sale_ops_per_sec"`
-	FlashSaleLatency    M1LatencySummary        `json:"flash_sale_latency"`
-	Conservation        M4FlashSaleConservation `json:"conservation"`
-	ConservationPassed  bool                    `json:"conservation_passed"`
-	ElleAttemptedTxns   int                     `json:"elle_attempted_txns"`
-	ElleCommittedTxns   int                     `json:"elle_committed_txns"`
-	ElleAmbiguousTxns   int                     `json:"elle_ambiguous_txns"`
-	ElleNemesisEvents   int                     `json:"elle_nemesis_events"`
-	ElleSplitsExecuted  int                     `json:"elle_splits_executed"`
-	ElleClockSkews      int                     `json:"elle_clock_skews"`
-	ElleAnomalies       int                     `json:"elle_anomalies"`
-	ElleAnomalyDetails  []string                `json:"elle_anomaly_details,omitempty"`
-	ElleEDNPath         string                  `json:"elle_edn_path,omitempty"`
-	EllePassed          bool                    `json:"elle_passed"`
-	ParallelCommits     int64                   `json:"parallel_commits"`
-	SingleRangeFastPath int64                   `json:"single_range_fast_path"`
-	AsyncResolved       int64                   `json:"async_resolved"`
-	TelemetryValid      bool                    `json:"telemetry_valid"`
-	GatePassed          bool                    `json:"gate_passed"`
+	Shards                    int                     `json:"shards"`
+	SKUs                      int                     `json:"skus"`
+	Users                     int                     `json:"users"`
+	Concurrency               int                     `json:"concurrency"`
+	AttemptedTxns             int64                   `json:"attempted_txns"`
+	SoldCount                 int64                   `json:"sold_count"`
+	RestockedCount            int64                   `json:"restocked_count"`
+	OutOfStockCount           int64                   `json:"out_of_stock_count"`
+	ConflictAborts            int64                   `json:"conflict_aborts"`
+	Deadlocks                 int64                   `json:"deadlocks"`
+	FatalErrors               int64                   `json:"fatal_errors"`
+	DoubleSells               int64                   `json:"double_sells"`
+	BalanceLeaks              int64                   `json:"balance_leaks"`
+	FlashSaleOpsPerSec        float64                 `json:"flash_sale_ops_per_sec"`
+	FlashSaleLatency          M1LatencySummary        `json:"flash_sale_latency"`
+	Conservation              M4FlashSaleConservation `json:"conservation"`
+	ConservationPassed        bool                    `json:"conservation_passed"`
+	ElleAttemptedTxns         int                     `json:"elle_attempted_txns"`
+	ElleCommittedTxns         int                     `json:"elle_committed_txns"`
+	ElleAmbiguousTxns         int                     `json:"elle_ambiguous_txns"`
+	ElleNemesisEvents         int                     `json:"elle_nemesis_events"`
+	ElleNemesisDuringWorkload int                     `json:"elle_nemesis_during_workload"`
+	ElleSplitsExecuted        int                     `json:"elle_splits_executed"`
+	ElleClockSkews            int                     `json:"elle_clock_skews"`
+	ElleAnomalies             int                     `json:"elle_anomalies"`
+	ElleAnomalyDetails        []string                `json:"elle_anomaly_details,omitempty"`
+	ElleEDNPath               string                  `json:"elle_edn_path,omitempty"`
+	EllePassed                bool                    `json:"elle_passed"`
+	ParallelCommits           int64                   `json:"parallel_commits"`
+	SingleRangeFastPath       int64                   `json:"single_range_fast_path"`
+	AsyncResolved             int64                   `json:"async_resolved"`
+	TelemetryValid            bool                    `json:"telemetry_valid"`
+	GatePassed                bool                    `json:"gate_passed"`
 }
 
 // M4SIVsSSIResult captures Gate M4-G3 (read-heavy 8R+2W across 4 shards under
@@ -1075,6 +1246,7 @@ type M4ZeroCopyCloneResult struct {
 type M4QueryOnlyIsolationResult struct {
 	TopologyDisclosure       string           `json:"topology_disclosure"`
 	OLTPRanges               int              `json:"oltp_ranges"`
+	OLAPRanges               int              `json:"olap_ranges"`
 	OLTPWorkers              int              `json:"oltp_workers"`
 	OLAPWorkers              int              `json:"olap_workers"`
 	AlternatingPairs         int              `json:"alternating_pairs"`
@@ -1213,7 +1385,8 @@ func ValidateM4Report(rep *M4SuiteReport) error {
 				return fmt.Errorf("m4 report: missing M4-G2 FlashSaleElle result")
 			}
 			if !r.TelemetryValid {
-				return fmt.Errorf("m4 report: M4-G2 TelemetryValid=false")
+				return fmt.Errorf("m4 report: M4-G2 TelemetryValid=false (attempted=%d sold=%d elle_committed=%d nemesis=%d nemesis_during_workload=%d)",
+					r.AttemptedTxns, r.SoldCount, r.ElleCommittedTxns, r.ElleNemesisEvents, r.ElleNemesisDuringWorkload)
 			}
 			if r.DoubleSells != 0 || r.BalanceLeaks != 0 || r.Deadlocks != 0 || r.FatalErrors != 0 || !r.ConservationPassed {
 				return fmt.Errorf("m4 report: M4-G2 flash-sale safety violation (double_sells=%d balance_leaks=%d deadlocks=%d fatal=%d passed=%v)",
@@ -2636,7 +2809,8 @@ func RunM4FlashSaleElleCell(ctx context.Context, cfg M4Config) (*M4FlashSaleElle
 	telemetryValid := attemptedTxns.Load() >= int64(targetFlashTxns) &&
 		soldCount.Load() > 0 &&
 		elleRes.committedTxns > 0 &&
-		elleRes.nemesisEvents > 0
+		elleRes.nemesisEvents > 0 &&
+		elleRes.nemesisDuringWorkload > 0
 
 	gatePassed := telemetryValid &&
 		conservationPassed &&
@@ -2652,50 +2826,52 @@ func RunM4FlashSaleElleCell(ctx context.Context, cfg M4Config) (*M4FlashSaleElle
 	}
 
 	return &M4FlashSaleElleResult{
-		Shards:              4,
-		SKUs:                numSKUs,
-		Users:               numUsers,
-		Concurrency:         concurrency,
-		AttemptedTxns:       attemptedTxns.Load(),
-		SoldCount:           soldCount.Load(),
-		RestockedCount:      restockedCount.Load(),
-		OutOfStockCount:     outOfStockCount.Load(),
-		ConflictAborts:      conflictAborts.Load(),
-		Deadlocks:           deadlocks.Load(),
-		FatalErrors:         fatalErrors.Load(),
-		DoubleSells:         doubleSells,
-		BalanceLeaks:        balanceLeaks,
-		FlashSaleOpsPerSec:  opsPerSec,
-		FlashSaleLatency:    ComputeM1LatencySummary(allLats),
-		Conservation:        conservation,
-		ConservationPassed:  conservationPassed,
-		ElleAttemptedTxns:   elleRes.attemptedTxns,
-		ElleCommittedTxns:   elleRes.committedTxns,
-		ElleAmbiguousTxns:   elleRes.ambiguousTxns,
-		ElleNemesisEvents:   elleRes.nemesisEvents,
-		ElleSplitsExecuted:  elleRes.splitsExecuted,
-		ElleClockSkews:      elleRes.clockSkews,
-		ElleAnomalies:       len(elleRes.anomalies),
-		ElleAnomalyDetails:  details,
-		ElleEDNPath:         elleRes.ednPath,
-		EllePassed:          len(elleRes.anomalies) == 0,
-		ParallelCommits:     fsStats.ParallelCommits,
-		SingleRangeFastPath: fsStats.SingleRangeFastPath,
-		AsyncResolved:       fsStats.AsyncResolved,
-		TelemetryValid:      telemetryValid,
-		GatePassed:          gatePassed,
+		Shards:                    4,
+		SKUs:                      numSKUs,
+		Users:                     numUsers,
+		Concurrency:               concurrency,
+		AttemptedTxns:             attemptedTxns.Load(),
+		SoldCount:                 soldCount.Load(),
+		RestockedCount:            restockedCount.Load(),
+		OutOfStockCount:           outOfStockCount.Load(),
+		ConflictAborts:            conflictAborts.Load(),
+		Deadlocks:                 deadlocks.Load(),
+		FatalErrors:               fatalErrors.Load(),
+		DoubleSells:               doubleSells,
+		BalanceLeaks:              balanceLeaks,
+		FlashSaleOpsPerSec:        opsPerSec,
+		FlashSaleLatency:          ComputeM1LatencySummary(allLats),
+		Conservation:              conservation,
+		ConservationPassed:        conservationPassed,
+		ElleAttemptedTxns:         elleRes.attemptedTxns,
+		ElleCommittedTxns:         elleRes.committedTxns,
+		ElleAmbiguousTxns:         elleRes.ambiguousTxns,
+		ElleNemesisEvents:         elleRes.nemesisEvents,
+		ElleNemesisDuringWorkload: elleRes.nemesisDuringWorkload,
+		ElleSplitsExecuted:        elleRes.splitsExecuted,
+		ElleClockSkews:            elleRes.clockSkews,
+		ElleAnomalies:             len(elleRes.anomalies),
+		ElleAnomalyDetails:        details,
+		ElleEDNPath:               elleRes.ednPath,
+		EllePassed:                len(elleRes.anomalies) == 0,
+		ParallelCommits:           fsStats.ParallelCommits,
+		SingleRangeFastPath:       fsStats.SingleRangeFastPath,
+		AsyncResolved:             fsStats.AsyncResolved,
+		TelemetryValid:            telemetryValid,
+		GatePassed:                gatePassed,
 	}, nil
 }
 
 type m4ElleRunSummary struct {
-	attemptedTxns  int
-	committedTxns  int
-	ambiguousTxns  int
-	nemesisEvents  int
-	splitsExecuted int
-	clockSkews     int
-	anomalies      []M4ElleAnomaly
-	ednPath        string
+	attemptedTxns         int
+	committedTxns         int
+	ambiguousTxns         int
+	nemesisEvents         int
+	nemesisDuringWorkload int
+	splitsExecuted        int
+	clockSkews            int
+	anomalies             []M4ElleAnomaly
+	ednPath               string
 }
 
 func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, targetTxns int, seed int64) (*m4ElleRunSummary, error) {
@@ -2807,22 +2983,64 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 		workers = 16
 	}
 	var (
-		nextVal   atomic.Int64
-		attempted atomic.Int64
-		txnSeq    atomic.Int64
-		histMu    sync.Mutex
-		history   = make([]M4ElleTxn, 0, targetTxns+16)
-		nemEvents = make([]NemesisEvent, 0, 16)
-		splits    atomic.Int64
-		skews     atomic.Int64
+		nextVal           atomic.Int64
+		attempted         atomic.Int64
+		completed         atomic.Int64
+		txnSeq            atomic.Int64
+		histMu            sync.Mutex
+		history           = make([]M4ElleTxn, 0, targetTxns+16)
+		nemEvents         = make([]NemesisEvent, 0, 16)
+		nemDuringWorkload atomic.Int64
+		splits            atomic.Int64
+		skews             atomic.Int64
 	)
+
+	// Stage gates synchronize nemesis actions with active workload slots so
+	// splits, HLC skew, and transient shard faults genuinely overlap running
+	// transactions without ever deadlocking even on small smoke runs:
+	//   slots 1..s1      : free -> satisfy completed >= s1 -> triggers Stage 1 & 2
+	//   slots s1+1..s2   : wait stage1Started -> satisfy completed >= s2 -> triggers Stage 3
+	//   slots s2+1..s3   : wait stage2Done    -> run under +40ms HLC skew -> satisfy completed >= s3 -> triggers Stage 4
+	//   slots s3+1..s4   : wait stage3Started -> run during/after elle-2 fault
+	//   slots s4+1..N    : wait stage4Started -> run during/after elle-2 split & recovery
+	var s1, s2, s3, s4 int64
+	if targetTxns >= 5 {
+		s1 = int64(targetTxns) / 5
+		s2 = int64(targetTxns) * 2 / 5
+		s3 = int64(targetTxns) * 3 / 5
+		s4 = int64(targetTxns) * 4 / 5
+	}
+	stage1Started := make(chan struct{})
+	stage2Done := make(chan struct{})
+	stage3Started := make(chan struct{})
+	stage4Started := make(chan struct{})
+	progressCh := make(chan struct{}, 1)
+	notifyProgress := func() {
+		select {
+		case progressCh <- struct{}{}:
+		default:
+		}
+	}
+	var closeS1, closeS2, closeS3, closeS4 sync.Once
+	releaseS1 := func() { closeS1.Do(func() { close(stage1Started) }) }
+	releaseS2 := func() { closeS2.Do(func() { close(stage2Done) }) }
+	releaseS3 := func() { closeS3.Do(func() { close(stage3Started) }) }
+	releaseS4 := func() { closeS4.Do(func() { close(stage4Started) }) }
 
 	nemCtx, nemCancel := context.WithCancel(ctx)
 	var nemWG sync.WaitGroup
 	nemWG.Add(1)
 	go func() {
 		defer nemWG.Done()
+		defer releaseS1()
+		defer releaseS2()
+		defer releaseS3()
+		defer releaseS4()
+
 		recordNem := func(action, phase, detail string) {
+			if attempted.Load() > 0 && completed.Load() < int64(targetTxns) {
+				nemDuringWorkload.Add(1)
+			}
 			histMu.Lock()
 			nemEvents = append(nemEvents, NemesisEvent{
 				TimeNS: time.Now().UnixNano(),
@@ -2832,13 +3050,15 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 			})
 			histMu.Unlock()
 		}
-		waitProgress := func(target int64) bool {
-			if target < 1 {
-				target = 1
+		waitCompleted := func(target int64) bool {
+			if target <= 0 {
+				return true
 			}
-			for attempted.Load() < target {
-				t := time.NewTimer(500 * time.Microsecond)
+			for completed.Load() < target {
+				t := time.NewTimer(2 * time.Millisecond)
 				select {
+				case <-progressCh:
+					t.Stop()
 				case <-t.C:
 				case <-nemCtx.Done():
 					t.Stop()
@@ -2848,11 +3068,12 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 			return true
 		}
 
-		// 1. Live Range Split mid-txn on elle-0 at "l/1" (at ~20% progress).
-		if !waitProgress(int64(targetTxns) / 5) {
+		// 1. Live Range Split mid-txn on elle-0 at "l/1" (at ~20% completed).
+		if !waitCompleted(s1) {
 			return
 		}
 		recordNem("range-split", "start", "split elle-0 at l/1")
+		releaseS1()
 		if ls, err := newStore("elle-0L"); err == nil {
 			if rs, err := newStore("elle-0R"); err == nil {
 				if router.SplitRange("elle-0", []byte("l/1"), "elle-0L", ls, "elle-0R", rs) {
@@ -2862,21 +3083,20 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 		}
 		recordNem("range-split", "stop", "split elle-0 complete")
 
-		// 2. HLC Clock Skew forward (+40ms within 250ms MaxOffset) at ~40% progress.
-		if !waitProgress(int64(targetTxns) * 2 / 5) {
-			return
-		}
+		// 2. HLC Clock Skew forward (+40ms within 250ms MaxOffset) active across slots s2+1..s3.
 		recordNem("clock-skew", "start", "+40ms HLC offset")
 		skewSrc.skewNS.Store(int64(40 * time.Millisecond))
 		skews.Add(1)
+		releaseS2()
 
-		// 3. Brief transient leader-transfer / range-split routing fault at ~60% progress.
-		if !waitProgress(int64(targetTxns) * 3 / 5) {
+		// 3. Brief transient leader-transfer / range-split routing fault at ~40% completed.
+		if !waitCompleted(s2) {
 			skewSrc.skewNS.Store(0)
 			return
 		}
 		recordNem("leader-transfer", "start", "transient ErrRangeSplit on elle-2")
 		rpc.setFault("elle-2", txn.ErrRangeSplit)
+		releaseS3()
 		tFault := time.NewTimer(5 * time.Millisecond)
 		select {
 		case <-tFault.C:
@@ -2889,12 +3109,13 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 		rpc.setFault("", nil)
 		recordNem("leader-transfer", "stop", "elle-2 recovered")
 
-		// 4. Second live Range Split on elle-2 at "r/1" + clock skew settle at ~80% progress.
-		if !waitProgress(int64(targetTxns) * 4 / 5) {
+		// 4. Second live Range Split on elle-2 at "r/1" + clock skew settle at ~60% completed.
+		if !waitCompleted(s3) {
 			skewSrc.skewNS.Store(0)
 			return
 		}
 		recordNem("range-split", "start", "split elle-2 at r/1")
+		releaseS4()
 		if ls, err := newStore("elle-2L"); err == nil {
 			if rs, err := newStore("elle-2R"); err == nil {
 				if router.SplitRange("elle-2", []byte("r/1"), "elle-2L", ls, "elle-2R", rs) {
@@ -2914,13 +3135,42 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 		go func() {
 			defer wg.Done()
 			rng := mrand.New(mrand.NewSource(seed + 10007 + int64(w)*997))
+			waitGate := func(ch <-chan struct{}) bool {
+				select {
+				case <-ch:
+					return true
+				case <-ctx.Done():
+					return false
+				}
+			}
 			for {
 				if ctx.Err() != nil {
 					return
 				}
-				if attempted.Add(1) > int64(targetTxns) {
+				slot := attempted.Add(1)
+				if slot > int64(targetTxns) {
 					attempted.Add(-1)
 					return
+				}
+				if s4 > 0 {
+					switch {
+					case slot > s4:
+						if !waitGate(stage4Started) {
+							return
+						}
+					case slot > s3:
+						if !waitGate(stage3Started) {
+							return
+						}
+					case slot > s2:
+						if !waitGate(stage2Done) {
+							return
+						}
+					case slot > s1:
+						if !waitGate(stage1Started) {
+							return
+						}
+					}
 				}
 
 				startNS := time.Now().UnixNano()
@@ -3023,6 +3273,8 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 					history = append(history, rec)
 					histMu.Unlock()
 				}
+				completed.Add(1)
+				notifyProgress()
 			}
 		}()
 	}
@@ -3031,6 +3283,18 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 	nemWG.Wait()
 	rpc.setFault("", nil)
 	skewSrc.skewNS.Store(0)
+
+	// Count committed/ambiguous workload transactions BEFORE appending the
+	// final read-only audit txn so 0 workload commits can never pass Gate M4-G2.
+	workloadAttempted := len(history)
+	committedCnt, ambigCnt := 0, 0
+	for _, tx := range history {
+		if tx.Committed {
+			committedCnt++
+		} else if tx.Ambiguous {
+			ambigCnt++
+		}
+	}
 
 	// Final authoritative read-all transaction so CheckM4ElleHistory always sees
 	// the complete final list for every list key (verifying 0 lost appends!).
@@ -3067,26 +3331,18 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 	}
 	finalEnd := time.Now().UnixNano()
 	history = append(history, M4ElleTxn{
-		TxnID:     txnSeq.Add(1),
-		ClientID:  workers,
-		StartNS:   finalStart,
-		EndNS:     finalEnd,
-		Committed: true,
-		Ops:       finalOps,
+		TxnID:      txnSeq.Add(1),
+		ClientID:   workers,
+		StartNS:    finalStart,
+		EndNS:      finalEnd,
+		Committed:  true,
+		FinalAudit: true,
+		Ops:        finalOps,
 	})
 
 	anomalies := CheckM4ElleHistory(history, true)
 
-	committedCnt, ambigCnt := 0, 0
-	for _, tx := range history {
-		if tx.Committed {
-			committedCnt++
-		} else if tx.Ambiguous {
-			ambigCnt++
-		}
-	}
-
-	ednPath := strings.TrimSpace(cfg.ElleEDNPath)
+	ednPath := ResolveM4ElleEDNPath(cfg.ElleEDNPath)
 	if ednPath != "" {
 		if err := WriteM4ElleEDNFile(ednPath, history, nemEvents); err != nil {
 			return nil, fmt.Errorf("write elle edn %q: %w", ednPath, err)
@@ -3094,14 +3350,15 @@ func runM4ElleNemesisWorkload(ctx context.Context, dir string, cfg M4Config, tar
 	}
 
 	return &m4ElleRunSummary{
-		attemptedTxns:  len(history),
-		committedTxns:  committedCnt,
-		ambiguousTxns:  ambigCnt,
-		nemesisEvents:  len(nemEvents),
-		splitsExecuted: int(splits.Load()),
-		clockSkews:     int(skews.Load()),
-		anomalies:      anomalies,
-		ednPath:        ednPath,
+		attemptedTxns:         workloadAttempted,
+		committedTxns:         committedCnt,
+		ambiguousTxns:         ambigCnt,
+		nemesisEvents:         len(nemEvents),
+		nemesisDuringWorkload: int(nemDuringWorkload.Load()),
+		splitsExecuted:        int(splits.Load()),
+		clockSkews:            int(skews.Load()),
+		anomalies:             anomalies,
+		ednPath:               ednPath,
 	}, nil
 }
 
@@ -3321,6 +3578,9 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 						for j := 0; j < 2; j++ {
 							rk := []byte(fmt.Sprintf("s%d/r-%03d", s, rng.Intn(keysPerShard)))
 							if _, _, gerr := tx.Get(winCtx, rk); gerr != nil {
+								if winCtx.Err() == nil && !txn.IsRetryableConflict(gerr) {
+									errCnt.Add(1)
+								}
 								readFailed = true
 								break
 							}
@@ -3813,8 +4073,13 @@ func verifyM4OLAPPlanResult(res distexec.PlanResult, expCount map[string]int64, 
 	if len(res.Rows) != len(expCount) {
 		return false
 	}
+	seen := make(map[string]bool, len(expCount))
 	for _, row := range res.Rows {
-		cat, _ := row["category"].(string)
+		cat, ok := row["category"].(string)
+		if !ok || seen[cat] {
+			return false
+		}
+		seen[cat] = true
 		gotCnt, _ := row["cnt"].(int64)
 		gotSum, _ := row["total_amount"].(float64)
 		gotAvg, _ := row["avg_amount"].(float64)
@@ -3828,7 +4093,7 @@ func verifyM4OLAPPlanResult(res distexec.PlanResult, expCount map[string]int64, 
 			return false
 		}
 	}
-	return true
+	return len(seen) == len(expCount)
 }
 
 // RunM4QueryOnlySubprocessWorker runs a real standalone stateless
@@ -4419,7 +4684,8 @@ func RunM4QueryOnlyIsolationCell(ctx context.Context, cfg M4Config) (*M4QueryOnl
 
 	return &M4QueryOnlyIsolationResult{
 		TopologyDisclosure:       topoDisclosure,
-		OLTPRanges:               len(descs),
+		OLTPRanges:               1,
+		OLAPRanges:               len(descs),
 		OLTPWorkers:              oltpWorkers,
 		OLAPWorkers:              olapWorkers,
 		AlternatingPairs:         numPairs,

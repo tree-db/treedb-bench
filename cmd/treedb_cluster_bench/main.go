@@ -415,6 +415,7 @@ func run(args []string) int {
 		if elleEDNPath == "" {
 			elleEDNPath = strings.TrimSpace(*jepsenEDN)
 		}
+		elleEDNPath = clusterbench.ResolveM4ElleEDNPath(elleEDNPath)
 		qoBin := ""
 		if *m4QueryOnlySubproc {
 			if exe, eerr := os.Executable(); eerr == nil {
