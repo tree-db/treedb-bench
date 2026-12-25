@@ -115,6 +115,18 @@ func TestM2Cells_ContiguityAndPorcupineCheck(t *testing.T) {
 			t.Fatalf("M2-G3 host %d primaries = %d, want %d", hostIdx, cnt, expectedPerHost)
 		}
 	}
+	var sumPerHost float64
+	for _, r := range report.HorizontalScale.PerHostWriteOpsPerSec {
+		sumPerHost += r
+	}
+	diff := sumPerHost - report.HorizontalScale.ShardedWriteOpsPerSec
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 1e-6*report.HorizontalScale.ShardedWriteOpsPerSec+1e-6 {
+		t.Fatalf("M2-G3 sum(PerHostWriteOpsPerSec)=%.4f != ShardedWriteOpsPerSec=%.4f",
+			sumPerHost, report.HorizontalScale.ShardedWriteOpsPerSec)
+	}
 
 	// Gate M2-G4: Off-leader S3/R2 seeding vs P2P TCP baseline.
 	if report.OffLeaderSeed == nil {
@@ -127,8 +139,12 @@ func TestM2Cells_ContiguityAndPorcupineCheck(t *testing.T) {
 		t.Fatalf("M2-G4 S3LeaderSnapshotBytesServed = %d, want 0", report.OffLeaderSeed.S3LeaderSnapshotBytesServed)
 	}
 	if report.OffLeaderSeed.SeededKeys <= 0 || report.OffLeaderSeed.S3HydrateVerifiedKeys != report.OffLeaderSeed.SeededKeys {
-		t.Fatalf("M2-G4 verified keys = %d / %d, want 100%% verified",
+		t.Fatalf("M2-G4 S3 verified keys = %d / %d, want 100%% verified",
 			report.OffLeaderSeed.S3HydrateVerifiedKeys, report.OffLeaderSeed.SeededKeys)
+	}
+	if report.OffLeaderSeed.P2PHydrateVerifiedKeys != report.OffLeaderSeed.SeededKeys {
+		t.Fatalf("M2-G4 P2P verified keys = %d / %d, want 100%% verified",
+			report.OffLeaderSeed.P2PHydrateVerifiedKeys, report.OffLeaderSeed.SeededKeys)
 	}
 	if report.OffLeaderSeed.P2PLeaderSnapshotBytesServed <= 0 {
 		t.Fatalf("M2-G4 P2PLeaderSnapshotBytesServed = %d, want > 0", report.OffLeaderSeed.P2PLeaderSnapshotBytesServed)
@@ -178,6 +194,12 @@ func TestM2Cells_ContiguityAndPorcupineCheck(t *testing.T) {
 	badSeed.S3LeaderSnapshotBytesServed = 4096
 	if err := ValidateM2Report(&M2SuiteReport{Cells: []string{"M2-G4"}, OffLeaderSeed: &badSeed}); err == nil {
 		t.Fatalf("ValidateM2Report(S3LeaderSnapshotBytesServed=4096) = nil, want fail-closed error")
+	}
+
+	badP2PVerify := *report.OffLeaderSeed
+	badP2PVerify.P2PHydrateVerifiedKeys = badP2PVerify.SeededKeys - 1
+	if err := ValidateM2Report(&M2SuiteReport{Cells: []string{"M2-G4"}, OffLeaderSeed: &badP2PVerify}); err == nil {
+		t.Fatalf("ValidateM2Report(P2PHydrateVerifiedKeys < SeededKeys) = nil, want fail-closed error")
 	}
 
 	badTel := *report.HorizontalScale
@@ -307,6 +329,17 @@ func TestM2Config_FailClosedOnPartialRemote(t *testing.T) {
 			},
 		},
 		{
+			name: "g3_empty_pprof_entry",
+			cfg: M2Config{
+				Cells: []string{"M2-G3"},
+				Remote: &M2RemoteCluster{
+					RangeHTTPAddrs:    valid3,
+					UnshardedHTTPAddr: "http://192.168.0.111:24081",
+					PprofAddrs:        []string{validPprof3[0], "   ", validPprof3[2]},
+				},
+			},
+		},
+		{
 			name: "g4_missing_s3_url",
 			cfg: M2Config{
 				Cells: []string{"M2-G4"},
@@ -367,5 +400,128 @@ func TestM2VerifyAllAcknowledgedKeys_NoStrideSampling(t *testing.T) {
 	}
 	if lost != 1 {
 		t.Fatalf("lost = %d, want 1", lost)
+	}
+}
+
+func TestM2Median_PreservesNonMedianInvariants(t *testing.T) {
+	// 1. M2-G1: non-median TelemetryValid=false & Porcupine fail must not be masked.
+	okSplit := &M2SplitLatencyResult{
+		SplitPauseLatency: M1LatencySummary{Count: 10, P99MS: 2.0},
+		ContiguityChecks:  36,
+		Linearizability:   LinearizabilityResult{Passed: true, PorcupineStatus: "ok"},
+		TelemetryValid:    true,
+		GatePassed:        true,
+	}
+	badSplit := *okSplit
+	badSplit.SplitPauseLatency.P99MS = 1.0 // non-median!
+	badSplit.TelemetryValid = false
+	badSplit.Linearizability = LinearizabilityResult{Passed: false, PorcupineStatus: "illegal"}
+	badSplit.GatePassed = false
+	highSplit := *okSplit
+	highSplit.SplitPauseLatency.P99MS = 3.0
+	medSplit := medianM2SplitLatency([]*M2SplitLatencyResult{&badSplit, okSplit, &highSplit})
+	if medSplit.TelemetryValid || medSplit.GatePassed || medSplit.Linearizability.Passed {
+		t.Fatalf("medianM2SplitLatency masked non-median failure: %+v", medSplit)
+	}
+
+	// 2. M2-G2: non-median RSS ceiling breach, ContiguityOK=false, and negative FDs must propagate.
+	okDens := &M2Density2kResult{
+		MountedRanges:     2000,
+		ContiguityOK:      true,
+		IncrementalRSSMiB: 50.0,
+		FinalOpenFDs:      20,
+		TelemetryValid:    true,
+		GatePassed:        true,
+	}
+	badDens := *okDens
+	badDens.IncrementalRSSMiB = 600.0 // > 512 MiB non-median outlier
+	badDens.ContiguityOK = false
+	badDens.FinalOpenFDs = -1
+	badDens.TelemetryValid = false
+	badDens.GatePassed = false
+	lowDens := *okDens
+	lowDens.IncrementalRSSMiB = 40.0
+	medDens := medianM2Density2k([]*M2Density2kResult{&lowDens, okDens, &badDens})
+	if medDens.TelemetryValid || medDens.ContiguityOK || medDens.GatePassed ||
+		medDens.IncrementalRSSMiB <= m2Gate2MaxIncrementalRSSMiB || medDens.FinalOpenFDs >= 0 {
+		t.Fatalf("medianM2Density2k masked non-median failure: %+v", medDens)
+	}
+
+	// 3. M2-G3: non-median zero latency count & TelemetryValid=false must propagate.
+	okScale := &M2HorizontalScaleResult{
+		UnshardedWriteOpsPerSec: 1000,
+		ShardedWriteOpsPerSec:   2500,
+		UnshardedWriteLatency:   M1LatencySummary{Count: 100},
+		ShardedWriteLatency:     M1LatencySummary{Count: 250},
+		ScaleFactor:             2.5,
+		TelemetryValid:          true,
+		GatePassed:              true,
+	}
+	badScale := *okScale
+	badScale.ScaleFactor = 2.0
+	badScale.ShardedWriteLatency.Count = 0
+	badScale.TelemetryValid = false
+	badScale.GatePassed = false
+	highScale := *okScale
+	highScale.ScaleFactor = 2.8
+	medScale := medianM2HorizontalScale([]*M2HorizontalScaleResult{&badScale, okScale, &highScale})
+	if medScale.TelemetryValid || medScale.GatePassed || medScale.ShardedWriteLatency.Count != 0 {
+		t.Fatalf("medianM2HorizontalScale masked non-median failure: %+v", medScale)
+	}
+
+	// 4. M2-G4: non-median P2P verification loss & non-objstore source must propagate.
+	okSeed := &M2OffLeaderSeedResult{
+		SeededKeys:                 100,
+		S3HydrateSource:            "objstore",
+		S3HydrateVerifiedKeys:      100,
+		P2PHydrateVerifiedKeys:     100,
+		BaselineLeaderWriteLatency: M1LatencySummary{Count: 50},
+		S3LeaderWriteLatency:       M1LatencySummary{Count: 50},
+		P2PLeaderWriteLatency:      M1LatencySummary{Count: 50},
+		LeaderP99DeltaPct:          0.5,
+		TelemetryValid:             true,
+		GatePassed:                 true,
+	}
+	badSeed := *okSeed
+	badSeed.LeaderP99DeltaPct = -1.0
+	badSeed.S3HydrateSource = "p2p"
+	badSeed.P2PHydrateVerifiedKeys = 99
+	badSeed.TelemetryValid = false
+	badSeed.GatePassed = false
+	highSeed := *okSeed
+	highSeed.LeaderP99DeltaPct = 1.0
+	medSeed := medianM2OffLeaderSeed([]*M2OffLeaderSeedResult{&badSeed, okSeed, &highSeed})
+	if medSeed.TelemetryValid || medSeed.GatePassed || medSeed.S3HydrateSource == "objstore" || medSeed.P2PHydrateVerifiedKeys != 99 {
+		t.Fatalf("medianM2OffLeaderSeed masked non-median failure: %+v", medSeed)
+	}
+}
+
+func TestM2RunNonce_AndScopedCellValidation(t *testing.T) {
+	seen := make(map[string]struct{}, 32)
+	for i := 0; i < 32; i++ {
+		n := m2RunNonce()
+		if n == "" {
+			t.Fatal("m2RunNonce returned empty string")
+		}
+		if _, dup := seen[n]; dup {
+			t.Fatalf("duplicate m2RunNonce %q", n)
+		}
+		seen[n] = struct{}{}
+	}
+
+	// Direct cell call with only M2-G3 remote fields must pass M2-G3 validation
+	// (even if cfg.Cells is empty) and fail closed on M2-G4 validation.
+	g3OnlyCfg := M2Config{
+		Remote: &M2RemoteCluster{
+			RangeHTTPAddrs:    []string{"http://h1:1", "http://h2:1", "http://h3:1"},
+			UnshardedHTTPAddr: "http://h1:1",
+			PprofAddrs:        []string{"http://h1:2", "http://h2:2", "http://h3:2"},
+		},
+	}
+	if err := validateM2ConfigForCell(g3OnlyCfg, "M2-G3"); err != nil {
+		t.Fatalf("validateM2ConfigForCell(M2-G3) = %v, want nil", err)
+	}
+	if err := validateM2ConfigForCell(g3OnlyCfg, "M2-G4"); err == nil {
+		t.Fatalf("validateM2ConfigForCell(M2-G4) = nil, want fail-closed error")
 	}
 }

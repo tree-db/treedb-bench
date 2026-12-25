@@ -292,3 +292,22 @@ func TestCLI_ServeJepsenAlreadyCancelledContext(t *testing.T) {
 		t.Fatalf("serve-jepsen hung on already-cancelled context")
 	}
 }
+
+func TestCLI_SuiteM1AndM2RejectLegacyProfileFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"m1_cpuprofile", []string{"-suite=m1", "-cpuprofile=/tmp/test-m1.cpu"}},
+		{"m1_memprofile", []string{"-suite=m1", "-memprofile=/tmp/test-m1.mem"}},
+		{"m2_cpuprofile", []string{"-suite=m2", "-cpuprofile=/tmp/test-m2.cpu"}},
+		{"m2_memprofile", []string{"-suite=m2", "-memprofile=/tmp/test-m2.mem"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if code := run(tc.args); code != 2 {
+				t.Fatalf("run(%v) = %d, want exit code 2", tc.args, code)
+			}
+		})
+	}
+}

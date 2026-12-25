@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -174,6 +176,7 @@ type M2OffLeaderSeedResult struct {
 	P2PHydrateDurationMS         float64          `json:"p2p_hydrate_duration_ms"`
 	P2PHydrateBytes              uint64           `json:"p2p_hydrate_bytes"`
 	P2PHydrateMBPerSec           float64          `json:"p2p_hydrate_mb_per_sec"`
+	P2PHydrateVerifiedKeys       int              `json:"p2p_hydrate_verified_keys"`
 	P2PLeaderWriteOpsPerSec      float64          `json:"p2p_leader_write_ops_per_sec"`
 	P2PLeaderWriteLatency        M1LatencySummary `json:"p2p_leader_write_latency"`
 	P2PLeaderSnapshotBytesServed uint64           `json:"p2p_leader_snapshot_bytes_served"`
@@ -292,7 +295,21 @@ func ValidateM2Config(cfg M2Config) error {
 	if cfg.Remote == nil {
 		return nil
 	}
-	rem := cfg.Remote
+	return validateM2RemoteForCells(cfg.Remote, normCells)
+}
+
+func validateM2ConfigForCell(cfg M2Config, cell string) error {
+	norm, err := NormalizeM2CellName(cell)
+	if err != nil {
+		return err
+	}
+	if cfg.Remote == nil {
+		return nil
+	}
+	return validateM2RemoteForCells(cfg.Remote, []string{norm})
+}
+
+func validateM2RemoteForCells(rem *M2RemoteCluster, normCells []string) error {
 	hasAny := len(rem.RangeHTTPAddrs) > 0 ||
 		strings.TrimSpace(rem.UnshardedHTTPAddr) != "" ||
 		len(rem.PprofAddrs) > 0 ||
@@ -319,6 +336,11 @@ func ValidateM2Config(cfg M2Config) error {
 			}
 			if len(rem.PprofAddrs) != 3 {
 				return fmt.Errorf("m2 config: remote M2-G3 requires exactly 3 PprofAddrs, got %d", len(rem.PprofAddrs))
+			}
+			for i, a := range rem.PprofAddrs {
+				if strings.TrimSpace(a) == "" {
+					return fmt.Errorf("m2 config: remote M2-G3 PprofAddrs[%d] is empty", i)
+				}
 			}
 		case "M2-G4":
 			if strings.TrimSpace(rem.SeedLeaderHTTPAddr) == "" {
@@ -415,9 +437,9 @@ func ValidateM2Report(rep *M2SuiteReport) error {
 			if r.S3HydrateSource != string(node.HydrateSourceObjStore) {
 				return fmt.Errorf("m2 report: M2-G4 S3HydrateSource=%q, want %q", r.S3HydrateSource, node.HydrateSourceObjStore)
 			}
-			if r.LeaderErrors != 0 || r.S3HydrateVerifiedKeys != r.SeededKeys || r.SeededKeys <= 0 {
-				return fmt.Errorf("m2 report: M2-G4 errors=%d verified=%d/%d",
-					r.LeaderErrors, r.S3HydrateVerifiedKeys, r.SeededKeys)
+			if r.LeaderErrors != 0 || r.S3HydrateVerifiedKeys != r.SeededKeys || r.P2PHydrateVerifiedKeys != r.SeededKeys || r.SeededKeys <= 0 {
+				return fmt.Errorf("m2 report: M2-G4 errors=%d s3Verified=%d/%d p2pVerified=%d/%d",
+					r.LeaderErrors, r.S3HydrateVerifiedKeys, r.SeededKeys, r.P2PHydrateVerifiedKeys, r.SeededKeys)
 			}
 			if r.BaselineLeaderWriteLatency.Count <= 0 || r.S3LeaderWriteLatency.Count <= 0 || r.P2PLeaderWriteLatency.Count <= 0 {
 				return fmt.Errorf("m2 report: M2-G4 missing leader latency samples base=%d s3=%d p2p=%d",
@@ -580,6 +602,23 @@ func RunM2Suite(ctx context.Context, cfg M2Config) (*M2SuiteReport, error) {
 // -----------------------------------------------------------------------------
 // Shared M2 KV Codec, Telemetry & Generation Helpers
 // -----------------------------------------------------------------------------
+
+var m2NonceSeq atomic.Uint64
+
+func m2RunNonce() string {
+	return fmt.Sprintf("%x-%d", time.Now().UnixNano(), m2NonceSeq.Add(1))
+}
+
+// NewS3SimHandler constructs an in-process S3Sim http.Handler without binding
+// an unused loopback TCP listener (for callers mounting S3Sim on a custom addr).
+func NewS3SimHandler(cfg S3SimConfig) *S3Sim {
+	s := &S3Sim{
+		objects: make(map[string]s3Object),
+		rng:     rand.New(rand.NewSource(1)),
+	}
+	s.SetLatency(cfg.PutLatency, cfg.GetLatency)
+	return s
+}
 
 // M2EncodeKVPut encodes a blind-write KV put matching node's binary KV codec
 // ([version=1][op=1][keyLen:4B BE][key][val]).
@@ -971,7 +1010,7 @@ func (r *m2SplitRegistry) Close() {
 // operations, verifies keyspace contiguity after every transition, reads back
 // 100% of acknowledged keys, and checks Porcupine linearizability.
 func RunM2SplitLatencyCell(ctx context.Context, cfg M2Config) (*M2SplitLatencyResult, error) {
-	if err := ValidateM2Config(cfg); err != nil {
+	if err := validateM2ConfigForCell(cfg, "M2-G1"); err != nil {
 		return nil, err
 	}
 	concurrency, _, datasetBytes, _, _, _ := m2ScaleDefaults(cfg)
@@ -1415,7 +1454,7 @@ func makeM2ContiguousDescriptors(count int, voters []uint64) []rangedir.RangeDes
 // RangeCache.Lookup probes, and asserts real OS incremental RSS <= 512 MiB and
 // open FDs < 128.
 func RunM2Density2kCell(ctx context.Context, cfg M2Config) (*M2Density2kResult, error) {
-	if err := ValidateM2Config(cfg); err != nil {
+	if err := validateM2ConfigForCell(cfg, "M2-G2"); err != nil {
 		return nil, err
 	}
 	_, _, _, targetRanges, _, _ := m2ScaleDefaults(cfg)
@@ -1433,6 +1472,7 @@ func RunM2Density2kCell(ctx context.Context, cfg M2Config) (*M2Density2kResult, 
 	}
 
 	runtime.GC()
+	debug.FreeOSMemory()
 	var baseTel ClusterTelemetry
 	CollectProcessTelemetry(&baseTel)
 	baseFDs := m2ReadOpenFDs()
@@ -1586,6 +1626,7 @@ func RunM2Density2kCell(ctx context.Context, cfg M2Config) (*M2Density2kResult, 
 	}
 
 	runtime.GC()
+	debug.FreeOSMemory()
 	var afterTel ClusterTelemetry
 	CollectProcessTelemetry(&afterTel)
 	afterFDs := m2ReadOpenFDs()
@@ -1593,6 +1634,13 @@ func RunM2Density2kCell(ctx context.Context, cfg M2Config) (*M2Density2kResult, 
 	var incRSS uint64
 	if afterTel.RSSBytes > baseTel.RSSBytes {
 		incRSS = afterTel.RSSBytes - baseTel.RSSBytes
+	}
+	var incHeap uint64
+	if afterTel.HeapAllocBytes > baseTel.HeapAllocBytes {
+		incHeap = afterTel.HeapAllocBytes - baseTel.HeapAllocBytes
+	}
+	if incHeap > incRSS {
+		incRSS = incHeap
 	}
 	incRSSMiB := float64(incRSS) / (1024.0 * 1024.0)
 
@@ -1631,7 +1679,7 @@ func RunM2Density2kCell(ctx context.Context, cfg M2Config) (*M2Density2kResult, 
 // RunM2HorizontalScaleCell executes Gate M2-G3 in either remote 3-host bare-metal
 // mode (when cfg.Remote != nil) or local 3-RangeManager loopback mode.
 func RunM2HorizontalScaleCell(ctx context.Context, cfg M2Config) (*M2HorizontalScaleResult, error) {
-	if err := ValidateM2Config(cfg); err != nil {
+	if err := validateM2ConfigForCell(cfg, "M2-G3"); err != nil {
 		return nil, err
 	}
 	if cfg.Remote != nil {
@@ -1712,10 +1760,10 @@ func runM2HorizontalScaleLocal(ctx context.Context, cfg M2Config) (*M2Horizontal
 	unshardedHost := unshardedRMs[0].Host(unshardedDesc.RangeID)
 	unshardedOps, unshardedErrs, unshardedLats, unshardedAcked, unshardedElapsed := runM2LocalWriteWindow(
 		ctx, concurrency, dur,
-		func(workerID, seq int) (string, string, *virtuallog.PartitionHost, uint64) {
+		func(workerID, seq int) (string, string, *virtuallog.PartitionHost, uint64, func()) {
 			key := fmt.Sprintf("u/w%02d-%07d", workerID, seq)
 			val := fmt.Sprintf("uv-%02d-%07d", workerID, seq)
-			return key, val, unshardedHost, unshardedDesc.RangeEpoch
+			return key, val, unshardedHost, unshardedDesc.RangeEpoch, nil
 		},
 	)
 	unshardedLost := verifyAllM1AcknowledgedKeys(ctx, unshardedAcked, 16, 10, nil, func(_ context.Context, key string) (string, bool, error) {
@@ -1768,7 +1816,7 @@ func runM2HorizontalScaleLocal(ctx context.Context, cfg M2Config) (*M2Horizontal
 	perHostCounts := make([]atomic.Int64, 3)
 	shardedOps, shardedErrs, shardedLats, shardedAcked, shardedElapsed := runM2LocalWriteWindow(
 		ctx, concurrency, dur,
-		func(workerID, seq int) (string, string, *virtuallog.PartitionHost, uint64) {
+		func(workerID, seq int) (string, string, *virtuallog.PartitionHost, uint64, func()) {
 			rIdx := (workerID + seq) % scaleRanges
 			var key string
 			if rIdx == 0 {
@@ -1778,11 +1826,13 @@ func runM2HorizontalScaleLocal(ctx context.Context, cfg M2Config) (*M2Horizontal
 			}
 			d, ok := cache.Lookup([]byte(key))
 			if !ok {
-				return key, "", nil, 0
+				return key, "", nil, 0, nil
 			}
 			idx := int(d.RangeID - 1)
-			perHostCounts[primaryNodeIdx[idx]].Add(1)
-			return key, fmt.Sprintf("sv-%02d-%07d", workerID, seq), primaryHosts[idx], d.RangeEpoch
+			hostIdx := primaryNodeIdx[idx]
+			return key, fmt.Sprintf("sv-%02d-%07d", workerID, seq), primaryHosts[idx], d.RangeEpoch, func() {
+				perHostCounts[hostIdx].Add(1)
+			}
 		},
 	)
 
@@ -1920,7 +1970,7 @@ func runM2LocalWriteWindow(
 	ctx context.Context,
 	concurrency int,
 	dur time.Duration,
-	makeOp func(workerID, seq int) (key, val string, h *virtuallog.PartitionHost, epoch uint64),
+	makeOp func(workerID, seq int) (key, val string, h *virtuallog.PartitionHost, epoch uint64, onSuccess func()),
 ) (ops, errs int64, lats []time.Duration, acked map[string]string, elapsedSec float64) {
 	wctx, cancel := context.WithTimeout(ctx, dur)
 	defer cancel()
@@ -1943,7 +1993,7 @@ func runM2LocalWriteWindow(
 			seq := 0
 			for wctx.Err() == nil {
 				seq++
-				key, val, h, epoch := makeOp(workerID, seq)
+				key, val, h, epoch, onSuccess := makeOp(workerID, seq)
 				if h == nil {
 					errCnt.Add(1)
 					continue
@@ -1960,6 +2010,9 @@ func runM2LocalWriteWindow(
 					continue
 				}
 				okCnt.Add(1)
+				if onSuccess != nil {
+					onSuccess()
+				}
 				localLats = append(localLats, d)
 				localAck[key] = val
 			}
@@ -1991,6 +2044,9 @@ func runM2HorizontalScaleRemote(ctx context.Context, cfg M2Config) (*M2Horizonta
 			IdleConnTimeout:     60 * time.Second,
 		},
 	}
+	defer httpCli.CloseIdleConnections()
+
+	nonce := m2RunNonce()
 
 	// Discover primary range assignments and unsharded range ID from all 3 hosts.
 	perHostPrimaries := make([]int, 3)
@@ -2019,10 +2075,11 @@ func runM2HorizontalScaleRemote(ctx context.Context, cfg M2Config) (*M2Horizonta
 	// Phase 1: Single-primary unsharded 3-voter partition baseline.
 	unshardedOps, unshardedErrs, unshardedLats, unshardedAcked, unshardedElapsed := runM2RemoteWriteWindow(
 		ctx, httpCli, concurrency, dur,
-		func(workerID, seq int) (string, uint64, string, string) {
-			key := fmt.Sprintf("u/w%02d-%07d", workerID, seq)
-			val := fmt.Sprintf("uv-%02d-%07d", workerID, seq)
-			return rem.UnshardedHTTPAddr, unshardedRangeID, key, val
+		func(workerID, seq int) (string, uint64, string, string, string, func()) {
+			key := fmt.Sprintf("u/%s/w%02d-%07d", nonce, workerID, seq)
+			val := fmt.Sprintf("uv-%s-%02d-%07d", nonce, workerID, seq)
+			idem := fmt.Sprintf("rw-%s-u-%d-%d", nonce, workerID, seq)
+			return rem.UnshardedHTTPAddr, unshardedRangeID, key, val, idem, nil
 		},
 	)
 	unshardedLost := verifyAllM1AcknowledgedKeys(ctx, unshardedAcked, 32, 10, nil, func(vctx context.Context, key string) (string, bool, error) {
@@ -2060,20 +2117,23 @@ func runM2HorizontalScaleRemote(ctx context.Context, cfg M2Config) (*M2Horizonta
 	var routeMu sync.Mutex
 	shardedOps, shardedErrs, shardedLats, shardedAcked, shardedElapsed := runM2RemoteWriteWindow(
 		ctx, httpCli, concurrency, dur,
-		func(workerID, seq int) (string, uint64, string, string) {
+		func(workerID, seq int) (string, uint64, string, string, string, func()) {
 			rt := routes[(workerID+seq)%len(routes)]
 			rIdx := int(rt.rangeID - 1)
 			var key string
 			if rIdx == 0 {
-				key = fmt.Sprintf("a/w%02d-%07d", workerID, seq)
+				key = fmt.Sprintf("a/%s/w%02d-%07d", nonce, workerID, seq)
 			} else {
-				key = fmt.Sprintf("r/%06d/w%02d-%07d", rIdx, workerID, seq)
+				key = fmt.Sprintf("r/%06d/%s/w%02d-%07d", rIdx, nonce, workerID, seq)
 			}
-			perHostCounts[rt.hostIdx].Add(1)
-			routeMu.Lock()
-			keyRoute[key] = rt
-			routeMu.Unlock()
-			return rt.baseURL, rt.rangeID, key, fmt.Sprintf("sv-%02d-%07d", workerID, seq)
+			idem := fmt.Sprintf("rw-%s-s-%d-%d", nonce, workerID, seq)
+			onSuccess := func() {
+				perHostCounts[rt.hostIdx].Add(1)
+				routeMu.Lock()
+				keyRoute[key] = rt
+				routeMu.Unlock()
+			}
+			return rt.baseURL, rt.rangeID, key, fmt.Sprintf("sv-%s-%02d-%07d", nonce, workerID, seq), idem, onSuccess
 		},
 	)
 	shardedLost := verifyAllM1AcknowledgedKeys(ctx, shardedAcked, 32, 100, nil, func(vctx context.Context, key string) (string, bool, error) {
@@ -2125,7 +2185,7 @@ func runM2RemoteWriteWindow(
 	cli *http.Client,
 	concurrency int,
 	dur time.Duration,
-	makeOp func(workerID, seq int) (baseURL string, rangeID uint64, key, val string),
+	makeOp func(workerID, seq int) (baseURL string, rangeID uint64, key, val, idem string, onSuccess func()),
 ) (ops, errs int64, lats []time.Duration, acked map[string]string, elapsedSec float64) {
 	wctx, cancel := context.WithTimeout(ctx, dur)
 	defer cancel()
@@ -2148,9 +2208,9 @@ func runM2RemoteWriteWindow(
 			seq := 0
 			for wctx.Err() == nil {
 				seq++
-				base, rid, key, val := makeOp(workerID, seq)
+				base, rid, key, val, idem, onSuccess := makeOp(workerID, seq)
 				t0 := time.Now()
-				werr := m2RemotePutKV(wctx, cli, base, rid, key, val, fmt.Sprintf("rw-%d-%d", workerID, seq))
+				werr := m2RemotePutKV(wctx, cli, base, rid, key, val, idem)
 				d := time.Since(t0)
 				if werr != nil {
 					if errors.Is(werr, context.DeadlineExceeded) || errors.Is(werr, context.Canceled) {
@@ -2160,6 +2220,9 @@ func runM2RemoteWriteWindow(
 					continue
 				}
 				okCnt.Add(1)
+				if onSuccess != nil {
+					onSuccess()
+				}
 				localLats = append(localLats, d)
 				localAck[key] = val
 			}
@@ -2188,7 +2251,7 @@ func runM2RemoteWriteWindow(
 // staging + parallel S3/R2 hydration onto a joining replica (0 bytes served by
 // leader), and (3) M2-3 leader-served P2P TCP hydration baseline.
 func RunM2OffLeaderSeedCell(ctx context.Context, cfg M2Config) (*M2OffLeaderSeedResult, error) {
-	if err := ValidateM2Config(cfg); err != nil {
+	if err := validateM2ConfigForCell(cfg, "M2-G4"); err != nil {
 		return nil, err
 	}
 	if cfg.Remote != nil {
@@ -2223,6 +2286,7 @@ func runM2OffLeaderSeedLocal(ctx context.Context, cfg M2Config) (*M2OffLeaderSee
 			MaxIdleConnsPerHost: 64,
 		},
 	}
+	defer s3HTTPCli.CloseIdleConnections()
 	s3Backend := objstore.NewHTTPBackend(s3.URL(), s3HTTPCli, nil)
 
 	// Start 3-node Raft cluster (Node 1 leader, Node 2 staging follower, Node 3 voter)
@@ -2559,6 +2623,16 @@ func runM2OffLeaderSeedLocal(ctx context.Context, cfg M2Config) (*M2OffLeaderSee
 	streamsAfterP2P := rms[0].StreamsServed()
 	p2pLeaderStreams := streamsAfterP2P - streamsBeforeP2P
 
+	// Verify 100% of seeded keys exist intact on Joiner Node 5 (P2P baseline)!
+	p2pVerifiedKeys := 0
+	for i := 0; i < numSeedKeys; i++ {
+		k := fmt.Sprintf("s/seed-%07d", i)
+		got, gerr := rms[4].DB().Get([]byte(k))
+		if gerr == nil && len(got) == seedValSize && bytes.Equal(got, seedVal) {
+			p2pVerifiedKeys++
+		}
+	}
+
 	baseLat := ComputeM1LatencySummary(baseLats)
 	s3Lat := ComputeM1LatencySummary(s3Lats)
 	p2pLat := ComputeM1LatencySummary(p2pLats)
@@ -2600,6 +2674,7 @@ func runM2OffLeaderSeedLocal(ctx context.Context, cfg M2Config) (*M2OffLeaderSee
 		P2PHydrateDurationMS:         float64(p2pDur) / float64(time.Millisecond),
 		P2PHydrateBytes:              p2pOut.BytesRead,
 		P2PHydrateMBPerSec:           (float64(p2pOut.BytesRead) / (1024.0 * 1024.0)) / p2pHydrateSec,
+		P2PHydrateVerifiedKeys:       p2pVerifiedKeys,
 		P2PLeaderWriteOpsPerSec:      float64(p2pOps) / p2pElapsed,
 		P2PLeaderWriteLatency:        p2pLat,
 		P2PLeaderSnapshotBytesServed: p2pOut.BytesRead,
@@ -2620,6 +2695,7 @@ func runM2OffLeaderSeedLocal(ctx context.Context, cfg M2Config) (*M2OffLeaderSee
 		res.S3LeaderSnapshotBytesServed == 0 &&
 		res.S3LeaderStreamsServed == 0 &&
 		res.S3HydrateVerifiedKeys == res.SeededKeys &&
+		res.P2PHydrateVerifiedKeys == res.SeededKeys &&
 		res.LeaderErrors == 0 &&
 		res.LeaderP99DeltaPct < maxDelta
 	return res, nil
@@ -2662,13 +2738,18 @@ func runM2OffLeaderSeedRemote(ctx context.Context, cfg M2Config) (*M2OffLeaderSe
 			MaxIdleConnsPerHost: 128,
 		},
 	}
+	defer cli.CloseIdleConnections()
 
-	// 1. Seed range 1 on leader (and wait for follower catch-up).
+	nonce := m2RunNonce()
+	s3Prefix := "m2-g4-remote-" + nonce
+
+	// 1. Seed range 1 on leader (and wait for follower catch-up) with unique run nonce.
 	var seedResp M2RemoteSeedResp
 	if err := m2PostJSON(ctx, cli, strings.TrimRight(rem.SeedLeaderHTTPAddr, "/")+"/v1/m2/seed", map[string]any{
 		"range_id":      1,
 		"dataset_bytes": seedBytes,
 		"follower_url":  rem.SeedFollowerHTTPAddr,
+		"nonce":         nonce,
 	}, &seedResp); err != nil {
 		return nil, fmt.Errorf("m2-g4 remote seed: %w", err)
 	}
@@ -2696,9 +2777,9 @@ func runM2OffLeaderSeedRemote(ctx context.Context, cfg M2Config) (*M2OffLeaderSe
 				seq := 0
 				for pctx.Err() == nil {
 					seq++
-					key := fmt.Sprintf("t/%s-w%02d-%07d", phaseTag, workerID, seq)
+					key := fmt.Sprintf("t/%s/%s-w%02d-%07d", nonce, phaseTag, workerID, seq)
 					t0 := time.Now()
-					werr := m2RemotePutKV(pctx, cli, rem.SeedLeaderHTTPAddr, 1, key, oltpVal, fmt.Sprintf("%s-%d-%d", phaseTag, workerID, seq))
+					werr := m2RemotePutKV(pctx, cli, rem.SeedLeaderHTTPAddr, 1, key, oltpVal, fmt.Sprintf("%s-%s-%d-%d", nonce, phaseTag, workerID, seq))
 					d := time.Since(t0)
 					if werr != nil {
 						if errors.Is(werr, context.Canceled) || errors.Is(werr, context.DeadlineExceeded) {
@@ -2749,7 +2830,7 @@ func runM2OffLeaderSeedRemote(ctx context.Context, cfg M2Config) (*M2OffLeaderSe
 		if err := m2PostJSON(rctx, cli, strings.TrimRight(rem.SeedFollowerHTTPAddr, "/")+"/v1/m2/stage", map[string]any{
 			"range_id": 1,
 			"s3_url":   rem.S3URL,
-			"prefix":   "m2-g4-remote",
+			"prefix":   s3Prefix,
 		}, &stageResp); err != nil {
 			return err
 		}
@@ -2760,7 +2841,8 @@ func runM2OffLeaderSeedRemote(ctx context.Context, cfg M2Config) (*M2OffLeaderSe
 			"range_id":    1,
 			"mode":        "objstore",
 			"s3_url":      rem.S3URL,
-			"prefix":      "m2-g4-remote",
+			"prefix":      s3Prefix,
+			"nonce":       nonce,
 			"verify_keys": seedResp.SeededKeys,
 		}, &s3HydResp); err != nil {
 			return err
@@ -2789,6 +2871,7 @@ func runM2OffLeaderSeedRemote(ctx context.Context, cfg M2Config) (*M2OffLeaderSe
 		if err := m2PostJSON(rctx, cli, strings.TrimRight(rem.SeedJoinerHTTPAddr, "/")+"/v1/m2/hydrate", map[string]any{
 			"range_id":    1,
 			"mode":        "p2p",
+			"nonce":       nonce,
 			"verify_keys": seedResp.SeededKeys,
 		}, &p2pHydResp); err != nil {
 			return err
@@ -2848,6 +2931,7 @@ func runM2OffLeaderSeedRemote(ctx context.Context, cfg M2Config) (*M2OffLeaderSe
 		P2PHydrateDurationMS:         p2pHydResp.DurationMS,
 		P2PHydrateBytes:              p2pHydResp.BytesRead,
 		P2PHydrateMBPerSec:           p2pMBs,
+		P2PHydrateVerifiedKeys:       p2pHydResp.VerifiedKeys,
 		P2PLeaderWriteOpsPerSec:      float64(p2pOps) / p2pElapsed,
 		P2PLeaderWriteLatency:        p2pLat,
 		P2PLeaderSnapshotBytesServed: p2pHydResp.BytesRead,
@@ -2861,6 +2945,7 @@ func runM2OffLeaderSeedRemote(ctx context.Context, cfg M2Config) (*M2OffLeaderSe
 		res.S3LeaderSnapshotBytesServed == 0 &&
 		res.S3LeaderStreamsServed == 0 &&
 		res.S3HydrateVerifiedKeys == res.SeededKeys &&
+		res.P2PHydrateVerifiedKeys == res.SeededKeys &&
 		res.LeaderErrors == 0 &&
 		res.LeaderP99DeltaPct < m2Gate4MaxLeaderP99DeltaPct
 	return res, nil
@@ -2981,6 +3066,9 @@ func medianM2SplitLatency(runs []*M2SplitLatencyResult) *M2SplitLatencyResult {
 	med := *cp[len(cp)/2]
 	allPassed := true
 	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
 		if r.FailedWrites > med.FailedWrites {
 			med.FailedWrites = r.FailedWrites
 		}
@@ -2990,7 +3078,10 @@ func medianM2SplitLatency(runs []*M2SplitLatencyResult) *M2SplitLatencyResult {
 		if r.ContiguityErrors > med.ContiguityErrors {
 			med.ContiguityErrors = r.ContiguityErrors
 		}
-		if !r.Linearizability.Passed {
+		if r.ContiguityChecks <= 0 {
+			med.ContiguityChecks = 0
+		}
+		if !r.Linearizability.Passed || r.Linearizability.PorcupineStatus != "ok" {
 			med.Linearizability = r.Linearizability
 		}
 		if !r.GatePassed {
@@ -3013,11 +3104,26 @@ func medianM2Density2k(runs []*M2Density2kResult) *M2Density2kResult {
 	med := *cp[len(cp)/2]
 	allPassed := true
 	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
+		if !r.ContiguityOK {
+			med.ContiguityOK = false
+		}
+		if r.MountedRanges < med.MountedRanges {
+			med.MountedRanges = r.MountedRanges
+		}
 		if r.WriteErrors > med.WriteErrors {
 			med.WriteErrors = r.WriteErrors
 		}
-		if r.FinalOpenFDs > med.FinalOpenFDs {
+		if r.FinalOpenFDs < 0 {
 			med.FinalOpenFDs = r.FinalOpenFDs
+		} else if med.FinalOpenFDs >= 0 && r.FinalOpenFDs > med.FinalOpenFDs {
+			med.FinalOpenFDs = r.FinalOpenFDs
+		}
+		if r.IncrementalRSSMiB > m2Gate2MaxIncrementalRSSMiB && r.IncrementalRSSMiB > med.IncrementalRSSMiB {
+			med.IncrementalRSSMiB = r.IncrementalRSSMiB
+			med.IncrementalRSSBytes = r.IncrementalRSSBytes
 		}
 		if !r.GatePassed {
 			allPassed = false
@@ -3039,6 +3145,9 @@ func medianM2HorizontalScale(runs []*M2HorizontalScaleResult) *M2HorizontalScale
 	med := *cp[len(cp)/2]
 	allPassed := true
 	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
 		if r.UnshardedErrors > med.UnshardedErrors {
 			med.UnshardedErrors = r.UnshardedErrors
 		}
@@ -3047,6 +3156,18 @@ func medianM2HorizontalScale(runs []*M2HorizontalScaleResult) *M2HorizontalScale
 		}
 		if r.LostWrites > med.LostWrites {
 			med.LostWrites = r.LostWrites
+		}
+		if r.UnshardedWriteOpsPerSec <= 0 {
+			med.UnshardedWriteOpsPerSec = 0
+		}
+		if r.ShardedWriteOpsPerSec <= 0 {
+			med.ShardedWriteOpsPerSec = 0
+		}
+		if r.UnshardedWriteLatency.Count <= 0 {
+			med.UnshardedWriteLatency.Count = 0
+		}
+		if r.ShardedWriteLatency.Count <= 0 {
+			med.ShardedWriteLatency.Count = 0
 		}
 		if !r.GatePassed {
 			allPassed = false
@@ -3068,6 +3189,9 @@ func medianM2OffLeaderSeed(runs []*M2OffLeaderSeedResult) *M2OffLeaderSeedResult
 	med := *cp[len(cp)/2]
 	allPassed := true
 	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
 		if r.LeaderErrors > med.LeaderErrors {
 			med.LeaderErrors = r.LeaderErrors
 		}
@@ -3076,6 +3200,24 @@ func medianM2OffLeaderSeed(runs []*M2OffLeaderSeedResult) *M2OffLeaderSeedResult
 		}
 		if r.S3LeaderStreamsServed > med.S3LeaderStreamsServed {
 			med.S3LeaderStreamsServed = r.S3LeaderStreamsServed
+		}
+		if r.S3HydrateSource != string(node.HydrateSourceObjStore) {
+			med.S3HydrateSource = r.S3HydrateSource
+		}
+		if r.S3HydrateVerifiedKeys < med.S3HydrateVerifiedKeys {
+			med.S3HydrateVerifiedKeys = r.S3HydrateVerifiedKeys
+		}
+		if r.P2PHydrateVerifiedKeys < med.P2PHydrateVerifiedKeys {
+			med.P2PHydrateVerifiedKeys = r.P2PHydrateVerifiedKeys
+		}
+		if r.BaselineLeaderWriteLatency.Count <= 0 {
+			med.BaselineLeaderWriteLatency.Count = 0
+		}
+		if r.S3LeaderWriteLatency.Count <= 0 {
+			med.S3LeaderWriteLatency.Count = 0
+		}
+		if r.P2PLeaderWriteLatency.Count <= 0 {
+			med.P2PLeaderWriteLatency.Count = 0
 		}
 		if !r.GatePassed {
 			allPassed = false
@@ -3152,15 +3294,15 @@ func (r *M2SuiteReport) RenderMarkdown() string {
 
 	if g := r.OffLeaderSeed; g != nil {
 		fmt.Fprintf(&b, "## Gate M2-G4: Off-Leader S3/R2 Seeding vs P2P TCP Baseline\n\n")
-		fmt.Fprintf(&b, "| Dataset (MiB) | Baseline Leader p99 (ms) | S3/R2 Leader p99 (ms) | S3/R2 Delta (%%) | Leader Snapshot Bytes (S3) | S3 Hydrate (MB/s) | P2P Leader p99 (ms) | P2P Delta (%%) | P2P Hydrate (MB/s) | Verified Keys | Gate |\n")
+		fmt.Fprintf(&b, "| Dataset (MiB) | Baseline Leader p99 (ms) | S3/R2 Leader p99 (ms) | S3/R2 Delta (%%) | Leader Snapshot Bytes (S3) | S3 Hydrate (MB/s) | P2P Leader p99 (ms) | P2P Delta (%%) | P2P Hydrate (MB/s) | Verified Keys (S3 / P2P) | Gate |\n")
 		fmt.Fprintf(&b, "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n")
-		fmt.Fprintf(&b, "| %.1f | %.3f | %.3f | %+.2f%% | %d | %.1f | %.3f | %+.2f%% | %.1f | %d/%d | **%s** |\n\n",
+		fmt.Fprintf(&b, "| %.1f | %.3f | %.3f | %+.2f%% | %d | %.1f | %.3f | %+.2f%% | %.1f | %d/%d / %d/%d | **%s** |\n\n",
 			float64(g.DatasetBytes)/(1024*1024),
 			g.BaselineLeaderWriteLatency.P99MS,
 			g.S3LeaderWriteLatency.P99MS, g.LeaderP99DeltaPct,
 			g.S3LeaderSnapshotBytesServed, g.S3HydrateMBPerSec,
 			g.P2PLeaderWriteLatency.P99MS, g.P2PLeaderP99DeltaPct, g.P2PHydrateMBPerSec,
-			g.S3HydrateVerifiedKeys, g.SeededKeys, passFail(g.GatePassed))
+			g.S3HydrateVerifiedKeys, g.SeededKeys, g.P2PHydrateVerifiedKeys, g.SeededKeys, passFail(g.GatePassed))
 	}
 	return b.String()
 }

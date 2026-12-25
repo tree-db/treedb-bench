@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -836,6 +837,25 @@ func runServeM2Node(ctx context.Context, args []string) int {
 	}
 	defer func() { _ = rm.Close() }()
 
+	// nodeCtx & bgWG ensure all background TransferLeadership goroutines exit
+	// cleanly BEFORE rm.Close() and os.RemoveAll(tmp) execute.
+	nodeCtx, nodeCancel := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		nodeCancel()
+		bgWG.Wait()
+	}()
+
+	sharedHTTPCli := &http.Client{
+		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     60 * time.Second,
+		},
+	}
+	defer sharedHTTPCli.CloseIdleConnections()
+
 	var (
 		primaryIDs       []uint64
 		unshardedRangeID uint64
@@ -918,15 +938,24 @@ func runServeM2Node(ctx context.Context, args []string) int {
 		}
 		sort.Slice(primaryIDs, func(i, j int) bool { return primaryIDs[i] < primaryIDs[j] })
 		// Transfer leadership onto each locally-owned primary range once peers are up.
+		bgWG.Add(1)
 		go func() {
-			time.Sleep(300 * time.Millisecond)
+			defer bgWG.Done()
+			select {
+			case <-nodeCtx.Done():
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
 			toBalance := append([]uint64(nil), primaryIDs...)
 			if *nodeID == 1 {
 				toBalance = append(toBalance, unshardedRangeID)
 			}
 			for _, rid := range toBalance {
+				if nodeCtx.Err() != nil {
+					return
+				}
 				if h := rm.Host(rangedir.RangeID(rid)); h != nil {
-					tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					tctx, cancel := context.WithTimeout(nodeCtx, 5*time.Second)
 					_ = h.TransferLeadership(tctx, *nodeID)
 					cancel()
 				}
@@ -942,10 +971,16 @@ func runServeM2Node(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "serve-m2-node mount seed-leader: %v\n", err)
 			return 1
 		}
+		bgWG.Add(1)
 		go func() {
-			time.Sleep(300 * time.Millisecond)
+			defer bgWG.Done()
+			select {
+			case <-nodeCtx.Done():
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
 			if h := rm.Host(1); h != nil {
-				tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				tctx, cancel := context.WithTimeout(nodeCtx, 5*time.Second)
 				_ = h.TransferLeadership(tctx, *nodeID)
 				cancel()
 			}
@@ -1072,6 +1107,7 @@ func runServeM2Node(ctx context.Context, args []string) int {
 			RangeID      uint64 `json:"range_id"`
 			DatasetBytes int64  `json:"dataset_bytes"`
 			FollowerURL  string `json:"follower_url"`
+			Nonce        string `json:"nonce"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1088,6 +1124,7 @@ func runServeM2Node(ctx context.Context, args []string) int {
 			numKeys = 32
 		}
 		seedVal := bytes.Repeat([]byte("D"), seedValSize)
+		seedNonce := strings.TrimSpace(req.Nonce)
 		var (
 			nextKey atomic.Int64
 			lastIdx atomic.Uint64
@@ -1103,9 +1140,16 @@ func runServeM2Node(ctx context.Context, args []string) int {
 					if idx >= numKeys || seedErr.Load() != nil {
 						return
 					}
-					k := fmt.Sprintf("s/seed-%07d", idx)
+					var k, idem string
+					if seedNonce != "" {
+						k = fmt.Sprintf("s/%s/seed-%07d", seedNonce, idx)
+						idem = fmt.Sprintf("rs-%s-%d", seedNonce, idx)
+					} else {
+						k = fmt.Sprintf("s/seed-%07d", idx)
+						idem = fmt.Sprintf("rs-%d", idx)
+					}
 					payload := clusterbench.M2EncodeKVPut(k, seedVal)
-					res, perr := h.ProposeWithRangeCheck(r.Context(), h.RangeEpoch(), []byte(k), fmt.Sprintf("rs-%d", idx), payload, nil)
+					res, perr := h.ProposeWithRangeCheck(r.Context(), h.RangeEpoch(), []byte(k), idem, payload, nil)
 					if perr != nil {
 						seedErr.CompareAndSwap(nil, perr)
 						return
@@ -1126,21 +1170,43 @@ func runServeM2Node(ctx context.Context, args []string) int {
 			return
 		}
 		if strings.TrimSpace(req.FollowerURL) != "" {
-			cli := &http.Client{Timeout: 5 * time.Second}
 			deadline := time.Now().Add(60 * time.Second)
+			targetIdx := lastIdx.Load()
+			var lastWM uint64
+			caughtUp := false
+			wmURL := strings.TrimRight(req.FollowerURL, "/") + "/v1/m2/watermark?range_id=" + strconv.FormatUint(req.RangeID, 10)
 			for time.Now().Before(deadline) {
-				resp, gerr := cli.Get(strings.TrimRight(req.FollowerURL, "/") + "/v1/m2/watermark?range_id=" + strconv.FormatUint(req.RangeID, 10))
-				if gerr == nil {
-					var wm struct {
-						Index uint64 `json:"index"`
-					}
-					_ = json.NewDecoder(resp.Body).Decode(&wm)
-					_ = resp.Body.Close()
-					if wm.Index >= lastIdx.Load() {
-						break
+				if r.Context().Err() != nil {
+					break
+				}
+				pctx, pcancel := context.WithTimeout(r.Context(), 5*time.Second)
+				hreq, rerr := http.NewRequestWithContext(pctx, http.MethodGet, wmURL, nil)
+				if rerr == nil {
+					resp, gerr := sharedHTTPCli.Do(hreq)
+					if gerr == nil {
+						var wm struct {
+							Index uint64 `json:"index"`
+						}
+						_ = json.NewDecoder(resp.Body).Decode(&wm)
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+						lastWM = wm.Index
+						if wm.Index >= targetIdx {
+							caughtUp = true
+							pcancel()
+							break
+						}
 					}
 				}
-				time.Sleep(25 * time.Millisecond)
+				pcancel()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(25 * time.Millisecond):
+				}
+			}
+			if !caughtUp {
+				http.Error(w, fmt.Sprintf("follower %s did not catch up to index %d (last=%d)", req.FollowerURL, targetIdx, lastWM), http.StatusGatewayTimeout)
+				return
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1161,14 +1227,7 @@ func runServeM2Node(ctx context.Context, args []string) int {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		cli := &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        128,
-				MaxIdleConnsPerHost: 64,
-			},
-		}
-		backend := objstore.NewHTTPBackend(req.S3URL, cli, nil)
+		backend := objstore.NewHTTPBackend(req.S3URL, sharedHTTPCli, nil)
 		allowPrimary := false
 		seeder, serr := node.NewRangeSeeder(node.RangeSeederConfig{
 			Manager:              rm,
@@ -1209,6 +1268,7 @@ func runServeM2Node(ctx context.Context, args []string) int {
 			Mode       string `json:"mode"`
 			S3URL      string `json:"s3_url"`
 			Prefix     string `json:"prefix"`
+			Nonce      string `json:"nonce"`
 			VerifyKeys int    `json:"verify_keys"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1217,7 +1277,11 @@ func runServeM2Node(ctx context.Context, args []string) int {
 		}
 		rid := rangedir.RangeID(req.RangeID)
 		// Reset joiner range to clean empty state before each hydration run.
-		_ = rm.RemoveRange(r.Context(), rid)
+		if rerr := rm.RemoveRange(r.Context(), rid); rerr != nil && !errors.Is(rerr, tcp.ErrRangeNotFound) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(clusterbench.M2RemoteHydrateResp{Error: fmt.Sprintf("remove range %d: %v", rid, rerr)})
+			return
+		}
 		joinerDesc := seedDesc.Clone()
 		joinerDesc.RangeID = rid
 		joinerDesc.Voters = []uint64{*nodeID}
@@ -1233,14 +1297,7 @@ func runServeM2Node(ctx context.Context, args []string) int {
 
 		var backend objstore.Backend
 		if req.Mode == "objstore" {
-			cli := &http.Client{
-				Timeout: 60 * time.Second,
-				Transport: &http.Transport{
-					MaxIdleConns:        128,
-					MaxIdleConnsPerHost: 64,
-				},
-			}
-			backend = objstore.NewHTTPBackend(req.S3URL, cli, nil)
+			backend = objstore.NewHTTPBackend(req.S3URL, sharedHTTPCli, nil)
 		}
 		seeder, serr := node.NewRangeSeeder(node.RangeSeederConfig{
 			Manager:            rm,
@@ -1268,8 +1325,14 @@ func runServeM2Node(ctx context.Context, args []string) int {
 		if req.VerifyKeys > 0 {
 			const seedValSize = 16 << 10
 			wantVal := bytes.Repeat([]byte("D"), seedValSize)
+			seedNonce := strings.TrimSpace(req.Nonce)
 			for i := 0; i < req.VerifyKeys; i++ {
-				k := fmt.Sprintf("s/seed-%07d", i)
+				var k string
+				if seedNonce != "" {
+					k = fmt.Sprintf("s/%s/seed-%07d", seedNonce, i)
+				} else {
+					k = fmt.Sprintf("s/seed-%07d", i)
+				}
 				got, gerr := rm.DB().Get([]byte(k))
 				if gerr == nil && len(got) == seedValSize && bytes.Equal(got, wantVal) {
 					verified++
@@ -1313,15 +1376,10 @@ func runServeM2S3(ctx context.Context, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	s3, err := clusterbench.NewS3Sim(clusterbench.S3SimConfig{
+	s3 := clusterbench.NewS3SimHandler(clusterbench.S3SimConfig{
 		PutLatency: *putLat,
 		GetLatency: *getLat,
 	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "serve-m2-s3: %v\n", err)
-		return 1
-	}
-	defer func() { _ = s3.Close() }()
 
 	ln, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
