@@ -1392,14 +1392,34 @@ func TestDrivers_Dense64PartitionsSharedDBAndGroupWAL(t *testing.T) {
 					t.Fatalf("%s: Linearizable Get(p%d, %q) = (%q,%v,%v), want (%q,true,nil)",
 						tc.name, p, sharedKey, got, found, err, want)
 				}
-				leaderID, ok := ld.LeaderNode(p)
-				if !ok || leaderID < 1 || leaderID > numNodes {
-					t.Fatalf("%s: LeaderNode(p%d) = (%d,%v)", tc.name, p, leaderID, ok)
-				}
-				rgot, rfound, rerr := rv.GetFromNode(ctx, leaderID, p, []byte(sharedKey))
-				if rerr != nil || !rfound || string(rgot) != want {
-					t.Fatalf("%s: GetFromNode(node=%d, p%d, %q) = (%q,%v,%v), want (%q,true,nil)",
-						tc.name, leaderID, p, sharedKey, rgot, rfound, rerr, want)
+				// GetFromNode performs an eventual local DB read (no ReadIndex/apply
+				// barrier), so under 2-vCPU -race scheduling jitter a newly elected
+				// leader or follower apply loop can briefly trail the linearizable Get.
+				// Poll up to a bounded deadline while re-querying LeaderNode(p).
+				var (
+					leaderID int
+					ok       bool
+					rgot     []byte
+					rfound   bool
+					rerr     error
+				)
+				applyDeadline := time.Now().Add(5 * time.Second)
+				for {
+					leaderID, ok = ld.LeaderNode(p)
+					if ok && leaderID >= 1 && leaderID <= numNodes {
+						rgot, rfound, rerr = rv.GetFromNode(ctx, leaderID, p, []byte(sharedKey))
+						if rerr == nil && rfound && string(rgot) == want {
+							break
+						}
+					}
+					if ctx.Err() != nil || time.Now().After(applyDeadline) {
+						if !ok || leaderID < 1 || leaderID > numNodes {
+							t.Fatalf("%s: LeaderNode(p%d) = (%d,%v) (ctxErr=%v)", tc.name, p, leaderID, ok, ctx.Err())
+						}
+						t.Fatalf("%s: GetFromNode(node=%d, p%d, %q) = (%q,%v,%v), want (%q,true,nil) (ctxErr=%v)",
+							tc.name, leaderID, p, sharedKey, rgot, rfound, rerr, want, ctx.Err())
+					}
+					time.Sleep(15 * time.Millisecond)
 				}
 			}
 

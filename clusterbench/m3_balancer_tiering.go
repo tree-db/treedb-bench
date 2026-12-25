@@ -774,13 +774,32 @@ func m3KVApplyFuncFactory(_ *treedb.DB) replication.ApplyFunc {
 		}
 		switch op {
 		case m2KVOpPut:
-			return nil, b.Set(k, v)
+			if err := b.Set(k, v); err != nil {
+				return nil, err
+			}
+			// Return the original applied (Epoch, Index) so idempotent retries
+			// that hit StateApplier's dedup cache still recover the true apply
+			// position instead of the later no-op dedup Raft log index.
+			var wmResp [16]byte
+			binary.BigEndian.PutUint64(wmResp[0:8], env.Watermark.Epoch)
+			binary.BigEndian.PutUint64(wmResp[8:16], env.Watermark.Index)
+			return wmResp[:], nil
 		case m2KVOpDelete:
 			return nil, b.Delete(k)
 		default:
 			return nil, fmt.Errorf("m3 kv: unsupported op %d", op)
 		}
 	}
+}
+
+func m3AppliedWatermarkFromAppendResult(res virtuallog.AppendResult) (epoch, index uint64, ok bool) {
+	if len(res.Response) == 16 {
+		return binary.BigEndian.Uint64(res.Response[0:8]), binary.BigEndian.Uint64(res.Response[8:16]), true
+	}
+	if res.Duplicate {
+		return 0, 0, false
+	}
+	return res.Watermark.Epoch, res.Watermark.Index, true
 }
 
 func m3CanBatchKV(env replication.CommandEnvelope) bool {
@@ -1029,7 +1048,7 @@ func (n *m3RangeNode) openJoinLoglet(ctx context.Context, rangeID rangedir.Range
 		Join:          true,
 		Transport:     n.transport,
 		TickInterval:  10 * time.Millisecond,
-		ElectionTick:  10,
+		ElectionTick:  50,
 		HeartbeatTick: 2,
 	})
 	if err != nil {
@@ -1079,7 +1098,7 @@ func (n *m3RangeNode) mountRange(ctx context.Context, rangeID rangedir.RangeID, 
 		Join:          join,
 		Transport:     n.transport,
 		TickInterval:  10 * time.Millisecond,
-		ElectionTick:  10,
+		ElectionTick:  50,
 		HeartbeatTick: 2,
 	}
 	if !join && len(voterIDs) == 1 {
@@ -2322,16 +2341,19 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 						if opUsedCold {
 							coldHostWrites.Add(1)
 						}
-						expectedMu.Lock()
-						cur, exists := expectedKV[key]
-						if !exists || propRes.Watermark.Epoch > cur.epoch || (propRes.Watermark.Epoch == cur.epoch && propRes.Watermark.Index > cur.index) {
-							expectedKV[key] = expectedKVEntry{
-								epoch: propRes.Watermark.Epoch,
-								index: propRes.Watermark.Index,
-								val:   valStr,
+						appliedEpoch, appliedIndex, hasAppliedWM := m3AppliedWatermarkFromAppendResult(propRes)
+						if hasAppliedWM {
+							expectedMu.Lock()
+							cur, exists := expectedKV[key]
+							if !exists || appliedEpoch > cur.epoch || (appliedEpoch == cur.epoch && appliedIndex > cur.index) {
+								expectedKV[key] = expectedKVEntry{
+									epoch: appliedEpoch,
+									index: appliedIndex,
+									val:   valStr,
+								}
 							}
+							expectedMu.Unlock()
 						}
-						expectedMu.Unlock()
 					} else {
 						rangeFGReads[rIdx].Add(1)
 						if opUsedCold {
@@ -2481,7 +2503,7 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					InitialCampaignNodeID: 1,
 					Transport:             nodes[0].transport,
 					TickInterval:          10 * time.Millisecond,
-					ElectionTick:          10,
+					ElectionTick:          50,
 					HeartbeatTick:         2,
 				})
 				if serr != nil {
@@ -2888,6 +2910,10 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 	stopFGWorkers()
 
 	// Final 100% readback verification of every committed foreground key.
+	// Retry transient leadership/ReadIndex errors across current voters (e.g.
+	// after a spontaneous election on a loaded 2-vCPU -race runner), while
+	// immediately counting any actual value/missing-key mismatch as a lost write.
+	errReadbackMismatch := errors.New("m3-g2 final readback value mismatch")
 	var lostWrites int64
 	verifiedKeys := 0
 	expectedMu.Lock()
@@ -2899,23 +2925,68 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 		}
 		lr := liveRanges[rIdx]
 		lr.mu.RLock()
-		hr := nodes[lr.primaryID-1].getRange(lr.rangeID)
+		primaryID := lr.primaryID
+		voters := append([]uint64(nil), lr.voters...)
 		lr.mu.RUnlock()
-		if hr == nil || hr.host == nil {
+
+		candidates := make([]uint64, 0, len(voters)+1)
+		if primaryID > 0 {
+			candidates = append(candidates, primaryID)
+		}
+		for _, vid := range voters {
+			if vid != primaryID {
+				candidates = append(candidates, vid)
+			}
+		}
+
+		if len(candidates) == 0 {
 			lostWrites++
 			continue
 		}
-		h := hr.host
-		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-		rerr := h.Read(rctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
-			got, gerr := db.Get([]byte(k))
-			if gerr != nil || string(got) != want.val {
-				return fmt.Errorf("final readback mismatch key %s: got=%q want=%q err=%v", k, string(got), want.val, gerr)
+
+		keyCtx, keyCancel := context.WithTimeout(ctx, 5*time.Second)
+		verified := false
+		for !verified && keyCtx.Err() == nil {
+			mismatch := false
+			for _, nid := range candidates {
+				if keyCtx.Err() != nil {
+					break
+				}
+				if int(nid) < 1 || int(nid) > len(nodes) || nodes[nid-1] == nil {
+					continue
+				}
+				hr := nodes[nid-1].getRange(lr.rangeID)
+				if hr == nil || hr.host == nil {
+					continue
+				}
+				rctx, rcancel := context.WithTimeout(keyCtx, 2*time.Second)
+				rerr := hr.host.Read(rctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
+					got, gerr := db.Get([]byte(k))
+					if gerr != nil || string(got) != want.val {
+						return fmt.Errorf("%w: key %s got=%q want=%q err=%v", errReadbackMismatch, k, string(got), want.val, gerr)
+					}
+					return nil
+				})
+				rcancel()
+				if rerr == nil {
+					verified = true
+					break
+				}
+				if errors.Is(rerr, errReadbackMismatch) {
+					mismatch = true
+					break
+				}
 			}
-			return nil
-		})
-		rcancel()
-		if rerr != nil {
+			if mismatch || verified {
+				break
+			}
+			select {
+			case <-keyCtx.Done():
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		keyCancel()
+		if !verified {
 			lostWrites++
 		} else {
 			verifiedKeys++
