@@ -76,9 +76,9 @@ func run(args []string) int {
 
 	fs := flag.NewFlagSet("treedb-cluster-bench", flag.ContinueOnError)
 	var (
-		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4 sharding, splits, density & seeding)")
+		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4) | m3 (M3-G1..M3-G4 two-speed auto-balancer & S3/R2 cold-tiering)")
 		driversFlag        = fs.String("drivers", "all", "Comma-separated driver names (etcd-multiraft, safekeeper, s3cas, treedb-cluster-hot, treedb-cluster-cold, treedb-cluster-selfhosted) or 'all'")
-		cellsFlag          = fs.String("cells", "", "Comma-separated benchmark cells (default: B1..B6 for default; M1-G1..M1-G4 for m1; M2-G1..M2-G4 for m2)")
+		cellsFlag          = fs.String("cells", "", "Comma-separated benchmark cells (default: B1..B6 for default; M1-G1..M1-G4 for m1; M2-G1..M2-G4 for m2; M3-G1..M3-G4 for m3)")
 		scaleFlag          = fs.String("scale", "smoke", "Benchmark scale: smoke | medium | full")
 		partitions         = fs.Int("partitions", 0, "Override partition count for applicable cells (0 = scale default)")
 		duration           = fs.Duration("duration", 0, "Override measurement duration for applicable cells (0 = scale default)")
@@ -129,6 +129,15 @@ func run(args []string) int {
 		m2SeedFollowerHTTP = fs.String("m2-seed-follower", "", "Caught-up follower HTTP base URL for remote M2-G4")
 		m2SeedJoinerHTTP   = fs.String("m2-seed-joiner", "", "Joining replica HTTP base URL for remote M2-G4")
 		m2S3URL            = fs.String("m2-s3-url", "", "S3/R2 HTTP base URL for remote M2-G4")
+		m3Concurrency      = fs.Int("m3-concurrency", 0, "Override worker concurrency for -suite m3 (0 = scale default)")
+		m3Repeats          = fs.Int("m3-repeats", 1, "Number of repeated runs for median aggregation in -suite m3")
+		m3FastCadence      = fs.Duration("m3-fast-cadence", 0, "Override Fast Lease Loop cadence in -suite m3 (0 = 10s default)")
+		m3SlowCadence      = fs.Duration("m3-slow-cadence", 0, "Override Slow Replica Loop cadence in -suite m3 (0 = 60s default)")
+		m3HotspotRanges    = fs.Int("m3-hotspot-ranges", 0, "Override M3-G1 range count (0 = scale default)")
+		m3ScaleOutRanges   = fs.Int("m3-scaleout-ranges", 0, "Override M3-G2 RF=3 range count (0 = scale default)")
+		m3TieringRanges    = fs.Int("m3-tiering-ranges", 0, "Override M3-G3/G4 range count (0 = scale default)")
+		m3ReclaimBytes     = fs.Int64("m3-reclaim-bytes", 0, "Override M3-G4 NVMe dataset size in bytes (0 = scale default, 4GiB for full)")
+		m3SoakCycles       = fs.Int("m3-soak-cycles", 0, "Override M3-G2 steady-state soak cycles (0 = scale default)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -158,7 +167,7 @@ func run(args []string) int {
 	defer stop()
 
 	suite := strings.ToLower(strings.TrimSpace(*suiteFlag))
-	if (suite == "m1" || suite == "m2") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
+	if (suite == "m1" || suite == "m2" || suite == "m3") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
 		fmt.Fprintf(os.Stderr, "error: -cpuprofile and -memprofile are not supported with -suite=%s; use -pprof-dir instead to coordinate CPU/alloc/mutex/block profiling\n", suite)
 		return 2
 	}
@@ -314,8 +323,72 @@ func run(args []string) int {
 		}
 		return 0
 	}
+	if suite == "m3" {
+		rawCells := strings.TrimSpace(*cellsFlag)
+		if rawCells == "" {
+			rawCells = "M3-G1,M3-G2,M3-G3,M3-G4"
+		}
+		cells, err := splitCSV(rawCells)
+		if err != nil || len(cells) == 0 {
+			fmt.Fprintf(os.Stderr, "error: -cells must specify at least one M3 cell (M3-G1..M3-G4)\n")
+			return 2
+		}
+		report, err := clusterbench.RunM3Suite(ctx, clusterbench.M3Config{
+			Cells:               cells,
+			Scale:               scale,
+			Concurrency:         *m3Concurrency,
+			Duration:            *duration,
+			FSync:               *fsync,
+			DataRoot:            *dataRoot,
+			PprofDir:            *pprofDir,
+			Repeats:             *m3Repeats,
+			FastLoopCadence:     *m3FastCadence,
+			SlowLoopCadence:     *m3SlowCadence,
+			HotspotRanges:       *m3HotspotRanges,
+			ScaleOutRanges:      *m3ScaleOutRanges,
+			TieringRanges:       *m3TieringRanges,
+			ReclaimDatasetBytes: *m3ReclaimBytes,
+			SoakCycles:          *m3SoakCycles,
+			S3PutLatency:        *s3Latency,
+			S3GetLatency:        *s3GetLatency,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "clusterbench m3 suite error: %v\n", err)
+			if report != nil {
+				if *outJSON != "" {
+					if werr := report.WriteJSON(*outJSON); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, werr)
+					}
+				}
+				if *outMD != "" {
+					if werr := report.WriteMarkdown(*outMD); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, werr)
+					}
+				}
+				fmt.Print(report.RenderMarkdown())
+			}
+			return 1
+		}
+		if *outJSON != "" {
+			if err := report.WriteJSON(*outJSON); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, err)
+				return 1
+			}
+		}
+		if *outMD != "" {
+			if err := report.WriteMarkdown(*outMD); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, err)
+				return 1
+			}
+		}
+		fmt.Print(report.RenderMarkdown())
+		if !report.Passed {
+			return 1
+		}
+		return 0
+	}
 	if suite != "" && suite != "default" {
-		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, or m2)\n", *suiteFlag)
+		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, m2, or m3)\n", *suiteFlag)
 		return 2
 	}
 
