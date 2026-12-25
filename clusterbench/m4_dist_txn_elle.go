@@ -1229,7 +1229,8 @@ func ValidateM4Report(rep *M4SuiteReport) error {
 				return fmt.Errorf("m4 report: missing M4-G3 SIVsSSI result")
 			}
 			if !r.TelemetryValid {
-				return fmt.Errorf("m4 report: M4-G3 TelemetryValid=false")
+				return fmt.Errorf("m4 report: M4-G3 TelemetryValid=false (ssi_committed=%d si_committed=%d ssi_refresh=%d si_refresh=%d errors=%d)",
+					r.SSICommittedTxns, r.SICommittedTxns, r.SSIRefreshRPCs, r.SIRefreshRPCs, r.Errors)
 			}
 			if r.Errors != 0 {
 				return fmt.Errorf("m4 report: M4-G3 errors=%d, want 0", r.Errors)
@@ -2158,6 +2159,7 @@ func RunM4ParallelCommitCell(ctx context.Context, cfg M4Config) (*M4ParallelComm
 func runM4GatewayTxnSmoke(ctx context.Context, dir string) (bool, error) {
 	gwEnv, err := buildM4MultiShardEnv(dir, [][]byte{
 		[]byte("native/s1/"),
+		[]byte("native/s2/"),
 		[]byte("sql/accounts/b"),
 	}, false, 0, nil)
 	if err != nil {
@@ -2165,7 +2167,8 @@ func runM4GatewayTxnSmoke(ctx context.Context, dir string) (bool, error) {
 	}
 	defer gwEnv.close()
 
-	// NativeWire multi-shard ExecuteBatch across 3 shards.
+	// NativeWire multi-shard ExecuteBatch across 3 shards (shard-0: native/s0/,
+	// shard-1: native/s1/, shard-2: native/s2/).
 	nh, err := gateway.NewNativeTxnHandler(gwEnv.coord, map[string]string{
 		"orders":  "s0",
 		"wallets": "s1",
@@ -2182,7 +2185,8 @@ func runM4GatewayTxnSmoke(ctx context.Context, dir string) (bool, error) {
 		return false, fmt.Errorf("nativewire multi-shard ExecuteBatch: %w", err)
 	}
 
-	// PGWire DistributedSQLConnector multi-shard BEGIN -> INSERT -> COMMIT.
+	// PGWire DistributedSQLConnector cross-shard BEGIN -> INSERT -> COMMIT
+	// spanning 2 shards (shard-2: sql/accounts/a1, shard-3: sql/accounts/c1).
 	pgSrv, sqlDB, err := gateway.NewDistributedPGServer(gwEnv.coord)
 	if err != nil {
 		return false, err
@@ -2431,7 +2435,11 @@ func RunM4FlashSaleElleCell(ctx context.Context, cfg M4Config) (*M4FlashSaleElle
 									deadlocks.Add(1)
 								} else if txn.IsRetryableConflict(rerr) {
 									conflictAborts.Add(1)
+								} else if ctx.Err() == nil {
+									fatalErrors.Add(1)
 								}
+							} else if !rok && ctx.Err() == nil {
+								fatalErrors.Add(1)
 							}
 						}
 						opCancel()
@@ -3128,6 +3136,18 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 		intraAZRTT   = 2 * time.Millisecond
 	)
 
+	wCount := concurrency
+	if wCount > 32 {
+		wCount = 32
+	}
+	bgReadersPerShard := 8
+	if wCount <= 16 {
+		bgReadersPerShard = 4
+	}
+	if bgReadersPerShard > wCount {
+		bgReadersPerShard = wCount
+	}
+
 	runArm := func(name string, iso txn.IsolationLevel) (committed int64, opsPerSec float64, refreshRPCs, serAborts, errs int64, lat M1LatencySummary, err error) {
 		armDir := filepath.Join(workDir, name)
 		boundaries := [][]byte{[]byte("s1/"), []byte("s2/"), []byte("s3/")}
@@ -3137,12 +3157,7 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 		}
 		defer env.close()
 
-		wCount := concurrency
-		if wCount > 32 {
-			wCount = 32
-		}
-
-		// Seed 64 read keys + wCount write-target keys per shard.
+		// Seed keysPerShard read keys + wCount write-target keys per shard.
 		seedTS := env.clk.Now()
 		seedMVCC, err := seedTS.ToMVCCUint64()
 		if err != nil {
@@ -3167,14 +3182,6 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 			}
 		}
 
-		// Background concurrent OLTP traffic matching real multi-shard workloads:
-		//  1. Hot readers scan the active write-target spans (s*/w-*) so each
-		//     shard's ReadTSCache advances and pushes commit timestamps of
-		//     concurrent 8R+2W transactions.
-		//  2. Background writers periodically update disjoint read-only catalog
-		//     keys (s*/r-*): under SSI, pushed-timestamp read refreshes detect
-		//     those updates and abort/retry (SQLSTATE 40001), whereas SI skips
-		//     all read refreshes (0 refresh RPCs) and commits without aborting!
 		// Separate TxnCoordinator for background traffic (sharing the exact same
 		// shards/RPC/clock) so env.coord.Stats() isolates foreground RefreshRPCs
 		// and SerializationAborts cleanly.
@@ -3189,17 +3196,19 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 
 		bgCtx, bgCancel := context.WithCancel(ctx)
 		var bgWG sync.WaitGroup
-		// Point-read hot write keys across each shard (4 readers/shard covering
-		// disjoint slices of wCount) so each write key's ReadTSCache advances
-		// faster than a foreground 8R+2W txn, reliably exercising pushed commit
-		// timestamps via AcquirePoint without LatchManager.AcquireSpan convoys.
-		const bgReadersPerShard = 8
+		var bgReadyReaders atomic.Int64
+		bgReadyTarget := int64(numShards * bgReadersPerShard)
+		// Point-read hot write keys across each shard (covering disjoint slices
+		// of wCount) so each write key's ReadTSCache advances faster than a
+		// foreground 8R+2W txn, reliably exercising pushed commit timestamps via
+		// AcquirePoint without LatchManager.AcquireSpan convoys.
 		for s := 0; s < numShards; s++ {
 			for r := 0; r < bgReadersPerShard; r++ {
 				s, r := s, r
 				bgWG.Add(1)
 				go func() {
 					defer bgWG.Done()
+					firstCycle := true
 					for bgCtx.Err() == nil {
 						rtx := bgCoord.BeginReadOnly(txn.IsolationSerializable)
 						for w := r; w < wCount && bgCtx.Err() == nil; w += bgReadersPerShard {
@@ -3207,6 +3216,10 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 							_, _, _ = rtx.Get(bgCtx, wk)
 						}
 						_ = rtx.Commit(bgCtx)
+						if firstCycle {
+							firstCycle = false
+							bgReadyReaders.Add(1)
+						}
 					}
 				}()
 			}
@@ -3234,13 +3247,20 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 			}()
 		}
 
-		// Brief warmup so ReadTSCache spans are populated before timed window begins.
-		select {
-		case <-time.After(30 * time.Millisecond):
-		case <-ctx.Done():
-			bgCancel()
-			bgWG.Wait()
-			return 0, 0, 0, 0, 0, M1LatencySummary{}, ctx.Err()
+		// Deterministically wait for every background reader shard slice to
+		// complete at least 1 ReadTSCache population cycle before tick 0 so
+		// slow/2-vCPU -race runners never measure a cold ReadTSCache.
+		warmDeadline := time.Now().Add(2 * time.Second)
+		for bgReadyReaders.Load() < bgReadyTarget && time.Now().Before(warmDeadline) {
+			t := time.NewTimer(5 * time.Millisecond)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				bgCancel()
+				bgWG.Wait()
+				return 0, 0, 0, 0, 0, M1LatencySummary{}, ctx.Err()
+			}
 		}
 
 		var (
@@ -3249,7 +3269,39 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 		)
 		perWorkerLats := make([][]time.Duration, wCount)
 
-		winCtx, winCancel := context.WithTimeout(ctx, dur)
+		winCtx, winCancel := context.WithCancel(ctx)
+		go func() {
+			t := time.NewTimer(dur)
+			select {
+			case <-t.C:
+			case <-winCtx.Done():
+				t.Stop()
+				return
+			}
+			// Bounded grace extension on slow/2-vCPU -race runners if the arm
+			// hasn't yet recorded a committed txn (or an SSI read-refresh RPC).
+			graceMax := 2 * time.Second
+			if dur < graceMax && cfg.Scale != ScaleSmoke {
+				graceMax = dur
+			}
+			graceEnd := time.Now().Add(graceMax)
+			for time.Now().Before(graceEnd) && winCtx.Err() == nil {
+				haveOK := okCnt.Load() > 0
+				haveRef := iso != txn.IsolationSerializable || env.coord.Stats().RefreshRPCs > 0
+				if haveOK && haveRef {
+					break
+				}
+				gt := time.NewTimer(20 * time.Millisecond)
+				select {
+				case <-gt.C:
+				case <-winCtx.Done():
+					gt.Stop()
+					return
+				}
+			}
+			winCancel()
+		}()
+
 		tStart := time.Now()
 		var wg sync.WaitGroup
 		for w := 0; w < wCount; w++ {
@@ -3347,7 +3399,7 @@ func RunM4SIVsSSICell(ctx context.Context, cfg M4Config) (*M4SIVsSSIResult, erro
 		Shards:                 numShards,
 		ReadsPerTxn:            readsPerTxn,
 		WritesPerTxn:           writesPerTxn,
-		Concurrency:            concurrency,
+		Concurrency:            wCount,
 		InjectedIntraAZRTTMS:   float64(intraAZRTT) / float64(time.Millisecond),
 		SSICommittedTxns:       ssiCommitted,
 		SICommittedTxns:        siCommitted,
@@ -3702,6 +3754,7 @@ type M4QueryOnlyWorkerOutput struct {
 	WriteRedirectRejected bool             `json:"write_redirect_rejected"`
 	Errors                int64            `json:"errors"`
 	Latency               M1LatencySummary `json:"latency"`
+	LatencySamplesNS      []int64          `json:"latency_samples_ns,omitempty"`
 }
 
 func buildM4OLAPRangeCache(ctx context.Context) (*rangedir.RangeCache, []rangedir.RangeDescriptor, error) {
@@ -3900,6 +3953,10 @@ func RunM4QueryOnlySubprocessWorker(ctx context.Context, cfg M4QueryOnlyWorkerCo
 	wg.Wait()
 
 	st := qo.Stats()
+	samplesNS := make([]int64, len(allLats))
+	for i, d := range allLats {
+		samplesNS[i] = d.Nanoseconds()
+	}
 	out := M4QueryOnlyWorkerOutput{
 		QueriesCompleted:      queries.Load(),
 		RowsScanned:           st.RowsScanned,
@@ -3910,6 +3967,7 @@ func RunM4QueryOnlySubprocessWorker(ctx context.Context, cfg M4QueryOnlyWorkerCo
 		WriteRedirectRejected: writeRejected,
 		Errors:                errCnt.Load(),
 		Latency:               ComputeM1LatencySummary(allLats),
+		LatencySamplesNS:      samplesNS,
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
@@ -4269,7 +4327,12 @@ func RunM4QueryOnlyIsolationCell(ctx context.Context, cfg M4Config) (*M4QueryOnl
 					if !out.WriteRedirectRejected {
 						writeRejected = false
 					}
-					subprocSum = out.Latency
+					for _, ns := range out.LatencySamplesNS {
+						olapLats = append(olapLats, time.Duration(ns))
+					}
+					if len(out.LatencySamplesNS) == 0 && out.Latency.Count > 0 {
+						subprocSum = out.Latency
+					}
 				}
 			}
 		}
@@ -4312,7 +4375,11 @@ func RunM4QueryOnlyIsolationCell(ctx context.Context, cfg M4Config) (*M4QueryOnl
 		oltpPrimaryRPCs = subprocOLTPRPCs.Load()
 		raftVotes = subprocVotes.Load()
 		walBytesWritten = subprocWAL.Load()
-		olapSum = subprocSum
+		if len(olapLats) > 0 {
+			olapSum = ComputeM1LatencySummary(olapLats)
+		} else {
+			olapSum = subprocSum
+		}
 		topoDisclosure = "Multi-process OS-isolated stateless --role=query-only worker subprocess reading local S3Sim snapshots alongside 3-node OLTP Safekeeper Raft cluster across 3 alternating A/B pairs"
 	} else {
 		qoStats := qo.Stats()

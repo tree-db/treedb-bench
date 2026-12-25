@@ -1,12 +1,23 @@
 package clusterbench
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/engine/mvcc"
+	"treedb.dev/objstore"
+
+	"github.com/tree-db/treedb-distributed/hlc"
 )
 
 func TestM4Cells_FlashSaleInvariantAndElleExport(t *testing.T) {
@@ -475,6 +486,139 @@ func TestM4Median_PreservesNonMedianInvariants(t *testing.T) {
 	medG4 := medianM4ZeroCopyClone([]*M4ZeroCopyCloneResult{goodG4, &badG4, goodG4})
 	if medG4.BackendObjectPutCount != 1 || medG4.DataBlobBytesUploaded != 4096 || medG4.GatePassed {
 		t.Fatalf("medianM4ZeroCopyClone masked non-median blob upload: %+v", medG4)
+	}
+}
+
+func TestM4QueryOnlySubprocessWorker_PipeLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	s3sim, err := NewS3Sim(S3SimConfig{
+		PutLatency: time.Millisecond,
+		GetLatency: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Sim: %v", err)
+	}
+	defer func() { _ = s3sim.Close() }()
+
+	backend := newM4CountingHTTPBackend(s3sim.URL())
+	const (
+		rootPrefix = "m4-qo-unit"
+		totalRows  = 80
+	)
+	_, descs, err := buildM4OLAPRangeCache(ctx)
+	if err != nil {
+		t.Fatalf("buildM4OLAPRangeCache: %v", err)
+	}
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("NewClock: %v", err)
+	}
+	snapTS := clk.Now()
+	snapMVCC, err := snapTS.ToMVCCUint64()
+	if err != nil {
+		t.Fatalf("ToMVCCUint64: %v", err)
+	}
+	categories := []string{"alpha", "beta", "gamma", "delta"}
+	regions := []string{"us-east", "eu-west"}
+	workDir := t.TempDir()
+
+	for _, d := range descs {
+		rDir := filepath.Join(workDir, "seed-"+d.PartitionID())
+		opts := treedb.OptionsFor(treedb.ProfileFast, rDir)
+		opts.ValueLog.PointerThreshold = 64
+		db, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		ms := mvcc.New(db)
+		var muts []mvcc.Mutation
+		for i := 0; i < totalRows; i++ {
+			key := []byte(fmt.Sprintf("row/%04d", i))
+			if !d.ContainsKey(key) {
+				continue
+			}
+			raw, _ := json.Marshal(m4OLAPDoc{
+				ID:       string(key),
+				Category: categories[i%len(categories)],
+				Region:   regions[i%len(regions)],
+				Amount:   float64((i + 1) * 10),
+			})
+			muts = append(muts, mvcc.Mutation{Key: key, Value: raw})
+		}
+		if err := ms.CommitAt(snapMVCC, muts, mvcc.CommitRelaxed); err != nil {
+			_ = db.Close()
+			t.Fatalf("CommitAt: %v", err)
+		}
+		manifest, err := objstore.StageIncrementalSnapshot(ctx, db, rDir, backend, rootPrefix, nil, objstore.PublishOptions{
+			PartitionID:    d.PartitionID(),
+			ConsensusEpoch: d.ConsensusEpoch,
+			ConsensusTerm:  1,
+			ConsensusIndex: 10,
+		})
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("StageIncrementalSnapshot: %v", err)
+		}
+		mRaw, _ := json.Marshal(manifest)
+		mKey := path.Join(rootPrefix, "ranges", d.PartitionID(), objstore.DefaultManifestFileName)
+		if err := backend.Put(ctx, mKey, mRaw, "application/json"); err != nil {
+			_ = db.Close()
+			t.Fatalf("put manifest: %v", err)
+		}
+		_ = db.Close()
+	}
+
+	stopR, stopW := io.Pipe()
+	readyR, readyW := io.Pipe()
+	outJSON := filepath.Join(workDir, "worker-out.json")
+
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() { _ = readyW.Close() }()
+		errCh <- RunM4QueryOnlySubprocessWorker(ctx, M4QueryOnlyWorkerConfig{
+			S3URL:         s3sim.URL(),
+			Prefix:        rootPrefix,
+			TotalRows:     totalRows,
+			SnapTSWall:    snapTS.WallTime,
+			SnapTSLogical: snapTS.Logical,
+			Workers:       2,
+			CacheDir:      filepath.Join(workDir, "qo-cache"),
+			OutJSON:       outJSON,
+		}, stopR, readyW)
+	}()
+
+	line, rerr := bufio.NewReader(readyR).ReadString('\n')
+	if rerr != nil || strings.TrimSpace(line) != "READY" {
+		_ = stopW.Close()
+		t.Fatalf("expected READY handshake from worker, got line=%q err=%v", line, rerr)
+	}
+	time.Sleep(150 * time.Millisecond)
+	_ = stopW.Close()
+	_ = readyR.Close()
+
+	if werr := <-errCh; werr != nil {
+		t.Fatalf("RunM4QueryOnlySubprocessWorker returned error: %v", werr)
+	}
+	raw, err := os.ReadFile(outJSON)
+	if err != nil {
+		t.Fatalf("read worker output JSON: %v", err)
+	}
+	var out M4QueryOnlyWorkerOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal worker output JSON: %v", err)
+	}
+	if out.QueriesCompleted <= 0 || out.RowsScanned == 0 || len(out.LatencySamplesNS) == 0 {
+		t.Fatalf("worker produced incomplete OLAP stats: %+v", out)
+	}
+	if out.OLTPPrimaryRPCs != 0 || out.RaftVotes != 0 || out.WALBytesWritten != 0 {
+		t.Fatalf("worker touched OLTP plane: rpcs=%d votes=%d wal=%d",
+			out.OLTPPrimaryRPCs, out.RaftVotes, out.WALBytesWritten)
+	}
+	if !out.ResultsVerified || !out.WriteRedirectRejected || out.Errors != 0 {
+		t.Fatalf("worker verification/redirect failed: verified=%v redirect=%v errors=%d",
+			out.ResultsVerified, out.WriteRedirectRejected, out.Errors)
 	}
 }
 
