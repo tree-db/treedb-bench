@@ -398,6 +398,9 @@ func ValidateM2Report(rep *M2SuiteReport) error {
 			if !r.ContiguityOK || r.MountedRanges <= 0 {
 				return fmt.Errorf("m2 report: M2-G2 mounted=%d contiguity=%v", r.MountedRanges, r.ContiguityOK)
 			}
+			if r.WriteErrors != 0 {
+				return fmt.Errorf("m2 report: M2-G2 WriteErrors=%d, want 0", r.WriteErrors)
+			}
 			if r.FinalOpenFDs < 0 || r.FinalOpenFDs >= m2Gate2MaxOpenFDs {
 				return fmt.Errorf("m2 report: M2-G2 FinalOpenFDs=%d violates ceiling <%d", r.FinalOpenFDs, m2Gate2MaxOpenFDs)
 			}
@@ -1027,24 +1030,18 @@ func RunM2SplitLatencyCell(ctx context.Context, cfg M2Config) (*M2SplitLatencyRe
 	}
 	defer reg.Close()
 
-	// Seed the SharedDB keyspace across [k/00000000, k/01000000) to match
-	// DatasetBytes (e.g. 128 MiB -> ~102,400 keys x 1,280 B).
-	const (
-		keySpaceMax = 1_000_000
-		seedValSize = 1280
-	)
-	numSeedKeys := int(datasetBytes / seedValSize)
-	if numSeedKeys < 256 {
-		numSeedKeys = 256
+	// Seed the SharedDB keyspace across [k/00000000, k/<keySpaceMax>) to match
+	// DatasetBytes (e.g. 128 MiB -> ~102,400 keys x 1,280 B) without modulo
+	// key wrapping when DatasetBytes produces > 1,000,000 keys.
+	const seedValSize = 1280
+	numSeedKeys, keySpaceMax, stride, err := m2SplitKeySpace(datasetBytes, seedValSize)
+	if err != nil {
+		return nil, fmt.Errorf("m2-g1 keyspace: %w", err)
 	}
 	seedVal := bytes.Repeat([]byte("s"), seedValSize)
-	stride := keySpaceMax / numSeedKeys
-	if stride < 1 {
-		stride = 1
-	}
 	batch := reg.db.NewBatch()
 	for i := 0; i < numSeedKeys; i++ {
-		k := []byte(fmt.Sprintf("k/%08d/seed", (i*stride)%keySpaceMax))
+		k := []byte(fmt.Sprintf("k/%08d/seed", i*stride))
 		if err := batch.Set(k, seedVal); err != nil {
 			_ = batch.Close()
 			return nil, fmt.Errorf("m2-g1 seed Set: %w", err)
@@ -2048,28 +2045,19 @@ func runM2HorizontalScaleRemote(ctx context.Context, cfg M2Config) (*M2Horizonta
 
 	nonce := m2RunNonce()
 
-	// Discover primary range assignments and unsharded range ID from all 3 hosts.
-	perHostPrimaries := make([]int, 3)
-	hostRangeIDs := make([][]uint64, 3)
-	var totalRanges int
-	var unshardedRangeID uint64
+	// Discover primary range assignments and unsharded range ID from all 3 hosts
+	// and validate distinct NodeIDs + non-overlapping primary RangeIDs.
+	nodeStats := make([]M2NodeStats, 3)
 	for i, base := range rem.PprofAddrs {
 		st, err := fetchM2NodeStats(ctx, httpCli, base)
 		if err != nil {
 			return nil, fmt.Errorf("m2-g3 remote stats host %d (%s): %w", i+1, base, err)
 		}
-		perHostPrimaries[i] = len(st.PrimaryRangeIDs)
-		hostRangeIDs[i] = append([]uint64(nil), st.PrimaryRangeIDs...)
-		totalRanges += len(st.PrimaryRangeIDs)
-		if i == 0 && st.UnshardedRangeID > 0 {
-			unshardedRangeID = st.UnshardedRangeID
-		}
+		nodeStats[i] = st
 	}
-	if totalRanges == 0 {
-		return nil, fmt.Errorf("m2-g3 remote: no primary ranges reported across 3 hosts")
-	}
-	if unshardedRangeID == 0 {
-		unshardedRangeID = 9001
+	perHostPrimaries, hostRangeIDs, totalRanges, unshardedRangeID, err := validateM2RemoteG3Topology(nodeStats)
+	if err != nil {
+		return nil, fmt.Errorf("m2-g3 remote topology: %w", err)
 	}
 
 	// Phase 1: Single-primary unsharded 3-voter partition baseline.
@@ -3305,6 +3293,83 @@ func (r *M2SuiteReport) RenderMarkdown() string {
 			g.S3HydrateVerifiedKeys, g.SeededKeys, g.P2PHydrateVerifiedKeys, g.SeededKeys, passFail(g.GatePassed))
 	}
 	return b.String()
+}
+
+const (
+	m2DefaultSplitKeySpaceMax = 1_000_000
+	m2MaxSplitKeySpace        = 99_999_999 // max 8-digit lexicographic key k/%08d (~128 GiB at 1,280 B/key)
+)
+
+// m2SplitKeySpace computes the seed key count, lexicographic keyspace ceiling,
+// and strictly non-wrapping stride for M2-G1 so large -m2-split-bytes never
+// silently overwrite earlier seed keys via modulo wrap.
+func m2SplitKeySpace(datasetBytes int64, seedValSize int) (numSeedKeys, keySpaceMax, stride int, err error) {
+	if seedValSize <= 0 {
+		return 0, 0, 0, fmt.Errorf("invalid seedValSize %d", seedValSize)
+	}
+	n64 := datasetBytes / int64(seedValSize)
+	if n64 < 256 {
+		n64 = 256
+	}
+	if n64 > m2MaxSplitKeySpace {
+		return 0, 0, 0, fmt.Errorf("dataset %d bytes requires %d seed keys, exceeding max 8-digit keyspace %d",
+			datasetBytes, n64, m2MaxSplitKeySpace)
+	}
+	numSeedKeys = int(n64)
+	keySpaceMax = m2DefaultSplitKeySpaceMax
+	if numSeedKeys > keySpaceMax {
+		keySpaceMax = numSeedKeys
+	}
+	stride = keySpaceMax / numSeedKeys
+	if stride < 1 {
+		stride = 1
+	}
+	return numSeedKeys, keySpaceMax, stride, nil
+}
+
+// validateM2RemoteG3Topology fails closed if the 3 remote M2-G3 nodes report
+// duplicate/missing NodeIDs or overlapping/zero primary RangeIDs.
+func validateM2RemoteG3Topology(stats []M2NodeStats) ([]int, [][]uint64, int, uint64, error) {
+	if len(stats) != 3 {
+		return nil, nil, 0, 0, fmt.Errorf("expected stats from 3 hosts, got %d", len(stats))
+	}
+	perHostPrimaries := make([]int, 3)
+	hostRangeIDs := make([][]uint64, 3)
+	seenNodes := make(map[uint64]int, 3)
+	seenRanges := make(map[uint64]uint64, 32)
+	var totalRanges int
+	var unshardedRangeID uint64
+	for i, st := range stats {
+		if st.NodeID == 0 {
+			return nil, nil, 0, 0, fmt.Errorf("host %d reported invalid NodeID=0", i+1)
+		}
+		if prevHost, dup := seenNodes[st.NodeID]; dup {
+			return nil, nil, 0, 0, fmt.Errorf("duplicate NodeID %d reported by host %d and host %d", st.NodeID, prevHost, i+1)
+		}
+		seenNodes[st.NodeID] = i + 1
+		for _, rid := range st.PrimaryRangeIDs {
+			if rid == 0 {
+				return nil, nil, 0, 0, fmt.Errorf("host %d (node %d) reported invalid primary RangeID=0", i+1, st.NodeID)
+			}
+			if prevNode, dup := seenRanges[rid]; dup {
+				return nil, nil, 0, 0, fmt.Errorf("overlapping primary RangeID %d reported by node %d and node %d", rid, prevNode, st.NodeID)
+			}
+			seenRanges[rid] = st.NodeID
+		}
+		perHostPrimaries[i] = len(st.PrimaryRangeIDs)
+		hostRangeIDs[i] = append([]uint64(nil), st.PrimaryRangeIDs...)
+		totalRanges += len(st.PrimaryRangeIDs)
+		if i == 0 && st.UnshardedRangeID > 0 {
+			unshardedRangeID = st.UnshardedRangeID
+		}
+	}
+	if totalRanges == 0 {
+		return nil, nil, 0, 0, fmt.Errorf("no primary ranges reported across 3 hosts")
+	}
+	if unshardedRangeID == 0 {
+		unshardedRangeID = 9001
+	}
+	return perHostPrimaries, hostRangeIDs, totalRanges, unshardedRangeID, nil
 }
 
 // guard unused math import if needed in future expansions.

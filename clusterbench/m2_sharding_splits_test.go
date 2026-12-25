@@ -525,3 +525,79 @@ func TestM2RunNonce_AndScopedCellValidation(t *testing.T) {
 		t.Fatalf("validateM2ConfigForCell(M2-G4) = nil, want fail-closed error")
 	}
 }
+
+func TestM2ValidateReport_RejectsG2WriteErrors(t *testing.T) {
+	rep := &M2SuiteReport{
+		Cells: []string{"M2-G2"},
+		Density2k: &M2Density2kResult{
+			MountedRanges:     2000,
+			ContiguityOK:      true,
+			FinalOpenFDs:      19,
+			IncrementalRSSMiB: 42.0,
+			WriteErrors:       1,
+			TelemetryValid:    true,
+			GatePassed:        false,
+		},
+	}
+	if err := ValidateM2Report(rep); err == nil {
+		t.Fatalf("ValidateM2Report accepted M2-G2 with WriteErrors=1, want error")
+	}
+}
+
+func TestM2SplitKeySpace_NoWrapAndFailClosed(t *testing.T) {
+	// Default 128 MiB fits cleanly inside 1,000,000 default keyspace.
+	n, kmax, stride, err := m2SplitKeySpace(128<<20, 1280)
+	if err != nil {
+		t.Fatalf("m2SplitKeySpace(128MiB) error = %v", err)
+	}
+	if kmax != m2DefaultSplitKeySpaceMax || (n-1)*stride >= kmax {
+		t.Fatalf("128MiB keyspace invalid: n=%d kmax=%d stride=%d", n, kmax, stride)
+	}
+
+	// Large 2 GiB dataset (> 1,000,000 keys) must expand keySpaceMax without modulo wrap.
+	n2, kmax2, stride2, err := m2SplitKeySpace(2<<30, 1280)
+	if err != nil {
+		t.Fatalf("m2SplitKeySpace(2GiB) error = %v", err)
+	}
+	if n2 <= m2DefaultSplitKeySpaceMax || kmax2 < n2 || stride2 != 1 || (n2-1)*stride2 >= kmax2 {
+		t.Fatalf("2GiB keyspace wrapped or invalid: n=%d kmax=%d stride=%d", n2, kmax2, stride2)
+	}
+
+	// Oversized 200 GiB dataset (> 8-digit max keyspace) must fail closed.
+	if _, _, _, err := m2SplitKeySpace(200<<30, 1280); err == nil {
+		t.Fatalf("m2SplitKeySpace(200GiB) = nil, want fail-closed error")
+	}
+}
+
+func TestM2RemoteG3Topology_RejectsDuplicateNodesOrOverlappingRanges(t *testing.T) {
+	valid := []M2NodeStats{
+		{NodeID: 1, PrimaryRangeIDs: []uint64{1, 4}, UnshardedRangeID: 9001},
+		{NodeID: 2, PrimaryRangeIDs: []uint64{2, 5}},
+		{NodeID: 3, PrimaryRangeIDs: []uint64{3, 6}},
+	}
+	perHost, _, total, unsharded, err := validateM2RemoteG3Topology(valid)
+	if err != nil {
+		t.Fatalf("valid topology rejected: %v", err)
+	}
+	if total != 6 || unsharded != 9001 || perHost[0] != 2 || perHost[1] != 2 || perHost[2] != 2 {
+		t.Fatalf("unexpected topology summary: total=%d unsharded=%d perHost=%v", total, unsharded, perHost)
+	}
+
+	dupNode := []M2NodeStats{
+		{NodeID: 1, PrimaryRangeIDs: []uint64{1, 4}},
+		{NodeID: 1, PrimaryRangeIDs: []uint64{2, 5}},
+		{NodeID: 3, PrimaryRangeIDs: []uint64{3, 6}},
+	}
+	if _, _, _, _, err := validateM2RemoteG3Topology(dupNode); err == nil {
+		t.Fatalf("duplicate NodeID accepted, want fail-closed error")
+	}
+
+	overlapRange := []M2NodeStats{
+		{NodeID: 1, PrimaryRangeIDs: []uint64{1, 4}},
+		{NodeID: 2, PrimaryRangeIDs: []uint64{4, 5}},
+		{NodeID: 3, PrimaryRangeIDs: []uint64{3, 6}},
+	}
+	if _, _, _, _, err := validateM2RemoteG3Topology(overlapRange); err == nil {
+		t.Fatalf("overlapping PrimaryRangeID accepted, want fail-closed error")
+	}
+}

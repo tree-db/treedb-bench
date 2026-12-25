@@ -282,6 +282,16 @@ func run(args []string) int {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "clusterbench m2 suite error: %v\n", err)
 			if report != nil {
+				if *outJSON != "" {
+					if werr := report.WriteJSON(*outJSON); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, werr)
+					}
+				}
+				if *outMD != "" {
+					if werr := report.WriteMarkdown(*outMD); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, werr)
+					}
+				}
 				fmt.Print(report.RenderMarkdown())
 			}
 			return 1
@@ -1073,9 +1083,9 @@ func runServeM2Node(ctx context.Context, args []string) int {
 				http.Error(w, "range not found", http.StatusNotFound)
 				return
 			}
-			body, rerr := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+			body, status, rerr := readLimitedM2KVBody(w, r, m2MaxKVBodyBytes)
 			if rerr != nil {
-				http.Error(w, rerr.Error(), http.StatusBadRequest)
+				http.Error(w, rerr.Error(), status)
 				return
 			}
 			idem := r.URL.Query().Get("idem")
@@ -1397,4 +1407,22 @@ func runServeM2S3(ctx context.Context, args []string) int {
 	fmt.Printf("READY m2-s3 listen=%s\n", ln.Addr().String())
 	<-ctx.Done()
 	return 0
+}
+
+const m2MaxKVBodyBytes int64 = 4 << 20
+
+// readLimitedM2KVBody enforces a hard body ceiling via http.MaxBytesReader so
+// oversized /v1/m2/kv PUT payloads fail closed with HTTP 413 instead of being
+// silently truncated before proposing.
+func readLimitedM2KVBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, int, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds %d bytes", maxBytes)
+		}
+		return nil, http.StatusBadRequest, err
+	}
+	return body, http.StatusOK, nil
 }

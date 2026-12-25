@@ -9,7 +9,7 @@
 >   - **Gate M2-G3 (3-Host `24` Ranges = `[8, 8, 8]` primaries/host, `c=64`, `fsync=true`, 5-run median):** Server `mallocs` dropped **`-20.4%` to `-22.7%`** across all 3 hosts via `#185`'s `protowire` slab unmarshaler (`host111`: `17.30M -> 13.78M`, `alloc_space` `888.0 -> 781.3 MB`; `host185`: `16.03M -> 12.39M`; `host171`: `16.57M -> 12.84M`) and unsharded `p99` dropped `-14.6%` (`113.22 -> 96.73 ms`). Scaling ratio remains **`0.79x`** (`1,604.6` vs `1,270.2 w/s`, exact success-only per-host sum `424.17 + 422.50 + 423.50 = 1,270.17 w/s`, `0` errors / `0` lost) due to structural `51.4 ms` `host111 <-> host171` asymmetric RTT + `RF=3` on `N=3` hosts (`~98%` idle CPU).
 >   - **Gate M2-G4 (`256 MiB` Off-Leader S3/R2 Seeding vs P2P TCP, `fsync=true`, unique `runNonce` + 100% S3 & P2P key verification):**
 >     - **Single-Host `host171` (`256 MiB`):** S3/R2 hydration jumped **`+80.3%`** (`356.2 -> 642.3 MB/s`, `746.4 -> 411.4 ms`), staging dropped `-21.0%` (`385.8 -> 304.9 ms`), `io.ReadAll` `alloc_space` dropped **`-48.7%`** (`1,170.1 -> 600.3 MB`), leader OLTP p99 delta **`-37.18%`**, `0` leader bytes, `16,384/16,384` verified on both S3 and P2P (**PASS**).
->     - **3-Host Bare-Metal (`host111` Leader, `host185` Follower+S3Sim+Joiner, `host171` Voter, 3 clean fresh `256 MiB` runs):** S3/R2 hydration rose **`+8.6%`** (`316.6 -> 343.7 MB/s` median; `340.3 / 343.7 / 354.6 MB/s`) and staging dropped **`-27.6%`** (`453.4 -> 328.4 ms` median) with **`0` leader snapshot bytes** and **`16,384/16,384` verified on both S3 and P2P** vs P2P TCP **`5.7 MB/s`** (`44.4–61.5 s`, leader OLTP collapsed **4.6×** to `351–361 w/s`, `p99 = 112.5–114.7 ms`, `+388%` to `+436%`). Uncontended Run 1 passed `-16.23%` (`23.07 -> 19.33 ms`, `1,677 -> 1,806 w/s`); Run 2 saw `+9.65%` p99 jitter (`21.38 -> 23.44 ms`, while p50 improved `8.80 -> 8.65 ms` and ops/s rose `+3.9%`!) due to co-hosting S3Sim + Joiner + Quorum Follower on `host185`'s single NVMe (see Section 3.4).
+>     - **3-Host Bare-Metal (`host111` Leader, `host185` Follower+S3Sim+Joiner, `host171` Voter, 3 clean fresh `256 MiB` runs): FAIL (aggregate median `+9.65% > +2%`; Run 1 PASS `-16.23%`)** — S3/R2 hydration rose **`+8.6%`** (`316.6 -> 343.7 MB/s` median; `340.3 / 343.7 / 354.6 MB/s`) and staging dropped **`-27.6%`** (`453.4 -> 328.4 ms` median) with **`0` leader snapshot bytes** and **`16,384/16,384` verified on both S3 and P2P** vs P2P TCP **`5.7 MB/s`** (`44.4–61.5 s`, leader OLTP collapsed **4.6×** to `351–361 w/s`, `p99 = 112.5–114.7 ms`, `+388%` to `+436%`). Uncontended Run 1 passed **`-16.23%`** (`23.07 -> 19.33 ms`, `1,677 -> 1,806 w/s`), while Run 2 saw `+9.65%` p99 jitter (`21.38 -> 23.44 ms`, even though p50 improved `8.80 -> 8.65 ms` and ops/s rose `+3.9%`) from co-hosting S3Sim + Joiner + Quorum Follower on `host185`'s single NVMe, and Run 3 ran under post-lease contention (see Section 3.4).
 
 ---
 
@@ -42,7 +42,7 @@
 | **M2-G2 (`2,000` Ranges on `1 SharedDB`, `fsync=true`, 5-run median)** | `<= 512 MiB` inc. RSS & `< 128` open FDs | `980.3 ms` mount, `3.96 MiB`\* inc. RSS (`131.27 MiB` final), `7 -> 19` FDs, `22` goroutines, `23.2 ns` lookup | **`486.0 ms` mount**, **`42.71 MiB` honest inc. RSS** (`56.16 -> 98.87 MiB` w/ `FreeOSMemory`), **`7 -> 19` FDs**, `22` goroutines, `24.8 ns` lookup, `0` errors | **`2.02×` faster mount**, `MountRange` gone from CPU top 10, **`-32.4 MiB` final RSS** | **PASS** |
 | **M2-G3 (3-Host `24` Ranges = `[8, 8, 8]` vs `1` unsharded, `c=64`, `fsync=true`, 5-run median)** | `>= 2.2x` scaling, `0` errors/lost | `1,613.6` vs `1,372.3 w/s` (**`0.85x`**), unsharded `p99 = 113.22 ms`, `host111` `17.30M` mallocs / `888 MB` | `1,604.6` vs `1,270.2 w/s` (**`0.79x`**), exact per-host sum `424.17+422.50+423.50`, unsharded **`p99 = 96.73 ms`**, `host111` **`13.78M` mallocs / `781 MB`**, `0/0` err/lost | **`-20.4%` to `-22.7%` server mallocs**, **`-14.6%` p99** | **FAIL (`51.4ms` WAN RTT + `RF=3` on `N=3`)** |
 | **M2-G4 (Single-Host `host171` `256 MiB` S3/R2 vs P2P, `fsync=true`)** | `< +2.0%` p99 delta, `0` leader bytes, 100% verified | S3 `356.2 MB/s` (`746.4 ms`), Stage `385.8 ms`, `io.ReadAll` `1,170.1 MB`, `0` leader bytes | S3 **`642.3 MB/s`** (**`411.4 ms`**), Stage **`304.9 ms`**, `io.ReadAll` **`600.3 MB`**, leader p99 **`-37.18%`** (`9.82 -> 6.17 ms`), **`0` leader bytes**, `16,384/16,384` S3 & P2P | **`+80.3%` S3 hydrate MB/s**, **`-48.7%` `io.ReadAll` allocs** | **PASS** |
-| **M2-G4 (3-Host `256 MiB` S3/R2 vs P2P, `fsync=true`, 3 fresh clusters)** | `< +2.0%` p99 delta, `0` leader bytes, 100% verified | 3-run median on 1 persistent cluster\*\*: S3 `316.6 MB/s`, Stage `453.4 ms`, leader p99 `-11.99%` vs P2P `+428.38%` (`6.0 MB/s`) | 3 fresh clusters (zero dedup): S3 **`343.7 MB/s`** (`340.3 / 343.7 / 354.6`), Stage **`328.4 ms`**, **`0` leader bytes**, `16,384/16,384` S3 & P2P; Run 1 **`-16.23%`** (**PASS**), Run 2 `+9.65%` (p50 `-1.6%`, w/s `+3.9%`, co-hosted `host185` NVMe), Run 3\*\*\* `+96.1%` vs P2P **`5.7 MB/s`** (`+388%` to `+436%`) | **`+8.6%` 3-host S3 MB/s**, **`-27.6%` stage time**, **`60×` faster than P2P** | **PASS (Run 1 & local; co-hosted voter note)** |
+| **M2-G4 (3-Host `256 MiB` S3/R2 vs P2P, `fsync=true`, 3 fresh clusters)** | `< +2.0%` p99 delta, `0` leader bytes, 100% verified | 3-run median on 1 persistent cluster\*\*: S3 `316.6 MB/s`, Stage `453.4 ms`, leader p99 `-11.99%` vs P2P `+428.38%` (`6.0 MB/s`) | 3 fresh clusters (zero dedup): S3 **`343.7 MB/s`** (`340.3 / 343.7 / 354.6`), Stage **`328.4 ms`**, **`0` leader bytes**, `16,384/16,384` S3 & P2P; Run 1 **`-16.23%`** (**PASS**), Run 2 **`+9.65%`** (median; p50 `-1.6%`, w/s `+3.9%`, co-hosted `host185` NVMe), Run 3\*\*\* `+96.1%` vs P2P **`5.7 MB/s`** (`+388%` to `+436%`) | **`+8.6%` 3-host S3 MB/s**, **`-27.6%` stage time**, **`60×` faster than P2P** | **FAIL (median `+9.65% > +2%`; Run 1 PASS `-16.23%` & single-host PASS `-37.18%`)** |
 
 *\*Pass 1 M2-G2 `3.96 MiB` incremental RSS reflected an un-scavenged repeat baseline (`127.31 -> 131.27 MiB`) before Phase A added `debug.FreeOSMemory()` before both samples; Pass 2 measures the honest freshly-scavenged delta (`56.16 -> 98.87 MiB = 42.71 MiB`).*
 *\*\*Pass 1 M2-G4 ran `-m2-repeats=3` against one persistent cluster without per-run nonces; Pass 2 ran 3 completely fresh 3-host clusters with unique `runNonce` keys/S3 prefixes and 100% verification on both S3 and P2P joiners.*
@@ -165,8 +165,26 @@ GOWORK=off CGO_ENABLED=0 go build -trimpath -o /tmp/m2bench ./cmd/treedb_cluster
   -m2-remote-pprof="http://192.168.0.111:24080,http://192.168.0.185:24080,http://192.168.0.171:24080"
 
 # Gate M2-G4 (3-host 256 MiB off-leader S3/R2 seeding vs P2P TCP baseline; fresh data dirs per repeat)
-# host185: serve-m2-s3 -listen=0.0.0.0:24099 + serve-m2-node -mode=seed-follower + serve-m2-node -mode=seed-joiner (:24081)
-# host111: serve-m2-node -node-id=1 -mode=seed-leader ; host171: serve-m2-node -node-id=3 -mode=seed-follower
+# Shared peer maps (node 1=host111 leader, 2=host185 follower, 3=host171 voter, 4=host185 joiner):
+M2_G4_PEERS="1=192.168.0.111:24400,2=192.168.0.185:24400,3=192.168.0.171:24400,4=192.168.0.185:24401"
+M2_G4_STREAMS="1=192.168.0.111:24500,2=192.168.0.185:24500,3=192.168.0.171:24500,4=192.168.0.185:24501"
+# On host185 (S3Sim + staging follower + hydrating joiner, each with fresh data dir & distinct ports):
+/tmp/m2bench serve-m2-s3 -listen=0.0.0.0:24099
+/tmp/m2bench serve-m2-node -node-id=2 -mode=seed-follower -data-dir=/tmp/m2-g4-n2 \
+  -http-addr=0.0.0.0:24080 -raft-addr=0.0.0.0:24400 -stream-addr=0.0.0.0:24500 \
+  -peers="$M2_G4_PEERS" -peer-streams="$M2_G4_STREAMS"
+/tmp/m2bench serve-m2-node -node-id=4 -mode=seed-joiner -data-dir=/tmp/m2-g4-n4 \
+  -http-addr=0.0.0.0:24081 -raft-addr=0.0.0.0:24401 -stream-addr=0.0.0.0:24501 \
+  -peers="$M2_G4_PEERS" -peer-streams="$M2_G4_STREAMS"
+# On host111 (active OLTP leader):
+/tmp/m2bench serve-m2-node -node-id=1 -mode=seed-leader -data-dir=/tmp/m2-g4-n1 \
+  -http-addr=0.0.0.0:24080 -raft-addr=0.0.0.0:24400 -stream-addr=0.0.0.0:24500 \
+  -peers="$M2_G4_PEERS" -peer-streams="$M2_G4_STREAMS"
+# On host171 (3rd voter):
+/tmp/m2bench serve-m2-node -node-id=3 -mode=seed-follower -data-dir=/tmp/m2-g4-n3 \
+  -http-addr=0.0.0.0:24080 -raft-addr=0.0.0.0:24400 -stream-addr=0.0.0.0:24500 \
+  -peers="$M2_G4_PEERS" -peer-streams="$M2_G4_STREAMS"
+# Driver on host111:
 /tmp/m2bench -suite=m2 -cells=M2-G4 -scale=full -m2-concurrency=16 -duration=3s -m2-repeats=1 \
   -m2-seed-leader="http://192.168.0.111:24080" -m2-seed-follower="http://192.168.0.185:24080" \
   -m2-seed-joiner="http://192.168.0.185:24081" -m2-s3-url="http://192.168.0.185:24099"
