@@ -2,10 +2,10 @@
 
 > **Status:** Complete bare-metal M3 benchmark suite (`-suite m3`), multi-run median execution, full `4 GiB` NVMe reclamation curve, Porcupine linearizability verification across live `3 -> 5` scale-out + simultaneous Hot↔Cold tiering, and CPU / `alloc_space` / `mutex` / `block` `pprof` audit on leased `host111` NVMe (`tree-db/treedb-distributed@362dec21c5ad`).
 >
-> - **Gate M3-G1 (Fast Hotspot Mitigation — 18 ranges, `c=64`, 3-run median): PASS** — Fast Lease Loop (`10s` cadence) executed `5` zero-copy `ActionTransferLease` moves in **`1` cycle** with **`0` replica byte copies**, **`0` oscillations**, and **`0/0` errors/lost writes**:
+> - **Gate M3-G1 (Fast Hotspot Mitigation — 18 ranges, `c=64`, 3-run median): PASS** — Fast Lease Loop (`10s` cadence) executed `5` zero-copy `ActionTransferLease` moves in **`1` cycle** with **`0` replica byte copies**, **`0` `StreamsServed`**, **`0` oscillations**, and **`0/0` errors/lost writes** (single-host 3-node model using per-node concurrency cap `perNodeCap = 2` with `1.08×` single-node open-loop overload calibration):
 >   - **`fsync=true` NVMe:** cluster p99 dropped **`1,321.21 -> 125.89 ms` (`10.50×` reduction**, `4.2×` above `>= 2.5×` target); p50 dropped **`663.65 -> 53.39 ms` (`12.43×`)**; per-node QPS balanced `[2,610, 0, 0] -> [1,058, 1,136, 988]`.
 >   - **`fsync=false`:** cluster p99 dropped **`507.67 -> 10.31 ms` (`49.24×` reduction)**; p50 dropped **`198.07 -> 0.08 ms`**; per-node QPS balanced `[58,876, 0, 0] -> [20,955, 22,971, 19,953]`.
-> - **Gate M3-G2 (`3 -> 5` Online Scale-Out & Zero-Thrash Soak — 60 `RF=3` ranges + simultaneous Hot↔Cold tiering, `fsync=true`, 3-run median): PASS** — converged per-node byte skew **`100.0% -> 8.33%`** (`[38, 38, 38, 33, 33]` replicas, `< 10%`) and QPS skew **`100.0% -> 0.00%`** (`[12, 12, 12, 12, 12]` primaries, `< 10%`), emitted **`0` steady-state soak moves / `0` oscillations** over a full `300s` (`5-minute`, `30 × 10s`) soak, completed a live Hot→Cold→Hot round-trip concurrently, and verified **`10,122` foreground ops (`5,593` committed writes, `0` lost, `0` errors) Porcupine `ok`**.
+> - **Gate M3-G2 (`3 -> 5` Online Scale-Out & Zero-Thrash Soak — 60 `RF=3` ranges + simultaneous Hot↔Cold tiering, `fsync=true`, 3-run median): PASS** — converged per-node byte skew **`100.0% -> 8.33%`** (`[38, 38, 38, 33, 33]` replicas, `< 10%`, `66` snapshot `StreamsServed`) and QPS skew **`100.0% -> 0.00%`** (`[12, 12, 12, 12, 12]` primaries, `< 10%`), emitted **`0` steady-state soak moves / `0` oscillations** over a **simulated virtual-clock soak (`30 × 10s = 300s` simulated balancer ticks over live foreground traffic, `2.41 s` wall-clock soak / `~12 s` total wall-clock per run, live EWMA QPS max skew `2.39%`)**, completed a live Hot→Cold→Hot round-trip concurrently, and verified **`13,525` foreground ops (`7,504` committed writes, `0` lost, `0` errors) Porcupine `ok`**.
 > - **Gate M3-G3 (Lazy Cold Mount & `NodeColdCache` against `S3Sim` `4ms PUT / 2ms GET`): PASS at `0.8 MiB/range` (`65.44 ms` p99 `< 75 ms`), SCALE-DEPENDENT AT `25.6–205 MiB/range` (`81.44 ms` / `175.51 ms` p99)** — **`0` full-object `/objects/` GETs on mount** across ALL dataset sizes (`8 MiB`, `256 MiB`, `4 GiB`), **`100.0%` warm cache hit rate**, **`783×–1,054×` warm RAM cache speedup** (`4.45 ms -> 4.2–5.7 µs`), and **`76.7×–95.2×` warm NVMe `DiskRangeBlockCache` speedup** (`4.45 ms -> 47–58 µs`). First point-read time after mount stays a flat **`2.5–3.4 ms`** regardless of range size; the `78.8 -> 172.9 ms` mount latency growth at `25.6–205 MiB/range` is isolated to `OpenHybridSnapshot`'s `meta.tar.zst` unpack + `treedb.Open` setup (detailed in Section 4.3).
 > - **Gate M3-G4 (80% Cold-Demotion NVMe Reclamation & `NodeColdCache` vs `SharedDB` Lock-Isolation Audit, `fsync=true` NVMe): PASS** — across **`8 MiB`** (`94.97%`–`95.03%`), **`256 MiB` 3-run median** (`261.93 -> 56.05 MiB`, **`98.25%`** in `282.6 ms`), and full **`4.00 GiB` (`4,099.6 MiB`) north-star dataset** (**`4,109.27 -> 825.45 MiB`, `3,283.82 MiB` physically reclaimed = `99.89%` of demoted NVMe footprint in `232.2 ms`**, `0` cold keys remaining in `SharedDB`, `1,095/1,095` hot + `512/512` cold keys verified, `0/0` errors). Over the entire `826.9 s` `4 GiB` run, total `mutex.pprof` delay was only **`1.96 s` (`0.23%`)** with **`node.(*NodeColdCache)` completely absent from top mutex/block frames**.
 
@@ -20,7 +20,7 @@
 | `treedb.dev` | `v0.1.25-0.20261225091448-417026ad8821` (`417026ad8821`) |
 | Go toolchain | `go1.26.0 linux/amd64` (`CGO_ENABLED=0`, pure Go) |
 | Execution host (`host111`) | AMD Ryzen 7 9700X (8c/16t), 29 GiB RAM (27 GiB avail), Samsung SSD 990 EVO 2TB NVMe (1.4 TiB free, 18% used, `fstrim` executed pre-stage) |
-| Execution window | `2026-12-25T14:40Z–15:01Z` (bounded exclusive `bench` compute leases) |
+| Execution window | `2026-12-25T14:40Z–15:19Z` (bounded exclusive `bench` compute leases; M3-G2 re-verified with live-QPS soak at `15:18Z`) |
 
 ---
 
@@ -30,7 +30,7 @@
 |---|---|---|---|---|
 | **M3-G1 (`fsync=true`)** | `>= 2.5×` Zipf p99 drop, `0` replica byte copies, `0` oscillations | 18 ranges, `c=64`, `FastLoop=10s`, 3-run median | `1,321.21 -> 125.89 ms` (**`10.50×`**), `5` lease transfers (`1` cycle), **`0` bytes copied**, `0` osc, `0/0` err/lost | **PASS** |
 | **M3-G1 (`fsync=false`)** | `>= 2.5×` Zipf p99 drop, `0` replica byte copies, `0` oscillations | 18 ranges, `c=64`, `FastLoop=10s`, 3-run median | `507.67 -> 10.31 ms` (**`49.24×`**), `5` lease transfers (`1` cycle), **`0` bytes copied**, `0` osc, `0/0` err/lost | **PASS** |
-| **M3-G2 (`fsync=true`)** | `3 -> 5` `< 10%` byte & QPS skew, `0` soak oscillations, Porcupine `ok` | 60 `RF=3` ranges + 1 live Hot↔Cold range, `300s` soak, 3-run median | Byte skew **`8.33%`**, QPS skew **`0.00%`**, **`0/0` soak moves/osc**, `1` Hot↔Cold trip, `10,122` ops Porcupine **`ok`** | **PASS** |
+| **M3-G2 (`fsync=true`)** | `3 -> 5` `< 10%` byte & QPS skew, `0` soak oscillations, Porcupine `ok` | 60 `RF=3` ranges + 1 live Hot↔Cold range, `30 × 10s` simulated soak (`2.41s` wall) over live QPS, 3-run median | Byte skew **`8.33%`**, QPS skew **`0.00%`**, **`0/0` soak moves/osc** (live skew `<= 2.39%`), `1` Hot↔Cold trip, `13,525` ops Porcupine **`ok`** | **PASS** |
 | **M3-G3 (`0.8 MiB/range`)** | `< 75 ms` p99 mount+1st read, `0` `/objects/` GETs on mount | `8 MiB` / 10 ranges (`8` demoted), `S3Sim 4ms/2ms`, `fsync=true` | **`0` `/objects/` mount GETs**, mount+1st read p99 **`65.44 ms`**, `100.0%` warm hit, **`1,054×` RAM / `83.6×` disk** | **PASS** |
 | **M3-G3 (`25.6 MiB/range`)** | `< 75 ms` p99 mount+1st read, `0` `/objects/` GETs on mount | `256 MiB` / 10 ranges (`8` demoted), `S3Sim 4ms/2ms`, 3-run median | **`0` `/objects/` mount GETs**, mount `69.94 / 78.85 ms`, mount+1st read p99 **`81.44 ms`** (`+2.6 ms` read), **`1,000×` RAM / `95.2×` disk** | **FAIL (`+6.4 ms` `meta.tar.zst` mount)** |
 | **M3-G3 (`205 MiB/range`)** | `< 75 ms` p99 mount+1st read, `0` `/objects/` GETs on mount | `4.00 GiB` / 20 ranges (`16` demoted), `S3Sim 4ms/2ms`, `fsync=true` | **`0` `/objects/` mount GETs**, mount `134.80 / 172.88 ms`, mount+1st read p99 **`175.51 ms`** (`+2.6 ms` read), **`783×` RAM / `76.7×` disk** | **FAIL (`meta.tar.zst` mount scaling)** |
@@ -43,7 +43,7 @@
 
 ### 3.1 Gate M3-G1: Fast Hotspot Mitigation (Fast Lease Loop, 0 Replica Byte Copies)
 
-Three live `m3RangeNode` instances (each owning a dedicated `SharedDB`, `GroupWALStore`, `TCPTransport`, `safekeeper.Engine`, and `node.RangeMetricsCollector`) host 18 contiguous `RF=3` ranges with all 18 leaseholders initially pinned to Node 1. Both Before and After windows execute the exact same matched coordinated-omission-free open-loop Zipfian (`s=1.05`) workload (`80%` linearizable `ReadIndex` reads, `20%` replicated writes, `c=64`):
+Three live `m3RangeNode` instances (each owning a dedicated `SharedDB`, `GroupWALStore`, `TCPTransport`, `safekeeper.Engine`, and `node.RangeMetricsCollector`) host 18 contiguous `RF=3` ranges with all 18 leaseholders initially pinned to Node 1. To model 3 independent hosts on a single bare-metal server without artificial sleeps, each node enforces a per-node concurrency cap (`perNodeCap = 2`), and both Before and After windows execute the exact same matched coordinated-omission-free open-loop Zipfian (`s=1.05`) workload calibrated at **`1.08×` single-node capacity** (`~36%` of 3-node capacity; `80%` linearizable `ReadIndex` reads, `20%` replicated writes, `c=64`, `0` snapshot `StreamsServed`):
 
 | Mode (3-Run Median) | Primaries Before -> After | QPS/Node Before -> After | Lease Transfers (Cycles) | Replica Bytes Copied | Before p50 / p99 / max (ms) | After p50 / p99 / max (ms) | p99 Reduction | Verified Writes (Lost / Err) |
 |---|---|---|---:|---:|---|---|---:|---|
@@ -57,17 +57,20 @@ Starts with 3 live `RF=3` nodes across distinct failure domains hosting 60 unifo
 | Metric (`fsync=true`, 3-Run Median) | Measured Value | Target | Status |
 |---|---|---|---|
 | Nodes / `RF=3` Ranges | `3 -> 5` / `60` (+1 live tiering range) | `3 -> 5` | Exact |
-| Executed Moves (`PlanSlowReplicaRebalance` / `PlanFastLeaseBalance`) | `66` replica moves / `21` lease transfers (`18` cycles) | Unmodified `DefaultAutoBalancerConfig` | Verified |
+| Executed Moves (`PlanSlowReplicaRebalance` / `PlanFastLeaseBalance`) | `66` replica moves (`66` `StreamsServed`) / `21` lease transfers (`18` cycles) | Unmodified `DefaultAutoBalancerConfig` | Verified |
 | Final Replicas per Node | `[38, 38, 38, 33, 33]` (`mean = 36`) | Balanced across 5 nodes | Verified |
 | Final Primaries per Node | `[12, 12, 12, 12, 12]` (`mean = 12`) | Balanced across 5 nodes | Verified |
 | **Post-Convergence Byte Skew** | **`8.33%`** (down from `100.0%`) | **`< 10.0%`** | **PASS** |
 | **Post-Convergence QPS Skew** | **`0.00%`** (down from `100.0%`) | **`< 10.0%`** | **PASS** |
-| **Steady-State Soak Moves / Oscillations (`30 × 10s = 300s`)** | **`0 / 0`** | **`0` oscillations** | **PASS** |
+| **Steady-State Simulated Virtual-Clock Soak (`30 × 10s = 300s` sim / `2.41 s` wall, live QPS)** | **`0` moves / `0` oscillations** (live EWMA QPS max skew `2.39%`) | **`0` oscillations** | **PASS** |
 | Simultaneous Hot↔Cold Tiering Round-Trips | `1` (`Epoch 1 -> 2 -> 3`, `0` lost writes) | Live concurrent tiering | **PASS** |
-| Foreground Ops / Committed Writes / Lost / Errors | `10,122` / `5,593` / `0` / `0` (`p50=8.59 ms, p99=45.43 ms`) | `0` lost / `0` errors | **PASS** |
+| Foreground Ops / Committed Writes / Lost / Errors | `13,525` / `7,504` / `0` / `0` (`p50=8.65 ms, p99=43.05 ms`, `183/183` keys verified) | `0` lost / `0` errors | **PASS** |
 | **Porcupine Linearizability** | **`ok`** (`183` keys checked, `Passed=true`) | **`ok`** | **PASS** |
 
-*Honest Convergence Observation:* During the transient `3 -> 5` expansion (before equilibrium), our strict `M3OscillationDetector` recorded `1` transient lease reversal (`cycle 17: transfer_lease range-16 n5->n1 reversed previous n1->n5`) caused by `PlanSlowReplicaRebalance` moving primary replicas onto `n5` after `PlanFastLeaseBalance` had already shifted leases to `n5`, after which `PlanFastLeaseBalance` re-centered primaries to `[12, 12, 12, 12, 12]` (`0.00%` skew) and the entire `300s` steady-state soak emitted **`0` moves and `0` oscillations**. Additionally, with default `MinImprovementRatio = 0.15`, the continuous equilibrium for `3 -> 5` (`RF=3`) is `δ_eq = 0.15 / (1 + 2/3 × 0.85) = 9.57%`, meaning discrete quantization keeps clusters with `R >= 60` (`mean >= 36`) strictly `< 10%` (`8.33%`), while smaller `R = 15..45` clusters quantize to `11.11%` unless `MinImprovementRatio` is lowered to `0.10`.
+*Honest Convergence & Soak Notes:*
+- During the transient `3 -> 5` expansion (before equilibrium), our strict `M3OscillationDetector` recorded `1` transient lease reversal (`cycle 17: transfer_lease range-16 n5->n1 reversed previous n1->n5`) caused by `PlanSlowReplicaRebalance` moving primary replicas onto `n5` after `PlanFastLeaseBalance` had already shifted leases to `n5`, after which `PlanFastLeaseBalance` re-centered primaries to `[12, 12, 12, 12, 12]` (`0.00%` skew).
+- The subsequent steady-state soak advances **`30 × 10s = 300s` of simulated balancer ticks** (`2.41 s` wall-clock soak window inside `~12 s` wall-clock per run; `36 s` total for 3 repeats) while feeding live EWMA-smoothed per-range foreground read/write QPS (`<= 2.39%` live inter-node QPS jitter) into `ClusterState.Partitions[...].RangeLoad` on every tick — exercising `MinImprovementRatio = 0.15` hysteresis and `MoveCooldown` against live traffic and emitting **`0` moves and `0` oscillations**.
+- With default `MinImprovementRatio = 0.15`, the continuous equilibrium for `3 -> 5` (`RF=3`) is `δ_eq = 0.15 / (1 + 2/3 × 0.85) = 9.57%`, meaning discrete quantization keeps clusters with `R >= 60` (`mean >= 36`) strictly `< 10%` (`8.33%`), while smaller `R = 15..45` clusters quantize to `11.11%` unless `MinImprovementRatio` is lowered to `0.10`.
 
 ### 3.3 Gate M3-G3: Lazy Cold Mount Scaling & `NodeColdCache` (`DiskRangeBlockCache`) Speedup
 
@@ -150,7 +153,7 @@ GOWORK=off CGO_ENABLED=0 go build -trimpath -o /tmp/m3bench ./cmd/treedb_cluster
 /tmp/m3bench -suite=m3 -cells=M3-G1 -scale=full -fsync=true  -m3-repeats=3 -pprof-dir=/tmp/pprof-m3-g1
 /tmp/m3bench -suite=m3 -cells=M3-G1 -scale=full -fsync=false -m3-repeats=3
 
-# Gate M3-G2: 3->5 Scale-Out Convergence + Simultaneous Hot<->Cold Tiering + 5m Soak + Porcupine
+# Gate M3-G2: 3->5 Scale-Out Convergence + Simultaneous Hot<->Cold Tiering + 30x10s Simulated Live-QPS Soak + Porcupine
 /tmp/m3bench -suite=m3 -cells=M3-G2 -scale=full -fsync=true -m3-repeats=3 -m3-soak-cycles=30 -pprof-dir=/tmp/pprof-m3-g2
 
 # Gates M3-G3 & M3-G4: Lazy Cold Mount + NodeColdCache + 256 MiB (3-run median) & 4 GiB NVMe Reclamation

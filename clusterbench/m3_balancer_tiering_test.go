@@ -153,6 +153,13 @@ func TestM3Cells_OscillationDetectorAndReclamationAssertion(t *testing.T) {
 	if g2.ReplicaMoves <= 0 {
 		t.Fatalf("M3-G2 ReplicaMoves = %d, want > 0", g2.ReplicaMoves)
 	}
+	if g2.StreamsServed == 0 {
+		t.Fatalf("M3-G2 StreamsServed = %d, want > 0 (execMoveReplica must wire StreamsServed)", g2.StreamsServed)
+	}
+	if g2.SoakLiveQPSMaxSkewPct <= 0 || g2.SoakWallSeconds <= 0 {
+		t.Fatalf("M3-G2 live QPS soak telemetry missing: live_skew=%.4f%% wall=%.4fs",
+			g2.SoakLiveQPSMaxSkewPct, g2.SoakWallSeconds)
+	}
 	if g2.PostByteSkewPct >= m3Gate2MaxSkewPct || g2.PostQPSSkewPct >= m3Gate2MaxSkewPct {
 		t.Fatalf("M3-G2 post skew bytes=%.2f%% qps=%.2f%%, want both < %.1f%%",
 			g2.PostByteSkewPct, g2.PostQPSSkewPct, m3Gate2MaxSkewPct)
@@ -323,5 +330,40 @@ func TestM3Cells_OscillationDetectorAndReclamationAssertion(t *testing.T) {
 	medG34 := medianM3ColdTieringReclaim([]*M3ColdTieringReclaimResult{&goodG34, &failG34, &goodG34})
 	if medG34.GateM3G3Passed || medG34.GateM3G4Passed || medG34.MountFullObjectGets != 3 || medG34.ColdKeysRemainingInSharedDB != 5 || medG34.VerifiedHotKeys == medG34.ExpectedHotKeys {
 		t.Fatalf("medianM3ColdTieringReclaim dropped non-median failure/invariant: %+v", medG34)
+	}
+}
+
+func TestValidateM3Config_RejectsNegativeFields(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  M3Config
+	}{
+		{name: "Repeats", cfg: M3Config{Repeats: -1}},
+		{name: "Concurrency", cfg: M3Config{Concurrency: -1}},
+		{name: "Duration", cfg: M3Config{Duration: -time.Millisecond}},
+		{name: "FastLoopCadence", cfg: M3Config{FastLoopCadence: -time.Second}},
+		{name: "SlowLoopCadence", cfg: M3Config{SlowLoopCadence: -time.Second}},
+		{name: "HotspotRanges", cfg: M3Config{HotspotRanges: -3}},
+		{name: "ScaleOutRanges", cfg: M3Config{ScaleOutRanges: -15}},
+		{name: "TieringRanges", cfg: M3Config{TieringRanges: -10}},
+		{name: "ReclaimDatasetBytes", cfg: M3Config{ReclaimDatasetBytes: -1024}},
+		{name: "SoakCycles", cfg: M3Config{SoakCycles: -1}},
+		{name: "S3PutLatency", cfg: M3Config{S3PutLatency: -time.Millisecond}},
+		{name: "S3GetLatency", cfg: M3Config{S3GetLatency: -time.Millisecond}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateM3Config(tc.cfg); err == nil {
+				t.Fatalf("ValidateM3Config(%s) = nil, want error", tc.name)
+			}
+			// RunM3Suite MUST reject negative values BEFORE applying zero-value defaults.
+			if rep, err := RunM3Suite(context.Background(), tc.cfg); err == nil || rep != nil {
+				t.Fatalf("RunM3Suite(%s) = (%v, %v), want (nil, error)", tc.name, rep, err)
+			}
+		})
+	}
+	// Zero-value config must still pass validation cleanly.
+	if err := ValidateM3Config(M3Config{}); err != nil {
+		t.Fatalf("ValidateM3Config(zero) = %v, want nil", err)
 	}
 }
