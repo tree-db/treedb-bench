@@ -80,9 +80,9 @@ func run(args []string) int {
 
 	fs := flag.NewFlagSet("treedb-cluster-bench", flag.ContinueOnError)
 	var (
-		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4) | m3 (M3-G1..M3-G4 two-speed auto-balancer & S3/R2 cold-tiering) | m4 (M4-G1..M4-G5 distributed OLTP 1-RTT, qty=1 flash-sale & Elle, SI vs SSI, zero-copy CLONE DATABASE, query-only OLAP) | m5 (M5-G1..M5-G5 3-region WAN REGIONAL BY ROW, GLOBAL <1ms local reads, 2+2+1 zero-TreeDB witness & Elle, WAN mux isolation, <10s RPO=0 S3/R2 DR cutover)")
+		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4) | m3 (M3-G1..M3-G4 two-speed auto-balancer & S3/R2 cold-tiering) | m4 (M4-G1..M4-G5 distributed OLTP 1-RTT, qty=1 flash-sale & Elle, SI vs SSI, zero-copy CLONE DATABASE, query-only OLAP) | m5 (M5-G1..M5-G5 3-region WAN REGIONAL BY ROW, GLOBAL <1ms local reads, 2+2+1 zero-TreeDB witness & Elle, WAN mux isolation, <10s RPO=0 S3/R2 DR cutover) | m6 (M6-G1..M6-G3 opt-in async active-active CRDT/Field-LWW local same-key commit, inbound merge throughput, 1,000-seed convergence & Range Merkle heal)")
 		driversFlag        = fs.String("drivers", "all", "Comma-separated driver names (etcd-multiraft, safekeeper, s3cas, treedb-cluster-hot, treedb-cluster-cold, treedb-cluster-selfhosted) or 'all'")
-		cellsFlag          = fs.String("cells", "", "Comma-separated benchmark cells (default: B1..B6 for default; M1-G1..M1-G4 for m1; M2-G1..M2-G4 for m2; M3-G1..M3-G4 for m3; M4-G1..M4-G5 for m4; M5-G1..M5-G5 for m5)")
+		cellsFlag          = fs.String("cells", "", "Comma-separated benchmark cells (default: B1..B6 for default; M1-G1..M1-G4 for m1; M2-G1..M2-G4 for m2; M3-G1..M3-G4 for m3; M4-G1..M4-G5 for m4; M5-G1..M5-G5 for m5; M6-G1..M6-G3 for m6)")
 		scaleFlag          = fs.String("scale", "smoke", "Benchmark scale: smoke | medium | full")
 		partitions         = fs.Int("partitions", 0, "Override partition count for applicable cells (0 = scale default)")
 		duration           = fs.Duration("duration", 0, "Override measurement duration for applicable cells (0 = scale default)")
@@ -166,6 +166,16 @@ func run(args []string) int {
 		m5WANMaxBulkBps    = fs.Int64("m5-wan-max-bulk-bps", 0, "Override M5-G4 BulkPacer cap in bytes/sec (0 = scale default)")
 		m5DRRanges         = fs.Int("m5-dr-ranges", 0, "Override M5-G5 DR range count (0 = scale default, 64 for full, max 999)")
 		m5Seed             = fs.Int64("m5-seed", 42, "Deterministic PRNG seed for -suite m5")
+		m6Concurrency      = fs.Int("m6-concurrency", 0, "Override per-region writer concurrency for -suite m6 (0 = scale default)")
+		m6Repeats          = fs.Int("m6-repeats", 1, "Number of repeated runs for median aggregation in -suite m6")
+		m6WANRTT           = fs.Duration("m6-wan-rtt", 0, "Emulated inter-region WAN RTT for -suite m6 (0 = 150ms default)")
+		m6SameKeyWrites    = fs.Int("m6-same-key-writes", 0, "Override M6-G1 same-key local writes per region (0 = scale default)")
+		m6InboundMutations = fs.Int("m6-inbound-mutations", 0, "Override M6-G2 inbound CRDT mutations (0 = scale default, 250000 for full)")
+		m6InboundBatchSize = fs.Int("m6-inbound-batch-size", 0, "Override M6-G2 inbound ReplicationBatch size (0 = scale default, 512 for full)")
+		m6ConvergenceSeeds = fs.Int("m6-convergence-seeds", 0, "Override M6-G3 deterministic split-brain seed count (0 = scale default, 1000 for full)")
+		m6MerkleKeys       = fs.Int("m6-merkle-keys", 0, "Override M6-G3 Range Merkle keyspace size (0 = scale default, 250000 for full)")
+		m6MerkleDiverged   = fs.Int("m6-merkle-diverged", 0, "Override M6-G3 heavy partition diverged mutations (0 = scale default, 100000 for full)")
+		m6Seed             = fs.Int64("m6-seed", 42, "Deterministic PRNG seed for -suite m6")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -195,7 +205,7 @@ func run(args []string) int {
 	defer stop()
 
 	suite := strings.ToLower(strings.TrimSpace(*suiteFlag))
-	if (suite == "m1" || suite == "m2" || suite == "m3" || suite == "m4" || suite == "m5") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
+	if (suite == "m1" || suite == "m2" || suite == "m3" || suite == "m4" || suite == "m5" || suite == "m6") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
 		fmt.Fprintf(os.Stderr, "error: -cpuprofile and -memprofile are not supported with -suite=%s; use -pprof-dir instead to coordinate CPU/alloc/mutex/block profiling\n", suite)
 		return 2
 	}
@@ -565,8 +575,71 @@ func run(args []string) int {
 		}
 		return 0
 	}
+	if suite == "m6" {
+		rawCells := strings.TrimSpace(*cellsFlag)
+		if rawCells == "" {
+			rawCells = "M6-G1,M6-G2,M6-G3"
+		}
+		cells, err := splitCSV(rawCells)
+		if err != nil || len(cells) == 0 {
+			fmt.Fprintf(os.Stderr, "error: -cells must specify at least one M6 cell (M6-G1..M6-G3)\n")
+			return 2
+		}
+		report, err := clusterbench.RunM6Suite(ctx, clusterbench.M6Config{
+			Cells:                  cells,
+			Scale:                  scale,
+			Concurrency:            *m6Concurrency,
+			Duration:               *duration,
+			FSync:                  *fsync,
+			DataRoot:               *dataRoot,
+			PprofDir:               *pprofDir,
+			Repeats:                *m6Repeats,
+			WANRTT:                 *m6WANRTT,
+			SameKeyWritesPerRegion: *m6SameKeyWrites,
+			InboundMutations:       *m6InboundMutations,
+			InboundBatchSize:       *m6InboundBatchSize,
+			ConvergenceSeeds:       *m6ConvergenceSeeds,
+			MerkleKeys:             *m6MerkleKeys,
+			MerkleDivergedOps:      *m6MerkleDiverged,
+			Seed:                   *m6Seed,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "clusterbench m6 suite error: %v\n", err)
+			if report != nil {
+				if *outJSON != "" {
+					if werr := report.WriteJSON(*outJSON); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, werr)
+					}
+				}
+				if *outMD != "" {
+					if werr := report.WriteMarkdown(*outMD); werr != nil {
+						fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, werr)
+					}
+				}
+				fmt.Print(report.RenderMarkdown())
+			}
+			return 1
+		}
+		if *outJSON != "" {
+			if err := report.WriteJSON(*outJSON); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, err)
+				return 1
+			}
+		}
+		if *outMD != "" {
+			if err := report.WriteMarkdown(*outMD); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, err)
+				return 1
+			}
+		}
+		fmt.Print(report.RenderMarkdown())
+		if !report.Passed {
+			return 1
+		}
+		return 0
+	}
 	if suite != "" && suite != "default" {
-		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, m2, m3, m4, or m5)\n", *suiteFlag)
+		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, m2, m3, m4, m5, or m6)\n", *suiteFlag)
 		return 2
 	}
 
