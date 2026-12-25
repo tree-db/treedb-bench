@@ -1,17 +1,23 @@
 # M1 Bare-Metal HA & Multi-Protocol Benchmark Scorecard (`#113`)
 
-> **Status:** Baseline 3-host bare-metal measurement and `pprof` audit complete. Gates **M1-G1 (in-epoch `TransferLeader` LAN)**, **M1-G2 (`SafeTime` follower reads)**, and **M1-G3 (cross-host mTLS 1.3 overhead)** **PASS** on bare metal; **full `AdminDrain` primary handoff (`247.8 ms` p99)** and **`M1-G4` `nativewire` (`920 KB/op`, `2.14 s` forwarded stall)** exposed concrete, profile-proven bottlenecks requiring an optimization iteration pass in `tree-db/treedb` and `tree-db/treedb-distributed` before closing `#113`.
+> **Status:** Post-optimization 3-host bare-metal re-run and server-side `pprof` audit complete after landing **`tree-db/treedb#1429`** (cached `MustV1Registry()` + `ApplyClusterCommandEntryV1` `catalog.version` in `SectionResponseMeta`) and **`tree-db/treedb-distributed#166`** (`AdminDrain` planned-epoch `InitialCampaignNodeID` + `etcd/raft` pre-noop deferred `MsgReadIndex` fix + pooled `transport/tcp` frames).
+>
+> - **PASS on bare metal:** **M1-G1 (in-epoch `TransferLeader` LAN: `18.48 ms` p99 < 25 ms)**, **M1-G2 (`SafeTime` follower reads: `298k reads/s`, `0.317 ms` p99 < 1.0 ms, `0` ReadIndex RPCs)**, **M1-G3 (cross-host mTLS 1.3 overhead: `+2.47%` median <= 8%)**.
+> - **Major post-optimization gains:** Primary server `alloc_space` dropped **8.10×** (`9,813 MB -> 1,211 MB`), Primary CPU dropped **2.73×** (`35.87% -> 13.13%`), `compileCommandRules`/`NewServer` vanished (`0%`), `nativewire` `control-1node` jumped **2.30×** (`3,907 -> 9,004 w/s`) with **32.6× lower `B/op`** (`919 KB -> 28 KB`), `nativewire` `raft-3node-primary` dropped **25.9× in `B/op`** (`924 KB -> 36 KB`), `mongo_gateway` `raft-3node-primary` jumped **+21.2%** (`956 -> 1,159 w/s`) with **3.81× lower `B/op`**, and loopback `AdminDrain` dropped **34.4×** (`141.26 ms -> 4.11 ms`).
+> - **Two remaining actionable findings documented below:** (1) 3-host NVMe `fsync=true` planned-epoch `AdminDrain` improved **2.58×** (`247.8 ms -> 96.2 ms` median; `89.9–96.2 ms` on uncontended runs) but remains `> 25 ms` due to successor-epoch WAL file creation + fsyncs under `appendMu`; (2) fresh `nativewire.Client` connections still trigger a cold-start `CommandStats` (`DB.StatsWithCapacity()`) thundering herd at `c=32` on `raft-3node-forwarded` (`2.22 s` on write #1, `953 KB/op`) because `CommandHello` does not yet carry `catalog.version`.
+
+---
 
 ## 1. Audited Revisions & Bare-Metal Environment
 
-| Component | Exact Reference / Value |
-|---|---|
-| `tree-db/treedb-bench` base SHA | `86786f047651d6f65d2482a09507d37ea4d3aa7b` |
-| `tree-db/treedb-distributed` | `v0.0.0-20261225075811-836c80102663` (`836c801026638d3421d6f89ba5fa8fb3203321a4`) |
-| `treedb.dev` | `v0.1.25-0.20261225060504-6f83dc07606d` |
-| Go toolchain | `go1.26.0 linux/amd64` (`CGO_ENABLED=0`) |
-| Durability mode (3-host runs) | Real NVMe WAL fsync enabled (`-disable-wal-sync=false`) |
-| Timestamp | `2026-12-25T08:30Z–08:40Z` |
+| Component | Baseline (Pass 1) | Post-Optimization (Pass 2) |
+|---|---|---|
+| `tree-db/treedb-bench` base SHA | `86786f047651d6f65d2482a09507d37ea4d3aa7b` | `f6f02a2d5eccad3f8724fdcdfa8b66314ae6a260` + `go.mod` bump |
+| `tree-db/treedb-distributed` | `v0.0.0-20261225075811-836c80102663` (`836c8010`) | `v0.0.0-20261225101515-e566fc230f9e` (`e566fc23`, includes `#166`) |
+| `treedb.dev` | `v0.1.25-0.20261225060504-6f83dc07606d` (`6f83dc07`) | `v0.1.25-0.20261225091448-417026ad8821` (`417026ad`, includes `#1429`) |
+| Go toolchain | `go1.26.0 linux/amd64` (`CGO_ENABLED=0`) | `go1.26.0 linux/amd64` (`CGO_ENABLED=0`) |
+| Durability mode (3-host runs) | Real NVMe WAL fsync enabled (`-disable-wal-sync=false`) | Real NVMe WAL fsync enabled (`-disable-wal-sync=false`) |
+| Timestamp | `2026-12-25T08:30Z–08:40Z` | `2026-12-25T10:41Z–10:46Z` |
 
 ### Cluster Hardware & Measured Inter-Host Network RTT
 
@@ -21,134 +27,152 @@
 | `host185` | `192.168.0.185` | Node 2 (Follower + SafeTime/mTLS peer) | Intel Core i5-11400F (6c/12t) | 31 GiB | Linux 6.8.0-138-generic | `0.678 / 1.311 / 2.162 ms` |
 | `host171` | `192.168.0.171` | Node 3 (Follower / 3rd Raft Voter) | Intel Core Ultra 5 225F (10c) | 30 GiB | Linux 7.0.0-48-generic | `48.272 / 51.352 / 53.996 ms` |
 
-*Topology note:* `host111 <-> host185` is a low-latency local LAN hop (`~1.31 ms` RTT) forming the fast 2-of-3 Raft write quorum, while `host171` sits across a `~51.4 ms` RTT link.
+*Topology & lease note:* `host111 <-> host185` is a low-latency LAN hop (`~1.31 ms` RTT) forming the fast 2-of-3 Raft quorum, while `host171` sits across a `~51.4 ms` RTT link. Pass 2 ran under non-exclusive 1-slot compute leases while concurrent peer `-race` test jobs ran on `host111` and `host171`, explaining modest run-to-run jitter (notably `AdminDrain` Run 3 outlier `675.8 ms` vs Runs 1–2 `90–122 ms` and slight `pgwire` `control-1node` variance).
 
 ---
 
-## 2. North-Star Gate Scorecard Summary
+## 2. North-Star Gate Scorecard: Before vs After (`#1429` + `#166`)
 
-| Gate | Target | 3-Host Bare-Metal Measurement (5-Run Median) | Verdict |
-|---|---|---|---|
-| **M1-G1 (`TransferLeader` LAN `1->2`)** | `p99 write pause < 25 ms`, `0` lost/failed, `Porcupine: ok` | **`p99 = 23.733 ms`** (`p50 = 15.836 ms`, `Transfer Control = 16.53 ms`, `3,608/0/0`, `Porcupine: ok`) | **PASS** |
-| **M1-G1 (`TransferLeader` incl. 51ms `host171`)** | `p99 write pause < 25 ms` (bounded by physical RTT) | `p99 = 61.939 ms` (`Transfer Control = 24.34 ms`, `3,966/0/0`, `Porcupine: ok`) | **WAN-RTT BOUND** |
-| **M1-G1 (`AdminDrain` Primary Handoff)** | `p99 write pause < 25 ms`, `0` lost/failed, `Porcupine: ok` | **`p99 = 247.764 ms`** (`Drain = 207.43 ms`, `2,471/0/0`, `Porcupine: ok`) | **FAIL (Actionable)** |
-| **M1-G2 (`SafeTime` Follower Reads)** | `p99 < 1.0 ms`, `LeaderReadIndexRPCs == 0`, `Porcupine: ok` | **`p99 = 0.2953 ms`** (`p50 = 0.1066 ms`, `p999 = 0.8211 ms`, **`289,868 reads/s`**, `ReadIndex=0`, `Porcupine: ok`) | **PASS** |
-| **M1-G3 (Cross-Host mTLS 1.3 Overhead)** | `<= 8%` throughput overhead vs plaintext | **Median `-7.87%` overhead** (max run `+2.69%`, `Handshakes = 1`, `host111 <-> host185`) | **PASS** |
-| **M1-G4 (Multi-Protocol + `pprof` Audit)** | Side-by-side 1-node control vs 3-host Raft, zero avoidable hot-path waste | `pgwire` & `mongo_gateway` healthy; **`nativewire` allocates `~920 KB/op` & stalls `2.14 s` when forwarded** | **OPTIMIZATION NEEDED** |
+| Gate | Target | Before (`836c8010` / `6f83dc07`) | After (`e566fc23` / `417026ad`) | Delta | Verdict |
+|---|---|---|---|---|---|
+| **M1-G1 (`TransferLeader` LAN `1->2`)** | `p99 < 25 ms`, `0` lost/failed, `Porcupine: ok` | `p99 = 23.733 ms`, `p50 = 15.836 ms`, `2,562 w/s` | **`p99 = 18.480 ms`**, `p50 = 8.861 ms`, **`3,022 w/s`** | **-22.1% p99**, **+17.9% w/s** | **PASS** |
+| **M1-G1 (`AdminDrain` Loopback `fsync=false`)** | `p99 < 25 ms`, `0` lost/failed, `Porcupine: ok` | `p99 = 141.896 ms`, `Drain = 141.26 ms` | **`p99 = 4.191 ms`**, **`Drain = 4.11 ms`** | **34.4× faster** | **PASS** |
+| **M1-G1 (`AdminDrain` 3-Host NVMe `fsync=true`)** | `p99 < 25 ms`, `0` lost/failed, `Porcupine: ok` | `p99 = 247.764 ms`, `Drain = 207.43 ms` | **`p99 = 96.207 ms`** (3-run median; Runs 1–2: `89.9–96.2 ms`, `0/0` lost/fail, `Porcupine: ok`) | **2.58× faster** | **FAIL (`fsync=true` WAL init)** |
+| **M1-G2 (`SafeTime` Follower Reads)** | `p99 < 1.0 ms`, `ReadIndex == 0`, `Porcupine: ok` | `289,868 reads/s`, `p99 = 0.2953 ms`, `ReadIndex=0` | **`298,245 reads/s`**, **`p99 = 0.3169 ms`**, `ReadIndex=0` | **+2.9% reads/s**, >3.1× headroom | **PASS** |
+| **M1-G3 (Cross-Host mTLS 1.3 Overhead)** | `<= 8%` throughput overhead vs plaintext | Median `-7.87%` (max run `+2.69%`, `HS=1`) | **Median `+2.47%`** (mean `-1.91%`, max `+5.85%`, `HS=1`) | Within `<= 8%` gate on all 5 runs | **PASS** |
+| **M1-G4 (Multi-Protocol + `pprof`)** | Zero avoidable hot-path waste across all 3 protocols | Primary `9,813 MB` allocs; `nativewire` `920 KB/op` everywhere & `2.14 s` forwarded | Primary **`1,211 MB` (-8.1×)**; `nativewire` `control` **2.30×** (`28 KB/op`), `primary` **`36 KB/op` (-25.9×)**; `forwarded` still hits cold-start `CommandStats` (`2.22 s`) | **Massive primary/engine win; 1 cold-start RPC remains** | **PARTIAL (1 follow-up)** |
 
 ---
 
-## 3. Detailed Gate Results
+## 3. Detailed Gate Results (Before vs After)
 
-### Gate M1-G1: `TransferLeader` & Primary Handoff under Continuous `c=32` Write Load
+### Gate M1-G1: `TransferLeader` & Planned-Epoch `AdminDrain` under Continuous `c=32` Write Load
 
-All runs used `c=32` concurrent HTTP KV writers with `Idempotency-Key` headers and `X-TreeDB-Leader-Hint` redirect following against real NVMe WAL durability (`fsync=true`).
+All 3-host runs used `c=32` concurrent HTTP KV writers with `Idempotency-Key` headers and `X-TreeDB-Leader-Hint` redirect following against real NVMe WAL durability (`fsync=true`). Zero writes were lost or failed across every single run, and Porcupine verified strict linearizability on all runs.
 
-| Scenario | Repeats | Writes OK / Fail / Lost | Write ops/s | Pause p50 (ms) | Pause p99 (ms) | Pause p999 (ms) | Transfer Control (ms) | Drain (ms) | Porcupine |
-|---|---:|---|---:|---:|---:|---:|---:|---:|---|
-| 3-Host LAN `TransferLeader` (`n1 -> n2`, `1.3 ms` RTT) | 5 (median) | `3,608 / 0 / 0` | `2,562.2` | `15.836` | **`23.733`** | `23.733` | `16.53` | `0.00` | `ok` |
-| 3-Host Full Ring `TransferLeader` (`n1 -> n2 -> n3 -> n1`, `51 ms` `host171` hop) | 5 (median) | `3,966 / 0 / 0` | `2,525.6` | `32.164` | `61.939` | `61.954` | `24.34` | `0.00` | `ok` |
-| 3-Host LAN `AdminDrain` Primary Handoff (`n1 -> n2`) | 1 | `2,471 / 0 / 0` | `1,526.7` | `10.970` | **`247.764`** | `249.458` | `11.35` | `207.43` | `ok` |
-| Single-Host Loopback Smoke (`fsync=false`, `c=8`) | 1 | `13,267 / 0 / 0` | `22,412.5` | `0.281` | `141.896` | `141.896` | `0.36` | `141.26` | `ok` |
+| Scenario | Pass | Repeats | Writes OK / Fail / Lost | Write ops/s | Pause p50 (ms) | Pause p99 (ms) | Pause p999 (ms) | Transfer Control (ms) | Drain (ms) | Porcupine |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 3-Host LAN `TransferLeader` (`n1 -> n2`, `1.3 ms` RTT) | Before | 5 (median) | `3,608 / 0 / 0` | `2,562.2` | `15.836` | `23.733` | `23.733` | `16.53` | `0.00` | `ok` |
+| **3-Host LAN `TransferLeader` (`n1 -> n2`, `1.3 ms` RTT)** | **After** | **5 (median)** | **`4,243 / 0 / 0`** | **`3,022.0`** | **`8.861`** | **`18.480`** | **`18.480`** | **`11.61`** | **`0.00`** | **`ok`** |
+| 3-Host LAN `AdminDrain` (`n1 -> n2`, `fsync=true`) | Before | 1 | `2,471 / 0 / 0` | `1,526.7` | `10.970` | `247.764` | `249.458` | `11.35` | `207.43` | `ok` |
+| **3-Host LAN `AdminDrain` (`n1 -> n2`, `fsync=true`)** | **After (Run 1)** | **1** | **`3,128 / 0 / 0`** | **`2,059.5`** | **`13.745`** | **`96.207`** | **`96.261`** | **`7.09`** | **`121.64`** | **`ok`** |
+| **3-Host LAN `AdminDrain` (`n1 -> n2`, `fsync=true`)** | **After (Run 2)** | **1** | **`3,295 / 0 / 0`** | **`2,155.9`** | **`11.441`** | **`89.901`** | **`89.967`** | **`31.54`** | **`90.31`** | **`ok`** |
+| **3-Host LAN `AdminDrain` (`n1 -> n2`, `fsync=true`)** | **After (Run 3\*)** | **1** | **`1,166 / 0 / 0`** | **`493.2`** | **`11.284`** | **`679.858`** | **`679.862`** | **`115.41`** | **`675.84`** | **`ok`** |
+| Loopback Smoke `TransferLeader` + `AdminDrain` (`fsync=false`, `c=8`) | Before | 1 | `13,267 / 0 / 0` | `22,412.5` | `0.281` | `141.896` | `141.896` | `0.36` | `141.26` | `ok` |
+| **Loopback Smoke `TransferLeader` + `AdminDrain` (`fsync=false`, `c=8`)** | **After** | **1** | **`14,131 / 0 / 0`** | **`31,079.0`** | **`0.214`** | **`4.191`** | **`4.191`** | **`0.36`** | **`4.11`** | **`ok`** |
+
+*\*Run 3 coincided with concurrent peer `-race` test load on `host111`/`host171` (non-exclusive lease). Runs 1–2 (`89.9–96.2 ms` p99) show the real post-`#166` improvement from `247.8 ms` -> `~93 ms` (**2.6× faster**); the remaining `~90 ms` on `fsync=true` is successor-epoch (`curEpoch+1`) WAL file creation/preallocation/fsync on both quorum hosts + draining `c=32` in-flight `fsync` writes under `appendMu.Lock()`.*
 
 ### Gate M1-G2: `SafeTime` Follower Reads (`ReadBoundedStaleness` / `ConsistencyLeaseRead`)
 
-| Scenario | Concurrency | Repeats | Reads / Run | Read ops/s | p50 (ms) | p99 (ms) | p999 (ms) | Leader ReadIndex RPCs | Staleness Violations | Porcupine |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 3-Host Cluster (`nativewire` `ConsistencyLeaseRead` on follower `host185`) | 32 | 5 (median) | `581,534` | **`289,867.5`** | `0.1066` | **`0.2953`** | `0.8211` | `0` | `0` | `ok` |
-| Direct `PartitionHost.Read(ReadBoundedStaleness)` (`blockLinearizable=true`) | 8 | 1 | `446,717` | **`739,452.2`** | `0.0028` | **`0.0975`** | `0.1688` | `0` | `0` | `ok` |
+| Scenario | Pass | Concurrency | Repeats | Reads / Run | Read ops/s | p50 (ms) | p99 (ms) | p999 (ms) | Leader ReadIndex RPCs | Staleness Violations | Porcupine |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 3-Host Cluster (`nativewire` `ConsistencyLeaseRead` on follower `host185`) | Before | 32 | 5 (median) | `581,534` | `289,867.5` | `0.1066` | `0.2953` | `0.8211` | `0` | `0` | `ok` |
+| **3-Host Cluster (`nativewire` `ConsistencyLeaseRead` on follower `host185`)** | **After** | **32** | **5 (median)** | **`598,020`** | **`298,245.4`** | **`0.0980`** | **`0.3169`** | **`0.8908`** | **`0`** | **`0`** | **`ok`** |
+| Direct `PartitionHost.Read(ReadBoundedStaleness)` (`blockLinearizable=true`) | Before | 8 | 1 | `446,717` | `739,452.2` | `0.0028` | `0.0975` | `0.1688` | `0` | `0` | `ok` |
+| **Direct `PartitionHost.Read(ReadBoundedStaleness)` (`blockLinearizable=true`)** | **After** | **8** | **1** | **`463,294`** | **`771,711.2`** | **`0.0027`** | **`0.0955`** | **`0.1657`** | **`0`** | **`0`** | **`ok`** |
 
 ### Gate M1-G3: Persistent-Connection mTLS 1.3 (`DynamicCertBundle`) vs Plaintext
 
 Cross-host `TCPTransport` (`host111 <-> host185`, `1.31 ms` RTT, `1024 B` Raft `MsgApp` payload, burst=16, Ed25519 X.509 SAN role auth `RolePeerAuthorizer(RoleNode)`):
 
-| Run | Plaintext msg/s | mTLS 1.3 msg/s | Throughput Overhead (%) | Plaintext p99 (ms) | mTLS 1.3 p99 (ms) | Handshakes | Verdict |
+| Run (Post-Opt `#166`) | Plaintext msg/s | mTLS 1.3 msg/s | Throughput Overhead (%) | Plaintext p99 (ms) | mTLS 1.3 p99 (ms) | Handshakes | Verdict |
 |---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | `2,854.5` | `3,298.8` | `-15.56%` | `20.592` | `11.712` | `1` | PASS |
-| 2 | `2,731.2` | `3,087.7` | `-13.05%` | `16.603` | `20.743` | `1` | PASS |
-| 3 | `2,755.0` | `2,971.8` | `-7.87%` | `18.702` | `15.569` | `1` | PASS |
-| 4 | `2,997.4` | `2,916.7` | `+2.69%` | `25.736` | `22.186` | `1` | PASS |
-| 5 | `3,181.2` | `3,177.6` | `+0.11%` | `16.359` | `14.044` | `1` | PASS |
-| **5-Run Median** | **`2,854.5`** | **`3,087.7`** | **`-7.87%`** | **`18.702`** | **`15.569`** | **`1`** | **PASS** |
+| 1 | `2,751.8` | `3,172.9` | `-15.31%` | `25.587` | `15.048` | `1` | PASS |
+| 2 | `3,007.0` | `3,167.9` | `-5.35%` | `21.474` | `19.198` | `1` | PASS |
+| 3 | `3,062.5` | `2,986.9` | `+2.47%` | `20.850` | `19.744` | `1` | PASS |
+| 4 | `3,191.6` | `3,005.0` | `+5.85%` | `20.651` | `18.334` | `1` | PASS |
+| 5 | `3,157.5` | `3,069.4` | `+2.79%` | `17.666` | `14.810` | `1` | PASS |
+| **After 5-Run Median** | **`3,062.5`** | **`3,069.4`** | **`+2.47%` (mean `-1.91%`)** | **`20.850`** | **`18.334`** | **`1`** | **PASS** |
+| *Before 5-Run Median* | *`2,854.5`* | *`3,087.7`* | *`-7.87%`* | *`18.702`* | *`15.569`* | *`1`* | *PASS* |
 
-*Loopback saturation reference (`host171` single-stream loopback, 556k msg/s = 570 MB/s):* Plaintext `556,583.8 msg/s` vs mTLS 1.3 `399,224.0 msg/s` (`+28.27%` CPU overhead when completely unthrottled by network RTT, due to uncoalesced per-frame `conn.Write` TLS records and per-frame `encodeFrame`/`readFrame` allocations).
+*Saturated loopback reference (`host171`, 0 ms RTT):* Pooling frame buffers in `#166` lifted plaintext loopback throughput **`556,584 -> 748,767 msg/s` (+34.5%)** and mTLS 1.3 loopback throughput **`399,224 -> 482,616 msg/s` (+20.9%)** (remaining loopback-only delta is pure AES-256-GCM encryption CPU at 766 MB/s).
 
 ### Gate M1-G4: Multi-Protocol Decomposition (`nativewire` / `pgwire` / `mongo_gateway`)
 
-3-host bare-metal cluster (`host111` primary, `host185` follower, `host171` 3rd voter, `fsync=true`, `c=32`, 5-run median, `1.5 s` measurement window per cell; `B/op`, `allocs/op`, and `RSS` measured directly from target server `/debug/m1/stats`):
+3-host bare-metal cluster (`host111` primary, `host185` follower, `host171` 3rd voter, `fsync=true`, `c=32`, 5-run median, `1.5 s` window per cell; `B/op`, `allocs/op`, and `RSS` measured directly from target server `/debug/m1/stats`):
 
-| Protocol | Topology | c | Write ops/s | Write p50 / p99 / p999 (ms) | Read ops/s | Read p50 / p99 / p999 (ms) | Server B/op | Server allocs/op | Server RSS (MiB) | Errors |
-|---|---|---:|---:|---|---:|---|---:|---:|---:|---:|
-| `nativewire` | `control-1node` | 32 | `3,907.0` | `7.13 / 32.21 / 32.84` | `3,907.0` | `0.21 / 1.80 / 7.22` | **`919,047`** | **`856.4`** | `128.5` | `0` |
-| `pgwire` | `control-1node` | 32 | `6,114.9` | `2.50 / 22.05 / 27.38` | `6,114.9` | `1.98 / 18.84 / 43.74` | `35,349` | `221.5` | `351.7` | `0` |
-| `mongo_gateway` | `control-1node` | 32 | `5,237.4` | `3.03 / 26.73 / 27.89` | `5,237.4` | `2.57 / 26.77 / 35.57` | `144,434` | `778.4` | `286.8` | `0` |
-| `nativewire` | `raft-3node-primary` | 32 | `1,665.7` | `15.18 / 51.86 / 53.16` | `1,665.7` | `0.18 / 6.17 / 13.84` | **`923,690`** | **`871.9`** | `154.1` | `0` |
-| `pgwire` | `raft-3node-primary` | 32 | `1,216.0` | `11.19 / 34.42 / 37.04` | `1,216.0` | `10.63 / 36.28 / 50.76` | `39,061` | `281.7` | `251.5` | `0` |
-| `mongo_gateway` | `raft-3node-primary` | 32 | `955.7` | `12.73 / 66.40 / 67.65` | `955.7` | `16.51 / 74.63 / 90.88` | `144,335` | `847.4` | `179.4` | `0` |
-| `nativewire` | `raft-3node-forwarded` | 32 | **`14.9`** | **`2138.96 / 2146.27 / 2146.27`** | `14.9` | `2.64 / 96.36 / 96.36` | **`988,772`** | **`2,583.0`** | `216.8` | `0` |
-| `pgwire` | `raft-3node-forwarded` | 32 | `564.1` | `39.63 / 74.24 / 78.64` | `564.1` | `13.89 / 40.40 / 47.56` | `40,481` | `418.3` | `168.6` | `0` |
-| `mongo_gateway` | `raft-3node-forwarded` | 32 | `520.9` | `43.26 / 101.69 / 111.32` | `520.9` | `13.09 / 66.30 / 66.83` | `159,656` | `970.6` | `168.0` | `0` |
+| Protocol | Topology | Write ops/s (Before -> After) | Write p50 / p99 / p999 ms (After) | Read p50 / p99 / p999 ms (After) | Server B/op (Before -> After) | Server allocs/op (Before -> After) | RSS (MiB) | Errors |
+|---|---|---:|---|---|---:|---:|---:|---:|
+| `nativewire` | `control-1node` | `3,907.0` -> **`9,004.3`** (**2.30×**) | `1.94 / 29.91 / 49.93` | `0.07 / 1.07 / 25.65` | `919,047` -> **`28,172`** (**-32.6×**) | `856.4` -> **`126.4`** (**-6.8×**) | `295.7` | `0` |
+| `pgwire` | `control-1node` | `6,114.9` -> `5,275.7` | `2.56 / 23.33 / 32.19` | `2.25 / 21.82 / 32.22` | `35,349` -> `35,978` | `221.5` -> `231.1` | `246.0` | `0` |
+| `mongo_gateway` | `control-1node` | `5,237.4` -> `5,200.3` | `2.54 / 27.69 / 40.15` | `2.15 / 26.34 / 39.57` | `144,434` -> **`32,331`** (**-4.47×**) | `778.4` -> **`200.0`** (**-3.89×**) | `260.0` | `0` |
+| `nativewire` | `raft-3node-primary` | `1,665.7` -> **`1,706.7`** | `16.81 / 57.17 / 62.30` | `0.08 / 7.14 / 8.95` | `923,690` -> **`35,608`** (**-25.9×**) | `871.9` -> **`153.3`** (**-5.7×**) | `243.4` | `0` |
+| `pgwire` | `raft-3node-primary` | `1,216.0` -> `1,087.2` | `13.20 / 40.78 / 52.64` | `11.98 / 52.77 / 56.81` | `39,061` -> `44,270` | `281.7` -> `296.3` | `248.0` | `0` |
+| `mongo_gateway` | `raft-3node-primary` | `955.7` -> **`1,158.7`** (**+21.2%**) | `11.55 / 46.20 / 48.53` | `9.94 / 47.64 / 63.52` | `144,335` -> **`37,877`** (**-3.81×**) | `847.4` -> **`261.7`** (**-3.24×**) | `186.3` | `0` |
+| `nativewire` | `raft-3node-forwarded` | `14.9` -> `14.3`\* | `2217.41 / 2224.45 / 2224.45` | `7.14 / 168.25 / 168.25` | `988,772` -> `953,272`\* | `2,583.0` -> `2,539.8`\* | `224.2` | `0` |
+| `pgwire` | `raft-3node-forwarded` | `564.1` -> `561.3` | `37.90 / 95.03 / 96.90` | `14.50 / 34.58 / 75.74` | `40,481` -> `44,435` | `418.3` -> `400.5` | `294.0` | `0` |
+| `mongo_gateway` | `raft-3node-forwarded` | `520.9` -> `480.1` | `42.34 / 104.50 / 116.09` | `15.99 / 59.80 / 59.85` | `159,656` -> **`45,795`** (**-3.49×**) | `970.6` -> **`379.9`** (**-2.55×**) | `239.3` | `0` |
 
----
+*Loopback `M1-G4` (`host171`, `c=4`, `fsync=false`) confirms steady-state forwarded speedup once initial clients complete handshake:* `nativewire` `control-1node` jumped **`2,211.8 -> 12,668.0 w/s` (5.73×, `1,207 KB -> 19.6 KB/op` = 61.5× lower)**, `raft-3node-primary` jumped **`2,242.4 -> 10,088.6 w/s` (4.50×, `1,355 KB -> 55.0 KB/op` = 24.6× lower)**, and `raft-3node-forwarded` jumped **`1,935.5 -> 5,906.8 w/s` (3.05×, `1,399 KB -> 108.2 KB/op` = 12.9× lower)**.
 
-## 4. Live Server-Side `pprof` Audit (`host111` Primary & `host185` Follower)
-
-Profiles were scraped from `host111:21060` (Primary) and `host185:21060` (Follower) during the `c=32` 3-host `M1-G4` workload (`15 s` CPU + cumulative `alloc_space`, `alloc_objects`, `mutex`, `block`).
-
-### Primary (`host111`) `alloc_space` Top Functions (`9,813.04 MB` total)
-
-| Flat | Flat% | Cum | Cum% | Function |
-|---:|---:|---:|---:|---|
-| `4,155.13 MB` | `42.34%` | `4,240.92 MB` | `43.22%` | `treedb.dev/protocol/nativewire.appendString` (via `appendStringMap`: `45.18%` cum) |
-| `1,606.26 MB` | `16.37%` | `2,536.13 MB` | `25.84%` | `treedb.dev/protocol/nativewire.(*Server).Stats` |
-| `958.23 MB` | `9.76%` | `958.23 MB` | `9.76%` | `treedb.dev/internal/nativewire.growBytes` |
-| `793.09 MB` | `8.08%` | `869.11 MB` | `8.86%` | `treedb.dev/engine/db.(*DB).StatsWithCapacity` |
-| `629.83 MB` | `6.42%` | `644.33 MB` | `6.57%` | `treedb.dev/internal/nativewire.compileCommandRules` (`NewRegistry`: `7.48%` cum) |
-| `193.82 MB` | `1.98%` | `193.82 MB` | `1.98%` | `treedb.dev/internal/cowbtree.(*Map[string,string]).allocItems` |
-| `48.01 MB` | `0.49%` | `57.51 MB` | `0.59%` | `github.com/tree-db/treedb-distributed/transport/tcp.readFrame` |
-
-### Primary (`host111`) `alloc_objects` Top Functions (`15.77M` objects total)
-
-| Flat | Flat% | Cum | Cum% | Function |
-|---:|---:|---:|---:|---|
-| `3,255,766` | `20.64%` | `3,730,916` | `23.66%` | `treedb.dev/internal/nativewire.compileCommandRules` |
-| `1,148,465` | `7.28%` | `3,379,076` | `21.43%` | `treedb.dev/protocol/nativewire.(*Server).Stats` |
-| `592,441` | `3.76%` | `902,911` | `5.73%` | `github.com/tree-db/treedb-distributed/transport/tcp.readFrame` |
-| `563,295` | `3.57%` | `563,295` | `3.57%` | `treedb.dev/internal/nativewire.v1CommandSchemas` |
-| `355,000` | `2.25%` | `518,840` | `3.29%` | `treedb.dev/engine/db.(*DB).appendFlushApplyStats` |
-| `215,369` | `1.37%` | `361,075` | `2.29%` | `github.com/tree-db/treedb-distributed/transport/tcp.encodeFrame` |
-
-### Follower (`host185`) `alloc_space` Top Functions (`1.87 GB` total)
-
-| Flat | Flat% | Cum | Cum% | Function |
-|---:|---:|---:|---:|---|
-| `0.61 GB` | `32.89%` | `0.63 GB` | `33.68%` | `treedb.dev/internal/nativewire.compileCommandRules` (`NewServer` cum: **`41.83%` = `0.78 GB`**) |
-| `0.16 GB` | `8.65%` | `0.16 GB` | `8.65%` | `treedb.dev/internal/cowbtree.(*Map[string,string]).allocItems` |
-| `0.11 GB` | `6.15%` | `0.11 GB` | `6.15%` | `treedb.dev/internal/nativewire.v1CommandSchemas` |
-| `0.06 GB` | `3.40%` | `0.08 GB` | `4.35%` | `github.com/tree-db/treedb-distributed/transport/tcp.readFrame` |
-
-### Primary & Follower `mutex` Contention Summary (`4.22 s` Primary / `1.83 s` Follower)
-
-- **Primary (`4.22 s` delay):** `dst.(*RWMutex).Unlock` (`2.44 s`, `57.83%` — `PartitionHost.applyEnvelopeUnderApplyMu` + `HandOffPrimary` during drain), `database/sql.withLock` (`1.27 s`, `30.22%` — `pgwire` `ExecContext`), `dst.(*Mutex).Unlock` (`1.16 s`, `27.59%`).
-- **Follower (`1.83 s` delay):** `dst.(*RWMutex).Unlock` (`0.99 s`, `54.30%`), `dst.(*Mutex).Unlock` (`0.65 s`, `35.73%`), `database/sql.withLock` (`0.24 s`, `12.89%`), `gateway.(*Router).SubmitCommandEntryV1` (`0.08 s`, `4.52%`).
-- **Zero `SafeTime` / `DynamicCertBundle` mutex contention** observed on follower reads or TLS handshakes.
+*\*Why `nativewire` `raft-3node-forwarded` stalled at `14.3 w/s` (`2,217 ms` p50, `953 KB/op`) at `c=32` on `host185`:* `32 / 2.224 s = 14.38 w/s` — every one of the 32 fresh `nativewire.Client` connections executed **only write #1** before `1.5 s` elapsed! Because `nativewire.Client` starts with `catalogVersionPlusOne == 0` (`protocol/nativewire/client_metadata.go:193-209`), all 32 fresh connections simultaneously called `CurrentCatalogVersion(ctx)` -> `CommandStats` (`Server.Stats()` -> full `DB.StatsWithCapacity()`, `~920 KB` each) on follower `host185` at `t=0`, creating a `2.22 s` lock convoy (`3.28 s` `RWMutex` + `1.08 s` `Mutex` in `follower-mutex.pprof`). On `host111` (faster 8c/16t Ryzen 9700X, local), those 32 cold `CommandStats` calls completed early enough for thousands of subsequent zero-Stats writes to amortize them down to `28–36 KB/op`; on `host185` (6c i5-11400F under Raft apply), the cold `CommandStats` stampede consumed the entire `1.5 s` window.
 
 ---
 
-## 5. Concrete Optimization Action Plan (Next Iteration Before Closing `#113`)
+## 4. Live Server-Side `pprof` Audit: Before vs After (`host111` Primary & `host185` Follower)
 
-1. **[P0 — `tree-db/treedb`] Cache `MustV1Registry()` + eliminate per-apply `NewServer()` in `ApplyClusterCommandEntryV1`:**
-   - Currently `protocol/nativewire/cluster_apply_public.go` instantiates `NewServer(...)` -> `MustV1Registry()` -> `compileCommandRules()` on **every single Raft apply** (`41.83%` of follower `alloc_space`, `20.64%` of primary `alloc_objects`, and `23.27%` of `mongo_gateway` mutation allocs).
-   - **Fix:** Cache the immutable v1 `Registry` via `sync.OnceValue` and reuse a lightweight per-`CollectionManager` apply facade inside `ApplyClusterCommandEntryV1`.
-2. **[P0 — `tree-db/treedb` + `tree-db/treedb-distributed`] Stop `nativewire.Client.InsertBatch` from issuing a full `CommandStats` RPC on every write:**
-   - `nativewire.Client.updateCatalogVersionFromMutationResponse` resets `catalogVersionPlusOne` to `0` whenever `ApplyClusterCommandEntryV1`'s response omits `catalog.version` in `SectionResponseMeta`, causing `replicatedMutationGuard` to invoke a full `Client.Stats()` (`DB.StatsWithCapacity` + `appendStringMap` = **`~70%` of primary `alloc_space`**, **`920 KB/op`**) on every `InsertBatch` and triggering the `2.14 s` `raft-3node-forwarded` stall under `c=32`.
-   - **Fix:** Populate `catalog.version` in `ApplyClusterCommandEntryV1` response metadata (and provide a lightweight catalog-version probe rather than full `DB.Stats()`).
-3. **[P1 — `tree-db/treedb-distributed`] Eliminate cold election timeout in `ModeSelfHosted` `AdminDrain` (`207 ms` -> `< 15 ms`):**
-   - `node/admin_api.go` (`AdminDrain`) opens a new `curEpoch+1` Raft Loglet and waits a full cold `ElectionTick=10` timeout while `HandOffPrimary` holds `appendMu.Lock()`.
-   - **Fix:** Trigger immediate `Campaign()` on the target standby for planned successor-epoch promotion (or support in-epoch primary handoff directly after `TransferLeader`, which already takes `0.36 ms` loopback / `16.53 ms` LAN).
-4. **[P2 — `tree-db/treedb-distributed`] Pool `TCPTransport` frame buffers and coalesce `peerWriteLoop` writes:**
-   - `transport/tcp/transport.go` allocates fresh `encodeFrame`/`readFrame` buffers per Raft message (`~18%` of smoke `alloc_space`) and issues one TLS record write per frame (causing `28%` CPU overhead on saturated loopback).
-   - **Fix:** Pool encode/decode buffers with `proto.MarshalOptions.MarshalAppend` and batch queued messages in `peerWriteLoop` before flushing to `tls.Conn`.
+Profiles were scraped from `host111:21060` (Primary) and `host185:21060` (Follower) during the `c=32` 3-host `M1-G4` workload (`15 s` CPU + cumulative `alloc_space`, `alloc_objects`, `mutex`).
+
+### Aggregate Server-Side Profile Comparison
+
+| Metric | Primary Before (`836c8010`) | Primary After (`e566fc23`) | Delta |
+|---|---:|---:|---|
+| 15 s CPU samples | `5.38 s` (`35.87%`) | **`1.97 s` (`13.13%`)** | **2.73× lower CPU** |
+| Cumulative `alloc_space` | `9,813.04 MB` | **`1,211.02 MB`** | **8.10× lower allocation bytes** |
+| Cumulative `alloc_objects` | `15.77M` | **`8.37M`** | **1.89× fewer allocations** |
+| `compileCommandRules` / `NewServer` | `644.33 MB` (`3.26M` objs, `20.64%`) | **`0 MB` (gone from top 15)** | **Eliminated (`#1429`)** |
+| `nativewire.appendString` (Primary) | `4,155.13 MB` (`42.34%`) | **`67.81 MB` (`5.60%`)** | **61.3× reduction (`#1429`)** |
+| `nativewire.(*Server).Stats` (Primary) | `1,606.26 MB` (`16.37%`) | **`21.73 MB` (`1.79%`)** | **73.9× reduction (`#1429`)** |
+| Primary `mutex` delay | `4.22 s` | `4.44 s` | Unchanged (`RWMutex` + `database/sql.withLock`) |
+
+### Primary (`host111`) Post-Optimization `alloc_space` Top Functions (`1,211.02 MB` total)
+
+| Flat | Flat% | Cum | Cum% | Function |
+|---:|---:|---:|---:|---|
+| `205.35 MB` | `16.96%` | `205.35 MB` | `16.96%` | `treedb.dev/internal/cowbtree.(*Map[string,string]).allocItems` |
+| `123.76 MB` | `10.22%` | `123.76 MB` | `10.22%` | `treedb.dev/internal/zipper.(*mergeScratch).refillLeafRefCachePagesLocked` |
+| `67.81 MB` | `5.60%` | `71.56 MB` | `5.91%` | `treedb.dev/protocol/nativewire.appendString` (cold-client `CommandStats`) |
+| `31.51 MB` | `2.60%` | `47.51 MB` | `3.92%` | `github.com/tree-db/treedb-distributed/transport/tcp.readFrameWithScratch` |
+| `30.78 MB` | `2.54%` | `34.29 MB` | `2.83%` | `treedb.dev/collections.(*NativeJSONManager).beginOnce` |
+| `21.73 MB` | `1.79%` | `39.33 MB` | `3.25%` | `treedb.dev/protocol/nativewire.(*Server).Stats` |
+| `21.04 MB` | `1.74%` | `23.54 MB` | `1.94%` | `treedb.dev/collections.(*NativeJSONTxn).stageNativeInsert` |
+| `21.00 MB` | `1.73%` | `261.36 MB` | `21.58%` | `treedb.dev/internal/memtable.(*COWWriter).prepare` |
+
+### Primary (`host111`) Post-Optimization `alloc_objects` Top Functions (`8.37M` objects total)
+
+| Flat | Flat% | Cum | Cum% | Function |
+|---:|---:|---:|---:|---|
+| `425,990` | `5.09%` | `425,990` | `5.09%` | `google.golang.org/protobuf/internal/impl.consumeUint64Ptr` |
+| `349,185` | `4.17%` | `349,185` | `4.17%` | `go.etcd.io/raft/v3.(*raft).send` |
+| `279,819` | `3.34%` | `878,913` | `10.51%` | `github.com/tree-db/treedb-distributed/transport/tcp.readFrameWithScratch` |
+| `237,578` | `2.84%` | `237,578` | `2.84%` | `go.etcd.io/raft/v3.(*raft).hardState` |
+| `229,379` | `2.74%` | `1,217,129` | `14.55%` | `github.com/tree-db/treedb-distributed/loglet/safekeeper.(*skWorker).flushDirty` |
+| `181,983` | `2.18%` | `2,875,724` | `34.38%` | `github.com/tree-db/treedb-distributed/virtuallog.(*PartitionHost).applyCommittedProposeLocked` |
+
+### Follower (`host185`) Post-Optimization `alloc_space` Top Functions (`2.57 GB` cumulative incl. `3.0M` M1-G2 reads)
+
+| Flat | Flat% | Cum | Cum% | Function |
+|---:|---:|---:|---:|---|
+| `1.00 GB` | `38.69%` | `1.00 GB` | `38.69%` | `treedb.dev/protocol/nativewire.appendString` (via `appendReadMetaPayload` on `3M` M1-G2 reads + `CommandStats`) |
+| `0.22 GB` | `8.50%` | `1.23 GB` | `47.97%` | `treedb.dev/protocol/nativewire.appendStringMap` (`protocol/nativewire/read.go:168` per-read `map[string]string`) |
+| `0.17 GB` | `6.71%` | `0.17 GB` | `6.71%` | `treedb.dev/internal/cowbtree.(*Map[string,string]).allocItems` |
+| `0.12 GB` | `4.72%` | `0.12 GB` | `4.72%` | `treedb.dev/internal/zipper.(*mergeScratch).refillLeafRefCachePagesLocked` |
+| `0.12 GB` | `4.63%` | `0.13 GB` | `5.16%` | `treedb.dev/engine/caching.(*DB).cowGetVersionedAppend` |
+| `0.05 GB` | `2.13%` | `0.07 GB` | `2.77%` | `github.com/tree-db/treedb-distributed/transport/tcp.readFrameWithScratch` |
+
+*Note:* `compileCommandRules` / `NewServer` dropped from **`0.78 GB` (`41.83%`) to `0%`** on follower `host185` after `#1429`!
+
+---
+
+## 5. Remaining Follow-Up Opportunities (Post-`#1429` / `#166`)
+
+1. **[P1 — `tree-db/treedb`] Advertise `catalog.version` in `nativewire` `CommandHello` response metadata (eliminate cold-connect `CommandStats` stampede):**
+   - `protocol/nativewire/client_metadata.go:193-209` still calls full `CommandStats` (`Server.Stats()` -> `DB.StatsWithCapacity()`, `~920 KB`) on write #1 of every newly dialed `nativewire.Client`. Returning `catalog.version` in `CommandHello` eliminates the `2.22 s` `c=32` `raft-3node-forwarded` cold-connect convoy and removes the remaining `67.8 MB` `appendString` / `21.7 MB` `Server.Stats` tail on primary.
+2. **[P2 — `tree-db/treedb`] Avoid per-read `map[string]string` allocation in `appendReadMetaPayload` (`protocol/nativewire/read.go:168`):**
+   - Appending the 3–5 fixed read metadata key/value pairs directly in sorted wire order instead of constructing a `map[string]string` removes `~1.23 GB` (`~410 B/read`) of follower heap churn across `3M` SafeTime follower reads.
+3. **[P2 — `tree-db/treedb-distributed`] Sub-25 ms planned-epoch `AdminDrain` under `fsync=true` (`90–96 ms` -> `< 25 ms`):**
+   - `#166` cut loopback `AdminDrain` by **34.4×** (`141.3 ms -> 4.11 ms`) and 3-host NVMe `AdminDrain` by **2.58×** (`247.8 ms -> 96.2 ms`). Getting 3-host `fsync=true` `AdminDrain` below `25 ms` requires either pre-creating/pre-opening the successor-epoch WAL directory asynchronously before acquiring `appendMu.Lock()` during `HandOffPrimary`, or using in-epoch primary handoff (`TransferLeader`, already **`18.48 ms` p99** on 3-host `fsync=true`) for planned zero-epoch-rollover maintenance drains.
 
 ---
 
@@ -168,9 +192,13 @@ PEER_HTTP="1=http://192.168.0.111:21080,2=http://192.168.0.185:21080,3=http://19
   -http-addr 0.0.0.0:21080 -raft-addr 0.0.0.0:21400 -peers "$PEERS" -peer-http-addrs "$PEER_HTTP" \
   -native-addr 0.0.0.0:21100 -pg-addr 0.0.0.0:21432 -mongo-addr 0.0.0.0:21017 -pprof-addr 0.0.0.0:21060
 
-# 4. Run 5-run median M1-G1, M1-G2, M1-G4, and M1-G3
+# 4. Run 5-run median M1-G1 (TransferLeader & AdminDrain), M1-G2, M1-G4, and M1-G3
 /tmp/treedb_cluster_bench -suite m1 -cells M1-G1 -scale smoke -m1-concurrency 32 -duration 2s -m1-repeats 5 \
   -m1-partition m1-bench -m1-include-drain=false \
+  -m1-remote-http http://192.168.0.111:21080,http://192.168.0.185:21080,http://192.168.0.171:21080
+
+/tmp/treedb_cluster_bench -suite m1 -cells M1-G1 -scale smoke -m1-concurrency 32 -duration 2s -m1-repeats 1 \
+  -m1-partition m1-bench -m1-include-drain=true \
   -m1-remote-http http://192.168.0.111:21080,http://192.168.0.185:21080,http://192.168.0.171:21080
 
 /tmp/treedb_cluster_bench -suite m1 -cells M1-G2 -scale medium -m1-concurrency 32 -duration 2s -m1-repeats 5 \
