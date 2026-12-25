@@ -15,7 +15,7 @@ require (
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	github.com/tidwall/buntdb v1.3.2
-	github.com/tree-db/treedb-distributed v0.0.0-20261224183935-2ac305faede2
+	github.com/tree-db/treedb-distributed v0.0.0-20261225101515-e566fc230f9e
 	github.com/unum-cloud/usearch/golang v0.0.0-20260502205332-29e527731957
 	github.com/yuin/goldmark v1.4.13
 	go.etcd.io/bbolt v1.4.3
@@ -25,7 +25,7 @@ require (
 	golang.org/x/sys v0.48.0
 	gonum.org/v1/plot v0.16.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.25-0.20261224001115-2d955826d170
+	treedb.dev v0.1.25-0.20261225091448-417026ad8821
 )
 
 require (
