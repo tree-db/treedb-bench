@@ -237,7 +237,7 @@ def append_csv_row(csv_path: Path, row: Dict[str, Any]) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     need_header = (not csv_path.exists()) or csv_path.stat().st_size == 0
     with csv_path.open("a", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
         if need_header:
             writer.writeheader()
         writer.writerow({col: row.get(col, "") for col in CSV_COLUMNS})
@@ -837,13 +837,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.md:
         rows, _ = load_completed_rows(args.csv)
+        csv_git_sha = rows[0].get("git_sha") if rows else None
+        csv_treedb_ver = rows[0].get("treedb_version") if rows else None
         md_text = render_markdown_scorecard(
             rows,
             metadata={
                 "host": args.host_label or "host111 (AMD Ryzen 7 9700X, Samsung SSD 990 EVO 2TB NVMe)",
                 "disk_info": args.disk_info,
-                "git_sha": git_sha,
-                "treedb_version": treedb_ver,
+                "git_sha": csv_git_sha or git_sha,
+                "treedb_version": csv_treedb_ver or treedb_ver,
                 "csv_filename": args.csv.name,
             },
             pprof_summary=pprof_summary,
