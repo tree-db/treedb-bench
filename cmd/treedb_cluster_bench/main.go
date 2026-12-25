@@ -139,7 +139,10 @@ func run(args []string) int {
 			return 2
 		}
 		var remote *clusterbench.M1RemoteCluster
-		if *m1RemoteHTTP != "" || *m1RemoteNative != "" || *m1MTLSPlainSink != "" || *m1MTLSTLSSink != "" {
+		if *m1RemoteHTTP != "" || *m1RemoteNative != "" || *m1RemotePG != "" || *m1RemoteMongo != "" || *m1RemotePprof != "" ||
+			*m1ControlNative != "" || *m1ControlPG != "" || *m1ControlMongo != "" || *m1ControlPprof != "" ||
+			*m1MTLSPlainSink != "" || *m1MTLSTLSSink != "" || *m1MTLSListen != "" ||
+			*m1TLSCA != "" || *m1TLSCert != "" || *m1TLSKey != "" || *m1IncludeDrain {
 			httpList, _ := splitCSV(*m1RemoteHTTP)
 			natList, _ := splitCSV(*m1RemoteNative)
 			pgList, _ := splitCSV(*m1RemotePG)
@@ -547,35 +550,49 @@ func runGenM1PKI(args []string) int {
 	var ips []net.IP
 	rawIPs, _ := splitCSV(*ipsStr)
 	for _, s := range rawIPs {
-		if ip := net.ParseIP(s); ip != nil {
-			ips = append(ips, ip)
+		ip := net.ParseIP(s)
+		if ip == nil {
+			fmt.Fprintf(os.Stderr, "gen-m1-pki: invalid IP address in -ips: %q\n", s)
+			return 2
 		}
+		ips = append(ips, ip)
 	}
 	pki, err := clusterbench.NewM1TestPKI()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gen-m1-pki: %v\n", err)
 		return 1
 	}
-	if err := os.WriteFile(filepath.Join(*outDir, "ca.pem"), pki.CAPEM, 0o600); err != nil {
+	caPath := filepath.Join(*outDir, "ca.pem")
+	if err := os.WriteFile(caPath, pki.CAPEM, 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "gen-m1-pki write ca: %v\n", err)
 		return 1
 	}
+	if err := os.Chmod(caPath, 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "gen-m1-pki chmod ca: %v\n", err)
+		return 1
+	}
 	for _, id := range []string{"node-1", "node-2", "node-3", "client"} {
-		role := tlsconfig.RoleNode
-		if id == "client" {
-			role = tlsconfig.RoleNode
-		}
-		cPEM, kPEM, err := pki.Issue(role, id, ips)
+		cPEM, kPEM, err := pki.Issue(tlsconfig.RoleNode, id, ips)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "gen-m1-pki issue %s: %v\n", id, err)
 			return 1
 		}
-		if err := os.WriteFile(filepath.Join(*outDir, id+".crt"), cPEM, 0o600); err != nil {
+		certPath := filepath.Join(*outDir, id+".crt")
+		keyPath := filepath.Join(*outDir, id+".key")
+		if err := os.WriteFile(certPath, cPEM, 0o600); err != nil {
 			fmt.Fprintf(os.Stderr, "gen-m1-pki write %s.crt: %v\n", id, err)
 			return 1
 		}
-		if err := os.WriteFile(filepath.Join(*outDir, id+".key"), kPEM, 0o600); err != nil {
+		if err := os.Chmod(certPath, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "gen-m1-pki chmod %s.crt: %v\n", id, err)
+			return 1
+		}
+		if err := os.WriteFile(keyPath, kPEM, 0o600); err != nil {
 			fmt.Fprintf(os.Stderr, "gen-m1-pki write %s.key: %v\n", id, err)
+			return 1
+		}
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "gen-m1-pki chmod %s.key: %v\n", id, err)
 			return 1
 		}
 	}

@@ -318,9 +318,9 @@ func ValidateM1Report(rep *M1SuiteReport) error {
 			if r == nil {
 				return errors.New("m1: missing M1-G3 MTLSOverhead result")
 			}
-			if !r.TelemetryValid || r.PlaintextOpsPerSec <= 0 || r.MTLSOpsPerSec <= 0 {
-				return fmt.Errorf("m1: M1-G3 invalid telemetry (valid=%v plain=%.2f mtls=%.2f)",
-					r.TelemetryValid, r.PlaintextOpsPerSec, r.MTLSOpsPerSec)
+			if !r.TelemetryValid || r.PlaintextOpsPerSec <= 0 || r.MTLSOpsPerSec <= 0 || r.Handshakes <= 0 {
+				return fmt.Errorf("m1: M1-G3 invalid telemetry (valid=%v plain=%.2f mtls=%.2f handshakes=%d)",
+					r.TelemetryValid, r.PlaintextOpsPerSec, r.MTLSOpsPerSec, r.Handshakes)
 			}
 		case "M1-G4":
 			r := rep.MultiProtocol
@@ -340,6 +340,135 @@ func ValidateM1Report(rep *M1SuiteReport) error {
 						e.Protocol, e.Topology, e.WriteOpsPerSec, e.ReadOpsPerSec)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateM1Config validates M1Config fail-closed so partial or mismatched
+// remote/TLS configurations never silently fall back to local loopback clusters.
+func ValidateM1Config(cfg M1Config) error {
+	cells := cfg.Cells
+	if len(cells) == 0 {
+		cells = []string{"M1-G1", "M1-G2", "M1-G3", "M1-G4"}
+	}
+	normCells := make([]string, 0, len(cells))
+	for _, raw := range cells {
+		c, err := NormalizeM1CellName(raw)
+		if err != nil {
+			return err
+		}
+		normCells = append(normCells, c)
+	}
+	if cfg.Remote == nil {
+		return nil
+	}
+	for _, c := range normCells {
+		if err := validateM1RemoteForCell(cfg.Remote, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateM1RemoteTLS(rem *M1RemoteCluster) error {
+	if rem == nil {
+		return nil
+	}
+	hasCert := strings.TrimSpace(rem.TLSCertFile) != ""
+	hasKey := strings.TrimSpace(rem.TLSKeyFile) != ""
+	hasCA := strings.TrimSpace(rem.TLSCAFile) != ""
+	if hasCert != hasKey {
+		return errors.New("m1: remote TLS config requires both tls_cert_file and tls_key_file")
+	}
+	if (hasCert || hasKey) && !hasCA {
+		return errors.New("m1: remote TLS config requires tls_ca_file when cert/key are provided")
+	}
+	return nil
+}
+
+func validateM1RemoteForCell(rem *M1RemoteCluster, cell string) error {
+	if rem == nil {
+		return nil
+	}
+	if err := validateM1RemoteTLS(rem); err != nil {
+		return err
+	}
+	hasAnyEndpoint := len(rem.HTTPAddrs) > 0 ||
+		len(rem.NativeAddrs) > 0 ||
+		len(rem.PGAddrs) > 0 ||
+		len(rem.MongoAddrs) > 0 ||
+		len(rem.PprofAddrs) > 0 ||
+		strings.TrimSpace(rem.ControlNativeAddr) != "" ||
+		strings.TrimSpace(rem.ControlPGAddr) != "" ||
+		strings.TrimSpace(rem.ControlMongoAddr) != "" ||
+		strings.TrimSpace(rem.ControlPprofAddr) != "" ||
+		strings.TrimSpace(rem.MTLSPlainSinkAddr) != "" ||
+		strings.TrimSpace(rem.MTLSTLSSinkAddr) != "" ||
+		strings.TrimSpace(rem.MTLSListenAddr) != "" ||
+		strings.TrimSpace(rem.TLSCAFile) != "" ||
+		strings.TrimSpace(rem.TLSCertFile) != "" ||
+		strings.TrimSpace(rem.TLSKeyFile) != "" ||
+		rem.IncludeAdminDrain
+	if !hasAnyEndpoint {
+		return errors.New("m1: non-nil Remote cluster configuration has no endpoints or options set")
+	}
+
+	switch cell {
+	case "M1-G1":
+		if len(rem.HTTPAddrs) < 3 {
+			return fmt.Errorf("m1-g1: remote mode requires >= 3 http_addrs, got %d", len(rem.HTTPAddrs))
+		}
+	case "M1-G2":
+		if len(rem.HTTPAddrs) < 3 {
+			return fmt.Errorf("m1-g2: remote mode requires >= 3 http_addrs, got %d", len(rem.HTTPAddrs))
+		}
+		if len(rem.NativeAddrs) < 3 {
+			return fmt.Errorf("m1-g2: remote mode requires >= 3 native_addrs, got %d", len(rem.NativeAddrs))
+		}
+		if len(rem.NativeAddrs) != len(rem.HTTPAddrs) {
+			return fmt.Errorf("m1-g2: remote native_addrs (%d) must match http_addrs (%d)", len(rem.NativeAddrs), len(rem.HTTPAddrs))
+		}
+		if len(rem.PprofAddrs) != len(rem.NativeAddrs) {
+			return fmt.Errorf("m1-g2: remote mode requires pprof_addrs (%d) matching native_addrs (%d) for /debug/m1/stats telemetry", len(rem.PprofAddrs), len(rem.NativeAddrs))
+		}
+	case "M1-G3":
+		hasPlain := strings.TrimSpace(rem.MTLSPlainSinkAddr) != ""
+		hasTLS := strings.TrimSpace(rem.MTLSTLSSinkAddr) != ""
+		hasListen := strings.TrimSpace(rem.MTLSListenAddr) != ""
+		hasExtTLS := strings.TrimSpace(rem.TLSCAFile) != "" || strings.TrimSpace(rem.TLSCertFile) != "" || strings.TrimSpace(rem.TLSKeyFile) != ""
+		if hasPlain != hasTLS {
+			return errors.New("m1-g3: remote mode requires both mtls_plain_sink_addr and mtls_tls_sink_addr")
+		}
+		if hasListen && !hasPlain {
+			return errors.New("m1-g3: mtls_listen_addr requires both mtls_plain_sink_addr and mtls_tls_sink_addr")
+		}
+		if hasExtTLS && !hasPlain {
+			return errors.New("m1-g3: external TLS credentials require remote mtls_plain_sink_addr and mtls_tls_sink_addr")
+		}
+		if hasPlain && (strings.TrimSpace(rem.TLSCAFile) == "" || strings.TrimSpace(rem.TLSCertFile) == "" || strings.TrimSpace(rem.TLSKeyFile) == "") {
+			return errors.New("m1-g3: remote mTLS sinks require tls_ca_file, tls_cert_file, and tls_key_file")
+		}
+		if !hasPlain {
+			return errors.New("m1-g3: remote cluster config specified without mtls_plain_sink_addr and mtls_tls_sink_addr")
+		}
+	case "M1-G4":
+		if len(rem.NativeAddrs) < 3 {
+			return fmt.Errorf("m1-g4: remote mode requires >= 3 native_addrs, got %d", len(rem.NativeAddrs))
+		}
+		n := len(rem.NativeAddrs)
+		if len(rem.HTTPAddrs) != n || len(rem.PGAddrs) != n || len(rem.MongoAddrs) != n || len(rem.PprofAddrs) != n {
+			return fmt.Errorf("m1-g4: remote mode requires equal-length (>=3) lists: http=%d native=%d pg=%d mongo=%d pprof=%d",
+				len(rem.HTTPAddrs), len(rem.NativeAddrs), len(rem.PGAddrs), len(rem.MongoAddrs), len(rem.PprofAddrs))
+		}
+		ctrlSet := 0
+		for _, v := range []string{rem.ControlNativeAddr, rem.ControlPGAddr, rem.ControlMongoAddr, rem.ControlPprofAddr} {
+			if strings.TrimSpace(v) != "" {
+				ctrlSet++
+			}
+		}
+		if ctrlSet != 0 && ctrlSet != 4 {
+			return fmt.Errorf("m1-g4: partial 1-node control config (%d/4 fields set); must provide all 4 of control_native_addr, control_pg_addr, control_mongo_addr, control_pprof_addr", ctrlSet)
 		}
 	}
 	return nil
@@ -366,6 +495,9 @@ func RunM1Suite(ctx context.Context, cfg M1Config) (*M1SuiteReport, error) {
 		normCells = append(normCells, c)
 	}
 	cfg.Cells = normCells
+	if err := ValidateM1Config(cfg); err != nil {
+		return nil, err
+	}
 	if cfg.Repeats <= 0 {
 		cfg.Repeats = 1
 	}
@@ -592,8 +724,138 @@ func startM1Profiling(dir string) (func() ([]string, error), error) {
 // Gate M1-G1: TransferLeader + Primary Handoff under Continuous Write Load
 // -----------------------------------------------------------------------------
 
+// m1WriteOverlapsTransfer reports whether a write whose transferGen snapshot
+// was g0 at start and g1 at end overlapped any active transfer/drain window
+// (odd generations mark active windows; g0 != g1 catches writes that bridged
+// an entire fast handoff window).
+func m1WriteOverlapsTransfer(g0, g1 uint64) bool {
+	return (g0&1) == 1 || (g1&1) == 1 || g0 != g1
+}
+
+// m1TransferWindowID maps an overlapping (g0, g1) pair to the odd generation
+// ID of the transfer window it overlapped so commit gaps are computed strictly
+// within individual windows (never across inter-transfer sleeps).
+func m1TransferWindowID(g0, g1 uint64) uint64 {
+	if (g0 & 1) == 1 {
+		return g0
+	}
+	if (g1 & 1) == 1 {
+		return g1
+	}
+	return g0 + 1
+}
+
+func m1MaxCommitGapWithinWindows(windowCommitTS map[uint64][]int64) float64 {
+	var maxGapMS float64
+	for _, ts := range windowCommitTS {
+		if len(ts) < 2 {
+			continue
+		}
+		cp := make([]int64, len(ts))
+		copy(cp, ts)
+		sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+		for i := 1; i < len(cp); i++ {
+			gap := float64(cp[i]-cp[i-1]) / float64(time.Millisecond)
+			if gap > maxGapMS {
+				maxGapMS = gap
+			}
+		}
+	}
+	return maxGapMS
+}
+
+// verifyAllM1AcknowledgedKeys reads back 100% of acknowledged keys using
+// bounded concurrent GET workers and records every check into hist.
+func verifyAllM1AcknowledgedKeys(
+	ctx context.Context,
+	acked map[string]string,
+	workers int,
+	baseClientID int,
+	hist *HistoryRecorder,
+	getFn func(ctx context.Context, key string) (string, bool, error),
+) int64 {
+	if len(acked) == 0 {
+		return 0
+	}
+	keys := make([]string, 0, len(acked))
+	for k := range acked {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	if workers <= 0 {
+		workers = 16
+	}
+	if workers > len(keys) {
+		workers = len(keys)
+	}
+
+	var (
+		nextIdx    atomic.Int64
+		lostWrites atomic.Int64
+		wg         sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerIdx int) {
+			defer wg.Done()
+			clientID := baseClientID + workerIdx
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(keys) {
+					return
+				}
+				k := keys[idx]
+				want := acked[k]
+				t0 := time.Now()
+				got, found, gerr := getFn(ctx, k)
+				t1 := time.Now()
+				if gerr != nil || !found || got != want {
+					lostWrites.Add(1)
+					if hist != nil {
+						outcome := OutcomeOK
+						if gerr != nil {
+							outcome = OutcomeAmbiguous
+						}
+						hist.Record(OpRecord{
+							ClientID:  clientID,
+							Partition: 1,
+							Key:       k,
+							Kind:      OpGet,
+							OutFound:  found,
+							OutVal:    got,
+							StartNS:   t0.UnixNano(),
+							EndNS:     t1.UnixNano(),
+							Outcome:   outcome,
+						})
+					}
+					continue
+				}
+				if hist != nil {
+					hist.Record(OpRecord{
+						ClientID:  clientID,
+						Partition: 1,
+						Key:       k,
+						Kind:      OpGet,
+						OutFound:  true,
+						OutVal:    got,
+						StartNS:   t0.UnixNano(),
+						EndNS:     t1.UnixNano(),
+						Outcome:   OutcomeOK,
+					})
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	return lostWrites.Load()
+}
+
 // RunM1TransferLeaderCell executes Gate M1-G1.
 func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLeaderResult, error) {
+	if err := validateM1RemoteForCell(cfg.Remote, "M1-G1"); err != nil {
+		return nil, err
+	}
 	concurrency := cfg.Concurrency
 	if concurrency <= 0 {
 		if cfg.Scale == ScaleSmoke {
@@ -622,7 +884,7 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 		err       error
 	)
 
-	if cfg.Remote != nil && len(cfg.Remote.HTTPAddrs) >= 3 {
+	if cfg.Remote != nil {
 		httpAddrs = append([]string(nil), cfg.Remote.HTTPAddrs...)
 		if cfg.Remote.PartitionID != "" {
 			partID = cfg.Remote.PartitionID
@@ -659,26 +921,30 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 	var currentPrimary atomic.Value
 	currentPrimary.Store(httpAddrs[primaryIdx])
 
+	// Namespace keys & idempotency IDs per run so repeats against persistent
+	// remote partitions never collide with cached idempotency entries.
+	runNonce := fmt.Sprintf("%d", time.Now().UnixNano())
+
 	// Seed 1 key to warm connections & ensure quorum is active.
-	if err := m1PutKV(ctx, httpCli, &currentPrimary, httpAddrs, "m1g1-warmup", "ok", "m1g1-warmup"); err != nil {
+	if err := m1PutKV(ctx, httpCli, &currentPrimary, httpAddrs, "m1g1-warmup-"+runNonce, "ok", "m1g1-warmup-"+runNonce); err != nil {
 		return nil, fmt.Errorf("warmup PUT: %w", err)
 	}
 
 	hist := NewHistoryRecorder(4096)
 	var (
-		latMu      sync.Mutex
-		allLats    []time.Duration
-		pauseLats  []time.Duration
-		commitTSMu sync.Mutex
-		commitTS   []int64
-		ackMu      sync.Mutex
-		acked      = make(map[string]string)
+		latMu          sync.Mutex
+		allLats        []time.Duration
+		pauseLats      []time.Duration
+		commitTSMu     sync.Mutex
+		windowCommitTS = make(map[uint64][]int64)
+		ackMu          sync.Mutex
+		acked          = make(map[string]string)
 
 		seq          atomic.Uint64
 		totalWrites  atomic.Int64
 		okWrites     atomic.Int64
 		failedWrites atomic.Int64
-		inTransfer   atomic.Bool
+		transferGen  atomic.Uint64
 		stopCh       = make(chan struct{})
 		wg           sync.WaitGroup
 	)
@@ -697,16 +963,17 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 				default:
 				}
 				n := seq.Add(1)
-				k := fmt.Sprintf("k-%d-%d", workerID, n)
-				v := fmt.Sprintf("v-%d-%d", workerID, n)
-				idem := fmt.Sprintf("idem-g1-%d-%d", workerID, n)
+				k := fmt.Sprintf("k-%s-%d-%d", runNonce, workerID, n)
+				v := fmt.Sprintf("v-%s-%d-%d", runNonce, workerID, n)
+				idem := fmt.Sprintf("idem-g1-%s-%d-%d", runNonce, workerID, n)
 
-				wasTransfer := inTransfer.Load()
+				g0 := transferGen.Load()
 				t0 := time.Now()
 				err := m1PutKV(ctx, httpCli, &currentPrimary, httpAddrs, k, v, idem)
 				t1 := time.Now()
+				g1 := transferGen.Load()
 				durOp := t1.Sub(t0)
-				isTransfer := wasTransfer || inTransfer.Load()
+				isTransfer := m1WriteOverlapsTransfer(g0, g1)
 				totalWrites.Add(1)
 
 				if err != nil {
@@ -747,8 +1014,9 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 				latMu.Unlock()
 
 				if isTransfer {
+					winID := m1TransferWindowID(g0, g1)
 					commitTSMu.Lock()
-					commitTS = append(commitTS, t1.UnixNano())
+					windowCommitTS[winID] = append(windowCommitTS[winID], t1.UnixNano())
 					commitTSMu.Unlock()
 				}
 			}
@@ -779,14 +1047,14 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 	)
 	for _, targetID := range targets {
 		curURL := currentPrimary.Load().(string)
-		inTransfer.Store(true)
+		transferGen.Add(1) // odd: enter transfer window
 		tStart := time.Now()
 		err := m1PostJSON(ctx, httpCli, curURL+"/admin/transfer-leader", node.AdminTransferLeaderRequest{
 			PartitionID:  partID,
 			TargetNodeID: targetID,
 		}, nil)
 		tElapsed := time.Since(tStart)
-		inTransfer.Store(false)
+		transferGen.Add(1) // even: exit transfer window
 		if err != nil {
 			close(stopCh)
 			wg.Wait()
@@ -812,7 +1080,7 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 		nextNodeID := uint64(nextIdx + 1)
 		nextURL := httpAddrs[nextIdx]
 
-		inTransfer.Store(true)
+		transferGen.Add(1) // odd: enter drain window
 		dStart := time.Now()
 		var drainResp node.AdminDrainResponse
 		err := m1PostJSON(ctx, httpCli, curURL+"/admin/drain", node.AdminDrainRequest{
@@ -821,7 +1089,7 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 			LeaderHint:     nextURL,
 		}, &drainResp)
 		drainDur = time.Since(dStart)
-		inTransfer.Store(false)
+		transferGen.Add(1) // even: exit drain window
 		if err != nil || !drainResp.OK || drainResp.RemainingPrimaries != 0 {
 			close(stopCh)
 			wg.Wait()
@@ -841,66 +1109,15 @@ func RunM1TransferLeaderCell(ctx context.Context, cfg M1Config) (*M1TransferLead
 	wg.Wait()
 	elapsedSec := time.Since(startWall).Seconds()
 
-	// Verify 0 lost writes by reading back committed keys linearly on the active primary.
+	// Verify 0 lost writes by reading back 100% of acknowledged keys linearly on
+	// the active primary using bounded concurrent GET workers.
 	verifyURL := currentPrimary.Load().(string)
-	var lostWrites int64
-	keysToCheck := make([]string, 0, len(acked))
-	for k := range acked {
-		keysToCheck = append(keysToCheck, k)
-	}
-	sort.Strings(keysToCheck)
-	// Cap readback verification keys in very high-throughput runs while checking
-	// both head, middle, and tail keys deterministically (always >= 256 keys).
-	step := 1
-	if len(keysToCheck) > 512 {
-		step = len(keysToCheck) / 512
-	}
-	for i := 0; i < len(keysToCheck); i += step {
-		k := keysToCheck[i]
-		want := acked[k]
-		t0 := time.Now()
-		got, found, gerr := m1GetKV(ctx, httpCli, verifyURL, k, "linearizable")
-		t1 := time.Now()
-		if gerr != nil || !found || got != want {
-			lostWrites++
-			hist.Record(OpRecord{
-				ClientID:  concurrency + 1,
-				Partition: 1,
-				Key:       k,
-				Kind:      OpGet,
-				OutFound:  found,
-				OutVal:    got,
-				StartNS:   t0.UnixNano(),
-				EndNS:     t1.UnixNano(),
-				Outcome:   OutcomeOK,
-			})
-			continue
-		}
-		hist.Record(OpRecord{
-			ClientID:  concurrency + 1,
-			Partition: 1,
-			Key:       k,
-			Kind:      OpGet,
-			OutFound:  true,
-			OutVal:    got,
-			StartNS:   t0.UnixNano(),
-			EndNS:     t1.UnixNano(),
-			Outcome:   OutcomeOK,
-		})
-	}
+	lostWrites := verifyAllM1AcknowledgedKeys(ctx, acked, 16, concurrency+1, hist, func(rctx context.Context, key string) (string, bool, error) {
+		return m1GetKV(rctx, httpCli, verifyURL, key, "linearizable")
+	})
 
 	linRes := VerifyLinearizability(hist.Snapshot())
-
-	var maxGapMS float64
-	if len(commitTS) > 1 {
-		sort.Slice(commitTS, func(i, j int) bool { return commitTS[i] < commitTS[j] })
-		for i := 1; i < len(commitTS); i++ {
-			gap := float64(commitTS[i]-commitTS[i-1]) / float64(time.Millisecond)
-			if gap > maxGapMS {
-				maxGapMS = gap
-			}
-		}
-	}
+	maxGapMS := m1MaxCommitGapWithinWindows(windowCommitTS)
 
 	writeLat := ComputeM1LatencySummary(allLats)
 	pauseLat := ComputeM1LatencySummary(pauseLats)
@@ -978,6 +1195,9 @@ func m1KVApply(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, err
 
 // RunM1SafeTimeReadCell executes Gate M1-G2.
 func RunM1SafeTimeReadCell(ctx context.Context, cfg M1Config) (*M1SafeTimeReadResult, error) {
+	if err := validateM1RemoteForCell(cfg.Remote, "M1-G2"); err != nil {
+		return nil, err
+	}
 	concurrency := cfg.Concurrency
 	if concurrency <= 0 {
 		if cfg.Scale == ScaleSmoke {
@@ -999,7 +1219,7 @@ func RunM1SafeTimeReadCell(ctx context.Context, cfg M1Config) (*M1SafeTimeReadRe
 	}
 	const maxStaleness = 500 * time.Millisecond
 
-	if cfg.Remote != nil && len(cfg.Remote.NativeAddrs) >= 3 {
+	if cfg.Remote != nil {
 		return runM1SafeTimeReadRemote(ctx, cfg, concurrency, dur, maxStaleness)
 	}
 	return runM1SafeTimeReadLocal(ctx, cfg, concurrency, dur, maxStaleness)
@@ -1277,15 +1497,14 @@ func runM1SafeTimeReadRemote(ctx context.Context, cfg M1Config, concurrency int,
 		return nil, err
 	}
 
-	primaryIdx := 0
-	if len(cfg.Remote.HTTPAddrs) >= 3 {
-		if idx, ferr := findPrimaryHTTPIndex(ctx, httpCli, cfg.Remote.HTTPAddrs); ferr == nil {
-			primaryIdx = idx
-		}
+	primaryIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Remote.HTTPAddrs)
+	if err != nil {
+		return nil, fmt.Errorf("m1-g2 find primary HTTP index: %w", err)
 	}
 	followerIdx := (primaryIdx + 1) % len(cfg.Remote.NativeAddrs)
 	primaryNative := cfg.Remote.NativeAddrs[primaryIdx]
 	followerNative := cfg.Remote.NativeAddrs[followerIdx]
+	followerPprof := cfg.Remote.PprofAddrs[followerIdx]
 
 	setupCli, err := dialM1Native(ctx, primaryNative, tlsCfg)
 	if err != nil {
@@ -1332,11 +1551,12 @@ func runM1SafeTimeReadRemote(ctx context.Context, cfg M1Config, concurrency int,
 		})
 	}
 
-	// Wait for follower SafeTime & replication catch-up via /debug/m1/stats if available,
-	// plus a warmup ConsistencyLeaseRead check.
+	// Wait for follower SafeTime & replication catch-up and strictly require
+	// real /debug/m1/stats telemetry (never fabricate safeTS or appliedIdx).
 	var (
 		safeTS     int64
 		appliedIdx uint64
+		caughtUp   bool
 	)
 	probeCli, err := dialM1Native(ctx, followerNative, tlsCfg)
 	if err != nil {
@@ -1349,31 +1569,36 @@ func runM1SafeTimeReadRemote(ctx context.Context, cfg M1Config, concurrency int,
 		res, rerr := probeCli.GetManyWithOptions(ctx, collName, [][]byte{[]byte(fmt.Sprintf("st-k-%03d", numKeys-1))}, nativewire.ReadOptions{
 			ConsistencyPolicy: nativewire.ConsistencyLeaseRead,
 		})
-		if rerr == nil && len(res.Present) == 1 && res.Present[0] {
-			if len(cfg.Remote.PprofAddrs) > followerIdx {
-				if st, serr := fetchM1NodeStats(ctx, httpCli, cfg.Remote.PprofAddrs[followerIdx]); serr == nil {
-					safeTS = st.SafeTimeUnixNano
-					appliedIdx = st.AppliedIndex
-				}
+		if rerr == nil && len(res.Present) == 1 && res.Present[0] &&
+			res.ReadMeta.Valid && res.ReadMeta.ActualConsistency == nativewire.ConsistencyLeaseRead {
+			st, serr := fetchM1NodeStats(ctx, httpCli, followerPprof)
+			if serr != nil {
+				return nil, fmt.Errorf("m1-g2 fetch follower /debug/m1/stats (%s): %w", followerPprof, serr)
 			}
-			if safeTS == 0 {
-				safeTS = time.Now().UnixNano()
+			if st.Role == string(virtuallog.RolePrimary) {
+				return nil, fmt.Errorf("m1-g2 target %s is primary, expected follower", followerPprof)
 			}
-			if appliedIdx == 0 {
-				appliedIdx = numKeys
+			if st.SafeTimeUnixNano > 0 && st.AppliedIndex >= numKeys {
+				safeTS = st.SafeTimeUnixNano
+				appliedIdx = st.AppliedIndex
+				caughtUp = true
+				break
 			}
-			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	if !caughtUp {
+		return nil, fmt.Errorf("m1-g2 follower %s (%s) did not catch up with valid SafeTime telemetry within 5s", followerNative, followerPprof)
+	}
 
 	var (
-		latMu      sync.Mutex
-		lats       []time.Duration
-		totalReads atomic.Int64
-		violations atomic.Int64
-		stopCh     = make(chan struct{})
-		wg         sync.WaitGroup
+		latMu               sync.Mutex
+		lats                []time.Duration
+		totalReads          atomic.Int64
+		violations          atomic.Int64
+		leaderReadIndexRPCs atomic.Int64
+		stopCh              = make(chan struct{})
+		wg                  sync.WaitGroup
 	)
 	clients := make([]*nativewire.Client, concurrency)
 	for i := 0; i < concurrency; i++ {
@@ -1424,7 +1649,15 @@ func runM1SafeTimeReadRemote(ctx context.Context, cfg M1Config, concurrency int,
 				t1 := time.Now()
 				localLats = append(localLats, t1.Sub(t0))
 				n := totalReads.Add(1)
-				if rerr != nil || len(resp.Present) != 1 || !resp.Present[0] || string(resp.Docs[0]) != want {
+				if rerr == nil && resp.ReadMeta.Valid &&
+					(resp.ReadMeta.ActualConsistency == nativewire.ConsistencyLinearizable ||
+						resp.ReadMeta.ActualConsistency == nativewire.ConsistencyLeaderRead) {
+					leaderReadIndexRPCs.Add(1)
+				}
+				if rerr != nil ||
+					!resp.ReadMeta.Valid ||
+					resp.ReadMeta.ActualConsistency != nativewire.ConsistencyLeaseRead ||
+					len(resp.Present) != 1 || !resp.Present[0] || string(resp.Docs[0]) != want {
 					violations.Add(1)
 				} else if n <= 1024 {
 					hist.Record(OpRecord{
@@ -1448,12 +1681,15 @@ func runM1SafeTimeReadRemote(ctx context.Context, cfg M1Config, concurrency int,
 	wg.Wait()
 	elapsedSec := time.Since(startWall).Seconds()
 
-	if len(cfg.Remote.PprofAddrs) > followerIdx {
-		if st, serr := fetchM1NodeStats(ctx, httpCli, cfg.Remote.PprofAddrs[followerIdx]); serr == nil {
-			safeTS = st.SafeTimeUnixNano
-			appliedIdx = st.AppliedIndex
-		}
+	stAfter, serr := fetchM1NodeStats(ctx, httpCli, followerPprof)
+	if serr != nil {
+		return nil, fmt.Errorf("m1-g2 post-run fetch follower /debug/m1/stats (%s): %w", followerPprof, serr)
 	}
+	if stAfter.Role == string(virtuallog.RolePrimary) {
+		return nil, fmt.Errorf("m1-g2 target %s became primary during follower-read benchmark", followerPprof)
+	}
+	safeTS = stAfter.SafeTimeUnixNano
+	appliedIdx = stAfter.AppliedIndex
 
 	linRes := VerifyLinearizability(hist.Snapshot())
 	readLat := ComputeM1LatencySummary(lats)
@@ -1467,12 +1703,12 @@ func runM1SafeTimeReadRemote(ctx context.Context, cfg M1Config, concurrency int,
 		TotalReads:          totalReads.Load(),
 		ReadOpsPerSec:       opsPerSec,
 		ReadLatency:         readLat,
-		LeaderReadIndexRPCs: 0,
+		LeaderReadIndexRPCs: leaderReadIndexRPCs.Load(),
 		StalenessViolations: violations.Load(),
 		SafeTimeUnixNano:    safeTS,
 		AppliedIndex:        appliedIdx,
 		Linearizability:     linRes,
-		TelemetryValid:      totalReads.Load() > 0 && readLat.Count > 0 && safeTS > 0,
+		TelemetryValid:      totalReads.Load() > 0 && readLat.Count > 0 && safeTS > 0 && appliedIdx >= numKeys,
 	}
 	res.GatePassed = res.TelemetryValid &&
 		res.LeaderReadIndexRPCs == 0 &&
@@ -1565,6 +1801,9 @@ func (p *M1TestPKI) Issue(role tlsconfig.Role, id string, extraIPs []net.IP) (ce
 
 // RunM1MTLSOverheadCell executes Gate M1-G3.
 func RunM1MTLSOverheadCell(ctx context.Context, cfg M1Config) (*M1MTLSOverheadResult, error) {
+	if err := validateM1RemoteForCell(cfg.Remote, "M1-G3"); err != nil {
+		return nil, err
+	}
 	dur := cfg.Duration
 	if dur <= 0 {
 		switch cfg.Scale {
@@ -1665,11 +1904,11 @@ func RunM1MTLSOverheadCell(ctx context.Context, cfg M1Config) (*M1MTLSOverheadRe
 
 		var dstAddr string
 		var dst *tcp.TCPTransport
-		if cfg.Remote != nil && ((useMTLS && cfg.Remote.MTLSTLSSinkAddr != "") || (!useMTLS && cfg.Remote.MTLSPlainSinkAddr != "")) {
+		if cfg.Remote != nil {
 			// Remote sink mode: sink echoes MsgAppResp back to sender nodeID 1!
+			// Actual TLS handshakes are observed via VerifyConnection below.
 			if useMTLS {
 				dstAddr = cfg.Remote.MTLSTLSSinkAddr
-				hsCount.Store(1)
 			} else {
 				dstAddr = cfg.Remote.MTLSPlainSinkAddr
 			}
@@ -1718,9 +1957,26 @@ func RunM1MTLSOverheadCell(ctx context.Context, cfg M1Config) (*M1MTLSOverheadRe
 			})
 			srcCfg.PeerAuthorizer = tcp.RolePeerAuthorizer(tlsconfig.RoleNode)
 			srcCfg.GetClientTLSConfig = func(addr string) (*tls.Config, error) {
-				return cliBundle.ClientTLSConfigForAddr(addr, tlsconfig.ClientOptions{
+				c, err := cliBundle.ClientTLSConfigForAddr(addr, tlsconfig.ClientOptions{
 					AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
 				})
+				if err != nil {
+					return nil, err
+				}
+				if dst == nil {
+					// Observe real outbound TLS 1.3 handshakes in remote sink mode.
+					origVerify := c.VerifyConnection
+					c.VerifyConnection = func(cs tls.ConnectionState) error {
+						if origVerify != nil {
+							if err := origVerify(cs); err != nil {
+								return err
+							}
+						}
+						hsCount.Add(1)
+						return nil
+					}
+				}
+				return c, nil
 			}
 		}
 		src, serr := tcp.NewTCPTransport(srcCfg)
@@ -1815,7 +2071,7 @@ func RunM1MTLSOverheadCell(ctx context.Context, cfg M1Config) (*M1MTLSOverheadRe
 		MTLSLatency:           mtlsLat,
 		ThroughputOverheadPct: overheadPct,
 		Handshakes:            hs,
-		TelemetryValid:        plainOps > 0 && mtlsOps > 0 && plainLat.Count > 0 && mtlsLat.Count > 0,
+		TelemetryValid:        plainOps > 0 && mtlsOps > 0 && plainLat.Count > 0 && mtlsLat.Count > 0 && hs > 0,
 	}
 	res.GatePassed = res.TelemetryValid && res.ThroughputOverheadPct <= m1Gate3MaxOverheadPct
 	return res, nil
@@ -1827,6 +2083,9 @@ func RunM1MTLSOverheadCell(ctx context.Context, cfg M1Config) (*M1MTLSOverheadRe
 
 // RunM1MultiProtocolCell executes Gate M1-G4 (1-node bare control vs 3-node Raft).
 func RunM1MultiProtocolCell(ctx context.Context, cfg M1Config) (*M1MultiProtocolResult, error) {
+	if err := validateM1RemoteForCell(cfg.Remote, "M1-G4"); err != nil {
+		return nil, err
+	}
 	concurrency := cfg.Concurrency
 	if concurrency <= 0 {
 		if cfg.Scale == ScaleSmoke {
@@ -1855,6 +2114,7 @@ func RunM1MultiProtocolCell(ctx context.Context, cfg M1Config) (*M1MultiProtocol
 		tlsCfg                                     *tls.Config
 		httpCli                                    *http.Client
 		cleanups                                   []func()
+		requireRemoteStats                         bool
 		err                                        error
 	)
 	defer func() {
@@ -1863,7 +2123,8 @@ func RunM1MultiProtocolCell(ctx context.Context, cfg M1Config) (*M1MultiProtocol
 		}
 	}()
 
-	if cfg.Remote != nil && len(cfg.Remote.NativeAddrs) >= 3 && len(cfg.Remote.PGAddrs) >= 3 && len(cfg.Remote.MongoAddrs) >= 3 {
+	if cfg.Remote != nil {
+		requireRemoteStats = true
 		httpCli, err = newM1HTTPClient(cfg.Remote)
 		if err != nil {
 			return nil, err
@@ -1872,11 +2133,9 @@ func RunM1MultiProtocolCell(ctx context.Context, cfg M1Config) (*M1MultiProtocol
 		if err != nil {
 			return nil, err
 		}
-		primIdx := 0
-		if len(cfg.Remote.HTTPAddrs) >= 3 {
-			if idx, ferr := findPrimaryHTTPIndex(ctx, httpCli, cfg.Remote.HTTPAddrs); ferr == nil {
-				primIdx = idx
-			}
+		primIdx, ferr := findPrimaryHTTPIndex(ctx, httpCli, cfg.Remote.HTTPAddrs)
+		if ferr != nil {
+			return nil, fmt.Errorf("m1-g4 find primary HTTP index: %w", ferr)
 		}
 		follIdx := (primIdx + 1) % len(cfg.Remote.NativeAddrs)
 		raftPrimNative = cfg.Remote.NativeAddrs[primIdx]
@@ -1885,12 +2144,8 @@ func RunM1MultiProtocolCell(ctx context.Context, cfg M1Config) (*M1MultiProtocol
 		raftFollNative = cfg.Remote.NativeAddrs[follIdx]
 		raftFollPG = cfg.Remote.PGAddrs[follIdx]
 		raftFollMongo = cfg.Remote.MongoAddrs[follIdx]
-		if len(cfg.Remote.PprofAddrs) > primIdx {
-			raftPrimPprof = cfg.Remote.PprofAddrs[primIdx]
-		}
-		if len(cfg.Remote.PprofAddrs) > follIdx {
-			raftFollPprof = cfg.Remote.PprofAddrs[follIdx]
-		}
+		raftPrimPprof = cfg.Remote.PprofAddrs[primIdx]
+		raftFollPprof = cfg.Remote.PprofAddrs[follIdx]
 
 		controlNative = cfg.Remote.ControlNativeAddr
 		controlPG = cfg.Remote.ControlPGAddr
@@ -1955,19 +2210,19 @@ func RunM1MultiProtocolCell(ctx context.Context, cfg M1Config) (*M1MultiProtocol
 
 	entries := make([]M1ProtocolEntry, 0, len(targets)*3)
 	for _, tgt := range targets {
-		nw, err := benchNativeWireProtocol(ctx, tgt.topology, tgt.native, tlsCfg, httpCli, tgt.pprofAddr, concurrency, dur)
+		nw, err := benchNativeWireProtocol(ctx, tgt.topology, tgt.native, tlsCfg, httpCli, tgt.pprofAddr, requireRemoteStats, concurrency, dur)
 		if err != nil {
 			return nil, fmt.Errorf("m1-g4 nativewire/%s: %w", tgt.topology, err)
 		}
 		entries = append(entries, nw)
 
-		pg, err := benchPGWireProtocol(ctx, tgt.topology, tgt.pg, tlsCfg, httpCli, tgt.pprofAddr, concurrency, dur)
+		pg, err := benchPGWireProtocol(ctx, tgt.topology, tgt.pg, tlsCfg, httpCli, tgt.pprofAddr, requireRemoteStats, concurrency, dur)
 		if err != nil {
 			return nil, fmt.Errorf("m1-g4 pgwire/%s: %w", tgt.topology, err)
 		}
 		entries = append(entries, pg)
 
-		mg, err := benchMongoProtocol(ctx, tgt.topology, tgt.mongo, tlsCfg, httpCli, tgt.pprofAddr, concurrency, dur)
+		mg, err := benchMongoProtocol(ctx, tgt.topology, tgt.mongo, tlsCfg, httpCli, tgt.pprofAddr, requireRemoteStats, concurrency, dur)
 		if err != nil {
 			return nil, fmt.Errorf("m1-g4 mongo_gateway/%s: %w", tgt.topology, err)
 		}
@@ -1987,20 +2242,25 @@ func RunM1MultiProtocolCell(ctx context.Context, cfg M1Config) (*M1MultiProtocol
 	}, nil
 }
 
-func snapshotAllocRSS(ctx context.Context, httpCli *http.Client, pprofAddr string) (totalAlloc, mallocs, rss uint64) {
-	if pprofAddr != "" && httpCli != nil {
-		if st, err := fetchM1NodeStats(ctx, httpCli, pprofAddr); err == nil {
-			return st.TotalAllocBytes, st.Mallocs, st.RSSBytes
+func snapshotAllocRSS(ctx context.Context, httpCli *http.Client, pprofAddr string, requireRemote bool) (totalAlloc, mallocs, rss uint64, err error) {
+	if requireRemote || pprofAddr != "" {
+		if pprofAddr == "" || httpCli == nil {
+			return 0, 0, 0, errors.New("m1: remote server stats require non-empty pprofAddr and http client")
 		}
+		st, serr := fetchM1NodeStats(ctx, httpCli, pprofAddr)
+		if serr != nil {
+			return 0, 0, 0, fmt.Errorf("m1: fetch server /debug/m1/stats (%s): %w", pprofAddr, serr)
+		}
+		return st.TotalAllocBytes, st.Mallocs, st.RSSBytes, nil
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	var tel ClusterTelemetry
 	CollectProcessTelemetry(&tel)
-	return ms.TotalAlloc, ms.Mallocs, tel.RSSBytes
+	return ms.TotalAlloc, ms.Mallocs, tel.RSSBytes, nil
 }
 
-func benchNativeWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.Config, httpCli *http.Client, pprofAddr string, concurrency int, dur time.Duration) (M1ProtocolEntry, error) {
+func benchNativeWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.Config, httpCli *http.Client, pprofAddr string, requireRemoteStats bool, concurrency int, dur time.Duration) (M1ProtocolEntry, error) {
 	setupCli, err := dialM1Native(ctx, addr, tlsCfg)
 	if err != nil {
 		return M1ProtocolEntry{}, err
@@ -2033,7 +2293,10 @@ func benchNativeWireProtocol(ctx context.Context, topology, addr string, tlsCfg 
 	}()
 
 	payload := []byte(`{"k":"m1-bench","n":42,"pad":"0123456789abcdef0123456789abcdef"}`)
-	alloc0, mallocs0, _ := snapshotAllocRSS(ctx, httpCli, pprofAddr)
+	alloc0, mallocs0, _, err := snapshotAllocRSS(ctx, httpCli, pprofAddr, requireRemoteStats)
+	if err != nil {
+		return M1ProtocolEntry{}, err
+	}
 
 	var (
 		mu       sync.Mutex
@@ -2099,18 +2362,21 @@ func benchNativeWireProtocol(ctx context.Context, topology, addr string, tlsCfg 
 	close(stopCh)
 	wg.Wait()
 	elapsed := time.Since(start).Seconds()
-	alloc1, mallocs1, rss1 := snapshotAllocRSS(ctx, httpCli, pprofAddr)
+	alloc1, mallocs1, rss1, err := snapshotAllocRSS(ctx, httpCli, pprofAddr, requireRemoteStats)
+	if err != nil {
+		return M1ProtocolEntry{}, err
+	}
 
 	return buildProtocolEntry("nativewire", topology, concurrency, elapsed, wOps.Load(), rOps.Load(), errCount.Load(), wLats, rLats, alloc0, alloc1, mallocs0, mallocs1, rss1), nil
 }
 
-func benchPGWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.Config, httpCli *http.Client, pprofAddr string, concurrency int, dur time.Duration) (M1ProtocolEntry, error) {
-	setupPG, err := dialM1PG(addr, tlsCfg)
+func benchPGWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.Config, httpCli *http.Client, pprofAddr string, requireRemoteStats bool, concurrency int, dur time.Duration) (M1ProtocolEntry, error) {
+	setupPG, err := dialM1PG(ctx, addr, tlsCfg)
 	if err != nil {
 		return M1ProtocolEntry{}, err
 	}
 	tableName := fmt.Sprintf("m1_pg_%d", time.Now().UnixNano())
-	if res := setupPG.SimpleQuery(fmt.Sprintf(`CREATE TABLE %s (id TEXT PRIMARY KEY, val BIGINT)`, tableName)); res.err != nil {
+	if res := setupPG.SimpleQuery(ctx, fmt.Sprintf(`CREATE TABLE %s (id TEXT PRIMARY KEY, val BIGINT)`, tableName)); res.err != nil {
 		_ = setupPG.Close()
 		return M1ProtocolEntry{}, fmt.Errorf("CREATE TABLE %s: %w", tableName, res.err)
 	}
@@ -2118,7 +2384,7 @@ func benchPGWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls
 
 	clients := make([]*m1PGClient, concurrency)
 	for i := 0; i < concurrency; i++ {
-		c, cerr := dialM1PG(addr, tlsCfg)
+		c, cerr := dialM1PG(ctx, addr, tlsCfg)
 		if cerr != nil {
 			for j := 0; j < i; j++ {
 				_ = clients[j].Close()
@@ -2133,7 +2399,10 @@ func benchPGWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls
 		}
 	}()
 
-	alloc0, mallocs0, _ := snapshotAllocRSS(ctx, httpCli, pprofAddr)
+	alloc0, mallocs0, _, err := snapshotAllocRSS(ctx, httpCli, pprofAddr, requireRemoteStats)
+	if err != nil {
+		return M1ProtocolEntry{}, err
+	}
 	var (
 		mu       sync.Mutex
 		wLats    []time.Duration
@@ -2172,7 +2441,7 @@ func benchPGWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls
 				id := fmt.Sprintf("pg-%d", n)
 
 				t0 := time.Now()
-				wres := cli.SimpleQuery(fmt.Sprintf(`INSERT INTO %s (id, val) VALUES ('%s', %d)`, tableName, id, n))
+				wres := cli.SimpleQuery(ctx, fmt.Sprintf(`INSERT INTO %s (id, val) VALUES ('%s', %d)`, tableName, id, n))
 				lw = append(lw, time.Since(t0))
 				if wres.err != nil {
 					errCount.Add(1)
@@ -2181,7 +2450,7 @@ func benchPGWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls
 				wOps.Add(1)
 
 				t1 := time.Now()
-				rres := cli.SimpleQuery(fmt.Sprintf(`SELECT val FROM %s WHERE id = '%s'`, tableName, id))
+				rres := cli.SimpleQuery(ctx, fmt.Sprintf(`SELECT val FROM %s WHERE id = '%s'`, tableName, id))
 				lr = append(lr, time.Since(t1))
 				if rres.err != nil || len(rres.rows) != 1 {
 					errCount.Add(1)
@@ -2195,18 +2464,21 @@ func benchPGWireProtocol(ctx context.Context, topology, addr string, tlsCfg *tls
 	close(stopCh)
 	wg.Wait()
 	elapsed := time.Since(start).Seconds()
-	alloc1, mallocs1, rss1 := snapshotAllocRSS(ctx, httpCli, pprofAddr)
+	alloc1, mallocs1, rss1, err := snapshotAllocRSS(ctx, httpCli, pprofAddr, requireRemoteStats)
+	if err != nil {
+		return M1ProtocolEntry{}, err
+	}
 
 	return buildProtocolEntry("pgwire", topology, concurrency, elapsed, wOps.Load(), rOps.Load(), errCount.Load(), wLats, rLats, alloc0, alloc1, mallocs0, mallocs1, rss1), nil
 }
 
-func benchMongoProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.Config, httpCli *http.Client, pprofAddr string, concurrency int, dur time.Duration) (M1ProtocolEntry, error) {
-	setupMG, err := dialM1Mongo(addr, tlsCfg)
+func benchMongoProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.Config, httpCli *http.Client, pprofAddr string, requireRemoteStats bool, concurrency int, dur time.Duration) (M1ProtocolEntry, error) {
+	setupMG, err := dialM1Mongo(ctx, addr, tlsCfg)
 	if err != nil {
 		return M1ProtocolEntry{}, err
 	}
 	collName := fmt.Sprintf("m1_mg_%d", time.Now().UnixNano())
-	if resp, cerr := setupMG.RunCommand(bson.D{
+	if resp, cerr := setupMG.RunCommand(ctx, bson.D{
 		{Key: "create", Value: collName},
 		{Key: "$db", Value: "app"},
 	}); cerr != nil || !m1MongoRespOK(resp) {
@@ -2217,7 +2489,7 @@ func benchMongoProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.
 
 	clients := make([]*m1MongoClient, concurrency)
 	for i := 0; i < concurrency; i++ {
-		c, cerr := dialM1Mongo(addr, tlsCfg)
+		c, cerr := dialM1Mongo(ctx, addr, tlsCfg)
 		if cerr != nil {
 			for j := 0; j < i; j++ {
 				_ = clients[j].Close()
@@ -2232,7 +2504,10 @@ func benchMongoProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.
 		}
 	}()
 
-	alloc0, mallocs0, _ := snapshotAllocRSS(ctx, httpCli, pprofAddr)
+	alloc0, mallocs0, _, err := snapshotAllocRSS(ctx, httpCli, pprofAddr, requireRemoteStats)
+	if err != nil {
+		return M1ProtocolEntry{}, err
+	}
 	var (
 		mu       sync.Mutex
 		wLats    []time.Duration
@@ -2271,7 +2546,7 @@ func benchMongoProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.
 				id := fmt.Sprintf("mg-%d", n)
 
 				t0 := time.Now()
-				wresp, werr := cli.RunCommand(bson.D{
+				wresp, werr := cli.RunCommand(ctx, bson.D{
 					{Key: "insert", Value: collName},
 					{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: id}, {Key: "val", Value: int64(n)}}}},
 					{Key: "$db", Value: "app"},
@@ -2284,7 +2559,7 @@ func benchMongoProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.
 				wOps.Add(1)
 
 				t1 := time.Now()
-				rresp, rerr := cli.RunCommand(bson.D{
+				rresp, rerr := cli.RunCommand(ctx, bson.D{
 					{Key: "find", Value: collName},
 					{Key: "filter", Value: bson.D{{Key: "_id", Value: id}}},
 					{Key: "$db", Value: "app"},
@@ -2302,7 +2577,10 @@ func benchMongoProtocol(ctx context.Context, topology, addr string, tlsCfg *tls.
 	close(stopCh)
 	wg.Wait()
 	elapsed := time.Since(start).Seconds()
-	alloc1, mallocs1, rss1 := snapshotAllocRSS(ctx, httpCli, pprofAddr)
+	alloc1, mallocs1, rss1, err := snapshotAllocRSS(ctx, httpCli, pprofAddr, requireRemoteStats)
+	if err != nil {
+		return M1ProtocolEntry{}, err
+	}
 
 	return buildProtocolEntry("mongo_gateway", topology, concurrency, elapsed, wOps.Load(), rOps.Load(), errCount.Load(), wLats, rLats, alloc0, alloc1, mallocs0, mallocs1, rss1), nil
 }
@@ -2525,6 +2803,19 @@ func findPrimaryHTTPIndex(ctx context.Context, cli *http.Client, addrs []string)
 	return 0, fmt.Errorf("no primary found among %v", addrs)
 }
 
+func matchKnownM1Addr(hint string, allAddrs []string) (string, bool) {
+	norm := strings.TrimRight(strings.TrimSpace(hint), "/")
+	if norm == "" {
+		return "", false
+	}
+	for _, a := range allAddrs {
+		if strings.TrimRight(strings.TrimSpace(a), "/") == norm {
+			return a, true
+		}
+	}
+	return "", false
+}
+
 func m1PutKV(ctx context.Context, cli *http.Client, curTarget *atomic.Value, allAddrs []string, key, val, idem string) error {
 	for attempt := 0; attempt < 20; attempt++ {
 		base := strings.TrimRight(curTarget.Load().(string), "/")
@@ -2546,7 +2837,15 @@ func m1PutKV(ctx context.Context, cli *http.Client, curTarget *atomic.Value, all
 			return nil
 		}
 		if hint := strings.TrimSpace(resp.Header.Get("X-TreeDB-Leader-Hint")); hint != "" {
-			curTarget.Store(hint)
+			if matched, ok := matchKnownM1Addr(hint, allAddrs); ok {
+				curTarget.Store(matched)
+				continue
+			}
+			// Ignore untrusted/out-of-cluster redirect hints and probe known cluster nodes.
+			if idx, ferr := findPrimaryHTTPIndex(ctx, cli, allAddrs); ferr == nil {
+				curTarget.Store(allAddrs[idx])
+			}
+			time.Sleep(2 * time.Millisecond)
 			continue
 		}
 		if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusServiceUnavailable {
@@ -2639,7 +2938,13 @@ func fetchM1NodeStats(ctx context.Context, cli *http.Client, base string) (M1Nod
 func dialM1Native(ctx context.Context, addr string, tlsCfg *tls.Config) (*nativewire.Client, error) {
 	var c *nativewire.Client
 	if tlsCfg != nil {
-		d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: tlsCfg.Clone()}
+		cloned := tlsCfg.Clone()
+		if cloned.ServerName == "" {
+			if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+				cloned.ServerName = host
+			}
+		}
+		d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: cloned}
 		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return nil, err
@@ -2670,16 +2975,44 @@ type m1PGResult struct {
 	err  error
 }
 
-func dialM1PG(addr string, tlsCfg *tls.Config) (*m1PGClient, error) {
-	rawConn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+func applyM1ConnDeadline(conn net.Conn, ctx context.Context, fallback time.Duration) {
+	if conn == nil {
+		return
+	}
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(dl)
+			return
+		}
+	}
+	if fallback > 0 {
+		_ = conn.SetDeadline(time.Now().Add(fallback))
+	} else {
+		_ = conn.SetDeadline(time.Time{})
+	}
+}
+
+func dialM1PG(ctx context.Context, addr string, tlsCfg *tls.Config) (*m1PGClient, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	if tc, ok := rawConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	applyM1ConnDeadline(rawConn, ctx, 5*time.Second)
+
 	conn := rawConn
 	if tlsCfg != nil {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			_ = rawConn.Close()
+			return nil, fmt.Errorf("pg dial split host/port %q: %w", addr, err)
+		}
 		var sslReq [8]byte
 		binary.BigEndian.PutUint32(sslReq[0:4], 8)
 		binary.BigEndian.PutUint32(sslReq[4:8], 80877103)
@@ -2692,8 +3025,12 @@ func dialM1PG(addr string, tlsCfg *tls.Config) (*m1PGClient, error) {
 			_ = rawConn.Close()
 			return nil, fmt.Errorf("pg SSLRequest rejected: err=%v ack=%q", err, ack[0])
 		}
-		tlsConn := tls.Client(rawConn, tlsCfg.Clone())
-		if err := tlsConn.Handshake(); err != nil {
+		cloned := tlsCfg.Clone()
+		if cloned.ServerName == "" {
+			cloned.ServerName = host
+		}
+		tlsConn := tls.Client(rawConn, cloned)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = tlsConn.Close()
 			return nil, err
 		}
@@ -2736,6 +3073,7 @@ func dialM1PG(addr string, tlsCfg *tls.Config) (*m1PGClient, error) {
 			break
 		}
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
 
@@ -2743,6 +3081,7 @@ func (c *m1PGClient) Close() error {
 	if c == nil || c.conn == nil {
 		return nil
 	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 	_, _ = c.w.Write([]byte{'X', 0, 0, 0, 4})
 	_ = c.w.Flush()
 	return c.conn.Close()
@@ -2766,8 +3105,17 @@ func (c *m1PGClient) readMsg() (byte, []byte, error) {
 	return hdr[0], body, nil
 }
 
-func (c *m1PGClient) SimpleQuery(sql string) m1PGResult {
+func (c *m1PGClient) SimpleQuery(ctx context.Context, sql string) m1PGResult {
 	var res m1PGResult
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			res.err = err
+			return res
+		}
+	}
+	applyM1ConnDeadline(c.conn, ctx, 0)
+	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+
 	var hdr [5]byte
 	hdr[0] = 'Q'
 	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(sql)+1))
@@ -2825,15 +3173,26 @@ type m1MongoClient struct {
 	reqSeq int32
 }
 
-func dialM1Mongo(addr string, tlsCfg *tls.Config) (*m1MongoClient, error) {
+func dialM1Mongo(ctx context.Context, addr string, tlsCfg *tls.Config) (*m1MongoClient, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var (
 		conn net.Conn
 		err  error
 	)
+	netDialer := &net.Dialer{Timeout: 5 * time.Second}
 	if tlsCfg != nil {
-		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, tlsCfg.Clone())
+		cloned := tlsCfg.Clone()
+		if cloned.ServerName == "" {
+			if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+				cloned.ServerName = host
+			}
+		}
+		d := &tls.Dialer{NetDialer: netDialer, Config: cloned}
+		conn, err = d.DialContext(ctx, "tcp", addr)
 	} else {
-		conn, err = net.DialTimeout("tcp", addr, 5*time.Second)
+		conn, err = netDialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return nil, err
@@ -2854,7 +3213,15 @@ func (c *m1MongoClient) Close() error {
 	return c.conn.Close()
 }
 
-func (c *m1MongoClient) RunCommand(cmd bson.D) (bson.Raw, error) {
+func (c *m1MongoClient) RunCommand(ctx context.Context, cmd bson.D) (bson.Raw, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	applyM1ConnDeadline(c.conn, ctx, 0)
+	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+
 	rawDoc, err := bson.Marshal(cmd)
 	if err != nil {
 		return nil, err
@@ -2955,36 +3322,65 @@ func medianM1MTLSOverhead(runs []*M1MTLSOverheadResult) *M1MTLSOverheadResult {
 		return cp[i].ThroughputOverheadPct < cp[j].ThroughputOverheadPct
 	})
 	med := *cp[len(cp)/2]
+	for _, r := range runs {
+		if !r.TelemetryValid || r.Handshakes <= 0 {
+			med.TelemetryValid = false
+			if r.Handshakes <= 0 {
+				med.Handshakes = 0
+			}
+		}
+	}
+	med.GatePassed = med.TelemetryValid && med.Handshakes > 0 && med.ThroughputOverheadPct <= m1Gate3MaxOverheadPct
 	return &med
 }
 
 func medianM1MultiProtocol(runs []*M1MultiProtocolResult) *M1MultiProtocolResult {
-	if len(runs) == 1 {
-		return runs[0]
+	if len(runs) == 0 {
+		return &M1MultiProtocolResult{}
 	}
 	n := len(runs[0].Entries)
 	entries := make([]M1ProtocolEntry, 0, n)
-	allOK := true
+	telemetryValid := n > 0
+	allOK := n > 0
+	for _, r := range runs {
+		if !r.TelemetryValid || len(r.Entries) != n {
+			telemetryValid = false
+			allOK = false
+		}
+		if !r.GatePassed {
+			allOK = false
+		}
+	}
 	for i := 0; i < n; i++ {
 		slot := make([]M1ProtocolEntry, 0, len(runs))
+		var totalErrors int64
+		anyZeroRate := false
 		for _, r := range runs {
 			if i < len(r.Entries) {
-				slot = append(slot, r.Entries[i])
+				e := r.Entries[i]
+				slot = append(slot, e)
+				totalErrors += e.Errors
+				if e.WriteOpsPerSec <= 0 || e.ReadOpsPerSec <= 0 {
+					anyZeroRate = true
+				}
 			}
 		}
 		sort.Slice(slot, func(a, b int) bool {
 			return slot[a].CombinedOpsPerSec < slot[b].CombinedOpsPerSec
 		})
 		med := slot[len(slot)/2]
-		if med.Errors != 0 || med.WriteOpsPerSec <= 0 || med.ReadOpsPerSec <= 0 {
+		// Preserve non-median repeat errors and zero-throughput failures so
+		// failing repeats never vanish behind the median.
+		med.Errors = totalErrors
+		if med.Errors != 0 || anyZeroRate || med.WriteOpsPerSec <= 0 || med.ReadOpsPerSec <= 0 {
 			allOK = false
 		}
 		entries = append(entries, med)
 	}
 	return &M1MultiProtocolResult{
 		Entries:        entries,
-		TelemetryValid: len(entries) > 0,
-		GatePassed:     allOK,
+		TelemetryValid: telemetryValid,
+		GatePassed:     telemetryValid && allOK,
 	}
 }
 

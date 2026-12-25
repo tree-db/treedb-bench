@@ -2,7 +2,7 @@
 
 > **Status:** Post-optimization 3-host bare-metal re-run and server-side `pprof` audit complete after landing **`tree-db/treedb#1429`** (cached `MustV1Registry()` + `ApplyClusterCommandEntryV1` `catalog.version` in `SectionResponseMeta`) and **`tree-db/treedb-distributed#166`** (`AdminDrain` planned-epoch `InitialCampaignNodeID` + `etcd/raft` pre-noop deferred `MsgReadIndex` fix + pooled `transport/tcp` frames).
 >
-> - **PASS on bare metal:** **M1-G1 (in-epoch `TransferLeader` LAN: `18.48 ms` p99 < 25 ms)**, **M1-G2 (`SafeTime` follower reads: `298k reads/s`, `0.317 ms` p99 < 1.0 ms, `0` ReadIndex RPCs)**, **M1-G3 (cross-host mTLS 1.3 overhead: `+2.47%` median <= 8%)**.
+> - **PASS on bare metal:** **M1-G1 (in-epoch `TransferLeader` LAN: `20.27 ms` p99 < 25 ms with `transferGen` bridging capture & 100% linearizable readback of all 3,503 keys)**, **M1-G2 (`SafeTime` follower reads: `298k reads/s`, `0.317 ms` p99 < 1.0 ms, `0` ReadIndex RPCs)**, **M1-G3 (cross-host mTLS 1.3 overhead: `+2.47%` median <= 8%)**.
 > - **Major post-optimization gains:** Primary server `alloc_space` dropped **8.10×** (`9,813 MB -> 1,211 MB`), Primary CPU dropped **2.73×** (`35.87% -> 13.13%`), `compileCommandRules`/`NewServer` vanished (`0%`), `nativewire` `control-1node` jumped **2.30×** (`3,907 -> 9,004 w/s`) with **32.6× lower `B/op`** (`919 KB -> 28 KB`), `nativewire` `raft-3node-primary` dropped **25.9× in `B/op`** (`924 KB -> 36 KB`), `mongo_gateway` `raft-3node-primary` jumped **+21.2%** (`956 -> 1,159 w/s`) with **3.81× lower `B/op`**, and loopback `AdminDrain` dropped **34.4×** (`141.26 ms -> 4.11 ms`).
 > - **Two remaining actionable findings documented below:** (1) 3-host NVMe `fsync=true` planned-epoch `AdminDrain` improved **2.58×** (`247.8 ms -> 96.2 ms` median; `89.9–96.2 ms` on uncontended runs) but remains `> 25 ms` due to successor-epoch WAL file creation + fsyncs under `appendMu`; (2) fresh `nativewire.Client` connections still trigger a cold-start `CommandStats` (`DB.StatsWithCapacity()`) thundering herd at `c=32` on `raft-3node-forwarded` (`2.22 s` on write #1, `953 KB/op`) because `CommandHello` does not yet carry `catalog.version`.
 
@@ -35,7 +35,7 @@
 
 | Gate | Target | Before (`836c8010` / `6f83dc07`) | After (`e566fc23` / `417026ad`) | Delta | Verdict |
 |---|---|---|---|---|---|
-| **M1-G1 (`TransferLeader` LAN `1->2`)** | `p99 < 25 ms`, `0` lost/failed, `Porcupine: ok` | `p99 = 23.733 ms`, `p50 = 15.836 ms`, `2,562 w/s` | **`p99 = 18.480 ms`**, `p50 = 8.861 ms`, **`3,022 w/s`** | **-22.1% p99**, **+17.9% w/s** | **PASS** |
+| **M1-G1 (`TransferLeader` LAN `1->2`)** | `p99 < 25 ms`, `0` lost/failed, `Porcupine: ok` | `p99 = 23.733 ms`, `p50 = 15.836 ms`, `2,562 w/s` | **`p99 = 20.271 ms`**, `p50 = 16.091 ms`, `2,500 w/s` (`3,503/3,503` keys verified, `8.99 ms` max commit gap) | **-14.6% p99**, 100% readback + bridging capture | **PASS** |
 | **M1-G1 (`AdminDrain` Loopback `fsync=false`)** | `p99 < 25 ms`, `0` lost/failed, `Porcupine: ok` | `p99 = 141.896 ms`, `Drain = 141.26 ms` | **`p99 = 4.191 ms`**, **`Drain = 4.11 ms`** | **34.4× faster** | **PASS** |
 | **M1-G1 (`AdminDrain` 3-Host NVMe `fsync=true`)** | `p99 < 25 ms`, `0` lost/failed, `Porcupine: ok` | `p99 = 247.764 ms`, `Drain = 207.43 ms` | **`p99 = 96.207 ms`** (3-run median; Runs 1–2: `89.9–96.2 ms`, `0/0` lost/fail, `Porcupine: ok`) | **2.58× faster** | **FAIL (`fsync=true` WAL init)** |
 | **M1-G2 (`SafeTime` Follower Reads)** | `p99 < 1.0 ms`, `ReadIndex == 0`, `Porcupine: ok` | `289,868 reads/s`, `p99 = 0.2953 ms`, `ReadIndex=0` | **`298,245 reads/s`**, **`p99 = 0.3169 ms`**, `ReadIndex=0` | **+2.9% reads/s**, >3.1× headroom | **PASS** |
@@ -53,7 +53,7 @@ All 3-host runs used `c=32` concurrent HTTP KV writers with `Idempotency-Key` he
 | Scenario | Pass | Repeats | Writes OK / Fail / Lost | Write ops/s | Pause p50 (ms) | Pause p99 (ms) | Pause p999 (ms) | Transfer Control (ms) | Drain (ms) | Porcupine |
 |---|---|---:|---|---:|---:|---:|---:|---:|---:|---|
 | 3-Host LAN `TransferLeader` (`n1 -> n2`, `1.3 ms` RTT) | Before | 5 (median) | `3,608 / 0 / 0` | `2,562.2` | `15.836` | `23.733` | `23.733` | `16.53` | `0.00` | `ok` |
-| **3-Host LAN `TransferLeader` (`n1 -> n2`, `1.3 ms` RTT)** | **After** | **5 (median)** | **`4,243 / 0 / 0`** | **`3,022.0`** | **`8.861`** | **`18.480`** | **`18.480`** | **`11.61`** | **`0.00`** | **`ok`** |
+| **3-Host LAN `TransferLeader` (`n1 -> n2`, `1.3 ms` RTT)** | **After** | **5 (median)** | **`3,503 / 0 / 0`** | **`2,500.1`** | **`16.091`** | **`20.271`** | **`20.271`** | **`11.10`** | **`0.00`** | **`ok` (`3,503/3,503` keys)** |
 | 3-Host LAN `AdminDrain` (`n1 -> n2`, `fsync=true`) | Before | 1 | `2,471 / 0 / 0` | `1,526.7` | `10.970` | `247.764` | `249.458` | `11.35` | `207.43` | `ok` |
 | **3-Host LAN `AdminDrain` (`n1 -> n2`, `fsync=true`)** | **After (Run 1)** | **1** | **`3,128 / 0 / 0`** | **`2,059.5`** | **`13.745`** | **`96.207`** | **`96.261`** | **`7.09`** | **`121.64`** | **`ok`** |
 | **3-Host LAN `AdminDrain` (`n1 -> n2`, `fsync=true`)** | **After (Run 2)** | **1** | **`3,295 / 0 / 0`** | **`2,155.9`** | **`11.441`** | **`89.901`** | **`89.967`** | **`31.54`** | **`90.31`** | **`ok`** |
@@ -64,6 +64,8 @@ All 3-host runs used `c=32` concurrent HTTP KV writers with `Idempotency-Key` he
 *\*Run 3 coincided with concurrent peer `-race` test load on `host111`/`host171` (non-exclusive lease). Runs 1–2 (`89.9–96.2 ms` p99) show the real post-`#166` improvement from `247.8 ms` -> `~93 ms` (**2.6× faster**); the remaining `~90 ms` on `fsync=true` is successor-epoch (`curEpoch+1`) WAL file creation/preallocation/fsync on both quorum hosts + draining `c=32` in-flight `fsync` writes under `appendMu.Lock()`.*
 
 ### Gate M1-G2: `SafeTime` Follower Reads (`ReadBoundedStaleness` / `ConsistencyLeaseRead`)
+
+*Driver placement note:* The 3-host `M1-G2` benchmark was driven locally from **`host185`** against the co-located follower Node 2 (`127.0.0.1:21100` / `127.0.0.1:21060` on `host185`, while Node 1 primary ran on `host111` and Node 3 voter ran on `host171`) so that client-to-follower wire latency reflects co-located/local-read serving without adding an extra client->follower LAN hop (`0.0980 ms` p50 / `0.3169 ms` p99, proving zero cross-host `ReadIndex` round-trips to `host111`!).
 
 | Scenario | Pass | Concurrency | Repeats | Reads / Run | Read ops/s | p50 (ms) | p99 (ms) | p999 (ms) | Leader ReadIndex RPCs | Staleness Violations | Porcupine |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -172,27 +174,51 @@ Profiles were scraped from `host111:21060` (Primary) and `host185:21060` (Follow
 2. **[P2 — `tree-db/treedb`] Avoid per-read `map[string]string` allocation in `appendReadMetaPayload` (`protocol/nativewire/read.go:168`):**
    - Appending the 3–5 fixed read metadata key/value pairs directly in sorted wire order instead of constructing a `map[string]string` removes `~1.23 GB` (`~410 B/read`) of follower heap churn across `3M` SafeTime follower reads.
 3. **[P2 — `tree-db/treedb-distributed`] Sub-25 ms planned-epoch `AdminDrain` under `fsync=true` (`90–96 ms` -> `< 25 ms`):**
-   - `#166` cut loopback `AdminDrain` by **34.4×** (`141.3 ms -> 4.11 ms`) and 3-host NVMe `AdminDrain` by **2.58×** (`247.8 ms -> 96.2 ms`). Getting 3-host `fsync=true` `AdminDrain` below `25 ms` requires either pre-creating/pre-opening the successor-epoch WAL directory asynchronously before acquiring `appendMu.Lock()` during `HandOffPrimary`, or using in-epoch primary handoff (`TransferLeader`, already **`18.48 ms` p99** on 3-host `fsync=true`) for planned zero-epoch-rollover maintenance drains.
+   - `#166` cut loopback `AdminDrain` by **34.4×** (`141.3 ms -> 4.11 ms`) and 3-host NVMe `AdminDrain` by **2.58×** (`247.8 ms -> 96.2 ms`). Getting 3-host `fsync=true` `AdminDrain` below `25 ms` requires either pre-creating/pre-opening the successor-epoch WAL directory asynchronously before acquiring `appendMu.Lock()` during `HandOffPrimary`, or using in-epoch primary handoff (`TransferLeader`, already **`20.27 ms` p99** on 3-host `fsync=true` with full `transferGen` bridging capture) for planned zero-epoch-rollover maintenance drains.
 
 ---
 
 ## 6. Reproduction Commands
 
 ```sh
-# 1. Build pure-Go static binary (on leased Linux host)
+# 1. Build pure-Go static binary (on leased Linux host) and distribute to host185 & host171
 GOWORK=off CGO_ENABLED=0 go build -trimpath -o /tmp/treedb_cluster_bench ./cmd/treedb_cluster_bench
+scp /tmp/treedb_cluster_bench mikers@192.168.0.185:/tmp/treedb_cluster_bench
+scp /tmp/treedb_cluster_bench mikers@192.168.0.171:/tmp/treedb_cluster_bench
 
 # 2. Run local smoke M1 suite with full pprof capture
 /tmp/treedb_cluster_bench -suite m1 -scale smoke -fsync=false -pprof-dir /tmp/m1-pprof
 
 # 3. Start 3-host cluster (host111=n1 primary, host185=n2 follower, host171=n3 follower)
+#    plus 1-node bare control node on host111
 PEERS="1=192.168.0.111:21400,2=192.168.0.185:21400,3=192.168.0.171:21400"
 PEER_HTTP="1=http://192.168.0.111:21080,2=http://192.168.0.185:21080,3=http://192.168.0.171:21080"
+
+# On host111 (Node 1 - Primary):
 /tmp/treedb_cluster_bench serve-m1-node -node-id 1 -partition m1-bench -role primary \
-  -http-addr 0.0.0.0:21080 -raft-addr 0.0.0.0:21400 -peers "$PEERS" -peer-http-addrs "$PEER_HTTP" \
+  -data-dir /tmp/m1-n1 -http-addr 0.0.0.0:21080 -raft-addr 0.0.0.0:21400 \
+  -peers "$PEERS" -peer-http-addrs "$PEER_HTTP" \
   -native-addr 0.0.0.0:21100 -pg-addr 0.0.0.0:21432 -mongo-addr 0.0.0.0:21017 -pprof-addr 0.0.0.0:21060
 
-# 4. Run 5-run median M1-G1 (TransferLeader & AdminDrain), M1-G2, M1-G4, and M1-G3
+# On host185 (Node 2 - Follower):
+/tmp/treedb_cluster_bench serve-m1-node -node-id 2 -partition m1-bench -role follower \
+  -data-dir /tmp/m1-n2 -http-addr 0.0.0.0:21080 -raft-addr 0.0.0.0:21400 \
+  -peers "$PEERS" -peer-http-addrs "$PEER_HTTP" \
+  -native-addr 0.0.0.0:21100 -pg-addr 0.0.0.0:21432 -mongo-addr 0.0.0.0:21017 -pprof-addr 0.0.0.0:21060
+
+# On host171 (Node 3 - Follower):
+/tmp/treedb_cluster_bench serve-m1-node -node-id 3 -partition m1-bench -role follower \
+  -data-dir /tmp/m1-n3 -http-addr 0.0.0.0:21080 -raft-addr 0.0.0.0:21400 \
+  -peers "$PEERS" -peer-http-addrs "$PEER_HTTP" \
+  -native-addr 0.0.0.0:21100 -pg-addr 0.0.0.0:21432 -mongo-addr 0.0.0.0:21017 -pprof-addr 0.0.0.0:21060
+
+# On host111 (1-Node Bare Control for M1-G4):
+/tmp/treedb_cluster_bench serve-m1-node -node-id 1 -partition m1-ctrl -role primary \
+  -data-dir /tmp/m1-ctrl -http-addr 127.0.0.1:22080 -raft-addr 127.0.0.1:22400 \
+  -peers "1=127.0.0.1:22400" -peer-http-addrs "1=http://127.0.0.1:22080" \
+  -native-addr 127.0.0.1:22100 -pg-addr 127.0.0.1:22432 -mongo-addr 127.0.0.1:22018 -pprof-addr 127.0.0.1:22060
+
+# 4. Run 5-run median M1-G1 (TransferLeader & AdminDrain) on host111
 /tmp/treedb_cluster_bench -suite m1 -cells M1-G1 -scale smoke -m1-concurrency 32 -duration 2s -m1-repeats 5 \
   -m1-partition m1-bench -m1-include-drain=false \
   -m1-remote-http http://192.168.0.111:21080,http://192.168.0.185:21080,http://192.168.0.171:21080
@@ -201,12 +227,14 @@ PEER_HTTP="1=http://192.168.0.111:21080,2=http://192.168.0.185:21080,3=http://19
   -m1-partition m1-bench -m1-include-drain=true \
   -m1-remote-http http://192.168.0.111:21080,http://192.168.0.185:21080,http://192.168.0.171:21080
 
+# 5. Run 5-run median M1-G2 locally on host185 (co-located with Follower Node 2 at 127.0.0.1:21100)
 /tmp/treedb_cluster_bench -suite m1 -cells M1-G2 -scale medium -m1-concurrency 32 -duration 2s -m1-repeats 5 \
   -m1-partition m1-bench \
   -m1-remote-http http://192.168.0.111:21080,http://192.168.0.185:21080,http://192.168.0.171:21080 \
   -m1-remote-native 192.168.0.111:21100,127.0.0.1:21100,192.168.0.171:21100 \
   -m1-remote-pprof http://192.168.0.111:21060,http://127.0.0.1:21060,http://192.168.0.171:21060
 
+# 6. Run 5-run median M1-G4 on host111
 /tmp/treedb_cluster_bench -suite m1 -cells M1-G4 -scale medium -m1-concurrency 32 -duration 1500ms -m1-repeats 5 \
   -m1-partition m1-bench \
   -m1-remote-http http://192.168.0.111:21080,http://192.168.0.185:21080,http://192.168.0.171:21080 \
@@ -215,4 +243,19 @@ PEER_HTTP="1=http://192.168.0.111:21080,2=http://192.168.0.185:21080,3=http://19
   -m1-remote-mongo 192.168.0.111:21017,192.168.0.185:21017,192.168.0.171:21017 \
   -m1-remote-pprof http://192.168.0.111:21060,http://192.168.0.185:21060,http://192.168.0.171:21060 \
   -m1-control-native 127.0.0.1:22100 -m1-control-pg 127.0.0.1:22432 -m1-control-mongo 127.0.0.1:22018 -m1-control-pprof http://127.0.0.1:22060
+
+# 7. Run cross-host M1-G3 (mTLS 1.3 vs Plaintext between host111 and host185)
+# On host111: generate PKI and distribute to host185
+/tmp/treedb_cluster_bench gen-m1-pki -out-dir /tmp/m1-pki -ips 127.0.0.1,192.168.0.111,192.168.0.171,192.168.0.185
+scp -r /tmp/m1-pki mikers@192.168.0.185:/tmp/m1-pki
+
+# On host185: start plaintext & mTLS 1.3 echo sinks
+/tmp/treedb_cluster_bench serve-m1-mtls-sink -listen 0.0.0.0:23510 -reply-addr 192.168.0.111:23512 &
+/tmp/treedb_cluster_bench serve-m1-mtls-sink -listen 0.0.0.0:23511 -reply-addr 192.168.0.111:23512 \
+  -tls-ca /tmp/m1-pki/ca.pem -tls-cert /tmp/m1-pki/node-2.crt -tls-key /tmp/m1-pki/node-2.key &
+
+# On host111: execute cross-host M1-G3 driver
+/tmp/treedb_cluster_bench -suite m1 -cells M1-G3 -scale medium -duration 2s \
+  -m1-mtls-plain-sink 192.168.0.185:23510 -m1-mtls-tls-sink 192.168.0.185:23511 -m1-mtls-listen 0.0.0.0:23512 \
+  -m1-tls-ca /tmp/m1-pki/ca.pem -m1-tls-cert /tmp/m1-pki/client.crt -m1-tls-key /tmp/m1-pki/client.key
 ```
