@@ -774,13 +774,32 @@ func m3KVApplyFuncFactory(_ *treedb.DB) replication.ApplyFunc {
 		}
 		switch op {
 		case m2KVOpPut:
-			return nil, b.Set(k, v)
+			if err := b.Set(k, v); err != nil {
+				return nil, err
+			}
+			// Return the original applied (Epoch, Index) so idempotent retries
+			// that hit StateApplier's dedup cache still recover the true apply
+			// position instead of the later no-op dedup Raft log index.
+			var wmResp [16]byte
+			binary.BigEndian.PutUint64(wmResp[0:8], env.Watermark.Epoch)
+			binary.BigEndian.PutUint64(wmResp[8:16], env.Watermark.Index)
+			return wmResp[:], nil
 		case m2KVOpDelete:
 			return nil, b.Delete(k)
 		default:
 			return nil, fmt.Errorf("m3 kv: unsupported op %d", op)
 		}
 	}
+}
+
+func m3AppliedWatermarkFromAppendResult(res virtuallog.AppendResult) (epoch, index uint64, ok bool) {
+	if len(res.Response) == 16 {
+		return binary.BigEndian.Uint64(res.Response[0:8]), binary.BigEndian.Uint64(res.Response[8:16]), true
+	}
+	if res.Duplicate {
+		return 0, 0, false
+	}
+	return res.Watermark.Epoch, res.Watermark.Index, true
 }
 
 func m3CanBatchKV(env replication.CommandEnvelope) bool {
@@ -2322,16 +2341,19 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 						if opUsedCold {
 							coldHostWrites.Add(1)
 						}
-						expectedMu.Lock()
-						cur, exists := expectedKV[key]
-						if !exists || propRes.Watermark.Epoch > cur.epoch || (propRes.Watermark.Epoch == cur.epoch && propRes.Watermark.Index > cur.index) {
-							expectedKV[key] = expectedKVEntry{
-								epoch: propRes.Watermark.Epoch,
-								index: propRes.Watermark.Index,
-								val:   valStr,
+						appliedEpoch, appliedIndex, hasAppliedWM := m3AppliedWatermarkFromAppendResult(propRes)
+						if hasAppliedWM {
+							expectedMu.Lock()
+							cur, exists := expectedKV[key]
+							if !exists || appliedEpoch > cur.epoch || (appliedEpoch == cur.epoch && appliedIndex > cur.index) {
+								expectedKV[key] = expectedKVEntry{
+									epoch: appliedEpoch,
+									index: appliedIndex,
+									val:   valStr,
+								}
 							}
+							expectedMu.Unlock()
 						}
-						expectedMu.Unlock()
 					} else {
 						rangeFGReads[rIdx].Add(1)
 						if opUsedCold {
@@ -2917,11 +2939,19 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 			}
 		}
 
-		readDeadline := time.Now().Add(5 * time.Second)
+		if len(candidates) == 0 {
+			lostWrites++
+			continue
+		}
+
+		keyCtx, keyCancel := context.WithTimeout(ctx, 5*time.Second)
 		verified := false
-		for !verified && ctx.Err() == nil && time.Now().Before(readDeadline) {
+		for !verified && keyCtx.Err() == nil {
 			mismatch := false
 			for _, nid := range candidates {
+				if keyCtx.Err() != nil {
+					break
+				}
 				if int(nid) < 1 || int(nid) > len(nodes) || nodes[nid-1] == nil {
 					continue
 				}
@@ -2929,7 +2959,7 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 				if hr == nil || hr.host == nil {
 					continue
 				}
-				rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+				rctx, rcancel := context.WithTimeout(keyCtx, 2*time.Second)
 				rerr := hr.host.Read(rctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
 					got, gerr := db.Get([]byte(k))
 					if gerr != nil || string(got) != want.val {
@@ -2947,16 +2977,15 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					break
 				}
 			}
-			if mismatch {
+			if mismatch || verified {
 				break
 			}
-			if !verified {
-				select {
-				case <-ctx.Done():
-				case <-time.After(25 * time.Millisecond):
-				}
+			select {
+			case <-keyCtx.Done():
+			case <-time.After(25 * time.Millisecond):
 			}
 		}
+		keyCancel()
 		if !verified {
 			lostWrites++
 		} else {

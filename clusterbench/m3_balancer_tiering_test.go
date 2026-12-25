@@ -2,10 +2,15 @@ package clusterbench
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func TestM3Cells_OscillationDetectorAndReclamationAssertion(t *testing.T) {
@@ -391,5 +396,44 @@ func TestValidateM3Config_RejectsNegativeFields(t *testing.T) {
 	}
 	if err := ValidateM3Config(M3Config{HotspotRanges: 999, ScaleOutRanges: 990, TieringRanges: 999}); err != nil {
 		t.Fatalf("ValidateM3Config(max valid range bounds) = %v, want nil", err)
+	}
+}
+
+func TestM3AppliedWatermarkFromAppendResult_IdempotentRetryDoesNotClobberNewerWrite(t *testing.T) {
+	// Simulate an original PUT committed at (epoch=1, index=280), followed by a
+	// newer PUT on the same key at (epoch=1, index=285), followed by an
+	// idempotent retry of the older PUT that hits StateApplier's dedup cache at
+	// a higher Raft log index (epoch=1, index=287) with the cached 16-byte
+	// original apply watermark in Response.
+	var origResp [16]byte
+	binary.BigEndian.PutUint64(origResp[0:8], 1)
+	binary.BigEndian.PutUint64(origResp[8:16], 280)
+
+	dupRetry := virtuallog.AppendResult{
+		Watermark: replication.Watermark{Epoch: 1, Index: 287},
+		Response:  origResp[:],
+		Duplicate: true,
+	}
+	ep, idx, ok := m3AppliedWatermarkFromAppendResult(dupRetry)
+	if !ok || ep != 1 || idx != 280 {
+		t.Fatalf("m3AppliedWatermarkFromAppendResult(dupRetry) = (%d, %d, %v), want (1, 280, true)", ep, idx, ok)
+	}
+
+	// Duplicate without cached original watermark must not claim the higher dedup index.
+	dupNoResp := virtuallog.AppendResult{
+		Watermark: replication.Watermark{Epoch: 1, Index: 287},
+		Duplicate: true,
+	}
+	if _, _, ok := m3AppliedWatermarkFromAppendResult(dupNoResp); ok {
+		t.Fatalf("m3AppliedWatermarkFromAppendResult(dupNoResp) unexpectedly returned ok=true")
+	}
+
+	// Non-duplicate without response falls back to Watermark directly.
+	fresh := virtuallog.AppendResult{
+		Watermark: replication.Watermark{Epoch: 2, Index: 12},
+	}
+	ep, idx, ok = m3AppliedWatermarkFromAppendResult(fresh)
+	if !ok || ep != 2 || idx != 12 {
+		t.Fatalf("m3AppliedWatermarkFromAppendResult(fresh) = (%d, %d, %v), want (2, 12, true)", ep, idx, ok)
 	}
 }
