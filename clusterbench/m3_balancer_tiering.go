@@ -223,6 +223,8 @@ type M3ScaleOutResult struct {
 	FinalBytesPerNode     []uint64              `json:"final_bytes_per_node"`
 	FinalQPSPerNode       []float64             `json:"final_qps_per_node"`
 	HotColdRoundTrips     int                   `json:"hot_cold_round_trips"`
+	ColdPhaseReads        int64                 `json:"cold_phase_reads"`
+	ColdPhaseWrites       int64                 `json:"cold_phase_writes"`
 	ForegroundOps         int64                 `json:"foreground_ops"`
 	ForegroundLatency     M1LatencySummary      `json:"foreground_latency"`
 	VerifiedKeys          int                   `json:"verified_keys"`
@@ -287,6 +289,8 @@ type M3ColdTieringReclaimResult struct {
 	HotBaselineLatency           M1LatencySummary   `json:"hot_baseline_latency"`
 	ConcurrentHotLatency         M1LatencySummary   `json:"concurrent_hot_latency"`
 	ConcurrentColdLatency        M1LatencySummary   `json:"concurrent_cold_latency"`
+	ConcurrentColdRangeGets      int64              `json:"concurrent_cold_range_gets"`
+	MaintConcurrentHotLatency    M1LatencySummary   `json:"maint_concurrent_hot_latency"`
 	ConcurrentHotP99DeltaPct     float64            `json:"concurrent_hot_p99_delta_pct"`
 	ConcurrentHotErrors          int64              `json:"concurrent_hot_errors"`
 	ConcurrentColdErrors         int64              `json:"concurrent_cold_errors"`
@@ -354,11 +358,20 @@ func ValidateM3Config(cfg M3Config) error {
 	if cfg.HotspotRanges < 0 {
 		return fmt.Errorf("m3 config: HotspotRanges must be >= 0, got %d", cfg.HotspotRanges)
 	}
+	if cfg.HotspotRanges > 999 {
+		return fmt.Errorf("m3 config: HotspotRanges must be <= 999 (r000/..r998/ prefix bound), got %d", cfg.HotspotRanges)
+	}
 	if cfg.ScaleOutRanges < 0 {
 		return fmt.Errorf("m3 config: ScaleOutRanges must be >= 0, got %d", cfg.ScaleOutRanges)
 	}
+	if cfg.ScaleOutRanges > 990 {
+		return fmt.Errorf("m3 config: ScaleOutRanges must be <= 990 (15-aligned + 1 tiering range within r000/..r999/ prefix bound), got %d", cfg.ScaleOutRanges)
+	}
 	if cfg.TieringRanges < 0 {
 		return fmt.Errorf("m3 config: TieringRanges must be >= 0, got %d", cfg.TieringRanges)
+	}
+	if cfg.TieringRanges > 999 {
+		return fmt.Errorf("m3 config: TieringRanges must be <= 999 (r000/..r998/ prefix bound), got %d", cfg.TieringRanges)
 	}
 	if cfg.ReclaimDatasetBytes < 0 {
 		return fmt.Errorf("m3 config: ReclaimDatasetBytes must be >= 0, got %d", cfg.ReclaimDatasetBytes)
@@ -426,6 +439,10 @@ func ValidateM3Report(rep *M3SuiteReport) error {
 			}
 			if r.Errors != 0 || r.LostWrites != 0 {
 				return fmt.Errorf("m3 report: M3-G2 errors=%d lost=%d, want 0/0", r.Errors, r.LostWrites)
+			}
+			if r.ColdPhaseReads < 1 || r.ColdPhaseWrites < 1 {
+				return fmt.Errorf("m3 report: M3-G2 cold-phase reads=%d writes=%d, want >= 1 each before promotion",
+					r.ColdPhaseReads, r.ColdPhaseWrites)
 			}
 			if !r.Linearizability.Passed || r.Linearizability.PorcupineStatus != "ok" {
 				return fmt.Errorf("m3 report: M3-G2 Porcupine failed (%s)", r.Linearizability.PorcupineStatus)
@@ -602,6 +619,7 @@ func RunM3Suite(ctx context.Context, cfg M3Config) (*M3SuiteReport, error) {
 	}
 
 	if firstErr != nil {
+		report.Passed = false
 		return report, firstErr
 	}
 	if err := ValidateM3Report(report); err != nil {
@@ -2180,16 +2198,18 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 	rangeFGReads := make([]atomic.Int64, totalRanges)
 	rangeFGWrites := make([]atomic.Int64, totalRanges)
 	var (
-		fgOps      atomic.Int64
-		fgErrs     atomic.Int64
-		opSeq      atomic.Uint64
-		latMu      sync.Mutex
-		fgLats     = make([]time.Duration, 0, 4096)
-		expectedMu sync.Mutex
-		expectedKV = make(map[string]expectedKVEntry, 1024)
-		stopFG     = make(chan struct{})
-		fgWG       sync.WaitGroup
-		stopFGOnce sync.Once
+		fgOps          atomic.Int64
+		fgErrs         atomic.Int64
+		coldHostReads  atomic.Int64
+		coldHostWrites atomic.Int64
+		opSeq          atomic.Uint64
+		latMu          sync.Mutex
+		fgLats         = make([]time.Duration, 0, 4096)
+		expectedMu     sync.Mutex
+		expectedKV     = make(map[string]expectedKVEntry, 1024)
+		stopFG         = make(chan struct{})
+		fgWG           sync.WaitGroup
+		stopFGOnce     sync.Once
 	)
 	stopFGWorkers := func() {
 		stopFGOnce.Do(func() {
@@ -2228,13 +2248,14 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 				callNS := time.Now().UnixNano()
 				opStart := time.Now()
 				var (
-					outcome  = OutcomeOK
-					valStr   string
-					gotStr   string
-					found    bool
-					lastErr  error
-					propRes  virtuallog.AppendResult
-					idempKey = fmt.Sprintf("m3g2-%s-%d", nonce, opSeq.Add(1))
+					outcome    = OutcomeOK
+					valStr     string
+					gotStr     string
+					found      bool
+					lastErr    error
+					propRes    virtuallog.AppendResult
+					opUsedCold bool
+					idempKey   = fmt.Sprintf("m3g2-%s-%d", nonce, opSeq.Add(1))
 				)
 				if isPut {
 					valStr = fmt.Sprintf("v-%d-%d", wid, opSeq.Add(1))
@@ -2243,8 +2264,10 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 				for attempt := 0; attempt < 60; attempt++ {
 					lr.mu.RLock()
 					var targetHost *virtuallog.PartitionHost
+					var usedCold bool
 					if lr.coldHost != nil {
 						targetHost = lr.coldHost
+						usedCold = true
 					} else if nd := nodes[lr.primaryID-1]; nd != nil {
 						if hr := nd.getRange(lr.rangeID); hr != nil {
 							targetHost = hr.host
@@ -2277,6 +2300,7 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					}
 					opCancel()
 					if lastErr == nil {
+						opUsedCold = usedCold
 						break
 					}
 					time.Sleep(25 * time.Millisecond)
@@ -2295,6 +2319,9 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					localLats = append(localLats, time.Since(opStart))
 					if isPut {
 						rangeFGWrites[rIdx].Add(1)
+						if opUsedCold {
+							coldHostWrites.Add(1)
+						}
 						expectedMu.Lock()
 						cur, exists := expectedKV[key]
 						if !exists || propRes.Watermark.Epoch > cur.epoch || (propRes.Watermark.Epoch == cur.epoch && propRes.Watermark.Index > cur.index) {
@@ -2307,6 +2334,9 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 						expectedMu.Unlock()
 					} else {
 						rangeFGReads[rIdx].Add(1)
+						if opUsedCold {
+							coldHostReads.Add(1)
+						}
 					}
 				}
 				rec := OpRecord{
@@ -2406,12 +2436,27 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 		nodes[0].replaceRangeHost(lr.rangeID, demRes.ColdHost, true, demRes.ColdMountDir)
 		lr.mu.Unlock()
 
-		// Serve live foreground cold reads & cold s3cas writes for 80ms!
-		select {
-		case <-time.After(80 * time.Millisecond):
-		case <-tierCtx.Done():
-			tierErrCh <- tierCtx.Err()
-			return
+		// Serve live foreground cold reads & cold s3cas writes for at least 80ms
+		// and until >= 1 cold read AND >= 1 cold write succeed on demRes.ColdHost
+		// (bounded 2s deadline) before promoting back to Hot!
+		coldMinUntil := time.Now().Add(80 * time.Millisecond)
+		coldDeadline := time.Now().Add(2 * time.Second)
+		for {
+			nowCheck := time.Now()
+			if !nowCheck.Before(coldMinUntil) && coldHostReads.Load() >= 1 && coldHostWrites.Load() >= 1 {
+				break
+			}
+			if nowCheck.After(coldDeadline) {
+				tierErrCh <- fmt.Errorf("m3-g2 cold phase timed out before observing >=1 cold read and >=1 cold write (reads=%d writes=%d)",
+					coldHostReads.Load(), coldHostWrites.Load())
+				return
+			}
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-tierCtx.Done():
+				tierErrCh <- tierCtx.Err()
+				return
+			}
 		}
 
 		// 2. Promote Cold -> Hot (Epoch 2 -> 3) back onto SharedDB!
@@ -2887,9 +2932,11 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 	latMu.Unlock()
 
 	errs := fgErrs.Load()
+	coldReads := coldHostReads.Load()
+	coldWrites := coldHostWrites.Load()
 	osc := det.SteadyStateOscillations()
 	convRev := det.Oscillations() - osc
-	telValid := fgOps.Load() > 0 && fgLatSummary.Count > 0 && replicaMoves > 0 && hotColdRoundTrips.Load() >= 1
+	telValid := fgOps.Load() > 0 && fgLatSummary.Count > 0 && replicaMoves > 0 && hotColdRoundTrips.Load() >= 1 && coldReads >= 1 && coldWrites >= 1
 	gatePassed := telValid &&
 		postByteSkew < m3Gate2MaxSkewPct &&
 		postQPSSkew < m3Gate2MaxSkewPct &&
@@ -2933,6 +2980,8 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 		FinalBytesPerNode:     finalBytes,
 		FinalQPSPerNode:       finalQPS,
 		HotColdRoundTrips:     int(hotColdRoundTrips.Load()),
+		ColdPhaseReads:        coldReads,
+		ColdPhaseWrites:       coldWrites,
 		ForegroundOps:         fgOps.Load(),
 		ForegroundLatency:     fgLatSummary,
 		VerifiedKeys:          verifiedKeys,
@@ -3591,11 +3640,61 @@ func RunM3ColdTieringReclaimCell(ctx context.Context, cfg M3Config) (*M3ColdTier
 	}
 
 	hotBaseLat, _, hotBaseErrs, _ := runHotWindow("base", 350*time.Millisecond, false)
+	concColdRangeGetsBefore := countingS3.rangeObjectGets.Load()
 	concHotSummary, concColdSummary, concHotErrsVal, concColdErrsVal := runHotWindow("conc", 350*time.Millisecond, true)
+	concColdRangeGets := countingS3.rangeObjectGets.Load() - concColdRangeGetsBefore
 
-	// 5. Execute canonical non-blocking TreeDB maintenance on SharedDB to
-	//    physically reclaim NVMe space freed by DemoteRangeToCold's
+	// 5. Execute canonical non-blocking TreeDB maintenance on SharedDB
+	//    CONCURRENTLY with live foreground hot OLTP commits to physically
+	//    reclaim NVMe space freed by DemoteRangeToCold's
 	//    replication.PurgeRangeKeys!
+	var (
+		maintHotErrs  atomic.Int64
+		maintLatMu    sync.Mutex
+		maintHotLats  = make([]time.Duration, 0, 512)
+		stopMaintHot  = make(chan struct{})
+		maintHotWG    sync.WaitGroup
+		stopMaintOnce sync.Once
+	)
+	stopMaintHotWorkers := func() {
+		stopMaintOnce.Do(func() {
+			close(stopMaintHot)
+			maintHotWG.Wait()
+		})
+	}
+	for w := 0; w < hotWorkers; w++ {
+		maintHotWG.Add(1)
+		go func(wid int) {
+			defer maintHotWG.Done()
+			local := make([]time.Duration, 0, 128)
+			for {
+				select {
+				case <-stopMaintHot:
+					maintLatMu.Lock()
+					maintHotLats = append(maintHotLats, local...)
+					maintLatMu.Unlock()
+					return
+				default:
+				}
+				rIdx := wid % hotCount
+				seq := hotSeq.Add(1)
+				k := fmt.Sprintf("%s%s-hot-maint-%d", m3RangeKeyPrefix(rIdx), nonce, seq)
+				v := []byte(fmt.Sprintf("hot-maint-%d", seq))
+				t0 := time.Now()
+				if _, perr := hosts[rIdx].Propose(ctx, fmt.Sprintf("h-maint-%s-%d", nonce, seq), M2EncodeKVPut(k, v), nil); perr != nil {
+					maintHotErrs.Add(1)
+					continue
+				}
+				local = append(local, time.Since(t0))
+				hotWrittenMu.Lock()
+				hotWritten[k] = v
+				hotWrittenMu.Unlock()
+				time.Sleep(1 * time.Millisecond)
+			}
+		}(w)
+	}
+	defer stopMaintHotWorkers()
+
 	maintStart := time.Now()
 	if err := sharedDB.Checkpoint(); err != nil {
 		return nil, fmt.Errorf("m3-g4 maintenance Checkpoint 1: %w", err)
@@ -3657,6 +3756,10 @@ func RunM3ColdTieringReclaimCell(ctx context.Context, cfg M3Config) (*M3ColdTier
 		}
 	}
 	maintDur := time.Since(maintStart)
+	stopMaintHotWorkers()
+	maintLatMu.Lock()
+	maintHotSummary := ComputeM1LatencySummary(maintHotLats)
+	maintLatMu.Unlock()
 
 	afterDisk, err := measureM3DirDiskUsage(sharedDir)
 	if err != nil {
@@ -3754,9 +3857,9 @@ func RunM3ColdTieringReclaimCell(ctx context.Context, cfg M3Config) (*M3ColdTier
 		hotP99DeltaPct = (concHotSummary.P99MS - hotBaseLat.P99MS) / hotBaseLat.P99MS * 100.0
 	}
 
-	totalHotErrs := hotBaseErrs + concHotErrsVal
+	totalHotErrs := hotBaseErrs + concHotErrsVal + maintHotErrs.Load()
 	totalColdErrs := concColdErrsVal
-	telValid := mountFirstSummary.Count > 0 && coldMissRangeGets > 0 && beforeDisk.AllocatedBytes > 0 && expectedColdKeys > 0
+	telValid := mountFirstSummary.Count > 0 && coldMissRangeGets > 0 && beforeDisk.AllocatedBytes > 0 && expectedColdKeys > 0 && maintHotSummary.Count > 0
 	g3Passed := telValid &&
 		mountFullObjGets == 0 &&
 		mountFirstSummary.P99MS < m3Gate3MaxMountFirstReadP99MS &&
@@ -3812,6 +3915,8 @@ func RunM3ColdTieringReclaimCell(ctx context.Context, cfg M3Config) (*M3ColdTier
 		HotBaselineLatency:           hotBaseLat,
 		ConcurrentHotLatency:         concHotSummary,
 		ConcurrentColdLatency:        concColdSummary,
+		ConcurrentColdRangeGets:      concColdRangeGets,
+		MaintConcurrentHotLatency:    maintHotSummary,
 		ConcurrentHotP99DeltaPct:     hotP99DeltaPct,
 		ConcurrentHotErrors:          totalHotErrs,
 		ConcurrentColdErrors:         totalColdErrs,
@@ -3892,6 +3997,12 @@ func medianM3ScaleOut(runs []*M3ScaleOutResult) *M3ScaleOutResult {
 		}
 		if r.LostWrites > med.LostWrites {
 			med.LostWrites = r.LostWrites
+		}
+		if r.ColdPhaseReads < 1 {
+			med.ColdPhaseReads = r.ColdPhaseReads
+		}
+		if r.ColdPhaseWrites < 1 {
+			med.ColdPhaseWrites = r.ColdPhaseWrites
 		}
 		if !r.Linearizability.Passed || r.Linearizability.PorcupineStatus != "ok" {
 			med.Linearizability = r.Linearizability
@@ -4027,9 +4138,9 @@ func (r *M3SuiteReport) RenderMarkdown() string {
 			g34.WarmHitRatePct, passFail(g34.GateM3G3Passed))
 
 		fmt.Fprintf(&b, "## Gate M3-G4: NVMe Reclamation & Concurrent Lock-Isolation Audit\n\n")
-		fmt.Fprintf(&b, "| Dataset (MiB) | Before NVMe Alloc (MiB) | After NVMe Alloc (MiB) | Reclaimed of Demoted (%%) | Maint Time (ms) | Cold Keys Left | Hot / Cold Verified | Hot p99 Base -> Conc (ms) | Errors | Gate |\n")
-		fmt.Fprintf(&b, "|---:|---:|---:|---:|---:|---:|---|---|---|---|\n")
-		fmt.Fprintf(&b, "| %.1f | %.2f | %.2f | **%.2f%%** | %.1f (%d passes) | %d | %d/%d / %d/%d | %.2f -> %.2f (%+.1f%%) | %d / %d | **%s** |\n\n",
+		fmt.Fprintf(&b, "| Dataset (MiB) | Before NVMe Alloc (MiB) | After NVMe Alloc (MiB) | Reclaimed of Demoted (%%) | Post-Demote Maint (ms) | Cold Keys Left | Hot / Cold Verified | Hot p99 Base -> Conc (ms) | Conc Cold Range GETs | Maint Hot Ops (p99 ms) | Errors | Gate |\n")
+		fmt.Fprintf(&b, "|---:|---:|---:|---:|---:|---:|---|---|---:|---|---|---|\n")
+		fmt.Fprintf(&b, "| %.1f | %.2f | %.2f | **%.2f%%** | %.1f (%d passes) | %d | %d/%d / %d/%d | %.2f -> %.2f (%+.1f%%) | %d | %d (%.2f) | %d / %d | **%s** |\n\n",
 			float64(g34.DatasetLogicalBytes)/(1024*1024),
 			float64(g34.BeforeDiskAllocatedBytes)/(1024*1024),
 			float64(g34.AfterDiskAllocatedBytes)/(1024*1024),
@@ -4038,6 +4149,8 @@ func (r *M3SuiteReport) RenderMarkdown() string {
 			g34.ColdKeysRemainingInSharedDB,
 			g34.VerifiedHotKeys, g34.ExpectedHotKeys, g34.VerifiedColdKeys, g34.ExpectedColdKeys,
 			g34.HotBaselineLatency.P99MS, g34.ConcurrentHotLatency.P99MS, g34.ConcurrentHotP99DeltaPct,
+			g34.ConcurrentColdRangeGets,
+			g34.MaintConcurrentHotLatency.Count, g34.MaintConcurrentHotLatency.P99MS,
 			g34.ConcurrentHotErrors, g34.ConcurrentColdErrors, passFail(g34.GateM3G4Passed))
 	}
 	return b.String()

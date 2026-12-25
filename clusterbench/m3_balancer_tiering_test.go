@@ -171,6 +171,10 @@ func TestM3Cells_OscillationDetectorAndReclamationAssertion(t *testing.T) {
 	if g2.HotColdRoundTrips < 1 {
 		t.Fatalf("M3-G2 HotColdRoundTrips = %d, want >= 1 (simultaneous Hot<->Cold tiering)", g2.HotColdRoundTrips)
 	}
+	if g2.ColdPhaseReads < 1 || g2.ColdPhaseWrites < 1 {
+		t.Fatalf("M3-G2 cold-phase reads=%d writes=%d, want >= 1 each before promotion",
+			g2.ColdPhaseReads, g2.ColdPhaseWrites)
+	}
 	if g2.Errors != 0 || g2.LostWrites != 0 {
 		t.Fatalf("M3-G2 errors=%d lost=%d, want 0/0", g2.Errors, g2.LostWrites)
 	}
@@ -220,6 +224,10 @@ func TestM3Cells_OscillationDetectorAndReclamationAssertion(t *testing.T) {
 		t.Fatalf("M3-G4 concurrent hot/cold errors=%d/%d, want 0/0",
 			g34.ConcurrentHotErrors, g34.ConcurrentColdErrors)
 	}
+	if g34.MaintConcurrentHotLatency.Count <= 0 {
+		t.Fatalf("M3-G4 MaintConcurrentHotLatency.Count = %d, want > 0 (hot OLTP must run during post-demotion maintenance)",
+			g34.MaintConcurrentHotLatency.Count)
+	}
 
 	// Verify pprof capture emitted all 5 profile artifacts.
 	for _, fname := range []string{"cpu.pprof", "alloc_space.pprof", "alloc_objects.pprof", "mutex.pprof", "block.pprof"} {
@@ -256,6 +264,12 @@ func TestM3Cells_OscillationDetectorAndReclamationAssertion(t *testing.T) {
 	badG2Porcupine.Linearizability.PorcupineStatus = "illegal"
 	if err := ValidateM3Report(&M3SuiteReport{Cells: []string{"M3-G2"}, ScaleOut: &badG2Porcupine}); err == nil {
 		t.Fatalf("ValidateM3Report(M3-G2 Porcupine illegal) = nil, want error")
+	}
+
+	badG2Cold := *g2
+	badG2Cold.ColdPhaseWrites = 0
+	if err := ValidateM3Report(&M3SuiteReport{Cells: []string{"M3-G2"}, ScaleOut: &badG2Cold}); err == nil {
+		t.Fatalf("ValidateM3Report(M3-G2 ColdPhaseWrites=0) = nil, want error")
 	}
 
 	badG3FullGet := *g34
@@ -350,6 +364,10 @@ func TestValidateM3Config_RejectsNegativeFields(t *testing.T) {
 		{name: "SoakCycles", cfg: M3Config{SoakCycles: -1}},
 		{name: "S3PutLatency", cfg: M3Config{S3PutLatency: -time.Millisecond}},
 		{name: "S3GetLatency", cfg: M3Config{S3GetLatency: -time.Millisecond}},
+		{name: "HotspotRangesOverPrefixBound", cfg: M3Config{HotspotRanges: 1000}},
+		{name: "ScaleOutRangesOverPrefixBound991", cfg: M3Config{ScaleOutRanges: 991}},
+		{name: "ScaleOutRangesOverPrefixBound999", cfg: M3Config{ScaleOutRanges: 999}},
+		{name: "TieringRangesOverPrefixBound", cfg: M3Config{TieringRanges: 1000}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -362,8 +380,11 @@ func TestValidateM3Config_RejectsNegativeFields(t *testing.T) {
 			}
 		})
 	}
-	// Zero-value config must still pass validation cleanly.
+	// Zero-value and max valid prefix-bound configs must pass validation cleanly.
 	if err := ValidateM3Config(M3Config{}); err != nil {
 		t.Fatalf("ValidateM3Config(zero) = %v, want nil", err)
+	}
+	if err := ValidateM3Config(M3Config{HotspotRanges: 999, ScaleOutRanges: 990, TieringRanges: 999}); err != nil {
+		t.Fatalf("ValidateM3Config(max valid range bounds) = %v, want nil", err)
 	}
 }

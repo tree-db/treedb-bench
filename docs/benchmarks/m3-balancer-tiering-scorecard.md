@@ -7,7 +7,7 @@
 >   - **`fsync=false`:** cluster p99 dropped **`507.67 -> 10.31 ms` (`49.24×` reduction)**; p50 dropped **`198.07 -> 0.08 ms`**; per-node QPS balanced `[58,876, 0, 0] -> [20,955, 22,971, 19,953]`.
 > - **Gate M3-G2 (`3 -> 5` Online Scale-Out & Zero-Thrash Soak — 60 `RF=3` ranges + simultaneous Hot↔Cold tiering, `fsync=true`, 3-run median): PASS** — converged per-node byte skew **`100.0% -> 8.33%`** (`[38, 38, 38, 33, 33]` replicas, `< 10%`, `66` snapshot `StreamsServed`) and QPS skew **`100.0% -> 0.00%`** (`[12, 12, 12, 12, 12]` primaries, `< 10%`), emitted **`0` steady-state soak moves / `0` oscillations** over a **simulated virtual-clock soak (`30 × 10s = 300s` simulated balancer ticks over live foreground traffic, `2.41 s` wall-clock soak / `~12 s` total wall-clock per run, live EWMA QPS max skew `2.39%`)**, completed a live Hot→Cold→Hot round-trip concurrently, and verified **`13,525` foreground ops (`7,504` committed writes, `0` lost, `0` errors) Porcupine `ok`**.
 > - **Gate M3-G3 (Lazy Cold Mount & `NodeColdCache` against `S3Sim` `4ms PUT / 2ms GET`): PASS at `0.8 MiB/range` (`65.44 ms` p99 `< 75 ms`), SCALE-DEPENDENT AT `25.6–205 MiB/range` (`81.44 ms` / `175.51 ms` p99)** — **`0` full-object `/objects/` GETs on mount** across ALL dataset sizes (`8 MiB`, `256 MiB`, `4 GiB`), **`100.0%` warm cache hit rate**, **`783×–1,054×` warm RAM cache speedup** (`4.45 ms -> 4.2–5.7 µs`), and **`76.7×–95.2×` warm NVMe `DiskRangeBlockCache` speedup** (`4.45 ms -> 47–58 µs`). First point-read time after mount stays a flat **`2.5–3.4 ms`** regardless of range size; the `78.8 -> 172.9 ms` mount latency growth at `25.6–205 MiB/range` is isolated to `OpenHybridSnapshot`'s `meta.tar.zst` unpack + `treedb.Open` setup (detailed in Section 4.3).
-> - **Gate M3-G4 (80% Cold-Demotion NVMe Reclamation & `NodeColdCache` vs `SharedDB` Lock-Isolation Audit, `fsync=true` NVMe): PASS** — across **`8 MiB`** (`94.97%`–`95.03%`), **`256 MiB` 3-run median** (`261.93 -> 56.05 MiB`, **`98.25%`** in `282.6 ms`), and full **`4.00 GiB` (`4,099.6 MiB`) north-star dataset** (**`4,109.27 -> 825.45 MiB`, `3,283.82 MiB` physically reclaimed = `99.89%` of demoted NVMe footprint in `232.2 ms`**, `0` cold keys remaining in `SharedDB`, `1,095/1,095` hot + `512/512` cold keys verified, `0/0` errors). Over the entire `826.9 s` `4 GiB` run, total `mutex.pprof` delay was only **`1.96 s` (`0.23%`)** with **`node.(*NodeColdCache)` completely absent from top mutex/block frames**.
+> - **Gate M3-G4 (80% Cold-Demotion NVMe Reclamation & `NodeColdCache` vs `SharedDB` Lock-Isolation Audit, `fsync=true` NVMe): PASS** — across **`8 MiB`** (`94.97%`–`95.03%`), **`256 MiB` 3-run median** (`261.93 -> 56.05 MiB`, **`98.25%`**, `282.6 ms` post-demotion maintenance time), and full **`4.00 GiB` (`4,099.6 MiB`) north-star dataset** (**`4,109.27 -> 825.45 MiB`, `3,283.82 MiB` physically reclaimed = `99.89%` of demoted NVMe footprint**, with `232.2 ms` post-demotion maintenance time after demotion had already reduced local footprint to `1,876.87 MiB`, `0` cold keys remaining in `SharedDB`, `1,095/1,095` hot + `512/512` cold keys verified, `0/0` errors). Over the entire `826.9 s` `4 GiB` run, total `mutex.pprof` delay was only **`1.96 s` (`0.23%`)** with **`node.(*NodeColdCache)` completely absent from top mutex/block frames**.
 
 ---
 
@@ -34,8 +34,8 @@
 | **M3-G3 (`0.8 MiB/range`)** | `< 75 ms` p99 mount+1st read, `0` `/objects/` GETs on mount | `8 MiB` / 10 ranges (`8` demoted), `S3Sim 4ms/2ms`, `fsync=true` | **`0` `/objects/` mount GETs**, mount+1st read p99 **`65.44 ms`**, `100.0%` warm hit, **`1,054×` RAM / `83.6×` disk** | **PASS** |
 | **M3-G3 (`25.6 MiB/range`)** | `< 75 ms` p99 mount+1st read, `0` `/objects/` GETs on mount | `256 MiB` / 10 ranges (`8` demoted), `S3Sim 4ms/2ms`, 3-run median | **`0` `/objects/` mount GETs**, mount `69.94 / 78.85 ms`, mount+1st read p99 **`81.44 ms`** (`+2.6 ms` read), **`1,000×` RAM / `95.2×` disk** | **FAIL (`+6.4 ms` `meta.tar.zst` mount)** |
 | **M3-G3 (`205 MiB/range`)** | `< 75 ms` p99 mount+1st read, `0` `/objects/` GETs on mount | `4.00 GiB` / 20 ranges (`16` demoted), `S3Sim 4ms/2ms`, `fsync=true` | **`0` `/objects/` mount GETs**, mount `134.80 / 172.88 ms`, mount+1st read p99 **`175.51 ms`** (`+2.6 ms` read), **`783×` RAM / `76.7×` disk** | **FAIL (`meta.tar.zst` mount scaling)** |
-| **M3-G4 (`256 MiB`, 3-run median)** | `>= 85%` demoted NVMe footprint reclaimed, `0` cold keys left | `256.9 MiB` incompressible, 80% demoted, `fsync=true`, 3-run median | `261.93 -> 56.05 MiB` (**`98.25%`** of demoted reclaimed in `282.6 ms`), `0` cold keys left, `0/0` errors | **PASS** |
-| **M3-G4 (`4.00 GiB` North-Star)** | `>= 85%` demoted NVMe footprint reclaimed, `0` cold keys left | `4,099.6 MiB` incompressible, 20 ranges (16 demoted = 80%), `fsync=true` | **`4,109.27 -> 825.45 MiB`** (**`99.89%`** = **`3,283.82 MiB`** reclaimed in `232.2 ms`), `0` cold keys left, `1,095/1,095` hot & `512/512` cold verified | **PASS** |
+| **M3-G4 (`256 MiB`, 3-run median)** | `>= 85%` demoted NVMe footprint reclaimed, `0` cold keys left | `256.9 MiB` incompressible, 80% demoted, `fsync=true`, 3-run median | `261.93 -> 56.05 MiB` (**`98.25%`** of demoted reclaimed; `282.6 ms` post-demotion maint), `0` cold keys left, `0/0` errors | **PASS** |
+| **M3-G4 (`4.00 GiB` North-Star)** | `>= 85%` demoted NVMe footprint reclaimed, `0` cold keys left | `4,099.6 MiB` incompressible, 20 ranges (16 demoted = 80%), `fsync=true` | **`4,109.27 -> 825.45 MiB`** (**`99.89%`** = **`3,283.82 MiB`** reclaimed; `232.2 ms` post-demotion maint), `0` cold keys left, `1,095/1,095` hot & `512/512` cold verified | **PASS** |
 
 ---
 
@@ -88,7 +88,7 @@ Before demotion, `SharedDB` runs `Checkpoint() + CompactStorage(CompactStorageFu
 
 #### `4.00 GiB` (`4,099.6 MiB`) North-Star NVMe Reclamation Curve (`20` Ranges, `16` Demoted = `80%`, `fsync=true`)
 
-| Stage | Allocated NVMe Bytes (`Blocks*512`) | Logical File Bytes | Files | Elapsed Maint (ms) | Remaining % of Initial |
+| Stage | Allocated NVMe Bytes (`Blocks*512`) | Logical File Bytes | Files | Post-Demote Maint (ms) | Remaining % of Initial |
 |---|---:|---:|---:|---:|---:|
 | `before_demote` (100% hot, compacted) | **`4,109.27 MiB`** (`4,308,885,504 B`) | `4,109.14 MiB` | `32` | `0.0` | `100.00%` |
 | `after_demote_purge` (16 ranges demoted & purged) | `1,876.87 MiB` (`1,968,037,888 B`) | `1,876.75 MiB` | `30` | — | `45.67%` |
@@ -96,19 +96,19 @@ Before demotion, `SharedDB` runs `Checkpoint() + CompactStorage(CompactStorageFu
 | **`after_compact_storage_pass_1` (`CompactStorageFull`)** | **`825.45 MiB`** (`865,542,144 B`) | **`825.37 MiB`** | `24` | **`225.4`** | **`20.09%`** |
 | `after_compact_storage_pass_2` (settle) | **`825.45 MiB`** (`865,542,144 B`) | `825.37 MiB` | `24` | `232.2` | **`20.09%`** |
 
-- **Physically Reclaimed NVMe Bytes:** **`3,283.82 MiB`** (`3,443,343,360 B`) out of `3,287.42 MiB` expected demoted share = **`99.89%`** (**`14.89%` above `>= 85%` gate**, completed in **`232.2 ms`**!).
+- **Physically Reclaimed NVMe Bytes:** **`3,283.82 MiB`** (`3,443,343,360 B`) out of `3,287.42 MiB` expected demoted share = **`99.89%`** (**`14.89%` above `>= 85%` gate**). Demotion + `PurgeRangeKeys` already reduced local NVMe footprint from `4,109.27 -> 1,876.87 MiB`, and the subsequent **post-demotion maintenance phase** (`Checkpoint` + `ValueLogRewriteOnline` + `CompactStorageFull`) completed in **`232.2 ms`** to reclaim the remaining `1,051.42 MiB` down to `825.45 MiB`.
 - **Integrity:** `0` cold keys remaining in `SharedDB`, `1,095/1,095` hot keys verified, `512/512` cold sample keys verified, `0/0` concurrent hot/cold errors.
 
 #### `256.9 MiB` 3-Run Median NVMe Reclamation Curve (`10` Ranges, `8` Demoted = `80%`, `fsync=true`)
 
-| Stage | Allocated NVMe Bytes (`Blocks*512`) | Files | Elapsed Maint (ms) | Remaining % of Initial |
+| Stage | Allocated NVMe Bytes (`Blocks*512`) | Files | Post-Demote Maint (ms) | Remaining % of Initial |
 |---|---:|---:|---:|---:|
 | `before_demote` (100% hot, compacted) | **`261.93 MiB`** (`274,653,184 B`) | `18` | `0.0` | `100.00%` |
 | `after_demote_purge` | `275.61 MiB` (`289,001,472 B`) | `20` | — | `105.22%` |
 | `after_vlog_rewrite` | `323.41 MiB` (`339,116,032 B`) | `27` | `133.1` | `123.47%` |
 | **`after_compact_storage_pass_1` (`CompactStorageFull`)** | **`56.05 MiB`** (`58,773,504 B`) | `19` | **`280.0`** | **`21.40%`** |
 
-- **Physically Reclaimed NVMe Bytes:** **`205.88 MiB`** = **`98.25%`** of demoted share in **`282.6 ms`**!
+- **Physically Reclaimed NVMe Bytes:** **`205.88 MiB`** = **`98.25%`** of demoted share (**`282.6 ms`** post-demotion maintenance time).
 
 ---
 
