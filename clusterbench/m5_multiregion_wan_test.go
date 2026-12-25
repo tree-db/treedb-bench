@@ -50,10 +50,13 @@ func TestValidateM5Config_RejectsInvalidFields(t *testing.T) {
 		{"neg_regional_writes", M5Config{RegionalWritesPerRegion: -1}},
 		{"neg_global_reads", M5Config{GlobalReadsPerRegion: -1}},
 		{"neg_elle_txns", M5Config{ElleTxns: -1}},
+		{"too_small_elle_txns_1", M5Config{ElleTxns: 1}},
+		{"too_small_elle_txns_15", M5Config{ElleTxns: 15}},
 		{"neg_bulk_bytes", M5Config{WANBulkFloodBytes: -1}},
 		{"neg_link_bw", M5Config{WANLinkBandwidthBps: -1}},
 		{"neg_max_bulk_bps", M5Config{WANMaxBulkBps: -1}},
 		{"neg_dr_ranges", M5Config{DRRanges: -1}},
+		{"dr_ranges_one", M5Config{DRRanges: 1}},
 		{"excess_dr_ranges", M5Config{DRRanges: 1000}},
 		{"neg_s3_put", M5Config{S3PutLatency: -time.Millisecond}},
 		{"neg_s3_get", M5Config{S3GetLatency: -time.Millisecond}},
@@ -269,5 +272,164 @@ func TestM5Cells_ThreeRegionWANMatrixAndWitnessZeroDBCheck(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Fatalf("RenderMarkdown missing expected disclosure token %q", want)
 		}
+	}
+}
+
+func TestM5Median_PreservesNonMedianInvariants(t *testing.T) {
+	// 1. medianM5RegionalByRow: non-median run fails TelemetryValid/GatePassed/hops/splits.
+	r1 := &M5RegionalByRowResult{
+		AggregateOpsPerSec:     100,
+		SplitsApplied:          6,
+		FollowWorkloadVerified: true,
+		TelemetryValid:         true,
+		GatePassed:             true,
+		RegionStats:            map[string]M5RegionWriteStats{"us-east": {CrossRegionRaftHops: 0}},
+	}
+	r2 := &M5RegionalByRowResult{
+		AggregateOpsPerSec:     200,
+		SplitsApplied:          6,
+		FollowWorkloadVerified: true,
+		TelemetryValid:         true,
+		GatePassed:             true,
+		RegionStats:            map[string]M5RegionWriteStats{"us-east": {CrossRegionRaftHops: 0}},
+	}
+	r3 := &M5RegionalByRowResult{
+		AggregateOpsPerSec:     300,
+		SplitsApplied:          2,
+		FollowWorkloadVerified: false,
+		TotalCrossRegionHops:   4,
+		Errors:                 2,
+		TelemetryValid:         false,
+		GatePassed:             false,
+		RegionStats:            map[string]M5RegionWriteStats{"us-east": {CrossRegionRaftHops: 4}},
+	}
+	m1 := medianM5RegionalByRow([]*M5RegionalByRowResult{r1, r2, r3})
+	if m1.TelemetryValid || m1.GatePassed || m1.FollowWorkloadVerified || m1.TotalCrossRegionHops != 4 || m1.Errors != 2 || m1.SplitsApplied != 2 || m1.RegionStats["us-east"].CrossRegionRaftHops != 4 {
+		t.Fatalf("medianM5RegionalByRow masked non-median failure: %+v", m1)
+	}
+	if !r2.TelemetryValid || !r2.GatePassed {
+		t.Fatalf("medianM5RegionalByRow mutated median input struct")
+	}
+
+	// 2. medianM5GlobalReads: non-median run leaks WANReadRPCs & IsolatedReadPass=false.
+	g2a := &M5GlobalReadsResult{
+		MaxRegionP99MS:  0.01,
+		TelemetryValid:  true,
+		GatePassed:      true,
+		RegionReadStats: map[string]M5RegionReadStats{"eu-central": {IsolatedReadPass: true}},
+	}
+	g2b := &M5GlobalReadsResult{
+		MaxRegionP99MS:  0.02,
+		TelemetryValid:  true,
+		GatePassed:      true,
+		RegionReadStats: map[string]M5RegionReadStats{"eu-central": {IsolatedReadPass: true}},
+	}
+	g2c := &M5GlobalReadsResult{
+		MaxRegionP99MS:  0.05,
+		WANReadRPCs:     3,
+		Errors:          1,
+		TelemetryValid:  false,
+		GatePassed:      false,
+		RegionReadStats: map[string]M5RegionReadStats{"eu-central": {WANReadRPCs: 3, IsolatedReadPass: false}},
+	}
+	m2 := medianM5GlobalReads([]*M5GlobalReadsResult{g2a, g2b, g2c})
+	if m2.TelemetryValid || m2.GatePassed || m2.WANReadRPCs != 3 || m2.Errors != 1 || m2.RegionReadStats["eu-central"].IsolatedReadPass {
+		t.Fatalf("medianM5GlobalReads masked non-median failure: %+v", m2)
+	}
+
+	// 3. medianM5SurviveRegionWitness: non-median run violates witness 0-DB & Elle invariants.
+	g3a := &M5SurviveRegionWitnessResult{
+		RegionKillFailoverMS:      1000,
+		RegionKillSurvived:        true,
+		EllePassed:                true,
+		ElleNemesisDuringWorkload: 4,
+		TelemetryValid:            true,
+		GatePassed:                true,
+	}
+	g3b := &M5SurviveRegionWitnessResult{
+		RegionKillFailoverMS:      2000,
+		RegionKillSurvived:        true,
+		EllePassed:                true,
+		ElleNemesisDuringWorkload: 4,
+		TelemetryValid:            true,
+		GatePassed:                true,
+	}
+	g3c := &M5SurviveRegionWitnessResult{
+		RegionKillFailoverMS:      3000,
+		WitnessTreeDBDirs:         1,
+		WitnessOpenDBs:            1,
+		RegionKillSurvived:        false,
+		LostCommittedTxns:         2,
+		ElleAnomalies:             1,
+		ElleAnomalyDetails:        []string{"G2: cycle"},
+		EllePassed:                false,
+		ElleNemesisDuringWorkload: 0,
+		Errors:                    1,
+		TelemetryValid:            false,
+		GatePassed:                false,
+	}
+	m3 := medianM5SurviveRegionWitness([]*M5SurviveRegionWitnessResult{g3a, g3b, g3c})
+	if m3.TelemetryValid || m3.GatePassed || m3.WitnessTreeDBDirs != 1 || m3.WitnessOpenDBs != 1 || m3.RegionKillSurvived || m3.LostCommittedTxns != 2 || m3.ElleAnomalies != 1 || len(m3.ElleAnomalyDetails) != 1 || m3.EllePassed || m3.ElleNemesisDuringWorkload != 0 {
+		t.Fatalf("medianM5SurviveRegionWitness masked non-median failure: %+v", m3)
+	}
+
+	// 4. medianM5WANMuxIsolation: non-median run suffers spurious election / control drop.
+	g4a := &M5WANMuxIsolationResult{OLTPWriteP99DeltaPct: 1.0, TelemetryValid: true, GatePassed: true}
+	g4b := &M5WANMuxIsolationResult{OLTPWriteP99DeltaPct: 2.0, TelemetryValid: true, GatePassed: true}
+	g4c := &M5WANMuxIsolationResult{
+		OLTPWriteP99DeltaPct: 3.0,
+		SpuriousElections:    1,
+		ControlDropped:       2,
+		DecodeErrors:         1,
+		Errors:               1,
+		TelemetryValid:       false,
+		GatePassed:           false,
+	}
+	m4 := medianM5WANMuxIsolation([]*M5WANMuxIsolationResult{g4a, g4b, g4c})
+	if m4.TelemetryValid || m4.GatePassed || m4.SpuriousElections != 1 || m4.ControlDropped != 2 || m4.DecodeErrors != 1 || m4.Errors != 1 {
+		t.Fatalf("medianM5WANMuxIsolation masked non-median failure: %+v", m4)
+	}
+
+	// 5. medianM5DRCutover: non-median run loses RPO=0 or zombie fence.
+	g5a := &M5DRCutoverResult{
+		CutoverRTOMS: 100, RPOZeroVerified: true, BankBalanceConserved: true,
+		ZombieShipperFenced: true, ZombieMetaFenced: true,
+		IntentsRolledForward: 4, IntentsStripped: 2, FailoverCircuitTrips: 1, FailoverReads: 16,
+		TelemetryValid: true, GatePassed: true,
+	}
+	g5b := &M5DRCutoverResult{
+		CutoverRTOMS: 200, RPOZeroVerified: true, BankBalanceConserved: true,
+		ZombieShipperFenced: true, ZombieMetaFenced: true,
+		IntentsRolledForward: 4, IntentsStripped: 2, FailoverCircuitTrips: 1, FailoverReads: 16,
+		TelemetryValid: true, GatePassed: true,
+	}
+	g5c := &M5DRCutoverResult{
+		CutoverRTOMS: 300, RPOZeroVerified: false, BankBalanceConserved: false,
+		MissingCommittedKeys: 1, TornTransactions: 2, LeakedIntents: 3,
+		ZombieShipperFenced: false, ZombieMetaFenced: false,
+		IntentsRolledForward: 0, IntentsStripped: 0, FailoverCircuitTrips: 0, FailoverReads: 0,
+		Errors: 1, TelemetryValid: false, GatePassed: false,
+	}
+	m5 := medianM5DRCutover([]*M5DRCutoverResult{g5a, g5b, g5c})
+	if m5.TelemetryValid || m5.GatePassed || m5.RPOZeroVerified || m5.BankBalanceConserved ||
+		m5.MissingCommittedKeys != 1 || m5.TornTransactions != 2 || m5.LeakedIntents != 3 ||
+		m5.ZombieShipperFenced || m5.ZombieMetaFenced || m5.IntentsRolledForward != 0 || m5.Errors != 1 {
+		t.Fatalf("medianM5DRCutover masked non-median failure: %+v", m5)
+	}
+}
+
+func TestM5DRCutover_ThreeRangesRollsForwardIntents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	res, err := RunM5DRCutoverCell(ctx, M5Config{
+		Scale:    ScaleSmoke,
+		DRRanges: 3,
+	})
+	if err != nil {
+		t.Fatalf("RunM5DRCutoverCell(DRRanges=3): %v", err)
+	}
+	if !res.GatePassed || !res.TelemetryValid || !res.RPOZeroVerified || res.RecoveredRanges != 3 || res.IntentsRolledForward == 0 {
+		t.Fatalf("DRRanges=3 unexpected result: %+v", res)
 	}
 }

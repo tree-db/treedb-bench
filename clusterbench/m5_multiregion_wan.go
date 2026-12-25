@@ -7,9 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"math"
 	mrand "math/rand"
 	"net"
 	"net/http"
@@ -158,8 +156,8 @@ func ValidateM5Config(cfg M5Config) error {
 	if cfg.GlobalReadsPerRegion < 0 {
 		return fmt.Errorf("m5 config: GlobalReadsPerRegion must be >= 0, got %d", cfg.GlobalReadsPerRegion)
 	}
-	if cfg.ElleTxns < 0 {
-		return fmt.Errorf("m5 config: ElleTxns must be >= 0, got %d", cfg.ElleTxns)
+	if cfg.ElleTxns < 0 || (cfg.ElleTxns > 0 && cfg.ElleTxns < 16) {
+		return fmt.Errorf("m5 config: ElleTxns must be 0 or >= 16, got %d", cfg.ElleTxns)
 	}
 	if cfg.WANBulkFloodBytes < 0 {
 		return fmt.Errorf("m5 config: WANBulkFloodBytes must be >= 0, got %d", cfg.WANBulkFloodBytes)
@@ -170,8 +168,8 @@ func ValidateM5Config(cfg M5Config) error {
 	if cfg.WANMaxBulkBps < 0 {
 		return fmt.Errorf("m5 config: WANMaxBulkBps must be >= 0, got %d", cfg.WANMaxBulkBps)
 	}
-	if cfg.DRRanges < 0 {
-		return fmt.Errorf("m5 config: DRRanges must be >= 0, got %d", cfg.DRRanges)
+	if cfg.DRRanges < 0 || cfg.DRRanges == 1 {
+		return fmt.Errorf("m5 config: DRRanges must be 0 or in [2, 999], got %d", cfg.DRRanges)
 	}
 	if cfg.DRRanges > 999 {
 		return fmt.Errorf("m5 config: DRRanges must be <= 999 (prefix-safe r%%03d/), got %d", cfg.DRRanges)
@@ -1941,11 +1939,12 @@ func RunM5GlobalReadsCell(ctx context.Context, cfg M5Config) (*M5GlobalReadsResu
 	linLats := make([]time.Duration, 0, compSamples)
 	for i := 0; i < compSamples; i++ {
 		tStart := time.Now()
-		_ = regionHosts[m5RegionEUCentral].Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
+		if rerr := regionHosts[m5RegionEUCentral].Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
 			_, gerr := db.Get([]byte(keys[i%len(keys)]))
 			return gerr
-		})
-		linLats = append(linLats, time.Since(tStart))
+		}); rerr == nil {
+			linLats = append(linLats, time.Since(tStart))
+		}
 	}
 	linSummary := ComputeM1LatencySummary(linLats)
 
@@ -2326,7 +2325,7 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 		elleRegKeys  = 4
 	)
 	totalElleTxns := params.elleTxns
-	preKillTarget := max(8, totalElleTxns/3)
+	preKillTarget := max(4, min(totalElleTxns/3, totalElleTxns-4))
 	workers := max(2, min(4, params.concurrency))
 
 	var (
@@ -2629,7 +2628,8 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 		recordNemesis("kill-region", "stop", fmt.Sprintf("failover complete to %s (node %d) in %.1fms", postLeaderReg, promoteNode, failoverMS), true)
 	}()
 
-	// Wait for nemesis to complete, then let workers finish remaining post-kill txns.
+	// Wait for nemesis and all concurrent Elle workers to drain before running
+	// any fallback post-kill txns so TxnID allocation is strictly disjoint.
 	nemesisWG.Wait()
 	failoverOnce.Do(func() { close(failoverDoneCh) })
 	if nemesisErr != nil {
@@ -2637,16 +2637,16 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 		workerWG.Wait()
 		return nil, nemesisErr
 	}
+	workerWG.Wait()
+
 	// Guarantee at least 12 post-kill transactions execute on eu-central + witness.
 	if postKillComm.Load() < 12 {
-		// Ensure worker cap has room if workers finished early.
-		extraStart := nextTxnID.Load()
 		activeHostMu.RLock()
 		h := activeHost
 		sm := activeSM
 		activeHostMu.RUnlock()
-		for i := 0; i < 12 && ctx.Err() == nil; i++ {
-			tid := extraStart + int64(i) + 1000
+		for i := 0; postKillComm.Load() < 12 && i < 24 && ctx.Err() == nil; i++ {
+			tid := nextTxnID.Add(1)
 			lk := fmt.Sprintf("elle/l/%d", i%elleListKeys)
 			rk := fmt.Sprintf("elle/r/%d", i%elleRegKeys)
 			ops := []M4ElleOp{
@@ -2679,7 +2679,6 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 			}
 		}
 	}
-	workerWG.Wait()
 
 	// 4. Execute FinalAudit: true read-all transaction on surviving eu-central primary
 	//    so CheckM4ElleHistory verifies 0 lost committed appends & strict-1SR!
@@ -2737,7 +2736,7 @@ func RunM5SurviveRegionWitnessCell(ctx context.Context, cfg M5Config) (*M5Surviv
 
 	histMu.Lock()
 	elleHistory = append(elleHistory, M4ElleTxn{
-		TxnID:      nextTxnID.Add(1) + 10_000,
+		TxnID:      nextTxnID.Add(1),
 		ClientID:   workers + 1,
 		StartNS:    auditStart,
 		EndNS:      auditEnd,
@@ -2862,6 +2861,7 @@ type m5WANLinkProxy struct {
 	maxQueueDelay time.Duration
 
 	mu           sync.Mutex
+	closed       bool
 	nextWireFree time.Time
 	conns        map[net.Conn]struct{}
 
@@ -2905,6 +2905,7 @@ func (p *m5WANLinkProxy) Close() error {
 	p.cancel()
 	err := p.ln.Close()
 	p.mu.Lock()
+	p.closed = true
 	for c := range p.conns {
 		_ = c.Close()
 	}
@@ -2913,10 +2914,16 @@ func (p *m5WANLinkProxy) Close() error {
 	return err
 }
 
-func (p *m5WANLinkProxy) track(c net.Conn) {
+func (p *m5WANLinkProxy) track(c net.Conn) bool {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = c.Close()
+		return false
+	}
 	p.conns[c] = struct{}{}
 	p.mu.Unlock()
+	return true
 }
 
 func (p *m5WANLinkProxy) untrack(c net.Conn) {
@@ -2935,7 +2942,9 @@ func (p *m5WANLinkProxy) acceptLoop() {
 		if tc, ok := cc.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
-		p.track(cc)
+		if !p.track(cc) {
+			return
+		}
 		p.wg.Add(1)
 		go func(c net.Conn) {
 			defer p.wg.Done()
@@ -2956,7 +2965,9 @@ func (p *m5WANLinkProxy) handleConn(clientConn net.Conn) {
 	if tc, ok := serverConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	p.track(serverConn)
+	if !p.track(serverConn) {
+		return
+	}
 	defer func() {
 		p.untrack(serverConn)
 		_ = serverConn.Close()
@@ -3221,12 +3232,12 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 	senderOLTP := sender.ScopedTransport("oltp-probe")
 	oltpBody := bytes.Repeat([]byte("O"), oltpPayloadBytes)
 	var oltpSeq atomic.Uint64
-	sendOLTPProbe := func() (time.Duration, error) {
+	sendOLTPProbe := func(pctx context.Context) (time.Duration, error) {
 		seq := oltpSeq.Add(1)
 		oltpMu.Lock()
 		oltpInFlight[seq] = time.Now()
 		oltpMu.Unlock()
-		err := senderOLTP.Send(ctx, &raftpb.Message{
+		err := senderOLTP.Send(pctx, &raftpb.Message{
 			Type:    raftpb.MsgApp.Enum(),
 			From:    proto.Uint64(1),
 			To:      proto.Uint64(2),
@@ -3237,17 +3248,19 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 		if err != nil {
 			return 0, err
 		}
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
 		select {
 		case dt := <-oltpAckCh:
 			return dt, nil
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(5 * time.Second):
+		case <-pctx.Done():
+			return 0, pctx.Err()
+		case <-timer.C:
 			return 0, fmt.Errorf("oltp probe seq=%d timed out", seq)
 		}
 	}
 	for i := 0; i < 4; i++ {
-		if _, werr := sendOLTPProbe(); werr != nil {
+		if _, werr := sendOLTPProbe(ctx); werr != nil {
 			return nil, fmt.Errorf("m5-g4 warmup probe %d: %w", i, werr)
 		}
 	}
@@ -3259,7 +3272,7 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 	}
 	baseLats := make([]time.Duration, 0, baselineProbes)
 	for i := 0; i < baselineProbes; i++ {
-		dt, perr := sendOLTPProbe()
+		dt, perr := sendOLTPProbe(ctx)
 		if perr != nil {
 			errCount.Add(1)
 			continue
@@ -3271,13 +3284,16 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 	// Phase B: Concurrent ClassControl heartbeats + ClassOLTP probes + ClassBulk snapshot flood!
 	hbCollect.Store(true)
 	floodCtx, floodCancel := context.WithCancel(ctx)
-	defer floodCancel()
-
 	var (
 		bgWG       sync.WaitGroup
 		floodLatsM sync.Mutex
 		floodLats  = make([]time.Duration, 0, 128)
 	)
+	defer func() {
+		floodCancel()
+		bgWG.Wait()
+	}()
+
 	// Heartbeat generator across all numGroups.
 	bgWG.Add(1)
 	go func() {
@@ -3316,7 +3332,7 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 	go func() {
 		defer bgWG.Done()
 		for floodCtx.Err() == nil {
-			dt, perr := sendOLTPProbe()
+			dt, perr := sendOLTPProbe(floodCtx)
 			if perr != nil {
 				if floodCtx.Err() != nil {
 					return
@@ -3335,11 +3351,15 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 	snapChunk := bytes.Repeat([]byte("S"), bulkFrameBytes)
 	numFrames := int((bulkTarget + bulkFrameBytes - 1) / bulkFrameBytes)
 	floodStart := time.Now()
+floodLoop:
 	for i := 0; i < numFrames; i++ {
 		if ctx.Err() != nil {
-			break
+			break floodLoop
 		}
 		for {
+			if ctx.Err() != nil {
+				break floodLoop
+			}
 			stBefore := sender.Stats().BulkDropped
 			_ = bulkScoped.Send(ctx, &raftpb.Message{
 				Type: raftpb.MsgSnap.Enum(),
@@ -3359,7 +3379,7 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 			}
 			select {
 			case <-ctx.Done():
-				break
+				break floodLoop
 			case <-time.After(1 * time.Millisecond):
 			}
 		}
@@ -3368,12 +3388,8 @@ func RunM5WANMuxIsolationCell(ctx context.Context, cfg M5Config) (*M5WANMuxIsola
 	select {
 	case <-bulkDone:
 	case <-ctx.Done():
-		floodCancel()
-		bgWG.Wait()
 		return nil, ctx.Err()
 	case <-time.After(45 * time.Second):
-		floodCancel()
-		bgWG.Wait()
 		return nil, fmt.Errorf("m5-g4 bulk flood timed out: received=%d/%d", bulkBytesRecv.Load(), bulkTarget)
 	}
 	floodElapsed := time.Since(floodStart)
@@ -3602,9 +3618,6 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 		initialBalance   = int64(1000)
 	)
 	numRanges := params.drRanges
-	if numRanges < 2 {
-		numRanges = 2
-	}
 	expectedTotal := int64(numRanges*accountsPerRange) * initialBalance
 
 	shipper, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
@@ -3833,8 +3846,8 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 		}
 	}
 
-	// Ensure at least one half-resolved intent exists even for numRanges == 2.
-	if numRanges == 2 {
+	// Ensure at least one half-resolved intent exists even for numRanges in {2, 3}.
+	if numRanges < 4 {
 		srcAcct := 1
 		dstAcct := accountsPerRange + 1
 		kSrc := m5BankAcctKey(0, srcAcct)
@@ -4111,7 +4124,7 @@ func RunM5DRCutoverCell(ctx context.Context, cfg M5Config) (*M5DRCutoverResult, 
 }
 
 // -----------------------------------------------------------------------------
-// Median Aggregation Helpers
+// Median Aggregation Helpers (fail-closed across ALL runs)
 // -----------------------------------------------------------------------------
 
 func medianM5RegionalByRow(runs []*M5RegionalByRowResult) *M5RegionalByRowResult {
@@ -4122,7 +4135,43 @@ func medianM5RegionalByRow(runs []*M5RegionalByRowResult) *M5RegionalByRowResult
 	sort.Slice(cp, func(i, j int) bool {
 		return cp[i].AggregateOpsPerSec < cp[j].AggregateOpsPerSec
 	})
-	return cp[len(cp)/2]
+	med := *cp[len(cp)/2]
+	if med.RegionStats != nil {
+		rs := make(map[string]M5RegionWriteStats, len(med.RegionStats))
+		for k, v := range med.RegionStats {
+			rs[k] = v
+		}
+		med.RegionStats = rs
+	}
+	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
+		if !r.GatePassed {
+			med.GatePassed = false
+		}
+		if r.Errors > med.Errors {
+			med.Errors = r.Errors
+		}
+		if r.TotalCrossRegionHops > med.TotalCrossRegionHops {
+			med.TotalCrossRegionHops = r.TotalCrossRegionHops
+		}
+		if r.SplitsApplied < med.SplitsApplied {
+			med.SplitsApplied = r.SplitsApplied
+		}
+		if !r.FollowWorkloadVerified {
+			med.FollowWorkloadVerified = false
+		}
+		for reg, st := range r.RegionStats {
+			if cur, ok := med.RegionStats[reg]; ok {
+				if st.CrossRegionRaftHops > cur.CrossRegionRaftHops {
+					cur.CrossRegionRaftHops = st.CrossRegionRaftHops
+				}
+				med.RegionStats[reg] = cur
+			}
+		}
+	}
+	return &med
 }
 
 func medianM5GlobalReads(runs []*M5GlobalReadsResult) *M5GlobalReadsResult {
@@ -4133,7 +4182,40 @@ func medianM5GlobalReads(runs []*M5GlobalReadsResult) *M5GlobalReadsResult {
 	sort.Slice(cp, func(i, j int) bool {
 		return cp[i].MaxRegionP99MS < cp[j].MaxRegionP99MS
 	})
-	return cp[len(cp)/2]
+	med := *cp[len(cp)/2]
+	if med.RegionReadStats != nil {
+		rs := make(map[string]M5RegionReadStats, len(med.RegionReadStats))
+		for k, v := range med.RegionReadStats {
+			rs[k] = v
+		}
+		med.RegionReadStats = rs
+	}
+	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
+		if !r.GatePassed {
+			med.GatePassed = false
+		}
+		if r.Errors > med.Errors {
+			med.Errors = r.Errors
+		}
+		if r.WANReadRPCs > med.WANReadRPCs {
+			med.WANReadRPCs = r.WANReadRPCs
+		}
+		for reg, st := range r.RegionReadStats {
+			if cur, ok := med.RegionReadStats[reg]; ok {
+				if st.WANReadRPCs > cur.WANReadRPCs {
+					cur.WANReadRPCs = st.WANReadRPCs
+				}
+				if !st.IsolatedReadPass {
+					cur.IsolatedReadPass = false
+				}
+				med.RegionReadStats[reg] = cur
+			}
+		}
+	}
+	return &med
 }
 
 func medianM5SurviveRegionWitness(runs []*M5SurviveRegionWitnessResult) *M5SurviveRegionWitnessResult {
@@ -4144,7 +4226,46 @@ func medianM5SurviveRegionWitness(runs []*M5SurviveRegionWitnessResult) *M5Survi
 	sort.Slice(cp, func(i, j int) bool {
 		return cp[i].RegionKillFailoverMS < cp[j].RegionKillFailoverMS
 	})
-	return cp[len(cp)/2]
+	med := *cp[len(cp)/2]
+	if len(med.ElleAnomalyDetails) > 0 {
+		med.ElleAnomalyDetails = append([]string(nil), med.ElleAnomalyDetails...)
+	}
+	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
+		if !r.GatePassed {
+			med.GatePassed = false
+		}
+		if r.Errors > med.Errors {
+			med.Errors = r.Errors
+		}
+		if r.WitnessTreeDBDirs > med.WitnessTreeDBDirs {
+			med.WitnessTreeDBDirs = r.WitnessTreeDBDirs
+		}
+		if r.WitnessOpenDBs > med.WitnessOpenDBs {
+			med.WitnessOpenDBs = r.WitnessOpenDBs
+		}
+		if !r.RegionKillSurvived {
+			med.RegionKillSurvived = false
+		}
+		if r.LostCommittedTxns > med.LostCommittedTxns {
+			med.LostCommittedTxns = r.LostCommittedTxns
+		}
+		if r.ElleAnomalies > med.ElleAnomalies {
+			med.ElleAnomalies = r.ElleAnomalies
+		}
+		if len(r.ElleAnomalyDetails) > 0 && len(med.ElleAnomalyDetails) == 0 {
+			med.ElleAnomalyDetails = append([]string(nil), r.ElleAnomalyDetails...)
+		}
+		if !r.EllePassed {
+			med.EllePassed = false
+		}
+		if r.ElleNemesisDuringWorkload < med.ElleNemesisDuringWorkload {
+			med.ElleNemesisDuringWorkload = r.ElleNemesisDuringWorkload
+		}
+	}
+	return &med
 }
 
 func medianM5WANMuxIsolation(runs []*M5WANMuxIsolationResult) *M5WANMuxIsolationResult {
@@ -4155,7 +4276,28 @@ func medianM5WANMuxIsolation(runs []*M5WANMuxIsolationResult) *M5WANMuxIsolation
 	sort.Slice(cp, func(i, j int) bool {
 		return cp[i].OLTPWriteP99DeltaPct < cp[j].OLTPWriteP99DeltaPct
 	})
-	return cp[len(cp)/2]
+	med := *cp[len(cp)/2]
+	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
+		if !r.GatePassed {
+			med.GatePassed = false
+		}
+		if r.Errors > med.Errors {
+			med.Errors = r.Errors
+		}
+		if r.SpuriousElections > med.SpuriousElections {
+			med.SpuriousElections = r.SpuriousElections
+		}
+		if r.ControlDropped > med.ControlDropped {
+			med.ControlDropped = r.ControlDropped
+		}
+		if r.DecodeErrors > med.DecodeErrors {
+			med.DecodeErrors = r.DecodeErrors
+		}
+	}
+	return &med
 }
 
 func medianM5DRCutover(runs []*M5DRCutoverResult) *M5DRCutoverResult {
@@ -4166,7 +4308,52 @@ func medianM5DRCutover(runs []*M5DRCutoverResult) *M5DRCutoverResult {
 	sort.Slice(cp, func(i, j int) bool {
 		return cp[i].CutoverRTOMS < cp[j].CutoverRTOMS
 	})
-	return cp[len(cp)/2]
+	med := *cp[len(cp)/2]
+	for _, r := range runs {
+		if !r.TelemetryValid {
+			med.TelemetryValid = false
+		}
+		if !r.GatePassed {
+			med.GatePassed = false
+		}
+		if r.Errors > med.Errors {
+			med.Errors = r.Errors
+		}
+		if !r.RPOZeroVerified {
+			med.RPOZeroVerified = false
+		}
+		if !r.BankBalanceConserved {
+			med.BankBalanceConserved = false
+		}
+		if r.MissingCommittedKeys > med.MissingCommittedKeys {
+			med.MissingCommittedKeys = r.MissingCommittedKeys
+		}
+		if r.TornTransactions > med.TornTransactions {
+			med.TornTransactions = r.TornTransactions
+		}
+		if r.LeakedIntents > med.LeakedIntents {
+			med.LeakedIntents = r.LeakedIntents
+		}
+		if !r.ZombieShipperFenced {
+			med.ZombieShipperFenced = false
+		}
+		if !r.ZombieMetaFenced {
+			med.ZombieMetaFenced = false
+		}
+		if r.IntentsRolledForward < med.IntentsRolledForward {
+			med.IntentsRolledForward = r.IntentsRolledForward
+		}
+		if r.IntentsStripped < med.IntentsStripped {
+			med.IntentsStripped = r.IntentsStripped
+		}
+		if r.FailoverCircuitTrips < med.FailoverCircuitTrips {
+			med.FailoverCircuitTrips = r.FailoverCircuitTrips
+		}
+		if r.FailoverReads < med.FailoverReads {
+			med.FailoverReads = r.FailoverReads
+		}
+	}
+	return &med
 }
 
 // -----------------------------------------------------------------------------
@@ -4205,7 +4392,24 @@ func (r *M5SuiteReport) RenderMarkdown() string {
 	fmt.Fprintf(&sb, "- **Timestamp:** %s\n", r.Timestamp.Format(time.RFC3339))
 	fmt.Fprintf(&sb, "- **Scale:** `%s` | **FSync:** `%v` | **Repeats:** `%d` | **Cells:** `%s`\n",
 		r.Scale, r.FSync, r.Repeats, strings.Join(r.Cells, ", "))
-	fmt.Fprintf(&sb, "- **Methodology Disclosure:** 3-region WAN latencies (`us-east` <-> `eu-central` 80ms RTT, `us-east` <-> `ap-northeast` 150ms RTT, `eu-central` <-> `ap-northeast` 170ms RTT) are emulated via per-link FIFO delay injection / shared bottleneck TCP proxy; S3/R2 DR runs against local in-memory TCP `S3Sim` (`4ms PUT / 2ms GET`, NOT live AWS S3 or Cloudflare R2).\n\n")
+	rttUSEU := float64(m5DefaultRTTUSEastEUCentral) / float64(time.Millisecond)
+	rttUSAP := float64(m5DefaultRTTUSEastAPNortheast) / float64(time.Millisecond)
+	rttEUAP := float64(m5DefaultRTTEUCentralAPNortheast) / float64(time.Millisecond)
+	if r.RegionalByRow != nil {
+		rttUSEU = r.RegionalByRow.RTTUSEastEUCentralMS
+		rttUSAP = r.RegionalByRow.RTTUSEastAPNortheastMS
+		rttEUAP = r.RegionalByRow.RTTEUCentralAPNorthMS
+	} else if r.WANMuxIsolation != nil && r.WANMuxIsolation.LinkRTTMS > 0 {
+		rttUSEU = r.WANMuxIsolation.LinkRTTMS
+	}
+	s3PutMS := 4.0
+	s3GetMS := 2.0
+	if r.DRCutover != nil && (r.DRCutover.S3PutLatencyMS > 0 || r.DRCutover.S3GetLatencyMS > 0) {
+		s3PutMS = r.DRCutover.S3PutLatencyMS
+		s3GetMS = r.DRCutover.S3GetLatencyMS
+	}
+	fmt.Fprintf(&sb, "- **Methodology Disclosure:** 3-region WAN latencies (`us-east` <-> `eu-central` %.0fms RTT, `us-east` <-> `ap-northeast` %.0fms RTT, `eu-central` <-> `ap-northeast` %.0fms RTT; defaults 80/150/170ms) are emulated via per-link FIFO delay injection / shared bottleneck TCP proxy; S3/R2 DR runs against local in-memory TCP `S3Sim` (`%.1fms PUT / %.1fms GET`, NOT live AWS S3 or Cloudflare R2).\n\n",
+		rttUSEU, rttUSAP, rttEUAP, s3PutMS, s3GetMS)
 
 	if g := r.RegionalByRow; g != nil {
 		fmt.Fprintf(&sb, "## Gate M5-G1: `REGIONAL BY ROW` Active-Active Multi-Master Local Writes (%s)\n\n", passFail(g.GatePassed))
@@ -4282,9 +4486,3 @@ func (r *M5SuiteReport) RenderMarkdown() string {
 
 	return sb.String()
 }
-
-// Keep unused-import-free math/io guards if needed in future expansions.
-var (
-	_ = math.IsNaN
-	_ = io.EOF
-)
