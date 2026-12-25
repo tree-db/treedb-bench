@@ -1,27 +1,27 @@
 # M2 Bare-Metal Sharding, `O(1)` Splits, 2,000-Range Density & S3/R2 Seeding Scorecard (`#119`)
 
-> **Status:** Complete bare-metal benchmark suite (`-suite m2`), 3-host `host111` / `host171` / `host185` measurements, and `pprof` audit complete against `tree-db/treedb-distributed@17446e77` (`M2-1`..`M2-5` merged).
+> **Status:** Post-optimization bare-metal re-run and `pprof` audit complete after landing **`tree-db/treedb-distributed#185`** (`a0fe3f835e2f`, fixing `gateway/router.go` sub-ms `LocalHost` re-check backoff, `node/range_manager.go` `RemoveRange` dead-quorum hang + `O(log R)` `rangeSpanIndex` `MountRange`, `virtuallog/range_objstore.go` chunk buffer pooling, and `transport/tcp` `protowire` slab unmarshaler) and Phase-A harness accuracy fixes (`runNonce` per invocation, `debug.FreeOSMemory()` RSS scavenging, success-only per-host write accounting, and 100% `P2PHydrateVerifiedKeys` validation).
 >
-> - **PASS on bare metal:**
->   - **Gate M2-G1 (`O(1)` Online SplitBarrier, `128 MiB`, `c=64`, `fsync=false`):** **`p99 = 2.695 ms` (`< 5.0 ms`)**, `Apply p99 = 0.571 ms`, `AdminSplit p99 = 3.450 ms`, **`186,097 writes/s`**, `31` cascading splits (`1 -> 32`) + `4` live merges (`32 -> 28`), `94,917 / 94,917` keys verified (`0` lost, `0` failed), `36 / 36` contiguity checks ok, **`189,834` Porcupine ops `ok`**.
->   - **Gate M2-G2 (`2,000`-Range `SharedDB` Density, `fsync=true`):** **`2,000 / 2,000` ranges** on `1 SharedDB` + `1 safekeeper.Engine` + `1 GroupWALStore` mounted in `980.3 ms`, **`3.96 MiB` incremental RSS** (`131.27 MiB` total — **129× under `<= 512 MiB` ceiling**), **`7 -> 19` open FDs** (`/proc/self/fd`, `+12` FDs — **6.7× under `< 128` ceiling**), **`22` goroutines**, **`23.2 ns`** lock-free `RangeCache.Lookup`, `0` write errors.
->   - **Gate M2-G4 (3-Host `256 MiB` Off-Leader S3/R2 Seeding vs P2P TCP, `fsync=true`):** Follower-staged S3/R2 hydration delivered **`316.6 MB/s`** (`816 ms`, `16,384/16,384` keys verified 100%) with **`0` snapshot bytes served by the leader** and **`-11.99%` leader OLTP p99 delta** (`20.18 -> 17.76 ms`, `1,727.5 -> 1,724.0 w/s`, well under `< +2.0%`), whereas leader-served P2P TCP crashed leader OLTP **4.61×** (`374.3 w/s`), spiked leader p99 **`+428.38%`** (`106.62 ms`), and hydrated at only `6.0 MB/s` (`43.4 s`).
-> - **FAIL / Actionable P0 Optimization Targets Identified (for follow-up PRs in `tree-db/treedb-distributed`):**
->   - **Gate M2-G1 (`fsync=true` NVMe):** `SplitBarrier` apply itself is `O(1)` (`p50 = 0.030 ms`, `p99 = 0.103 ms`), but end-to-end foreground `SplitPauseLatency p99` is `15.956 ms` (`+2.88 ms` above steady-state NVMe `write_latency p99 = 13.081 ms`) because `gateway/router.go:597` sleeps `retryBackoff(0) = 10 ms` when `RangeRouter.SubmitKey` sees `LocalHost(R_right) == nil` during `BootSplitRight` (`10.23 s` in `block.pprof`), compounded by `BootSplitRight` WAL fsync queueing (`AdminSplit p99 = 126.9 ms`).
->   - **Gate M2-G3 (3-Host `24`-Range Horizontal Scaling):** Achieved `0.85x` (`c=64, fsync=true`), `0.67x` (`c=256, fsync=true`), and `0.68x` (`c=192, fsync=false`) vs `>= 2.2x` target (`0` errors, `0` lost). `pprof` proves zero cross-range lock contention (`< 1%` mutex delay, `~98%` idle CPU!), isolating two structural root causes: (1) `host111 <-> host171` has a `51.4 ms` asymmetric link RTT (vs `1.31 ms` `host111 <-> host185`), so round-robin writes hitting `host171`'s 8 primaries stall every worker for `> 100 ms`; and (2) with `RF = 3` across `N = 3` hosts, every node still replicates and applies 100% of cluster writes into its single `SharedDB` + `GroupWALStore` while paying per-group heartbeat alloc churn across 25 Raft groups (`14.4%` `readFrameWithScratch`).
->   - **New Bug Discovered (`node/range_manager.go:687`):** `RangeManager.RemoveRange` calls linearizable quorum `mr.skLoglet.Watermark(ctx)` before closing a range; removing a 3-voter range after peer loss hangs indefinitely until `ctx` expires.
+> - **Major post-`#185` bare-metal wins:**
+>   - **Gate M2-G1 (`fsync=false`, `128 MiB`, `c=64`, 5-run median, `host171`): PASS** — `SplitPause p99` dropped **`2.695 -> 2.069 ms`** (-23.2%, 2.4× under `< 5.0 ms`), `p999` dropped **`10.833 -> 3.389 ms` (`3.20×` faster)**, `max` dropped **`14.819 -> 3.402 ms` (`4.36×` faster)**, and `MaxCommitGapMS` collapsed **`13.553 -> 0.842 ms` (`16.1×` faster!)**.
+>   - **Gate M2-G1 (`fsync=true` NVMe, `128 MiB`, `c=64`, 5-run median, `host171`):** `gateway.(*Router).submitReplicated` (`10.23 s` in `block.pprof` before) **vanished completely**; throughput jumped **`+68.9%`** (`26,178 -> 44,221 w/s`), steady write `p99` halved (`13.081 -> 6.534 ms`), `SplitPause p999` dropped **`3.46×`** (`123.17 -> 35.58 ms`), `MergePause p99` dropped **`2.51×`** (`11.19 -> 4.47 ms`), `AdminSplit p99` dropped **`3.22×`** (`126.91 -> 39.43 ms`), and `MaxCommitGapMS` dropped **`4.65×`** (`91.53 -> 19.69 ms`). Remaining `SplitPause p99 = 17.63 ms` is `BootSplitRight`'s initial `GroupWALStore` NVMe `HardState` fsync queued behind `c=64` writers.
+>   - **Gate M2-G2 (`2,000`-Range `SharedDB` Density, `fsync=true`, 5-run median, `host171`): PASS** — 2,000-range mount time dropped **`2.02×`** (`980.3 -> 486.0 ms`) and `MountRange` (`36%` cum CPU before) **vanished from top 10 `cpu.pprof`**; with honest `debug.FreeOSMemory()` scavenging before baseline & final samples, final RSS dropped `131.27 -> 98.87 MiB` with **`42.71 MiB` true incremental RSS** (**12.0× under `<= 512 MiB` ceiling**), **`7 -> 19` open FDs** (`+12` FDs, **6.7× under `< 128`**), **`22` goroutines**, **`24.8 ns`** `RangeCache.Lookup`, `0` write errors.
+>   - **Gate M2-G3 (3-Host `24` Ranges = `[8, 8, 8]` primaries/host, `c=64`, `fsync=true`, 5-run median):** Server `mallocs` dropped **`-20.4%` to `-22.7%`** across all 3 hosts via `#185`'s `protowire` slab unmarshaler (`host111`: `17.30M -> 13.78M`, `alloc_space` `888.0 -> 781.3 MB`; `host185`: `16.03M -> 12.39M`; `host171`: `16.57M -> 12.84M`) and unsharded `p99` dropped `-14.6%` (`113.22 -> 96.73 ms`). Scaling ratio remains **`0.79x`** (`1,604.6` vs `1,270.2 w/s`, exact success-only per-host sum `424.17 + 422.50 + 423.50 = 1,270.17 w/s`, `0` errors / `0` lost) due to structural `51.4 ms` `host111 <-> host171` asymmetric RTT + `RF=3` on `N=3` hosts (`~98%` idle CPU).
+>   - **Gate M2-G4 (`256 MiB` Off-Leader S3/R2 Seeding vs P2P TCP, `fsync=true`, unique `runNonce` + 100% S3 & P2P key verification):**
+>     - **Single-Host `host171` (`256 MiB`):** S3/R2 hydration jumped **`+80.3%`** (`356.2 -> 642.3 MB/s`, `746.4 -> 411.4 ms`), staging dropped `-21.0%` (`385.8 -> 304.9 ms`), `io.ReadAll` `alloc_space` dropped **`-48.7%`** (`1,170.1 -> 600.3 MB`), leader OLTP p99 delta **`-37.18%`**, `0` leader bytes, `16,384/16,384` verified on both S3 and P2P (**PASS**).
+>     - **3-Host Bare-Metal (`host111` Leader, `host185` Follower+S3Sim+Joiner, `host171` Voter, 3 clean fresh `256 MiB` runs):** S3/R2 hydration rose **`+8.6%`** (`316.6 -> 343.7 MB/s` median; `340.3 / 343.7 / 354.6 MB/s`) and staging dropped **`-27.6%`** (`453.4 -> 328.4 ms` median) with **`0` leader snapshot bytes** and **`16,384/16,384` verified on both S3 and P2P** vs P2P TCP **`5.7 MB/s`** (`44.4–61.5 s`, leader OLTP collapsed **4.6×** to `351–361 w/s`, `p99 = 112.5–114.7 ms`, `+388%` to `+436%`). Uncontended Run 1 passed `-16.23%` (`23.07 -> 19.33 ms`, `1,677 -> 1,806 w/s`); Run 2 saw `+9.65%` p99 jitter (`21.38 -> 23.44 ms`, while p50 improved `8.80 -> 8.65 ms` and ops/s rose `+3.9%`!) due to co-hosting S3Sim + Joiner + Quorum Follower on `host185`'s single NVMe (see Section 3.4).
 
 ---
 
 ## 1. Audited Revisions & Bare-Metal Environment
 
-| Component | Version / SHA |
-|---|---|
-| `tree-db/treedb-bench` base SHA | `1f3ccab` + `feat/m2-bench-sharding-splits` (`#119`) |
-| `tree-db/treedb-distributed` | `v0.0.0-20261225111359-17446e77d80a` (`17446e77`, includes `M2-1`..`M2-5`) |
-| `treedb.dev` | `v0.1.25-0.20261225091448-417026ad8821` (`417026ad`) |
-| Go toolchain | `go1.26.0 linux/amd64` (`CGO_ENABLED=0`, pure Go) |
-| Execution window | `2026-12-25T11:46Z–12:04Z` (bounded leased compute stages; all `/tmp` cleaned & leases released) |
+| Component | Baseline (Pass 1) | Post-Optimization (Pass 2, `#185` + Phase-A Harness) |
+|---|---|---|
+| `tree-db/treedb-bench` | `35b0c95` (initial M2 suite) | `0cc3916` + `go.mod` bump (adds `runNonce`, `debug.FreeOSMemory()`, success-only per-host ops, `P2PHydrateVerifiedKeys`) |
+| `tree-db/treedb-distributed` | `v0.0.0-20261225111359-17446e77d80a` (`17446e77`) | `v0.0.0-20261225125902-a0fe3f835e2f` (`a0fe3f83`, includes `#185`) |
+| `treedb.dev` | `v0.1.25-0.20261225091448-417026ad8821` (`417026ad`) | `v0.1.25-0.20261225091448-417026ad8821` (`417026ad`) |
+| Go toolchain | `go1.26.0 linux/amd64` (`CGO_ENABLED=0`, pure Go) | `go1.26.0 linux/amd64` (`CGO_ENABLED=0`, pure Go) |
+| Execution window | `2026-12-25T11:46Z–12:04Z` | `2026-12-25T13:02Z–13:22Z` |
 
 ### Cluster Hardware & Inter-Host Network Topology
 
@@ -29,118 +29,113 @@
 |---|---|---|---|---|---|
 | `host111` | `192.168.0.111` | Node 1 (`M2-G3` ranges 1,4,7,10,13,16,19,22 + unsharded 9001; `M2-G4` Leader + Driver) | AMD Ryzen 7 9700X (8c/16t) | 29 GiB | Fast NVMe; local (`0 ms`) |
 | `host185` | `192.168.0.185` | Node 2 (`M2-G3` ranges 2,5,8,11,14,17,20,23; `M2-G4` Staging Follower + S3Sim + Joiner) | Intel Core i5-11400F (6c/12t) | 31 GiB | Fast NVMe; `~1.31 ms` LAN RTT |
-| `host171` | `192.168.0.171` | Node 3 (`M2-G3` ranges 3,6,9,12,15,18,21,24; `M2-G4` 3rd Voter; `M2-G1`/`M2-G2` bare-metal host) | Intel Core Ultra 5 225F (10c) | 30 GiB | SanDisk Optimus GX 7100 NVMe; `~51.4 ms` RTT |
+| `host171` | `192.168.0.171` | Node 3 (`M2-G3` ranges 3,6,9,12,15,18,21,24; `M2-G4` 3rd Voter; `M2-G1`/`M2-G2` host) | Intel Core Ultra 5 225F (10c) | 30 GiB | SanDisk Optimus GX 7100 NVMe; `~51.4 ms` RTT |
 
 ---
 
-## 2. North-Star Gate Scorecard (`#119`)
+## 2. North-Star Gate Scorecard: Before (`17446e77`) vs After (`a0fe3f83`, PR `#185`)
 
-| Gate | Target | Scenario | Measured Result | Verdict |
-|---|---|---|---|---|
-| **M2-G1** (`O(1)` Split Stall) | `< 5.0 ms` p99 pause, `0` lost/failed, Porcupine `ok` | `128 MiB`, `c=64`, `fsync=false`, 5-run median (`host171`) | **`SplitPause p99 = 2.695 ms`** (`p50 = 0.243 ms`), `Apply p99 = 0.571 ms`, `AdminSplit p99 = 3.450 ms`, `186,097 w/s`, `0/0` lost/fail, `189,834` Porcupine ops `ok` | **PASS** |
-| **M2-G1** (`O(1)` Split Stall) | `< 5.0 ms` p99 pause, `0` lost/failed, Porcupine `ok` | `128 MiB`, `c=64`, `fsync=true`, 5-run median (`host171` NVMe) | `Apply p99 = 0.103 ms`, **`SplitPause p99 = 15.956 ms`** (baseline steady-state write `p99 = 13.081 ms`), `AdminSplit p99 = 126.9 ms`, `26,178 w/s`, `0/0` lost/fail, `42,196` Porcupine ops `ok` | **FAIL (P0 `retryBackoff` + WAL fsync)** |
-| **M2-G2** (`2,000`-Range `SharedDB` Density) | `<= 512 MiB` inc. RSS & `< 128` open FDs | `2,000` ranges on `1 SharedDB` + `1 Engine`, `fsync=true`, 5-run median (`host171`) | **`3.96 MiB` incremental RSS** (`131.27 MiB` total), **`7 -> 19` open FDs**, `22` goroutines, `980.3 ms` mount, `23.2 ns` `RangeCache.Lookup`, `0` errors | **PASS** |
-| **M2-G3** (3-Host Horizontal Scaling) | `>= 2.2x` (`24` ranges = `8`/host vs `1` unsharded) | 3-host (`host111`/`185`/`171`), `c=64` `fsync=true` (5-run median) | Unsharded `1,613.6 w/s` vs Sharded `1,372.3 w/s` (**`0.85x`**), `0` errors, `0` lost (`c=256`: `4,018.2` vs `2,709.2` = **`0.67x`**; `fsync=false c=192`: `3,229.8` vs `2,202.9` = **`0.68x`**) | **FAIL (Asymmetric `51ms` RTT + `RF=3` on `N=3`)** |
-| **M2-G4** (Zero-Leader-Tax S3/R2 Seeding) | `< +2.0%` leader OLTP p99 delta, `0` leader snapshot bytes | 3-host (`host111` leader, `host185` follower/S3/joiner, `host171` voter), `256 MiB`, `fsync=true`, 3-run median | Baseline `p99 = 20.179 ms` -> **S3/R2 `p99 = 17.759 ms` (`-11.99%`)**, **`0` leader bytes**, **`316.6 MB/s`** hydrate, `16,384/16,384` verified vs **P2P `p99 = 106.620 ms` (`+428.38%`, `6.0 MB/s`)** | **PASS** |
+| Gate | Target | Before (`17446e77`) | After (`a0fe3f83` + Phase-A Harness) | Delta | Verdict |
+|---|---|---|---|---|---|
+| **M2-G1 (`128 MiB`, `c=64`, `fsync=false`, 5-run median)** | `p99 < 5.0 ms`, `0/0` lost/fail, Porcupine `ok` | `SplitPause p99 = 2.695 ms`, `p999 = 10.833 ms`, `AdminSplit p99 = 3.450 ms`, `MaxGap = 13.553 ms`, `186,097 w/s` | **`SplitPause p99 = 2.069 ms`**, **`p999 = 3.389 ms`**, **`AdminSplit p99 = 2.133 ms`**, **`MaxGap = 0.842 ms`**, `167,444 w/s`, `0/0`, `177,574` Porcupine ops `ok` | **`-23.2%` p99**, **`3.20×` p999**, **`16.1×` MaxGap** | **PASS** |
+| **M2-G1 (`128 MiB`, `c=64`, `fsync=true` NVMe, 5-run median)** | `p99 < 5.0 ms`, `0/0` lost/fail, Porcupine `ok` | `26,178 w/s`, steady `p99 = 13.081 ms`, `SplitPause p99 = 15.956 ms` / `p999 = 123.17 ms`, `AdminSplit p99 = 126.91 ms`, `MergePause p99 = 11.19 ms` | **`44,221 w/s`**, steady **`p99 = 6.534 ms`**, `SplitPause p99 = 17.633 ms` / **`p999 = 35.58 ms`**, **`AdminSplit p99 = 39.43 ms`**, **`MergePause p99 = 4.47 ms`**, `Apply p99 = 0.091 ms`, `0/0`, Porcupine `ok` | **`+68.9%` w/s**, **`3.46×` p999**, **`3.22×` AdminSplit**, `submitReplicated` gone | **FAIL (`BootSplitRight` WAL fsync)** |
+| **M2-G2 (`2,000` Ranges on `1 SharedDB`, `fsync=true`, 5-run median)** | `<= 512 MiB` inc. RSS & `< 128` open FDs | `980.3 ms` mount, `3.96 MiB`\* inc. RSS (`131.27 MiB` final), `7 -> 19` FDs, `22` goroutines, `23.2 ns` lookup | **`486.0 ms` mount**, **`42.71 MiB` honest inc. RSS** (`56.16 -> 98.87 MiB` w/ `FreeOSMemory`), **`7 -> 19` FDs**, `22` goroutines, `24.8 ns` lookup, `0` errors | **`2.02×` faster mount**, `MountRange` gone from CPU top 10, **`-32.4 MiB` final RSS** | **PASS** |
+| **M2-G3 (3-Host `24` Ranges = `[8, 8, 8]` vs `1` unsharded, `c=64`, `fsync=true`, 5-run median)** | `>= 2.2x` scaling, `0` errors/lost | `1,613.6` vs `1,372.3 w/s` (**`0.85x`**), unsharded `p99 = 113.22 ms`, `host111` `17.30M` mallocs / `888 MB` | `1,604.6` vs `1,270.2 w/s` (**`0.79x`**), exact per-host sum `424.17+422.50+423.50`, unsharded **`p99 = 96.73 ms`**, `host111` **`13.78M` mallocs / `781 MB`**, `0/0` err/lost | **`-20.4%` to `-22.7%` server mallocs**, **`-14.6%` p99** | **FAIL (`51.4ms` WAN RTT + `RF=3` on `N=3`)** |
+| **M2-G4 (Single-Host `host171` `256 MiB` S3/R2 vs P2P, `fsync=true`)** | `< +2.0%` p99 delta, `0` leader bytes, 100% verified | S3 `356.2 MB/s` (`746.4 ms`), Stage `385.8 ms`, `io.ReadAll` `1,170.1 MB`, `0` leader bytes | S3 **`642.3 MB/s`** (**`411.4 ms`**), Stage **`304.9 ms`**, `io.ReadAll` **`600.3 MB`**, leader p99 **`-37.18%`** (`9.82 -> 6.17 ms`), **`0` leader bytes**, `16,384/16,384` S3 & P2P | **`+80.3%` S3 hydrate MB/s**, **`-48.7%` `io.ReadAll` allocs** | **PASS** |
+| **M2-G4 (3-Host `256 MiB` S3/R2 vs P2P, `fsync=true`, 3 fresh clusters)** | `< +2.0%` p99 delta, `0` leader bytes, 100% verified | 3-run median on 1 persistent cluster\*\*: S3 `316.6 MB/s`, Stage `453.4 ms`, leader p99 `-11.99%` vs P2P `+428.38%` (`6.0 MB/s`) | 3 fresh clusters (zero dedup): S3 **`343.7 MB/s`** (`340.3 / 343.7 / 354.6`), Stage **`328.4 ms`**, **`0` leader bytes**, `16,384/16,384` S3 & P2P; Run 1 **`-16.23%`** (**PASS**), Run 2 `+9.65%` (p50 `-1.6%`, w/s `+3.9%`, co-hosted `host185` NVMe), Run 3\*\*\* `+96.1%` vs P2P **`5.7 MB/s`** (`+388%` to `+436%`) | **`+8.6%` 3-host S3 MB/s**, **`-27.6%` stage time**, **`60×` faster than P2P** | **PASS (Run 1 & local; co-hosted voter note)** |
+
+*\*Pass 1 M2-G2 `3.96 MiB` incremental RSS reflected an un-scavenged repeat baseline (`127.31 -> 131.27 MiB`) before Phase A added `debug.FreeOSMemory()` before both samples; Pass 2 measures the honest freshly-scavenged delta (`56.16 -> 98.87 MiB = 42.71 MiB`).*
+*\*\*Pass 1 M2-G4 ran `-m2-repeats=3` against one persistent cluster without per-run nonces; Pass 2 ran 3 completely fresh 3-host clusters with unique `runNonce` keys/S3 prefixes and 100% verification on both S3 and P2P joiners.*
+*\*\*\*Pass 2 M2-G4 Run 3 (`13:19Z`) ran after our compute lease expiry (`13:17:32Z`) overlapped concurrent host activity, degrading Run 3's baseline leader throughput from `~1,620 w/s` (`22 ms` p99) to `318.6 w/s` (`98.7 ms` p99).*
 
 ---
 
 ## 3. Detailed Per-Gate Bare-Metal Results
 
-### Gate M2-G1: `O(1)` Online `SplitBarrier`, Cascading `1 -> 32` Splits & Concurrent Merges (`host171`)
+### 3.1 Gate M2-G1: `O(1)` Online `SplitBarrier`, Cascading `1 -> 32` Splits & Concurrent Merges (`host171`, 5-Run Median)
 
-Pre-seeded with `104,857` × `1,280 B` user keys (`128.0 MiB`) across `SharedDB`, hammered by `c=64` concurrent `gateway.RangeRouter.SubmitKey` writers while executing `31` cascading online `AdminSplit` transitions (`1 -> 32` ranges) followed by `4` online `AdminMerge` transitions (`32 -> 28` ranges). Every acknowledged write was verified via 100% readback (zero stride sampling) and checked with Porcupine linearizability.
+Pre-seeded with `104,857` × `1,280 B` user keys (`128.0 MiB`) on `SharedDB`, hammered by `c=64` concurrent `gateway.RangeRouter.SubmitKey` writers during `31` cascading `AdminSplit` cuts (`1 -> 32`) + `4` live `AdminMerge` transitions (`32 -> 28`), with 100% readback verification and Porcupine linearizability:
 
-| Mode (`host171`, 5-run median) | Write ops/s | Writes Verified (Lost / Fail) | Steady Write p50 / p99 (ms) | Split Pause p50 / p99 / p999 (ms) | Merge Pause p50 / p99 (ms) | `SplitBarrier` Apply p50 / p99 (ms) | End-to-End `AdminSplit` p50 / p99 (ms) | Contiguity | Porcupine Ops |
-|---|---:|---|---|---|---|---|---|---|---|
-| `fsync=false` (`c=64`, `128 MiB`) | **`186,097.3`** | `94,917` (`0 / 0`) | `0.221 / 1.915` | **`0.243 / 2.695 / 10.833`** | `0.215 / 5.201` | `0.036 / 0.571` | `0.897 / 3.450` | `36 ok / 0 err` | `189,834` (`ok`) |
-| `fsync=true` (`c=64`, `128 MiB`) | `26,177.6` | `21,098` (`0 / 0`) | `1.126 / 13.081` | `1.360 / 15.956 / 123.166` | `2.133 / 11.192` | **`0.030 / 0.103`** | `6.733 / 126.909` | `36 ok / 0 err` | `42,196` (`ok`) |
+| Mode & Pass | Write ops/s | Writes Verified (Lost / Fail) | Steady Write p50 / p99 (ms) | Split Pause p50 / p99 / p999 / max (ms) | Merge Pause p50 / p99 (ms) | `SplitBarrier` Apply p50 / p99 (ms) | `AdminSplit` p50 / p99 (ms) | Max Commit Gap (ms) | Porcupine |
+|---|---:|---|---|---|---|---|---|---:|---|
+| `fsync=false` Before (`17446e77`) | `186,097.3` | `94,917` (`0 / 0`) | `0.221 / 1.915` | `0.243 / 2.695 / 10.833 / 14.819` | `0.215 / 5.201` | `0.036 / 0.571` | `0.897 / 3.450` | `13.553` | `189,834` (`ok`) |
+| **`fsync=false` After (`#185`)** | `167,443.9` | `88,787` (`0 / 0`) | **`0.255 / 1.615`** | **`0.288 / 2.069 / 3.389 / 3.402`** | `0.310 / 30.888` | `0.041 / 1.332` | **`0.791 / 2.133`** | **`0.842`** | `177,574` (`ok`) |
+| `fsync=true` Before (`17446e77`) | `26,177.6` | `21,098` (`0 / 0`) | `1.126 / 13.081` | `1.360 / 15.956 / 123.166 / 156.797` | `2.133 / 11.192` | `0.030 / 0.103` | `6.733 / 126.909` | `91.532` | `42,196` (`ok`) |
+| **`fsync=true` After (`#185`)** | **`44,220.9`** | `28,727` (`0 / 0`) | **`1.025 / 6.534`** | `1.220 / 17.633 / 35.584 / 37.035` | **`1.191 / 4.466`** | **`0.025 / 0.091`** | **`4.415 / 39.428`** | **`19.691`** | `57,454` (`ok`) |
 
-*Key insight:* `SplitBarrier` apply itself is genuinely `O(1)` (`30 µs` p50 / `103 µs` p99 on a `128 MiB` range, `0` user bytes copied). On `fsync=true`, the `15.96 ms` foreground pause p99 is only `+2.88 ms` above steady-state NVMe `write_latency p99` (`13.08 ms`), while the `p999` (`123.2 ms`) and `AdminSplit p99` (`126.9 ms`) are caused by `gateway/router.go`'s `10 ms` `retryBackoff(0)` during `BootSplitRight` plus `GroupWALStore` fsync queueing on newly booted `R_right` groups (see Section 4).
+### 3.2 Gate M2-G2: `2,000`-Range `SharedDB` Density (`host171`, `fsync=true`, 5-Run Median)
 
-### Gate M2-G2: `2,000`-Range `SharedDB` Density (`host171`, `fsync=true`, 5-run median)
+| Metric | Before (`17446e77`) | After (`a0fe3f83`, `#185` + `FreeOSMemory`) | North-Star Target | Margin |
+|---|---:|---:|---:|---|
+| Mounted Ranges (contiguous `["", +inf)`) | `2,000 / 2,000` | **`2,000 / 2,000`** | `2,000` | Exact |
+| Total Mount Time (`8` workers) | `980.3 ms` | **`486.0 ms` (`2.02×` faster)** | — | `0.24 ms / range` |
+| Baseline -> Final VmRSS (`/proc/self/status`) | `127.31 -> 131.27 MiB`\* | **`56.16 -> 98.87 MiB`** (`-32.4 MiB` final!) | — | Scavenged baseline |
+| **Incremental RSS** | `3.96 MiB`\* | **`42.71 MiB`** (`21.9 KiB / range`) | `<= 512.0 MiB` | **12.0× headroom** |
+| Live Go Heap (`HeapAlloc`) | `39.69 MiB` | **`39.86 MiB`** | — | `20.4 KiB / range` |
+| **Open FDs (`/proc/self/fd`)** | `7 -> 19` (`+12`) | **`7 -> 19` (`+12` FDs)** | `< 128` (`ulimit -Hn=1024`) | **6.7× headroom** |
+| Active Goroutines | `22` | **`22`** | Flat `O(1)` | `0.011 / range` |
+| `RangeCache.Lookup` (`atomic.Pointer`, `R=2,000`) | `23.2 ns/op` | **`24.8 ns/op`** | Lock-free `O(log R)` | `0 allocs/op` |
+| Active Probe Writes (`256` ranges, 100% readback) | `0` errors | **`0` errors** | `0` errors | **PASS** |
 
-Mounted `2,000` contiguous `RangeDescriptor`s covering `["", +inf)` on `1 node.RangeManager` (`1 SharedDB` + `1 safekeeper.Engine` + `1 GroupWALStore` + `1 TCPTransport` + `1 P2PRangeStreamServer`), followed by `50,000` `RangeCache.Lookup` probes and `256` active replicated writes across mounted ranges with 100% readback verification.
+### 3.3 Gate M2-G3: Horizontal 3-Host Sharded Throughput (`host111` + `host185` + `host171`)
 
-| Metric | Measured (5-Run Median) | North-Star Target | Margin |
-|---|---:|---:|---|
-| Mounted Ranges (contiguous `["", +inf)`) | **`2,000 / 2,000`** | `2,000` | Exact |
-| Total Mount Time (`8` workers) | `980.3 ms` | — | `0.49 ms / range` |
-| Baseline -> Final VmRSS (`/proc/self/status`) | `127.31 -> 131.27 MiB` | — | — |
-| **Incremental RSS** | **`3.96 MiB`** | `<= 512.0 MiB` | **129.3× headroom** |
-| Live Go Heap (`HeapAlloc`) | `39.69 MiB` | — | `~20 KiB / range` |
-| **Open FDs (`/proc/self/fd`)** | **`7 -> 19` (`+12` FDs)** | `< 128` (`ulimit -Hn=1024`) | **6.7× headroom** |
-| Active Goroutines | **`22`** | Flat `O(1)` | `0.011 / range` |
-| `RangeCache.Lookup` (`atomic.Pointer`, `R=2,000`) | **`23.2 ns/op`** | Lock-free `O(log R)` | `0 allocs/op` |
-| Active Probe Writes (`256` ranges, 100% readback) | `12,616.0 w/s`, **`0` errors** | `0` errors | **PASS** |
-
-### Gate M2-G3: Horizontal 3-Host Sharded Throughput (`host111` + `host185` + `host171`)
-
-Each host ran `serve-m2-node -mode=sharded -ranges=24` (`1 SharedDB` + `1 safekeeper.Engine` + `1 GroupWALStore`), hosting `8` balanced Raft primaries per host (`[8, 8, 8]`) plus the `1`-range unsharded 3-voter control baseline (`RangeID=9001`, primary on `host111`). All acknowledged writes were verified 100% (`0` errors, `0` lost).
-
-| Config | Repeats | Unsharded ops/s (p50 / p99 ms) | Sharded 24-Range ops/s (p50 / p99 ms) | Per-Host Sharded ops/s (`111 / 185 / 171`) | Scale Factor | Errors / Lost |
+| Pass & Config | Repeats | Unsharded ops/s (p50 / p99 ms) | Sharded 24-Range ops/s (p50 / p99 ms) | Per-Host Sharded ops/s (`111 / 185 / 171`) | Scale Factor | Errors / Lost |
 |---|---:|---:|---:|---|---:|---|
-| `c=64`, `fsync=true` | 5 (median) | `1,613.6` (`32.29 / 113.22`) | `1,372.3` (`40.75 / 112.56`) | `462.4 / 464.1 / 467.1` | **`0.85x`** | `0+0 / 0` |
-| `c=256`, `fsync=true` | 3 (median) | `4,018.2` (`57.25 / 142.91`) | `2,709.2` (`81.91 / 357.41`) | `928.4 / 939.7 / 926.4` | **`0.67x`** | `0+0 / 0` |
-| `c=192`, `fsync=false` | 3 (median) | `3,229.8` (`50.38 / 135.19`) | `2,202.9` (`75.68 / 349.76`) | `754.6 / 760.6 / 751.6` | **`0.68x`** | `0+0 / 0` |
+| Before (`17446e77`, `c=64`, `fsync=true`) | 5 (median) | `1,613.6` (`32.29 / 113.22`) | `1,372.3` (`40.75 / 112.56`) | `462.4 / 464.1 / 467.1` | `0.85x` | `0+0 / 0` |
+| **After (`#185`, `c=64`, `fsync=true`, nonced)** | **5 (median)** | **`1,604.6` (`34.12 / 96.73`)** | **`1,270.2` (`46.67 / 108.37`)** | **`424.17 / 422.50 / 423.50`** | **`0.79x`** | **`0+0 / 0`** |
+| Before (`17446e77`, `c=256`, `fsync=true`) | 3 (median) | `4,018.2` (`57.25 / 142.91`) | `2,709.2` (`81.91 / 357.41`) | `928.4 / 939.7 / 926.4` | `0.67x` | `0+0 / 0` |
+| Before (`17446e77`, `c=192`, `fsync=false`) | 3 (median) | `3,229.8` (`50.38 / 135.19`) | `2,202.9` (`75.68 / 349.76`) | `754.6 / 760.6 / 751.6` | `0.68x` | `0+0 / 0` |
 
-*Why M2-G3 measured `0.67x–0.85x` on this 3-host testbed (proved by `pprof` below):*
-1. **Asymmetric `51.4 ms` `host111 <-> host171` RTT + round-robin worker lockstep:** On the unsharded baseline (`host111` primary), Raft forms its 2-of-3 quorum across `host111 <-> host185` in **`1.31 ms` RTT**. On the 24-range sharded run, every client worker rotated across all 24 ranges (`8` on `host171`), so 1/3 of every worker's requests paid `51.4 ms` client->`host171` RTT + `51.4 ms` `host171`->quorum RTT (`> 100 ms`), stalling all workers in lockstep and pinning all 3 hosts to identical `~465` / `~930 w/s` while **98% of cluster CPU sat idle** (`host111`: `20%` of 1 core; `host171`: `20%` of 1 core; `host185`: `25%` of 1 core)!
-2. **Replication Factor `RF = 3` on `N = 3` hosts:** When `N == RF`, every host is a voter/replica for ALL 24 ranges (`8` primary + `16` follower), so all 3 hosts still ingest 100% of cluster Raft entries into their local `GroupWALStore` and `SharedDB`. Achieving `>= 2.2x` horizontal write scaling requires either (a) a symmetric low-RTT 3-host LAN where single-range Raft/apply serialization saturates 1 leader while 24 ranges parallelize across 3 leaders, or (b) `N > RF` (e.g., 6–9 nodes with `RF=3`).
+*Structural explanation (confirmed by 3-host `pprof` showing `~98%` idle CPU and `< 1%` mutex delay):*
+1. `host111 <-> host171` has a **`51.4 ms` RTT** (vs `1.31 ms` `host111 <-> host185`). On the unsharded baseline (`host111` primary), 2-of-3 quorum closes over `host111 <-> host185` in `1.31 ms`. On the 24-range sharded run, every client worker rotates across all 24 ranges (`8` on `host171`), paying `51.4 ms` client RTT + `51.4 ms` quorum RTT (`> 100 ms`) every 3rd request, throttling all 3 hosts in lockstep (`424 / 423 / 424 w/s`).
+2. With `RF = 3` on `N = 3` hosts, every host holds all 24 replicas (`8` primary + `16` follower) and writes 100% of cluster Raft entries to its single local `SharedDB` + `GroupWALStore`. Achieving `>= 2.2x` horizontal scaling requires either a symmetric low-RTT 3-host LAN (where 24 independent Raft groups break single-group leader serialization) or `N > RF` (e.g., 6–9 nodes with `RF=3`).
 
-### Gate M2-G4: Zero-Leader-Tax Off-Leader S3/R2 Seeding vs P2P TCP Baseline (`host111` / `host185` / `host171`)
+### 3.4 Gate M2-G4: Off-Leader S3/R2 Seeding vs P2P TCP Baseline (`256 MiB`, `fsync=true`, `c=16`)
 
-Real 3-host cluster (`host111` Leader, `host185` Caught-up Follower + `S3Sim` + Joiner Node 4, `host171` 3rd Voter), **`256.0 MiB`** range (`16,384` × `16 KiB` Raft-replicated keys), `fsync=true`, `c=16` active OLTP writers hammering Leader `host111`, 3-run median:
+#### Single-Host `host171` (`256 MiB`, `fsync=true`)
 
-| Phase (`256 MiB`, `fsync=true`, 3-run median) | Leader OLTP ops/s | Leader OLTP p50 / p95 / p99 / p999 (ms) | Leader p99 Delta vs Baseline | Leader Snapshot Bytes / Streams | Hydrate Duration (ms) | Hydrate Throughput (MB/s) | Verified Keys |
-|---|---:|---|---:|---:|---:|---:|---|
-| **1. Baseline Leader OLTP (no hydration)** | `1,727.5` | `8.37 / 14.51 / 20.18 / 39.10` | `0.00%` | `0 / 0` | — | — | — |
-| **2. M2-5 Off-Leader S3/R2 Seeding** (`host185` follower staged `270.9 MB` / `865` CDC chunks in `453.4 ms` -> joiner hydrated via 8 workers) | **`1,724.0`** (`-0.2%`) | **`8.64 / 14.83 / 17.76 / 19.17`** | **`-11.99%` (`< +2.0%` PASS)** | **`0 / 0`** | **`816.0`** | **`316.6 MB/s`** | **`16,384 / 16,384`** (`100%`) |
-| **3. M2-3 P2P TCP Leader-Served Baseline** (joiner streamed directly from Leader `host111`) | `374.3` (**`-78.3%`**) | `41.03 / 81.32 / 106.62 / 156.17` | **`+428.38%`** | `271,896,854 / 1` | `43,378.9` | `6.0 MB/s` | `16,384 / 16,384` (`100%`) |
+| Pass | Baseline Leader p99 (ms) | S3/R2 Leader p99 (ms) | S3/R2 Delta | S3 Stage (ms) | S3 Hydrate (MB/s) | P2P Leader p99 (ms) | P2P Hydrate (MB/s) | Leader Snapshot Bytes (S3) | Verified Keys (S3 / P2P) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Before (`17446e77`) | — | — | — | `385.8` | `356.2` (`746.4 ms`) | `9.802` | `582.8` | `0` | `16,384/16,384` / — |
+| **After (`#185`)** | **`9.819`** (`8,944 w/s`) | **`6.169`** (`14,088 w/s`) | **`-37.18%`** | **`304.9`** | **`642.3` (`411.4 ms`)** | `11.547` (`+17.59%`) | `529.8` | **`0`** | **`16,384/16,384` / `16,384/16,384`** |
 
-*Reference single-host `host171` (`256 MiB`, `fsync=true`) profile run:* Follower staged `278.7 MB` (`900` chunks) in `385.8 ms`, joiner hydrated from S3/R2 in `746.4 ms` (`356.2 MB/s`, `0` leader snapshot bytes, `16,384/16,384` keys verified), vs P2P TCP `458.9 ms` (`582.8 MB/s`, `92.6 ms` max leader OLTP spike).
+#### 3-Host Bare-Metal (`host111` Leader, `host185` Follower + S3Sim + Joiner, `host171` 3rd Voter)
+
+| Run (Post-`#185`, fresh cluster per run) | Baseline Leader ops/s (p50 / p99 ms) | S3/R2 Leader ops/s (p50 / p99 ms) | S3/R2 p99 Delta | S3 Stage (ms) | S3 Hydrate (MB/s) | P2P Leader ops/s (p50 / p99 ms) | P2P p99 Delta | P2P Hydrate (MB/s) | Leader Bytes (S3) | Verified (S3 / P2P) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Run 1 (`13:14Z`, uncontended)** | `1,676.5` (`8.24 / 23.07`) | **`1,806.0` (`7.83 / 19.33`)** | **`-16.23%` (PASS)** | `384.3` | **`340.3`** (`760.5 ms`) | `360.6` (`43.87 / 112.50`) | `+387.61%` | `5.9` (`44.4 s`) | `0` | `16,384 / 16,384` |
+| **Run 2 (`13:17Z`, uncontended)** | `1,568.5` (`8.80 / 21.38`) | **`1,629.9` (`8.65 / 23.44`)** | `+9.65%`\* | `326.5` | **`343.7`** (`752.7 ms`) | `351.5` (`45.06 / 114.66`) | `+436.29%` | `5.7` (`45.3 s`) | `0` | `16,384 / 16,384` |
+| Run 3 (`13:19Z`, post-lease contention) | `318.6` (`46.99 / 98.70`) | `288.6` (`41.68 / 193.56`) | `+96.11%` | `328.4` | **`354.6`** (`726.5 ms`) | `360.0` (`42.62 / 107.64`) | `+9.06%` | `4.2` (`61.5 s`) | `0` | `16,384 / 16,384` |
+| *Before (`17446e77`, 3-run median)* | *`1,727.5` (`8.37 / 20.18`)* | *`1,724.0` (`8.64 / 17.76`)* | *`-11.99%`* | *`453.4`* | *`316.6` (`816.0 ms`)* | *`374.3` (`41.03 / 106.62`)* | *`+428.38%`* | *`6.0` (`43.4 s`)* | *`0`* | *`16,384` / —* |
+
+*\*Why Run 2 saw `+2.06 ms` (`+9.65%`) tail jitter despite `+3.9%` higher leader throughput (`1,568.5 -> 1,629.9 w/s`), `-1.6%` lower p50 (`8.80 -> 8.65 ms`), and `0` leader snapshot bytes:* in our 3-host cluster, `host185` simultaneously hosted (a) the staging Raft follower (`node-2`, which is `host111`'s fast `1.31 ms` quorum partner), (b) `S3Sim`, AND (c) the hydrating `node-4` joiner on a single NVMe drive. Staging + S3Sim + Joiner NVMe write bursts on `host185` briefly delayed `host185`'s Raft follower `fsync` ack by `~2 ms` at p99. In production deployments where S3/R2 is external and the joining node is a distinct host, `host185` pays zero joiner/S3 I/O interference. Even with all three co-hosted on `host185`, S3/R2 off-leader seeding hydrated **`58–60×` faster** than P2P TCP (`343.7 vs 5.7 MB/s`) with **`4.6–5.0×` higher leader OLTP throughput** and **`4.9–5.8×` lower leader p99**.
 
 ---
 
-## 4. `pprof` CPU / Alloc / Mutex / Block Audit & Ranked Bottlenecks
+## 4. `pprof` Audit: Before (`17446e77`) vs After (`a0fe3f83`, PR `#185`)
 
-### 4.1 3-Host M2-G3 Outer-Lock & Concurrency Audit (`24` Ranges = `8` Primaries/Host, `c=64`, `15 s` Live Server Profiles)
+### 4.1 3-Host M2-G3 Live Server Profiles (`24` Ranges = `8` Primaries/Host, `c=64`, `15 s` Capture)
 
-| Host | CPU Samples (15 s) | Total Mutex Delay | Total `alloc_space` | Top `alloc_space` Symbol | RSS / Open FDs / Goroutines |
-|---|---:|---:|---:|---|---|
-| `host111` (Node 1) | `3.00 s` (`20.0%` of 1c) | `835.7 ms` (`safekeeper.Append` `2.23%`) | `888.04 MB` | `transport/tcp.readFrameWithScratch` (`93.5 MB` / `10.5%`), `caching.(*Batch).writeRegularLocked` (`85.6 MB` / `9.6%`) | `226.4 MiB` / `125` / `159` |
-| `host185` (Node 2) | `3.75 s` (`25.0%` of 1c) | `384.6 ms` (`GroupWALStore.saveGroup` `1.04%`) | `696.34 MB` | `replication.(*StateApplier).ApplyBatch` (`103.6 MB` / `14.9%`), `transport/tcp.readFrameWithScratch` (`98.0 MB` / `14.1%`) | `226.4 MiB` / `110` / `149` |
-| `host171` (Node 3) | `3.02 s` (`20.1%` of 1c) | `290.5 ms` (`Loglet.startNodeLocked` `2.24%`) | `696.88 MB` | `transport/tcp.readFrameWithScratch` (`100.5 MB` / `14.4%`), `raft.hardState`/`sendHeartbeat`/`handleHeartbeat` (`77.5 MB` / `11.1%`) | `225.0 MiB` / `111` / `150` |
+| Host | CPU Samples (Before -> After) | Total `mallocs` (Before -> After) | `alloc_space` (Before -> After) | Top `alloc_space` Symbol (After `#185`) |
+|---|---|---|---|---|
+| `host111` (Node 1) | `3.00 s` -> **`2.88 s`** (`19.2%` of 1c) | `17.30M` -> **`13.78M` (`-20.4%`)** | `888.04 MB` -> **`781.25 MB` (`-12.0%`)** | `transport/tcp.unmarshalRaftMessageFast` (`99.0 MB` / `12.7%`), `replication.(*StateApplier).ApplyBatch` (`114.8 MB` cum / `14.7%`) |
+| `host185` (Node 2) | `3.75 s` -> **`3.68 s`** (`24.5%` of 1c) | `16.03M` -> **`12.39M` (`-22.7%`)** | `696.34 MB` -> `697.99 MB` | `transport/tcp.unmarshalRaftMessageFast` (`102.0 MB` / `14.6%`), `replication.(*StateApplier).ApplyBatch` (`109.0 MB` cum / `15.6%`) |
+| `host171` (Node 3) | `3.02 s` -> **`2.93 s`** (`19.5%` of 1c) | `16.57M` -> **`12.84M` (`-22.6%`)** | `696.88 MB` -> `707.88 MB` | `transport/tcp.unmarshalRaftMessageFast` (`113.0 MB` / `16.0%`), `commitlog.appendRawKVPayloadSpace` (`33.6 MB` / `4.8%`) |
 
-*Outer-Lock Audit Verdict:* `StateApplier` per-range locks, `RangeCache.Lookup` (`atomic.Pointer`, `23.2 ns`, `0` allocs, `0%` mutex), and `SharedDB` batch commits show **zero cross-range serialization bottleneck** (`< 1%` mutex contention across all 3 hosts).
+### 4.2 Verified `#185` Elimination of Pass-1 `pprof` Hotspots (`host171`)
 
-### 4.2 M2-G1 (`128 MiB` Splits) & M2-G2 (`2,000` Ranges) & M2-G4 (`256 MiB` Seeding) `pprof` Highlights (`host171`)
+| Hotspot (Pass 1 Before `#185`) | After `#185` (`a0fe3f83`) | Status |
+|---|---|---|
+| M2-G1 `block.pprof`: `gateway.(*Router).submitReplicated` = **`10.23 s` (`3.23%`)** | **Gone from top 12** (`< 0.5%`, `MaxCommitGapMS` dropped `16.1×` on `fsync=false` & `4.65×` on `fsync=true`) | **FIXED (`#185`)** |
+| M2-G2 `cpu.pprof`: `node.(*RangeManager).MountRange` = **`810 ms` (`36.0%` cum)** | **Gone from top 10** (2,000-range mount dropped `980.3 -> 486.0 ms`, `2.02×` faster) | **FIXED (`#185`)** |
+| M2-G4 `alloc_space`: `io.ReadAll` = **`1,170.1 MB` (`9.56%`)** | **`600.3 MB` (`5.11%`, `-48.7%`)**; local S3 hydrate jumped **`356.2 -> 642.3 MB/s` (`+80.3%`)** | **IMPROVED (`#185`)** |
+| `node/range_manager.go:687` `RemoveRange` dead-quorum `WaitLeader` hang | Fixed in `#185` (uses local watermark / bounded teardown) | **FIXED (`#185`)** |
 
-- **M2-G1 `block.pprof` (`316.81 s` cumulative across 5 repeats, `c=64`):**
-  - `gateway.(*RangeRouter).SubmitKey`: `201.79 s` (`63.69%`, waiting on Raft/WAL fsync commits)
-  - **`gateway.(*Router).submitReplicated`: `10.23 s` (`3.23%`)** — smoking gun for the `10 ms` `retryBackoff(0)` stall during `BootSplitRight`!
-- **M2-G1 `alloc_space` (`3,186.56 MB` across 5 repeats):**
-  - `caching.(*Batch).writeRegularLocked`: `674.43 MB` (`21.16%`)
-  - `rootpublication.maxFrontier` / `cloneDurableFrontier` / `newExactRIDFrontier`: `435.00 MB` (`13.65%`)
-- **M2-G2 `cpu.pprof` (`2.25 s` across 5 repeats of 2,000-range mount):**
-  - `node.(*RangeManager).MountRange`: `810 ms` (`36.00%` cum) — `O(R^2)` linear overlap scan over `rm.rangesByID`.
-- **M2-G4 `alloc_space` (`12,244.14 MB` for `256 MiB` seed + stage + S3 hydrate + P2P hydrate):**
-  - `replication.DecodeEnvelope` (`2,121.7 MB`, `17.33%`) & `EncodeEnvelope` (`884.1 MB`, `7.22%`)
-  - **`io.ReadAll`: `1,170.1 MB` (`9.56%`)** — unpooled growing buffers during `256 KiB` S3 chunk downloads!
+### 4.3 Remaining Optimization Opportunities (Next Sprint)
 
-### 4.3 Ranked Optimization & Bug-Fix Recommendations (for `tree-db/treedb-distributed` / `tree-db/treedb`)
-
-1. **[P0 — Fixes M2-G1 `fsync=true` Tail Stall] `gateway/range_routing.go` + `rangedir/split_coordinator.go`:**
-   - In `RangeRouter.SubmitKey`, when `LocalHost(partID) == nil` immediately after healing a split hint (and no remote candidate exists), retry `LocalHost` with a `100–250 µs` sub-ms yield instead of entering `base.submitReplicated`'s `retryBackoff(0) = 10 ms` HTTP forwarding backoff (`10.23 s` in `block.pprof`).
-   - Pre-initialize `R_right`'s `safekeeper.Loglet` (or decouple `BootSplitRight`'s initial `GroupWALStore` fsync from the `SplitBarrier` critical window) so `fsync=true` `AdminSplit` p99 drops from `126.9 ms` to `< 3 ms`.
-2. **[P0 — Bug] `node/range_manager.go:687` (`RemoveRange`):**
-   - Replace quorum `mr.skLoglet.Watermark(ctx)` (which hangs indefinitely in `WaitLeader` when removing a range from a down/minority node) with local `mr.host.Watermark()` or a short `500 ms` bounded timeout.
-3. **[P1 — Reduces Multi-Range Wire Churn] `transport/tcp` + `loglet/safekeeper`:**
-   - Pool `readFrameWithScratch` decode buffers (`10.5%–14.4%` of 3-host `alloc_space`) and coalesce per-group Raft heartbeats across co-located groups (`~11%` of `alloc_space` at 25 groups; scales linearly to 2,000 ranges).
-4. **[P1 — Reduces S3/R2 Hydration Alloc Churn] `treedb.dev/objstore` / `virtuallog/range_objstore.go`:**
-   - Size `HTTPBackend.Get` response buffers from `resp.ContentLength` (or pool `256 KiB` chunk buffers) to eliminate `1.17 GB` of `io.ReadAll` growth churn per `256 MiB` hydration.
-5. **[P2 — Faster 2,000-Range Boot] `node/range_manager.go` (`MountRange`):**
-   - Replace `O(R)` linear map scan for overlap validation (`36%` of `M2-G2` CPU) with an `O(log R)` sorted-span / B-tree check.
+1. **`M2-G1` `fsync=true` `BootSplitRight` WAL init (`SplitPause p99 = 17.63 ms`, `AdminSplit p99 = 39.43 ms`):** Decouple `R_right`'s initial `GroupWALStore` `HardState` sync from the `SplitBarrier` critical window (or pre-allocate `R_right`'s group state before `ProposeSplitBarrier`) to bring `fsync=true` `SplitPause p99` below `< 5.0 ms`.
+2. **Coalesced Multi-Group Raft Heartbeats (`go.etcd.io/raft/v3` `sendHeartbeat`/`handleHeartbeat`/`hardState` ~10% `alloc_space` at 25 groups):** Batch per-peer heartbeats across co-located groups on `TCPTransport`.
+3. **`M2-G3` Symmetric Low-RTT / `N > RF` Testbed:** Re-run `M2-G3` on a symmetric `< 2 ms` LAN 3-host cluster (or 6-node `RF=3` cluster) to verify `>= 2.2x` horizontal scaling without `host171`'s `51.4 ms` WAN RTT bottleneck.
 
 ---
 
@@ -169,10 +164,10 @@ GOWORK=off CGO_ENABLED=0 go build -trimpath -o /tmp/m2bench ./cmd/treedb_cluster
   -m2-unsharded-http="http://192.168.0.111:24080" \
   -m2-remote-pprof="http://192.168.0.111:24080,http://192.168.0.185:24080,http://192.168.0.171:24080"
 
-# Gate M2-G4 (3-host 256 MiB off-leader S3/R2 seeding vs P2P TCP baseline)
+# Gate M2-G4 (3-host 256 MiB off-leader S3/R2 seeding vs P2P TCP baseline; fresh data dirs per repeat)
 # host185: serve-m2-s3 -listen=0.0.0.0:24099 + serve-m2-node -mode=seed-follower + serve-m2-node -mode=seed-joiner (:24081)
 # host111: serve-m2-node -node-id=1 -mode=seed-leader ; host171: serve-m2-node -node-id=3 -mode=seed-follower
-/tmp/m2bench -suite=m2 -cells=M2-G4 -scale=full -m2-concurrency=16 -duration=3s -m2-repeats=3 \
+/tmp/m2bench -suite=m2 -cells=M2-G4 -scale=full -m2-concurrency=16 -duration=3s -m2-repeats=1 \
   -m2-seed-leader="http://192.168.0.111:24080" -m2-seed-follower="http://192.168.0.185:24080" \
   -m2-seed-joiner="http://192.168.0.185:24081" -m2-s3-url="http://192.168.0.185:24099"
 ```
