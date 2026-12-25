@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -290,5 +292,42 @@ func TestCLI_ServeJepsenAlreadyCancelledContext(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("serve-jepsen hung on already-cancelled context")
+	}
+}
+
+func TestCLI_SuiteM1AndM2RejectLegacyProfileFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"m1_cpuprofile", []string{"-suite=m1", "-cpuprofile=/tmp/test-m1.cpu"}},
+		{"m1_memprofile", []string{"-suite=m1", "-memprofile=/tmp/test-m1.mem"}},
+		{"m2_cpuprofile", []string{"-suite=m2", "-cpuprofile=/tmp/test-m2.cpu"}},
+		{"m2_memprofile", []string{"-suite=m2", "-memprofile=/tmp/test-m2.mem"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if code := run(tc.args); code != 2 {
+				t.Fatalf("run(%v) = %d, want exit code 2", tc.args, code)
+			}
+		})
+	}
+}
+
+func TestReadLimitedM2KVBody_RejectsOversizedPayloadWith413(t *testing.T) {
+	// Within limit succeeds with full body preserved.
+	okReq := httptest.NewRequest(http.MethodPut, "/v1/m2/kv?range_id=1&key=k", bytes.NewReader([]byte("hello")))
+	okRec := httptest.NewRecorder()
+	body, status, err := readLimitedM2KVBody(okRec, okReq, 16)
+	if err != nil || status != http.StatusOK || string(body) != "hello" {
+		t.Fatalf("within-limit body=%q status=%d err=%v, want hello/200/nil", string(body), status, err)
+	}
+
+	// Exceeding limit fails closed with HTTP 413 Request Entity Too Large.
+	bigReq := httptest.NewRequest(http.MethodPut, "/v1/m2/kv?range_id=1&key=k", bytes.NewReader(bytes.Repeat([]byte("x"), 17)))
+	bigRec := httptest.NewRecorder()
+	_, status, err = readLimitedM2KVBody(bigRec, bigReq, 16)
+	if err == nil || status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized payload status=%d err=%v, want 413 + non-nil error", status, err)
 	}
 }
