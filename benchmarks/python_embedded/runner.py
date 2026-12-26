@@ -593,40 +593,61 @@ def _resolve_cache_state(drop_caches_mode: str) -> tuple[str, str | None]:
     return state, None
 
 
+_SYSTEMD_RUN_USER_MODE: bool = False
+
+
+def _systemd_run_prefix(systemd_run: str, memory_limit_gb: int, *, user: bool) -> list[str]:
+    cmd = [systemd_run]
+    if user:
+        cmd.append("--user")
+    cmd.extend([
+        "--scope",
+        "-p",
+        f"MemoryMax={memory_limit_gb}G",
+        "-p",
+        "MemorySwapMax=0",
+        "--",
+    ])
+    return cmd
+
+
 def check_systemd_memory_limit_support(memory_limit_gb: int) -> tuple[bool, str | None]:
-    """Return ``(supported, reason)`` for ``systemd-run --scope -p MemoryMax=...``."""
+    """Return ``(supported, reason)`` for ``systemd-run [--user] --scope -p MemoryMax=...``."""
+    global _SYSTEMD_RUN_USER_MODE
+    _SYSTEMD_RUN_USER_MODE = False
     if sys.platform != "linux":
         return False, f"--memory-limit-gb={memory_limit_gb} requires Linux systemd/cgroup v2 delegation (host OS is {sys.platform})"
     systemd_run = shutil.which("systemd-run")
     if not systemd_run:
         return False, "systemd-run is not available on PATH"
-    try:
-        proc = subprocess.run(
-            [
-                systemd_run,
-                "--scope",
-                "-p",
-                f"MemoryMax={memory_limit_gb}G",
-                "-p",
-                "MemorySwapMax=0",
-                "--",
-                sys.executable,
-                "-E",
-                "-s",
-                "-c",
-                "pass",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            return False, f"systemd-run cgroup v2 delegation unavailable: {err}"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, f"systemd-run probe failed: {exc}"
-    return True, None
+    # Try system scope first when running as root; otherwise prefer rootless --user
+    # scope delegation and fall back to system scope.
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    candidate_modes = (False, True) if is_root else (True, False)
+    last_err = ""
+    for use_user in candidate_modes:
+        try:
+            proc = subprocess.run(
+                [
+                    *_systemd_run_prefix(systemd_run, memory_limit_gb, user=use_user),
+                    sys.executable,
+                    "-E",
+                    "-s",
+                    "-c",
+                    "pass",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                _SYSTEMD_RUN_USER_MODE = use_user
+                return True, None
+            last_err = (proc.stderr or proc.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_err = str(exc)
+    return False, f"systemd-run cgroup v2 delegation unavailable: {last_err}"
 
 
 def _make_skipped_result(
@@ -1736,13 +1757,7 @@ def _build_worker_cmd(
 
     if use_systemd and args.memory_limit_gb is not None:
         return [
-            "systemd-run",
-            "--scope",
-            "-p",
-            f"MemoryMax={int(args.memory_limit_gb)}G",
-            "-p",
-            "MemorySwapMax=0",
-            "--",
+            *_systemd_run_prefix("systemd-run", int(args.memory_limit_gb), user=_SYSTEMD_RUN_USER_MODE),
             *base_cmd,
         ]
     return base_cmd
