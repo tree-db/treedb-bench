@@ -11639,10 +11639,12 @@
     "[tie-sensitive] Parity mismatch for treedb query Q38: raw rows differ beyond tolerance (expected duckdb=391f4f6fd8343d4e258bd89e8c7d26dd5be5cbe9145bfd4c08b38a765368dfa9 rows=10, got treedb=e30d1491216852c47287c5860fbb43ea603b8104bbd4c0a9b5e101a62a90adfa rows=10)",
     "[tie-sensitive] Parity mismatch for treedb query Q39: raw rows differ beyond tolerance (expected duckdb=5e9ab8306c1b369b0f4c297dac63eef3f6aeef036614d0633c11f314b5b620d6 rows=10, got treedb=90525c20bf189c747ffe99501fc4ad5de1bc9d23dba349009fa37518d2b9d9e4 rows=10)",
     "[tie-sensitive] Parity mismatch for treedb query Q40: raw rows differ beyond tolerance (expected duckdb=c8f44584ef94c0876aa1c8d624f68f7015bf8f1708f286efe0910dec7b374beb rows=10, got treedb=a478309a2770f0efb4fcb2808ee96cd738c9960e8c831a02433a1dd65404f555 rows=10)",
-    "Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root."
+    "Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root.",
+    "Tuned Go runtime soft limit: run with GOMEMLIMIT=2800MiB (70% of 4 GiB) against pre-built compacted Stage 2 DB; without GOMEMLIMIT, Go's default GC lets cb-10m Stage 3A reach ~4.9 GiB RSS and OOM under MemoryMax=4G, MemorySwapMax=0."
   ],
   "retained_evidence_eligible": true,
   "parity_status": "passed",
   "parity_error": null,
-  "missing_coverage": []
+  "missing_coverage": [],
+  "repro_commands": []
 }

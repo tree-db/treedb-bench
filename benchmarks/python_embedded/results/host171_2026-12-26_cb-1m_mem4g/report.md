@@ -83,6 +83,11 @@ _No results recorded for this stage in this run._
 ## Reproduction Commands
 
 ```sh
+# 1. Prepare compacted Stage 1+2 DBs under $OUT_PREP/work:
+/home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-1m --engines duckdb,polars,treedb --stages 1,2 --drop-caches auto --parquet /home/mikers/pybench-b6/data/hits_cb-1m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m && \
+mkdir -p /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g && \
+ln -sfn /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m/work /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g/work && \
+# 2. Run 4 GiB cgroup v2 capped Stage 3A (reopening prepared read_only_v1 store):
 /home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-1m --engines duckdb,polars,treedb --stages 3a --queries all --tries 3 --drop-caches auto --memory-limit-gb 4 --require-memory-limit --parquet /home/mikers/pybench-b6/data/hits_cb-1m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g
 
 /home/mikers/b9-v0125/venv/bin/python -E -s benchmarks/python_embedded/report.py --input /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g

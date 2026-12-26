@@ -69,29 +69,5 @@
     "polars__stage_3a_queries.json",
     "treedb__stage_3a_queries.json"
   ],
-  "command": [
-    "/home/mikers/b9-v0125/venv/bin/python",
-    "-E",
-    "-s",
-    "/home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py",
-    "--tier",
-    "cb-1m",
-    "--engines",
-    "duckdb,polars,treedb",
-    "--stages",
-    "3a",
-    "--queries",
-    "all",
-    "--tries",
-    "3",
-    "--drop-caches",
-    "auto",
-    "--memory-limit-gb",
-    "4",
-    "--require-memory-limit",
-    "--parquet",
-    "/home/mikers/pybench-b6/data/hits_cb-1m.parquet",
-    "--out",
-    "/home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g"
-  ]
+  "command": "# 1. Prepare compacted Stage 1+2 DBs under $OUT_PREP/work:\n/home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-1m --engines duckdb,polars,treedb --stages 1,2 --drop-caches auto --parquet /home/mikers/pybench-b6/data/hits_cb-1m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m && \\\nmkdir -p /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g && \\\nln -sfn /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m/work /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g/work && \\\n# 2. Run 4 GiB cgroup v2 capped Stage 3A (reopening prepared read_only_v1 store):\n/home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-1m --engines duckdb,polars,treedb --stages 3a --queries all --tries 3 --drop-caches auto --memory-limit-gb 4 --require-memory-limit --parquet /home/mikers/pybench-b6/data/hits_cb-1m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-1m_mem4g"
 }

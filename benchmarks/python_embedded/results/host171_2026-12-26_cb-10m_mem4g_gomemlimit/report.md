@@ -72,11 +72,17 @@ _No results recorded for this stage in this run._
 - [tie-sensitive] Parity mismatch for treedb query Q39: raw rows differ beyond tolerance (expected duckdb=5e9ab8306c1b369b0f4c297dac63eef3f6aeef036614d0633c11f314b5b620d6 rows=10, got treedb=90525c20bf189c747ffe99501fc4ad5de1bc9d23dba349009fa37518d2b9d9e4 rows=10)
 - [tie-sensitive] Parity mismatch for treedb query Q40: raw rows differ beyond tolerance (expected duckdb=c8f44584ef94c0876aa1c8d624f68f7015bf8f1708f286efe0910dec7b374beb rows=10, got treedb=a478309a2770f0efb4fcb2808ee96cd738c9960e8c831a02433a1dd65404f555 rows=10)
 - Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root.
+- Tuned Go runtime soft limit: run with GOMEMLIMIT=2800MiB (70% of 4 GiB) against pre-built compacted Stage 2 DB; without GOMEMLIMIT, Go's default GC lets cb-10m Stage 3A reach ~4.9 GiB RSS and OOM under MemoryMax=4G, MemorySwapMax=0.
 
 ## Reproduction Commands
 
 ```sh
-/home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-10m --engines duckdb,polars,treedb --stages 3a --queries all --tries 3 --drop-caches auto --memory-limit-gb 4 --require-memory-limit --parquet /home/mikers/pybench-b6/data/hits_cb-10m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit
+# 1. Prepare compacted Stage 1+2 DBs under $OUT_PREP/work:
+/home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-10m --engines duckdb,polars,treedb --stages 1,2 --drop-caches auto --parquet /home/mikers/pybench-b6/data/hits_cb-10m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m && \
+mkdir -p /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit && \
+ln -sfn /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m/work /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit/work && \
+# 2. Run 4 GiB cgroup v2 capped Stage 3A with GOMEMLIMIT=2800MiB (reopening prepared read_only_v1 store):
+GOMEMLIMIT=2800MiB /home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-10m --engines duckdb,polars,treedb --stages 3a --queries all --tries 3 --drop-caches auto --memory-limit-gb 4 --require-memory-limit --parquet /home/mikers/pybench-b6/data/hits_cb-10m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit
 
 /home/mikers/b9-v0125/venv/bin/python -E -s benchmarks/python_embedded/report.py --input /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit
 ```

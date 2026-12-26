@@ -18,3 +18,4 @@ Mem:            30Gi       4.3Gi       3.5Gi       117Mi        23Gi        26Gi
 Swap:          8.0Gi       2.5Gi       5.5Gi
 NAME      TYPE SIZE USED PRIO
 /swap.img file   8G 2.5G   -1
+env_override: GOMEMLIMIT=2800MiB (required for Go GC inside MemoryMax=4G, MemorySwapMax=0; default unconstrained Go runtime OOMs at ~4.9 GiB RSS)

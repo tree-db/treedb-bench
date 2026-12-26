@@ -514,7 +514,8 @@
     }
   ],
   "caveats": [
-    "Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root."
+    "Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root.",
+    "Tuned Go runtime soft limit: run with GOMEMLIMIT=2800MiB (70% of 4 GiB) against pre-built compacted Stage 2 DB; without GOMEMLIMIT, Go's default GC lets cb-10m Stage 3A reach ~4.9 GiB RSS and OOM under MemoryMax=4G, MemorySwapMax=0."
   ],
   "metadata": {
     "worker_pid": 2890097,
@@ -3855,6 +3856,7 @@
           ]
         ]
       }
-    }
+    },
+    "gomemlimit": "2800MiB"
   }
 }
