@@ -31,7 +31,7 @@ import (
 const (
 	KeySize             = 24
 	ValueSize           = 1024
-	minCompactValueSize = 26
+	minCompactValueSize = 28
 	DefaultTau          = 512
 	DefaultPPtr         = 12
 	DefaultPageBytes    = 4096
@@ -206,6 +206,9 @@ func ParseProcIO(r io.Reader) (ProcIO, error) {
 	}
 	return out, nil
 }
+
+// readSelfProcIOFn is a package-local hook for deterministic I/O accounting tests.
+var readSelfProcIOFn = ReadSelfProcIO
 
 // ReadSelfProcIO reads /proc/self/io on Linux, returning zero stats on non-Linux.
 func ReadSelfProcIO() (ProcIO, bool, error) {
@@ -699,11 +702,21 @@ func payloadContainsKeyID(val []byte, keyID uint64, valSize int) bool {
 		}
 		return string(val[off:off+len(wantID)]) == wantID
 	}
-	if len(val) < minCompactValueSize {
+	wantPrefix := fmt.Sprintf("k:%012d|v:", keyID)
+	if !bytes.HasPrefix(val, []byte(wantPrefix)) {
 		return false
 	}
-	wantPrefix := fmt.Sprintf("k:%012d|v:", keyID)
-	return bytes.HasPrefix(val, []byte(wantPrefix)) && val[minCompactValueSize-1] == '|'
+	rest := val[len(wantPrefix):]
+	sep := bytes.IndexByte(rest, '|')
+	if sep < 1 {
+		return false
+	}
+	for _, b := range rest[:sep] {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifyEntry stores the expected final version of a sampled present key.
@@ -1392,7 +1405,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		prevPebbleMetrics = m
 	}
 
-	ioStart, ioValid, err := ReadSelfProcIO()
+	ioStart, ioValid, err := readSelfProcIOFn()
 	if err != nil {
 		return OverwriteResult{}, err
 	}
@@ -1499,7 +1512,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 	logicalLive := cfg.Keys * uint64(KeySize+valSize)
 	logicalWritten := cfg.WOps * uint64(KeySize+valSize)
 
-	ioPre, _, err := ReadSelfProcIO()
+	ioPre, _, err := readSelfProcIOFn()
 	if err != nil {
 		return OverwriteResult{}, err
 	}
@@ -1525,7 +1538,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 				return OverwriteResult{}, fmt.Errorf("treedb CompactStorage: %w", err)
 			}
 			compactElapsed = time.Since(tCompactStart).Seconds()
-			ioPost, _, err := ReadSelfProcIO()
+			ioPost, _, err := readSelfProcIOFn()
 			if err != nil {
 				return OverwriteResult{}, err
 			}
@@ -1537,7 +1550,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 			}
 			h.waitPebbleCompactions(180 * time.Second)
 			compactElapsed = time.Since(tCompactStart).Seconds()
-			ioPost, _, err := ReadSelfProcIO()
+			ioPost, _, err := readSelfProcIOFn()
 			if err != nil {
 				return OverwriteResult{}, err
 			}
@@ -1551,7 +1564,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 	}
 
 	// Re-measure /proc/self/io after Close so any close-time flush/sync bytes are accounted.
-	ioFinal, _, err := ReadSelfProcIO()
+	ioFinal, _, err := readSelfProcIOFn()
 	if err != nil {
 		return OverwriteResult{}, err
 	}

@@ -349,6 +349,39 @@ func TestPayloadFormatRoundTripAllSizes(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify compact payload verification across 8-digit and >8-digit uint32 versions (up to math.MaxUint32).
+	versions := []uint32{0, 42, 99999999, 100000000, math.MaxUint32}
+	for _, sz := range []int{64, 128} {
+		for _, ver := range versions {
+			v := fillPayload(make([]byte, sz), 987654321, ver, sz)
+			if len(v) != sz {
+				t.Fatalf("sz=%d ver=%d: len=%d want %d", sz, ver, len(v), sz)
+			}
+			if !payloadContainsKeyID(v, 987654321, sz) {
+				t.Fatalf("sz=%d ver=%d: payloadContainsKeyID returned false for valid payload %q", sz, ver, string(v))
+			}
+			if payloadContainsKeyID(v, 987654322, sz) {
+				t.Fatalf("sz=%d ver=%d: payloadContainsKeyID matched wrong keyID", sz, ver)
+			}
+		}
+
+		// Reject non-digit version bytes and missing version terminator.
+		badNonDigit := append([]byte(nil), fillPayload(make([]byte, sz), 123, 42, sz)...)
+		badNonDigit[18] = 'x'
+		if payloadContainsKeyID(badNonDigit, 123, sz) {
+			t.Fatalf("sz=%d: payloadContainsKeyID accepted non-digit version byte", sz)
+		}
+		badNoPipe := append([]byte(nil), fillPayload(make([]byte, sz), 123, 42, sz)...)
+		for i := len(fmt.Sprintf("k:%012d|v:", 123)); i < len(badNoPipe); i++ {
+			if badNoPipe[i] == '|' {
+				badNoPipe[i] = '_'
+			}
+		}
+		if payloadContainsKeyID(badNoPipe, 123, sz) {
+			t.Fatalf("sz=%d: payloadContainsKeyID accepted payload missing version terminator '|'", sz)
+		}
+	}
 }
 
 func TestColdScanAndColdPointSeparation(t *testing.T) {
@@ -517,9 +550,34 @@ func TestRunOverwritePreVsPostCompactPreservationTreeDB(t *testing.T) {
 	owCfg.VerifyManifest = manifestPath
 	owCfg.FullCompact = true
 
+	// Stub readSelfProcIOFn with distinct monotonic ProcIO snapshots across:
+	// [0] ioStart (post-Open), [1] ioPre (post-Checkpoint, pre-CompactStorage),
+	// [2] ioPost (post-CompactStorage), [3] ioFinal (post-Close).
+	// This strictly proves ProcIOPreCompact retains [1]-[0] and is never overwritten by [3]-[0].
+	origReadProcIO := readSelfProcIOFn
+	t.Cleanup(func() { readSelfProcIOFn = origReadProcIO })
+	samples := []ProcIO{
+		{WriteBytes: 1000, SysCW: 10},
+		{WriteBytes: 5000, SysCW: 50},
+		{WriteBytes: 12000, SysCW: 120},
+		{WriteBytes: 15000, SysCW: 150},
+	}
+	sampleIdx := 0
+	readSelfProcIOFn = func() (ProcIO, bool, error) {
+		if sampleIdx >= len(samples) {
+			return ProcIO{}, false, fmt.Errorf("unexpected ReadSelfProcIO call #%d", sampleIdx+1)
+		}
+		s := samples[sampleIdx]
+		sampleIdx++
+		return s, true, nil
+	}
+
 	owRes, err := RunOverwrite(owCfg)
 	if err != nil {
 		t.Fatalf("RunOverwrite: %v", err)
+	}
+	if sampleIdx != len(samples) {
+		t.Fatalf("readSelfProcIOFn called %d times, want %d", sampleIdx, len(samples))
 	}
 	if _, stillSet := os.LookupEnv(envDisableCheckpointAutoVacuum); stillSet {
 		t.Fatalf("%s leaked after RunOverwrite", envDisableCheckpointAutoVacuum)
@@ -534,20 +592,31 @@ func TestRunOverwritePreVsPostCompactPreservationTreeDB(t *testing.T) {
 	if owRes.TotalOpsPerSec > owRes.OpsPerSec+1e-6 {
 		t.Fatalf("expected TotalOpsPerSec (%.2f) <= OpsPerSec (%.2f)", owRes.TotalOpsPerSec, owRes.OpsPerSec)
 	}
-	if owRes.ProcIOValid {
-		// Post-compact write_bytes must be >= pre-compact write_bytes and must not overwrite pre-compact
-		// with post-compact when compaction performs additional disk writes.
-		if owRes.ProcIOPostCompact.WriteBytes < owRes.ProcIOPreCompact.WriteBytes {
-			t.Fatalf("ProcIOPostCompact.WriteBytes (%d) < ProcIOPreCompact.WriteBytes (%d)",
-				owRes.ProcIOPostCompact.WriteBytes, owRes.ProcIOPreCompact.WriteBytes)
-		}
-		if owRes.WAPhysicalPost < owRes.WAPhysicalPre {
-			t.Fatalf("WAPhysicalPost (%.4f) < WAPhysicalPre (%.4f)", owRes.WAPhysicalPost, owRes.WAPhysicalPre)
-		}
-		if owRes.ProcIOPostCompact.SysCW < owRes.ProcIOPreCompact.SysCW {
-			t.Fatalf("ProcIOPostCompact.SysCW (%d) < ProcIOPreCompact.SysCW (%d)",
-				owRes.ProcIOPostCompact.SysCW, owRes.ProcIOPreCompact.SysCW)
-		}
+	if !owRes.ProcIOValid {
+		t.Fatalf("expected ProcIOValid=true with stubbed proc IO")
+	}
+	const wantPreWrite uint64 = 4000
+	const wantPreSysCW uint64 = 40
+	const wantPostWrite uint64 = 14000
+	const wantPostSysCW uint64 = 140
+	if owRes.ProcIOPreCompact.WriteBytes != wantPreWrite || owRes.ProcIOPreCompact.SysCW != wantPreSysCW {
+		t.Fatalf("ProcIOPreCompact=(write=%d, syscw=%d), want (write=%d, syscw=%d) — pre-compact sample must not be overwritten by post-compact/close I/O",
+			owRes.ProcIOPreCompact.WriteBytes, owRes.ProcIOPreCompact.SysCW, wantPreWrite, wantPreSysCW)
+	}
+	if owRes.ProcIOPostCompact.WriteBytes != wantPostWrite || owRes.ProcIOPostCompact.SysCW != wantPostSysCW {
+		t.Fatalf("ProcIOPostCompact=(write=%d, syscw=%d), want (write=%d, syscw=%d)",
+			owRes.ProcIOPostCompact.WriteBytes, owRes.ProcIOPostCompact.SysCW, wantPostWrite, wantPostSysCW)
+	}
+	wantWAPre := float64(wantPreWrite) / float64(owRes.LogicalBytes)
+	wantWAPost := float64(wantPostWrite) / float64(owRes.LogicalBytes)
+	if math.Abs(owRes.WAPhysicalPre-wantWAPre) > 1e-12 {
+		t.Fatalf("WAPhysicalPre=%.12f want %.12f", owRes.WAPhysicalPre, wantWAPre)
+	}
+	if math.Abs(owRes.WAPhysicalPost-wantWAPost) > 1e-12 {
+		t.Fatalf("WAPhysicalPost=%.12f want %.12f", owRes.WAPhysicalPost, wantWAPost)
+	}
+	if !(owRes.WAPhysicalPost > owRes.WAPhysicalPre) {
+		t.Fatalf("expected WAPhysicalPost (%.6f) > WAPhysicalPre (%.6f)", owRes.WAPhysicalPost, owRes.WAPhysicalPre)
 	}
 	// Verify no nonexistent treedb.twig.* or treedb.checkpoint.* keys are invented, and checkpoint stats are captured.
 	sawCacheCheckpoint := false
