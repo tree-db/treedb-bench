@@ -518,7 +518,7 @@
   ],
   "caveats": [
     "Stage 1 Parquet load is skipped_unsupported on go_control (cmd/clickbench_treedb is TSV-only; runs -skip-load on Stage 2 compacted DB dir).",
-    "Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen (TREEDB_COLUMN_BLOCK_CACHE_MB=512, GOMEMLIMIT=8GiB, -max-memory-gb=8); differs from Python Stage 3A reopen mode (read_only_v1) and omits canonical result SHA-256 digests, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.",
+    "Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen (TREEDB_COLUMN_BLOCK_CACHE_MB=512, GOMEMLIMIT=8GiB, -max-memory-gb=8); reopen mode and result validation (no canonical SHA-256 digests) may differ from Python Stage 3A, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.",
     "cmd/clickbench_treedb reports row counts and timings without canonical result SHA-256 digests.",
     "Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root."
   ],

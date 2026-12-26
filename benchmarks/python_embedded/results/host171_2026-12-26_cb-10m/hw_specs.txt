@@ -20,4 +20,4 @@ NAME      TYPE SIZE USED PRIO
 /swap.img file   8G 2.5G   -1
 parquet_file: hits_cb-10m.parquet (first 10000000 rows of ClickBench hits.parquet via datasets.build_prefix_slice)
 parquet_sha256: 1b4770a9d49e497bd167c9dcf4e4638b682cccde5bda72a3a18b5c0fc3cb3968
-go_control_build: git -C treedb-bench checkout e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f && go build -trimpath -o clickbench_treedb ./cmd/clickbench_treedb
+go_control_build: git -C treedb-bench checkout e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f && go -C treedb-bench build -trimpath -o ../clickbench_treedb ./cmd/clickbench_treedb

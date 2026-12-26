@@ -295,7 +295,7 @@ def normalize_control_report(
 
     caveats = [
         "Stage 1 Parquet load is skipped_unsupported on go_control (cmd/clickbench_treedb is TSV-only; runs -skip-load on Stage 2 compacted DB dir).",
-        f"Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen ({budget_desc}); differs from Python Stage 3A reopen mode (read_only_v1) and omits canonical result SHA-256 digests, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.",
+        f"Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen ({budget_desc}); reopen mode and result validation (no canonical SHA-256 digests) may differ from Python Stage 3A, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.",
         "cmd/clickbench_treedb reports row counts and timings without canonical result SHA-256 digests.",
     ]
 
