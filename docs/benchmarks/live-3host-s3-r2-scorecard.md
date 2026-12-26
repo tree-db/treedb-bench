@@ -23,29 +23,29 @@ Measured baseline ICMP RTT (10 packets, 100 ms interval, prior to benchmark exec
 ## Object-Store & Cloudflare R2 Provenance
 
 - **Cloudflare R2 Status:** `INFRASTRUCTURE_UNAVAILABLE (external R2 bucket grant; TREEDB_R2_TEST_URI unset across laptop and host111; production buckets are strictly untouched)`.
-- **Live Cross-Host Object-Store Endpoint:** Cells `L2` and `L3` exercised live cross-host S3-compatible HTTP (`treedb_cluster_bench serve-m2-s3 -listen 0.0.0.0:26099` on `host171`, `-put-latency=0s -get-latency=0s`) accessed over the physical `host111 <-> host171` network (`http://192.168.0.171:26099`, prefix `live3host` and DR prefix `live3host-dr`).
+- **Live Cross-Host Object-Store Endpoint:** Cells `L2` and `L3` exercised live cross-host S3-compatible HTTP (`treedb_cluster_bench serve-m2-s3 -listen 0.0.0.0:26099` running `clusterbench.S3SimHandler` on `host171` with `-put-latency=0s -get-latency=0s`) accessed over the physical `host111 <-> host171` network (`http://192.168.0.171:26099`, prefix `live3host` and DR prefix `live3host-dr`).
 
 ---
 
 ## Cell L1: 3-Host mTLS 1.3 Cluster, Locality/Clock Health, Multi-Protocol Writes & Failover
 
 - **Topology:** 3 standalone `treedb-node -mode=selfhosted` processes on `host111`, `host171`, and `host185` with strict mTLS 1.3 (`-tls-require-client-cert`), real WAL fsync (`-disable-wal-sync=false`), `-clock-source=ntp -clock-max-offset=250ms`, and explicit `-locality` labels.
-- **Health & Clock Verification (`/healthz` over mTLS 1.3):**
-  - `https://192.168.0.111:26181`: `locality="region=us-east,zone=us-east-1a"`, `clock_source="ntp"`, `clock_fenced=false`, RTT `1.27 ms`
-  - `https://192.168.0.171:26182`: `locality="region=eu-west,zone=eu-west-1a"`, `clock_source="ntp"`, `clock_fenced=false`, RTT `20.84 ms`
-  - `https://192.168.0.185:26183`: `locality="region=us-east,zone=us-east-1b"`, `clock_source="ntp"`, `clock_fenced=false`, RTT `12.51 ms`
-- **Serial 1-Client Durable Quorum Writes (100 ops per wire protocol, 0 errors, fsync ON, mTLS 1.3):**
+- **Health, Node ID & Clock Verification (`/healthz` + `/admin/status` over mTLS 1.3):**
+  - `https://192.168.0.111:26181` (Node 1): `locality="region=us-east,zone=us-east-1a"`, `clock_source="ntp"`, `clock_fenced=false`, RTT `1.27 ms`
+  - `https://192.168.0.171:26182` (Node 2): `locality="region=eu-west,zone=eu-west-1a"`, `clock_source="ntp"`, `clock_fenced=false`, RTT `21.67 ms`
+  - `https://192.168.0.185:26183` (Node 3): `locality="region=us-east,zone=us-east-1b"`, `clock_source="ntp"`, `clock_fenced=false`, RTT `15.55 ms`
+- **Serial 1-Client Durable Quorum Writes (100 ops across the three database wire protocols plus HTTP KV, 0 errors, fsync ON, mTLS 1.3):**
 
-| Wire Protocol | Ops | Errors | Throughput (ops/s) | Min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+| Endpoint | Ops | Errors | Throughput (ops/s) | Min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `http_kv` (`PUT /kv/...`) | 100 | 0 | `143.7` | `2.79` | `5.19` | `15.08` | `25.43` | `41.15` |
-| `nativewire` (`InsertBatch`, `AckRaftCommitted`) | 100 | 0 | `162.5` | `2.38` | `5.59` | `11.15` | `13.95` | `17.23` |
-| `pgwire` (`INSERT` + `SELECT` verify) | 100 | 0 | `141.5` | `2.15` | `5.96` | `14.72` | `30.93` | `34.13` |
-| `mongo_gateway` (`insert` + `find` verify) | 100 | 0 | `150.6` | `2.57` | `5.40` | `13.16` | `24.08` | `37.80` |
+| `http_kv` (`PUT /kv/...`) | 100 | 0 | `161.1` | `3.11` | `5.22` | `10.65` | `17.05` | `17.42` |
+| `nativewire` (`InsertBatch`, `AckRaftCommitted`) | 100 | 0 | `159.1` | `2.48` | `5.14` | `12.53` | `18.53` | `23.03` |
+| `pgwire` (`INSERT` + `SELECT` verify) | 100 | 0 | `140.1` | `2.93` | `6.05` | `15.39` | `23.43` | `32.28` |
+| `mongo_gateway` (`insert` `n=1` + `find` `firstBatch` verify) | 100 | 0 | `154.3` | `2.82` | `5.58` | `12.41` | `15.69` | `20.09` |
 
-- **Live Leadership Transfer & Graceful Drain:**
-  - `POST /admin/transfer-leader` (3 live cross-host repeats): `[14.449, 0.238, 0.156] ms`, median **`0.238 ms`**.
-  - `POST /admin/drain` (graceful primary handoff): **`86.189 ms`** (`admin_drain_verified=true`).
+- **Live Rotating Leadership Transfer & Graceful Drain (idle control-plane RPCs, 0 concurrent foreground writers):**
+  - `POST /admin/transfer-leader` (3 distinct rotating cross-host Raft leadership hops `1 -> 2 -> 3 -> 1`, verifying `LeaderID == TargetNodeID` on every hop): `[12.625, 9.856, 8.199] ms`, median **`9.856 ms`**.
+  - `POST /admin/drain` (graceful primary handoff across physical hosts): **`144.144 ms`** (`admin_drain_verified=true`).
   - Post-failover durable KV write on the new active primary: **PASS** (`post_failover_write_pass=true`).
 
 ---
@@ -54,10 +54,10 @@ Measured baseline ICMP RTT (10 packets, 100 ms interval, prior to benchmark exec
 
 - **Topology:** Standalone `treedb-node -mode=cloud-cold -role=query-only -query-database=livebench` on `host111` lazily mounting 48 MVCC analytical/vector documents published to `http://192.168.0.171:26099` (`live3host/branches/livebench/ranges/range-1/manifest.json`).
 
-| Operation | Cold Latency (ms) | Warm p50 (ms, n=10) | Warm p99 (ms, n=10) | Verification |
+| Operation | Cold / First-Call (ms) | Warm p50 (ms, n=10) | Warm p99/Max (ms, n=10) | Verification |
 |---|---:|---:|---:|---|
-| `POST /v1/query/plan` (`GROUP BY category`, `SUM`, `COUNT`) | `256.22` | `0.21` | `0.58` | `3` category groups returned accurately |
-| `POST /v1/query/hybrid` (BM25 + cosine vector top-3) | `0.91` | `0.35` | `0.49` | `top1 = row/000`, `id_b64 = true` |
+| `POST /v1/query/plan` (`GROUP BY category`, `SUM`, `COUNT`) | `494.60` (initial snapshot mount) | `0.25` | `0.73` | 3 ordered category groups (`compute`, `network`, `storage`) validated on cold + all 10 warm calls |
+| `POST /v1/query/hybrid` (BM25 + cosine vector top-3) | `0.85` (post-mount first call) | `0.31` | `0.92` | 3 hits returned; `top1 = row/000`, decoded `id_b64 == "row/000"` validated on cold + all 10 warm calls |
 
 - **Strict Read-Only Isolation Proof:**
   - `oltp_primary_rpcs = 0`, `wal_bytes_written = 0`, `raft_votes = 0`.
@@ -71,9 +71,9 @@ Measured baseline ICMP RTT (10 packets, 100 ms interval, prior to benchmark exec
 
 | Operation | Latency / RTO (ms) | Verification |
 |---|---:|---|
-| `CLONE DATABASE prod TO staging_... AS OF SYSTEM TIME ...;` | `214.41` | Zero data-blob bytes copied (`clone_zero_data_copied = true`); duplicate target rejected with SQLSTATE `42P04` |
+| `CLONE DATABASE prod TO staging_... AS OF SYSTEM TIME ...;` | `36.96` | Empirically verified `clone_new_data_blobs = 0` via before/after `objects/` listing on `host171:26099` (`clone_zero_data_copied = true`); duplicate target rejected with SQLSTATE `42P04` |
 | `treedb-controlplane dr-recover -config dr.json -dry-run` | — | `dr_dry_run_ok = true`, `1` range validated, zero secrets in `argv` |
-| `treedb-controlplane dr-recover -config dr.json -dry-run=false` | `280.33` | `dr_cutover_ok = true`, `1` range restored cleanly from cross-host S3 HTTP |
+| `treedb-controlplane dr-recover -config dr.json -dry-run=false` | `192.66` | `dr_cutover_ok = true`, `1` range restored cleanly from cross-host S3 HTTP |
 
 ---
 
@@ -84,11 +84,11 @@ Measured baseline ICMP RTT (10 packets, 100 ms interval, prior to benchmark exec
 
 | Region Endpoint | Writes | Min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Notes |
 |---|---:|---:|---:|---:|---:|---|
-| `us-east` (`host111:26481`) | 50 | `2.54` | `3.02` | `6.44` | `8.29` | Driver co-located on `host111`; pure local TreeDB WAL commit (0 WAN hops) |
-| `eu-west` (`host171:26482`) | 50 | `3.02` | `7.53` | `19.21` | `162.01` | Driver on `host111` crossing physical `host111 <-> host171` link to `eu-west` |
+| `us-east` (`host111:26481`) | 50 | `2.20` | `2.30` | `5.11` | `5.76` | Driver co-located on `host111`; pure local TreeDB WAL commit (0 WAN hops) |
+| `eu-west` (`host171:26482`) | 50 | `2.75` | `6.61` | `25.93` | `189.70` | Driver on `host111` crossing physical `host111 <-> host171` wireless link to `eu-west` |
 
 - **Cross-Host Convergence & Anti-Entropy:**
-  - Full bidirectional convergence to identical 256-bucket Range Merkle root across both hosts: **`177.79 ms`** (`merkle_roots_match = true`).
+  - Verified every expected peer acknowledged the highest sequence written in this run (`maxSeqByRegion`) AND both nodes returned identical non-empty 256-bucket Range Merkle root digests: **`23.62 ms`** (`merkle_roots_match = true`).
   - Echo loops suppressed: `0` (`echoes_suppressed_sum = 0`); Merkle repair errors: `0` (`repair_errors_sum = 0`).
 
 ---

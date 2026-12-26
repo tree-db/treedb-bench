@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ type Live3HostConfig struct {
 	Nodes           []string
 	PartitionID     string
 	PGAddr          string
+	ClonePGAddr     string
 	MongoAddr       string
 	NativeAddr      string
 	QueryOnlyURL    string
@@ -124,6 +126,8 @@ type Live3HostL3Res struct {
 	CloneLatencyMs       float64 `json:"clone_latency_ms"`
 	CloneDuplicate42P04  bool    `json:"clone_duplicate_42p04"`
 	CloneZeroDataCopied  bool    `json:"clone_zero_data_copied"`
+	CloneNewDataBlobs    int     `json:"clone_new_data_blobs"`
+	DRSkipped            bool    `json:"dr_skipped,omitempty"`
 	DRDryRunOK           bool    `json:"dr_dry_run_ok"`
 	DRDryRunRanges       int     `json:"dr_dry_run_ranges"`
 	DRCutoverOK          bool    `json:"dr_cutover_ok"`
@@ -359,6 +363,7 @@ func RunLive3HostSuite(ctx context.Context, cfg Live3HostConfig) (*Live3HostRepo
 	if err != nil {
 		return nil, err
 	}
+	defer httpCli.CloseIdleConnections()
 
 	rep := &Live3HostReport{
 		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
@@ -414,8 +419,13 @@ func RunLive3HostSuite(ctx context.Context, cfg Live3HostConfig) (*Live3HostRepo
 }
 
 func buildLive3HostClients(cfg Live3HostConfig) (*tls.Config, *http.Client, error) {
+	hasCert := strings.TrimSpace(cfg.TLSCert) != ""
+	hasKey := strings.TrimSpace(cfg.TLSKey) != ""
+	if hasCert != hasKey {
+		return nil, nil, errors.New("live3host: -live-tls-cert and -live-tls-key must either both be set or both be empty")
+	}
 	var tlsCfg *tls.Config
-	if strings.TrimSpace(cfg.TLSCA) != "" || strings.TrimSpace(cfg.TLSCert) != "" {
+	if strings.TrimSpace(cfg.TLSCA) != "" || hasCert {
 		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS13}
 		if strings.TrimSpace(cfg.TLSCA) != "" {
 			caPEM, err := os.ReadFile(cfg.TLSCA)
@@ -428,7 +438,7 @@ func buildLive3HostClients(cfg Live3HostConfig) (*tls.Config, *http.Client, erro
 			}
 			tlsCfg.RootCAs = pool
 		}
-		if strings.TrimSpace(cfg.TLSCert) != "" && strings.TrimSpace(cfg.TLSKey) != "" {
+		if hasCert {
 			cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
 			if err != nil {
 				return nil, nil, fmt.Errorf("load -live-tls-cert/-key: %w", err)
@@ -443,17 +453,28 @@ func buildLive3HostClients(cfg Live3HostConfig) (*tls.Config, *http.Client, erro
 	return tlsCfg, &http.Client{Timeout: 15 * time.Second, Transport: tr}, nil
 }
 
+func liveHTTPGet(ctx context.Context, cli *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return cli.Do(req)
+}
+
 func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config, httpCli *http.Client) (*Live3HostL1Res, error) {
 	if len(cfg.Nodes) == 0 {
 		return nil, errors.New("L1 requires at least 1 node URL in -live-nodes")
 	}
 	res := &Live3HostL1Res{}
 
-	// 1. Verify /healthz + /v1/health locality, clock_source, clock_fenced=false across all nodes.
-	for _, rawBase := range cfg.Nodes {
+	// 1. Verify /healthz + /admin/status across all nodes, collecting actual unique NodeIDs.
+	nodeIDs := make([]uint64, len(cfg.Nodes))
+	seenNodeIDs := make(map[uint64]struct{}, len(cfg.Nodes))
+	discoveredPartID := strings.TrimSpace(cfg.PartitionID)
+	for i, rawBase := range cfg.Nodes {
 		base := strings.TrimRight(strings.TrimSpace(rawBase), "/")
 		t0 := time.Now()
-		resp, err := httpCli.Get(base + "/healthz")
+		resp, err := liveHTTPGet(ctx, httpCli, base+"/healthz")
 		rtt := float64(time.Since(t0).Microseconds()) / 1000.0
 		if err != nil {
 			return res, fmt.Errorf("GET %s/healthz: %w", base, err)
@@ -476,6 +497,24 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		if !h.OK || h.ClockFenced || h.ClockSource == "" || h.WallTimeNS == 0 {
 			return res, fmt.Errorf("unexpected /healthz on %s: %+v", base, h)
 		}
+		stResp, err := liveHTTPGet(ctx, httpCli, base+"/admin/status")
+		if err != nil {
+			return res, fmt.Errorf("GET %s/admin/status: %w", base, err)
+		}
+		var st node.NodeStatus
+		decErr := json.NewDecoder(stResp.Body).Decode(&st)
+		_ = stResp.Body.Close()
+		if stResp.StatusCode != http.StatusOK || decErr != nil || st.NodeID == 0 {
+			return res, fmt.Errorf("GET %s/admin/status status=%d err=%v node_id=%d", base, stResp.StatusCode, decErr, st.NodeID)
+		}
+		if _, dup := seenNodeIDs[st.NodeID]; dup {
+			return res, fmt.Errorf("duplicate node_id %d reported by %s", st.NodeID, base)
+		}
+		seenNodeIDs[st.NodeID] = struct{}{}
+		nodeIDs[i] = st.NodeID
+		if discoveredPartID == "" && st.PartitionID != "" {
+			discoveredPartID = st.PartitionID
+		}
 		res.Nodes = append(res.Nodes, LiveNodeHealthReceipt{
 			URL:         base,
 			Locality:    h.Locality,
@@ -485,7 +524,7 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		})
 	}
 
-	// 2. Measure HTTP KV PUT/GET via /v1/kv/write + /v1/kv/read on primary node.
+	// 2. Measure HTTP KV PUT/GET via /kv/ on primary node.
 	leaderIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Nodes)
 	if err != nil {
 		leaderIdx = 0
@@ -497,7 +536,10 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		k := fmt.Sprintf("live/kv/%05d", i)
 		v := fmt.Sprintf("val-%05d", i)
 		opT0 := time.Now()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, leaderURL+"/kv/"+k, strings.NewReader(v))
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPut, leaderURL+"/kv/"+k, strings.NewReader(v))
+		if rerr != nil {
+			return res, fmt.Errorf("build KV PUT %s: %w", k, rerr)
+		}
 		resp, err := httpCli.Do(req)
 		if err != nil {
 			return res, fmt.Errorf("KV PUT %s: %w", k, err)
@@ -511,7 +553,7 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 	}
 	kvElapsed := time.Since(tStart).Seconds()
 	// Spot-check read back.
-	gResp, err := httpCli.Get(leaderURL + "/kv/live/kv/00000")
+	gResp, err := liveHTTPGet(ctx, httpCli, leaderURL+"/kv/live/kv/00000")
 	if err != nil {
 		return res, fmt.Errorf("KV GET verify: %w", err)
 	}
@@ -633,6 +675,14 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 				_ = mcli.Close()
 				return res, fmt.Errorf("mongo insert %d: err=%v resp=%s", i, werr, wresp.String())
 			}
+			var insRes struct {
+				N           int32    `bson:"n"`
+				WriteErrors []bson.M `bson:"writeErrors"`
+			}
+			if uerr := bson.Unmarshal(wresp, &insRes); uerr != nil || insRes.N != 1 || len(insRes.WriteErrors) > 0 {
+				_ = mcli.Close()
+				return res, fmt.Errorf("mongo insert %d result invalid: n=%d writeErrors=%v err=%v", i, insRes.N, insRes.WriteErrors, uerr)
+			}
 			lats = append(lats, time.Since(opT0))
 		}
 		el := time.Since(t0).Seconds()
@@ -645,6 +695,17 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		if rerr != nil || !m1MongoRespOK(rresp) {
 			return res, fmt.Errorf("mongo find verify: err=%v resp=%s", rerr, rresp.String())
 		}
+		var findRes struct {
+			Cursor struct {
+				FirstBatch []struct {
+					ID string `bson:"_id"`
+					N  int64  `bson:"n"`
+				} `bson:"firstBatch"`
+			} `bson:"cursor"`
+		}
+		if uerr := bson.Unmarshal(rresp, &findRes); uerr != nil || len(findRes.Cursor.FirstBatch) != 1 || findRes.Cursor.FirstBatch[0].ID != "doc-00000" || findRes.Cursor.FirstBatch[0].N != 0 {
+			return res, fmt.Errorf("mongo find verify mismatch: err=%v batch=%+v", uerr, findRes.Cursor.FirstBatch)
+		}
 		res.Protocols = append(res.Protocols, LiveProtocolLatencyReceipt{
 			Protocol: "mongo_gateway",
 			Ops:      len(lats),
@@ -653,79 +714,89 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		})
 	}
 
-	// 6. Live TransferLeader repeats + optional AdminDrain when >= 2 nodes are configured.
-	if len(cfg.Nodes) >= 2 {
-		partID := strings.TrimSpace(cfg.PartitionID)
-		if partID == "" {
-			// Auto-discover partition_id from /admin/status on node 0.
-			if stResp, err := httpCli.Get(strings.TrimRight(cfg.Nodes[0], "/") + "/admin/status"); err == nil {
-				var st node.NodeStatus
-				if json.NewDecoder(stResp.Body).Decode(&st) == nil && st.PartitionID != "" {
-					partID = st.PartitionID
-				}
-				_ = stResp.Body.Close()
-			}
-		}
-		for rep := 0; rep < cfg.TransferRepeats; rep++ {
-			curIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Nodes)
-			if err != nil {
-				return res, fmt.Errorf("find primary before transfer %d: %w", rep, err)
-			}
-			targetNodeID := uint64(((curIdx + 1) % len(cfg.Nodes)) + 1)
-			t0 := time.Now()
-			if err := m1PostJSON(ctx, httpCli, strings.TrimRight(cfg.Nodes[curIdx], "/")+"/admin/transfer-leader", node.AdminTransferLeaderRequest{
-				PartitionID:  partID,
-				TargetNodeID: targetNodeID,
-			}, nil); err != nil {
-				return res, fmt.Errorf("TransferLeader #%d -> node %d: %w", rep, targetNodeID, err)
-			}
-			res.TransferLeaderMs = append(res.TransferLeaderMs, float64(time.Since(t0).Microseconds())/1000.0)
-			time.Sleep(50 * time.Millisecond)
-		}
-		sorted := append([]float64(nil), res.TransferLeaderMs...)
-		sort.Float64s(sorted)
-		res.TransferLeaderMedMs = sorted[len(sorted)/2]
-
+	// 6. Live TransferLeader repeats (rotating distinct Raft leaders!) + optional AdminDrain.
+	if len(cfg.Nodes) < 2 {
 		if cfg.IncludeDrain {
-			curIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Nodes)
-			if err != nil {
-				return res, fmt.Errorf("find primary before drain: %w", err)
-			}
-			nextIdx := (curIdx + 1) % len(cfg.Nodes)
-			targetNodeID := uint64(nextIdx + 1)
-			nextURL := strings.TrimRight(cfg.Nodes[nextIdx], "/")
-			t0 := time.Now()
-			var drainResp node.AdminDrainResponse
-			if err := m1PostJSON(ctx, httpCli, strings.TrimRight(cfg.Nodes[curIdx], "/")+"/admin/drain", node.AdminDrainRequest{
-				TargetNodeID:   targetNodeID,
-				TargetNodeAddr: nextURL,
-				LeaderHint:     nextURL,
-			}, &drainResp); err != nil || !drainResp.OK || drainResp.RemainingPrimaries != 0 {
-				return res, fmt.Errorf("AdminDrain -> node %d (%s): err=%v resp=%+v", targetNodeID, nextURL, err, drainResp)
-			}
-			res.AdminDrainMs = float64(time.Since(t0).Microseconds()) / 1000.0
-			res.AdminDrainVerified = true
+			return res, errors.New("L1 -live-include-drain requires at least 2 nodes in -live-nodes")
 		}
-
-		// Verify post-failover write succeeds on active leader.
-		newIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Nodes)
-		if err != nil {
-			return res, fmt.Errorf("find primary after failover: %w", err)
-		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, strings.TrimRight(cfg.Nodes[newIdx], "/")+"/kv/live/post-failover", strings.NewReader("ok"))
-		resp, err := httpCli.Do(req)
-		if err != nil {
-			return res, fmt.Errorf("post-failover write: %w", err)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return res, fmt.Errorf("post-failover write status=%d", resp.StatusCode)
-		}
-		res.PostFailoverWritePass = true
-	} else {
-		res.PostFailoverWritePass = true
+		res.Passed = true
+		return res, nil
 	}
+
+	partID := discoveredPartID
+	primIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Nodes)
+	if err != nil {
+		return res, fmt.Errorf("find primary before transfer: %w", err)
+	}
+	curRaftLeaderID := nodeIDs[primIdx]
+	targetCursor := primIdx
+	for rep := 0; rep < cfg.TransferRepeats; rep++ {
+		// Advance to a strictly distinct nodeID so every repeat executes a real
+		// cross-host Raft leadership transfer rather than an idempotent no-op.
+		targetCursor = (targetCursor + 1) % len(cfg.Nodes)
+		if nodeIDs[targetCursor] == curRaftLeaderID {
+			targetCursor = (targetCursor + 1) % len(cfg.Nodes)
+		}
+		targetNodeID := nodeIDs[targetCursor]
+		t0 := time.Now()
+		var tlResp node.AdminTransferLeaderResponse
+		if err := m1PostJSON(ctx, httpCli, strings.TrimRight(cfg.Nodes[primIdx], "/")+"/admin/transfer-leader", node.AdminTransferLeaderRequest{
+			PartitionID:  partID,
+			TargetNodeID: targetNodeID,
+		}, &tlResp); err != nil {
+			return res, fmt.Errorf("TransferLeader #%d -> node %d: %w", rep, targetNodeID, err)
+		}
+		if !tlResp.OK || tlResp.LeaderID != targetNodeID {
+			return res, fmt.Errorf("TransferLeader #%d -> node %d unexpected response: %+v", rep, targetNodeID, tlResp)
+		}
+		curRaftLeaderID = tlResp.LeaderID
+		res.TransferLeaderMs = append(res.TransferLeaderMs, float64(time.Since(t0).Microseconds())/1000.0)
+		time.Sleep(50 * time.Millisecond)
+	}
+	sorted := append([]float64(nil), res.TransferLeaderMs...)
+	sort.Float64s(sorted)
+	res.TransferLeaderMedMs = sorted[len(sorted)/2]
+
+	if cfg.IncludeDrain {
+		curIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Nodes)
+		if err != nil {
+			return res, fmt.Errorf("find primary before drain: %w", err)
+		}
+		nextIdx := (curIdx + 1) % len(cfg.Nodes)
+		targetNodeID := nodeIDs[nextIdx]
+		nextURL := strings.TrimRight(cfg.Nodes[nextIdx], "/")
+		t0 := time.Now()
+		var drainResp node.AdminDrainResponse
+		if err := m1PostJSON(ctx, httpCli, strings.TrimRight(cfg.Nodes[curIdx], "/")+"/admin/drain", node.AdminDrainRequest{
+			TargetNodeID:   targetNodeID,
+			TargetNodeAddr: nextURL,
+			LeaderHint:     nextURL,
+		}, &drainResp); err != nil || !drainResp.OK || drainResp.RemainingPrimaries != 0 {
+			return res, fmt.Errorf("AdminDrain -> node %d (%s): err=%v resp=%+v", targetNodeID, nextURL, err, drainResp)
+		}
+		res.AdminDrainMs = float64(time.Since(t0).Microseconds()) / 1000.0
+		res.AdminDrainVerified = true
+	}
+
+	// Verify post-failover write succeeds on active leader.
+	newIdx, err := findPrimaryHTTPIndex(ctx, httpCli, cfg.Nodes)
+	if err != nil {
+		return res, fmt.Errorf("find primary after failover: %w", err)
+	}
+	pfReq, rerr := http.NewRequestWithContext(ctx, http.MethodPut, strings.TrimRight(cfg.Nodes[newIdx], "/")+"/kv/live/post-failover", strings.NewReader("ok"))
+	if rerr != nil {
+		return res, fmt.Errorf("build post-failover write: %w", rerr)
+	}
+	resp, err := httpCli.Do(pfReq)
+	if err != nil {
+		return res, fmt.Errorf("post-failover write: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return res, fmt.Errorf("post-failover write status=%d", resp.StatusCode)
+	}
+	res.PostFailoverWritePass = true
 
 	res.Passed = true
 	return res, nil
@@ -755,8 +826,26 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 	}
 	res.PlanColdMs = float64(time.Since(t0).Microseconds()) / 1000.0
 	res.PlanRowsReturned = len(coldPlanOut.Rows)
-	if len(coldPlanOut.Rows) != 3 {
-		return res, fmt.Errorf("L2 plan returned %d category rows, want 3", len(coldPlanOut.Rows))
+	validatePlanRows := func(rows []map[string]any) error {
+		if len(rows) != 3 {
+			return fmt.Errorf("L2 plan returned %d category rows, want 3", len(rows))
+		}
+		wantCats := []string{"compute", "network", "storage"}
+		for i, want := range wantCats {
+			if got, _ := rows[i]["category"].(string); got != want {
+				return fmt.Errorf("L2 plan row[%d].category = %q, want %q", i, got, want)
+			}
+			if cnt, _ := rows[i]["cnt"].(float64); cnt <= 0 {
+				return fmt.Errorf("L2 plan row[%d] (%s) cnt = %v, want > 0", i, want, rows[i]["cnt"])
+			}
+			if tot, _ := rows[i]["total"].(float64); tot <= 0 {
+				return fmt.Errorf("L2 plan row[%d] (%s) total = %v, want > 0", i, want, rows[i]["total"])
+			}
+		}
+		return nil
+	}
+	if err := validatePlanRows(coldPlanOut.Rows); err != nil {
+		return res, err
 	}
 
 	// Warm plan calls (10x).
@@ -768,6 +857,9 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 			return res, fmt.Errorf("warm POST /v1/query/plan #%d: %w", i, err)
 		}
 		planWarmLats = append(planWarmLats, time.Since(w0))
+		if err := validatePlanRows(out.Rows); err != nil {
+			return res, fmt.Errorf("warm plan #%d: %w", i, err)
+		}
 	}
 	res.PlanWarm = ComputeM1LatencySummary(planWarmLats)
 
@@ -783,17 +875,27 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 		VectorMetric: "cosine",
 		TopK:         3,
 	}
+	validateHybrid := func(out *node.QueryHybridHTTPResponse) error {
+		if len(out.Hits) != 3 || out.Hits[0].ID != "row/000" {
+			return fmt.Errorf("L2 hybrid hits=%d top1=%+v, want 3 hits with top1=row/000", len(out.Hits), out.Hits)
+		}
+		dec, derr := base64.StdEncoding.DecodeString(out.Hits[0].IDB64)
+		if derr != nil || string(dec) != "row/000" {
+			return fmt.Errorf("L2 hybrid top1 id_b64=%q decoded=%q err=%v, want row/000", out.Hits[0].IDB64, string(dec), derr)
+		}
+		return nil
+	}
 	t0 = time.Now()
 	var coldHybOut node.QueryHybridHTTPResponse
 	if err := m1PostJSON(ctx, httpCli, base+"/v1/query/hybrid", hybReq, &coldHybOut); err != nil {
 		return res, fmt.Errorf("cold POST /v1/query/hybrid: %w", err)
 	}
 	res.HybridColdMs = float64(time.Since(t0).Microseconds()) / 1000.0
-	if len(coldHybOut.Hits) == 0 || coldHybOut.Hits[0].ID != "row/000" {
-		return res, fmt.Errorf("L2 hybrid top1 = %+v, want row/000", coldHybOut.Hits)
+	if err := validateHybrid(&coldHybOut); err != nil {
+		return res, err
 	}
 	res.HybridTop1ID = coldHybOut.Hits[0].ID
-	res.HybridTop1IDB64OK = coldHybOut.Hits[0].IDB64 != ""
+	res.HybridTop1IDB64OK = true
 
 	hybWarmLats := make([]time.Duration, 0, 10)
 	var lastStats node.QueryOnlyStatsWire
@@ -804,6 +906,9 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 			return res, fmt.Errorf("warm POST /v1/query/hybrid #%d: %w", i, err)
 		}
 		hybWarmLats = append(hybWarmLats, time.Since(w0))
+		if err := validateHybrid(&out); err != nil {
+			return res, fmt.Errorf("warm hybrid #%d: %w", i, err)
+		}
 		lastStats = out.Stats
 	}
 	res.HybridWarm = ComputeM1LatencySummary(hybWarmLats)
@@ -815,7 +920,10 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 	}
 
 	// Verify write rejection (409 Conflict).
-	wReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/kv/write", strings.NewReader(`{"partition_id":"p0","key":"k","value":"v"}`))
+	wReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/kv/write", strings.NewReader(`{"partition_id":"p0","key":"k","value":"v"}`))
+	if rerr != nil {
+		return res, fmt.Errorf("build L2 write check: %w", rerr)
+	}
 	wReq.Header.Set("Content-Type", "application/json")
 	wResp, err := httpCli.Do(wReq)
 	if err != nil {
@@ -832,17 +940,54 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 	return res, nil
 }
 
+func countObjstoreDataBlobs(ctx context.Context, endpoint, prefix string) (int, bool) {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
+		return 0, false
+	}
+	b := objstore.NewHTTPBackend(endpoint, &http.Client{Timeout: 10 * time.Second}, nil)
+	lb, ok := any(b).(objstore.ListBackend)
+	if !ok {
+		return 0, false
+	}
+	objPfx := path.Join(strings.Trim(strings.TrimSpace(prefix), "/"), "objects") + "/"
+	var total int
+	var cursor string
+	for {
+		pg, err := lb.List(ctx, objPfx, cursor, 0)
+		if err != nil {
+			return 0, false
+		}
+		total += len(pg.Objects)
+		if !pg.Truncated || pg.NextCursor == "" || pg.NextCursor == cursor {
+			return total, true
+		}
+		cursor = pg.NextCursor
+	}
+}
+
 func runLive3HostL3(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config) (*Live3HostL3Res, error) {
-	if strings.TrimSpace(cfg.PGAddr) == "" {
-		return nil, errors.New("L3 requires -live-pg-addr")
+	pgAddr := strings.TrimSpace(cfg.ClonePGAddr)
+	if pgAddr == "" {
+		pgAddr = strings.TrimSpace(cfg.PGAddr)
+	}
+	if pgAddr == "" {
+		return nil, errors.New("L3 requires -live-clone-pg-addr or -live-pg-addr")
+	}
+	hasCP := strings.TrimSpace(cfg.ControlPlaneBin) != ""
+	hasDR := strings.TrimSpace(cfg.DRConfigPath) != ""
+	if hasCP != hasDR {
+		return nil, errors.New("L3: -live-controlplane-bin and -live-dr-config must either both be set or both be empty")
 	}
 	res := &Live3HostL3Res{}
 
-	pgc, err := dialM1PG(ctx, cfg.PGAddr, tlsCfg)
+	pgc, err := dialM1PG(ctx, pgAddr, tlsCfg)
 	if err != nil {
-		return res, fmt.Errorf("L3 dial pgwire %s: %w", cfg.PGAddr, err)
+		return res, fmt.Errorf("L3 dial pgwire %s: %w", pgAddr, err)
 	}
 	defer func() { _ = pgc.Close() }()
+
+	blobsBefore, canMeasureBlobs := countObjstoreDataBlobs(ctx, cfg.ObjStoreURL, cfg.ObjStorePrefix)
 
 	ddl := fmt.Sprintf("CLONE DATABASE %s TO %s", cfg.CloneSourceDB, cfg.CloneTargetDB)
 	if strings.TrimSpace(cfg.CloneAsOf) != "" {
@@ -856,7 +1001,15 @@ func runLive3HostL3(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		return res, fmt.Errorf("L3 %q failed: %w", ddl, clRes.err)
 	}
 	res.CloneLatencyMs = float64(time.Since(t0).Microseconds()) / 1000.0
-	res.CloneZeroDataCopied = true
+	if canMeasureBlobs {
+		if blobsAfter, ok := countObjstoreDataBlobs(ctx, cfg.ObjStoreURL, cfg.ObjStorePrefix); ok {
+			res.CloneNewDataBlobs = blobsAfter - blobsBefore
+			res.CloneZeroDataCopied = res.CloneNewDataBlobs == 0
+			if !res.CloneZeroDataCopied {
+				return res, fmt.Errorf("L3 CLONE DATABASE uploaded %d new data blobs (expected 0)", res.CloneNewDataBlobs)
+			}
+		}
+	}
 
 	// Duplicate target fails with SQLSTATE 42P04.
 	dupRes := pgc.SimpleQuery(ctx, fmt.Sprintf("CLONE DATABASE %s TO %s;", cfg.CloneSourceDB, cfg.CloneTargetDB))
@@ -866,7 +1019,12 @@ func runLive3HostL3(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 	res.CloneDuplicate42P04 = true
 
 	// Execute treedb-controlplane dr-recover -config <0600> --dry-run and cutover if configured.
-	if strings.TrimSpace(cfg.ControlPlaneBin) != "" && strings.TrimSpace(cfg.DRConfigPath) != "" {
+	if hasCP && hasDR {
+		if strings.TrimSpace(cfg.DataRoot) != "" {
+			if err := os.MkdirAll(cfg.DataRoot, 0o755); err != nil {
+				return res, fmt.Errorf("L3 mkdir data-dir %q: %w", cfg.DataRoot, err)
+			}
+		}
 		res.DRZeroSecretsInArgv = true
 		dryOut, err := exec.CommandContext(ctx, cfg.ControlPlaneBin, "dr-recover", "-config", cfg.DRConfigPath, "-dry-run").CombinedOutput()
 		if err != nil {
@@ -908,6 +1066,8 @@ func runLive3HostL3(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		res.DRCutoverOK = true
 		res.DRCutoverRanges = cutRec.RecoveredRanges
 		res.DRCutoverRTOMs = cutRec.RTOMs
+	} else {
+		res.DRSkipped = true
 	}
 
 	res.Passed = true
@@ -930,11 +1090,13 @@ func runLive3HostL4(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 		LocalWriteOps:     make(map[string]int, len(regions)),
 	}
 
-	// Write disjoint fields on shared keys from every region (0 WAN hops per local commit).
+	// Write disjoint fields on shared keys from every region (0 WAN hops per local commit)
+	// and track the highest returned sequence per region so convergence proves THIS run's writes landed.
 	writesPerRegion := cfg.OpsPerProtocol
 	if writesPerRegion > 50 {
 		writesPerRegion = 50
 	}
+	maxSeqByRegion := make(map[string]uint64, len(regions))
 	for _, reg := range regions {
 		base := strings.TrimRight(cfg.AsyncURLs[reg], "/")
 		lats := make([]time.Duration, 0, writesPerRegion)
@@ -950,22 +1112,29 @@ func runLive3HostL4(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 			if err != nil {
 				return res, fmt.Errorf("L4 write region=%s i=%d: %w", reg, i, err)
 			}
+			if out.Seq > maxSeqByRegion[reg] {
+				maxSeqByRegion[reg] = out.Seq
+			}
 			lats = append(lats, time.Since(t0))
 		}
 		res.LocalWriteLatency[reg] = ComputeM1LatencySummary(lats)
 		res.LocalWriteOps[reg] = len(lats)
 	}
 
-	// Poll /v1/async-crdt/stats until all peers have replicated and Merkle roots match.
+	// Poll /v1/async-crdt/stats + /v1/async-crdt/merkle until EVERY expected peer has
+	// acknowledged maxSeqByRegion[reg] AND non-empty Merkle roots match across ALL regions.
 	convStart := time.Now()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return res, fmt.Errorf("L4 convergence cancelled: %w", err)
+		}
 		allConverged := true
-		var roots []string
+		roots := make([]string, 0, len(regions))
 		var echoSum, errSum uint64
 		for _, reg := range regions {
 			base := strings.TrimRight(cfg.AsyncURLs[reg], "/")
-			sResp, err := httpCli.Get(base + "/v1/async-crdt/stats")
+			sResp, err := liveHTTPGet(ctx, httpCli, base+"/v1/async-crdt/stats")
 			if err != nil {
 				allConverged = false
 				break
@@ -973,45 +1142,55 @@ func runLive3HostL4(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 			var st node.AsyncCRDTStatsResponse
 			decErr := json.NewDecoder(sResp.Body).Decode(&st)
 			_ = sResp.Body.Close()
-			if decErr != nil {
+			if sResp.StatusCode != http.StatusOK || decErr != nil {
 				allConverged = false
 				break
 			}
 			echoSum += st.EchoesSuppressedTotal
 			errSum += st.RepairErrorsTotal
-			for _, p := range st.Peers {
-				if p.PendingMutations > 0 || p.LastAckedSeq < uint64(writesPerRegion) {
+			if len(st.Peers) < len(regions)-1 {
+				allConverged = false
+				break
+			}
+			wantSeq := maxSeqByRegion[reg]
+			for _, otherReg := range regions {
+				if otherReg == reg {
+					continue
+				}
+				p, ok := st.Peers[otherReg]
+				if !ok || p.PendingMutations > 0 || p.LastAckedSeq < wantSeq {
 					allConverged = false
 				}
 			}
 
 			var mResp node.AsyncCRDTMerkleResponse
-			if err := m1PostJSON(ctx, httpCli, base+"/v1/async-crdt/merkle", node.AsyncCRDTMerkleRequest{Op: "digest"}, &mResp); err != nil || mResp.Digest == nil {
-				// Note: when mTLS RoleNode is enforced on /merkle, a RoleClient may get 403;
-				// fall back cleanly to stats-only check if unauthorized, otherwise verify roots match.
-				continue
+			if err := m1PostJSON(ctx, httpCli, base+"/v1/async-crdt/merkle", node.AsyncCRDTMerkleRequest{Op: "digest"}, &mResp); err != nil || mResp.Digest == nil || strings.TrimSpace(mResp.Digest.Root) == "" {
+				allConverged = false
+				break
 			}
 			roots = append(roots, mResp.Digest.Root)
 		}
-		if allConverged {
+		if allConverged && len(roots) == len(regions) {
 			rootsMatch := true
-			if len(roots) == len(regions) {
-				for i := 1; i < len(roots); i++ {
-					if roots[i] != roots[0] {
-						rootsMatch = false
-					}
+			for i := 1; i < len(roots); i++ {
+				if roots[i] != roots[0] {
+					rootsMatch = false
 				}
 			}
 			if rootsMatch {
 				res.ConvergenceMs = float64(time.Since(convStart).Microseconds()) / 1000.0
-				res.MerkleRootsMatch = len(roots) == len(regions)
+				res.MerkleRootsMatch = true
 				res.EchoesSuppressedSum = echoSum
 				res.RepairErrorsSum = errSum
 				res.Passed = true
 				return res, nil
 			}
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return res, fmt.Errorf("L4 convergence cancelled: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	return res, errors.New("L4 timed out waiting for cross-region async CRDT convergence")
 }

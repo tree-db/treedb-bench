@@ -183,7 +183,8 @@ func run(args []string) int {
 		m6Seed             = fs.Int64("m6-seed", 42, "Deterministic PRNG seed for -suite m6")
 		liveNodes          = fs.String("live-nodes", "", "Comma-separated live node HTTP(S) base URLs for -suite live3host Cell L1")
 		livePartition      = fs.String("live-partition", "", "Partition ID on live cluster for Cell L1 TransferLeader (auto-discovered if empty)")
-		livePGAddr         = fs.String("live-pg-addr", "", "Live pgwire host:port for -suite live3host Cells L1/L3")
+		livePGAddr         = fs.String("live-pg-addr", "", "Live pgwire host:port for -suite live3host Cell L1 (and fallback for Cell L3)")
+		liveClonePGAddr    = fs.String("live-clone-pg-addr", "", "Optional dedicated live pgwire host:port for -suite live3host Cell L3 CLONE DATABASE")
 		liveMongoAddr      = fs.String("live-mongo-addr", "", "Live mongo_gateway host:port for -suite live3host Cell L1")
 		liveNativeAddr     = fs.String("live-native-addr", "", "Live nativewire host:port for -suite live3host Cell L1")
 		liveQueryOnlyURL   = fs.String("live-query-only-url", "", "Live standalone -role=query-only HTTP(S) base URL for Cell L2")
@@ -233,7 +234,7 @@ func run(args []string) int {
 	defer stop()
 
 	suite := strings.ToLower(strings.TrimSpace(*suiteFlag))
-	if (suite == "m1" || suite == "m2" || suite == "m3" || suite == "m4" || suite == "m5" || suite == "m6") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
+	if (suite == "m1" || suite == "m2" || suite == "m3" || suite == "m4" || suite == "m5" || suite == "m6" || suite == "live3host") && (strings.TrimSpace(*cpuProfile) != "" || strings.TrimSpace(*memProfile) != "") {
 		fmt.Fprintf(os.Stderr, "error: -cpuprofile and -memprofile are not supported with -suite=%s; use -pprof-dir instead to coordinate CPU/alloc/mutex/block profiling\n", suite)
 		return 2
 	}
@@ -698,6 +699,7 @@ func run(args []string) int {
 			Nodes:           nodes,
 			PartitionID:     strings.TrimSpace(*livePartition),
 			PGAddr:          strings.TrimSpace(*livePGAddr),
+			ClonePGAddr:     strings.TrimSpace(*liveClonePGAddr),
 			MongoAddr:       strings.TrimSpace(*liveMongoAddr),
 			NativeAddr:      strings.TrimSpace(*liveNativeAddr),
 			QueryOnlyURL:    strings.TrimSpace(*liveQueryOnlyURL),

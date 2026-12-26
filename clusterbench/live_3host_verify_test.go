@@ -166,25 +166,26 @@ func TestLive3HostVerify_LoopbackSmoke(t *testing.T) {
 
 	readTS := hlc.Timestamp{WallTime: seedRes.CommitTS.WallTime + int64(time.Second), Logical: 1}
 	rep, err := RunLive3HostSuite(ctx, Live3HostConfig{
-		Cells:          []string{"L1", "L2", "L3", "L4"},
-		Nodes:          l1URLs,
-		PartitionID:    "live-p0",
-		PGAddr:         cloneNode.PGAddr(),
-		MongoAddr:      l1Cluster.nodes[0].MongoAddr(),
-		NativeAddr:     l1Cluster.nodes[0].NativeAddr(),
-		QueryOnlyURL:   qoNode.HTTPURL(),
-		AsyncURLs:      map[string]string{"us-east": usNode.HTTPURL(), "eu-west": euNode.HTTPURL()},
-		ObjStoreURL:    s3Srv.URL,
-		ObjStorePrefix: seedRes.Prefix,
-		ObjStoreLabel:  "loopback-s3sim-smoke",
-		R2Status:       "INFRASTRUCTURE_UNAVAILABLE (unit-test loopback)",
-		CloneSourceDB:  seedRes.DatabaseCloneSrc,
-		CloneAsOf:      seedRes.CloneAsOfRFC3339,
-		QueryReadTS:    &readTS,
-		OpsPerProtocol: 5,
-		TransferRepeats: 1,
-		IncludeDrain:   true,
-		DataRoot:       root,
+		Cells:           []string{"L1", "L2", "L3", "L4"},
+		Nodes:           l1URLs,
+		PartitionID:     "live-p0",
+		PGAddr:          l1Cluster.nodes[0].PGAddr(),
+		ClonePGAddr:     cloneNode.PGAddr(),
+		MongoAddr:       l1Cluster.nodes[0].MongoAddr(),
+		NativeAddr:      l1Cluster.nodes[0].NativeAddr(),
+		QueryOnlyURL:    qoNode.HTTPURL(),
+		AsyncURLs:       map[string]string{"us-east": usNode.HTTPURL(), "eu-west": euNode.HTTPURL()},
+		ObjStoreURL:     s3Srv.URL,
+		ObjStorePrefix:  seedRes.Prefix,
+		ObjStoreLabel:   "loopback-s3sim-smoke",
+		R2Status:        "INFRASTRUCTURE_UNAVAILABLE (unit-test loopback)",
+		CloneSourceDB:   seedRes.DatabaseCloneSrc,
+		CloneAsOf:       seedRes.CloneAsOfRFC3339,
+		QueryReadTS:     &readTS,
+		OpsPerProtocol:  5,
+		TransferRepeats: 3,
+		IncludeDrain:    true,
+		DataRoot:        root,
 	})
 	if err != nil {
 		t.Fatalf("RunLive3HostSuite error: %v", err)
@@ -192,13 +193,13 @@ func TestLive3HostVerify_LoopbackSmoke(t *testing.T) {
 	if !rep.Passed {
 		t.Fatalf("RunLive3HostSuite failed: errors=%v\n%s", rep.Errors, rep.RenderMarkdown())
 	}
-	if rep.L1 == nil || !rep.L1.Passed || !rep.L1.AdminDrainVerified {
+	if rep.L1 == nil || !rep.L1.Passed || !rep.L1.AdminDrainVerified || len(rep.L1.TransferLeaderMs) != 3 {
 		t.Fatalf("L1 did not pass cleanly: %+v", rep.L1)
 	}
 	if rep.L2 == nil || !rep.L2.Passed || !rep.L2.WriteRejected409 || rep.L2.OLTPPrimaryRPCs != 0 {
 		t.Fatalf("L2 did not pass cleanly: %+v", rep.L2)
 	}
-	if rep.L3 == nil || !rep.L3.Passed || !rep.L3.CloneDuplicate42P04 {
+	if rep.L3 == nil || !rep.L3.Passed || !rep.L3.CloneDuplicate42P04 || !rep.L3.CloneZeroDataCopied || !rep.L3.DRSkipped {
 		t.Fatalf("L3 did not pass cleanly: %+v", rep.L3)
 	}
 	if rep.L4 == nil || !rep.L4.Passed || !rep.L4.MerkleRootsMatch {
