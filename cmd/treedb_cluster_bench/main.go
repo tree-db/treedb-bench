@@ -34,6 +34,7 @@ import (
 
 	"github.com/tree-db/treedb-bench/clusterbench"
 	_ "github.com/tree-db/treedb-bench/clusterbench/drivers/all"
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/node"
 	"github.com/tree-db/treedb-distributed/rangedir"
@@ -75,12 +76,16 @@ func run(args []string) int {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return runM4QueryOnlyWorker(ctx, args[1:])
+		case "seed-live-objstore":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return runSeedLiveObjStore(ctx, args[1:])
 		}
 	}
 
 	fs := flag.NewFlagSet("treedb-cluster-bench", flag.ContinueOnError)
 	var (
-		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4) | m3 (M3-G1..M3-G4 two-speed auto-balancer & S3/R2 cold-tiering) | m4 (M4-G1..M4-G5 distributed OLTP 1-RTT, qty=1 flash-sale & Elle, SI vs SSI, zero-copy CLONE DATABASE, query-only OLAP) | m5 (M5-G1..M5-G5 3-region WAN REGIONAL BY ROW, GLOBAL <1ms local reads, 2+2+1 zero-TreeDB witness & Elle, WAN mux isolation, <10s RPO=0 S3/R2 DR cutover) | m6 (M6-G1..M6-G3 opt-in async active-active CRDT/Field-LWW local same-key commit, inbound merge throughput, 1,000-seed convergence & Range Merkle heal)")
+		suiteFlag          = fs.String("suite", "default", "Benchmark suite: default (B1..B6) | m1 (M1-G1..M1-G4) | m2 (M2-G1..M2-G4) | m3 (M3-G1..M3-G4 two-speed auto-balancer & S3/R2 cold-tiering) | m4 (M4-G1..M4-G5 distributed OLTP 1-RTT, qty=1 flash-sale & Elle, SI vs SSI, zero-copy CLONE DATABASE, query-only OLAP) | m5 (M5-G1..M5-G5 3-region WAN REGIONAL BY ROW, GLOBAL <1ms local reads, 2+2+1 zero-TreeDB witness & Elle, WAN mux isolation, <10s RPO=0 S3/R2 DR cutover) | m6 (M6-G1..M6-G3 opt-in async active-active CRDT/Field-LWW local same-key commit, inbound merge throughput, 1,000-seed convergence & Range Merkle heal) | live3host (L1..L4 live multi-host standalone binary verification & scorecard)")
 		driversFlag        = fs.String("drivers", "all", "Comma-separated driver names (etcd-multiraft, safekeeper, s3cas, treedb-cluster-hot, treedb-cluster-cold, treedb-cluster-selfhosted) or 'all'")
 		cellsFlag          = fs.String("cells", "", "Comma-separated benchmark cells (default: B1..B6 for default; M1-G1..M1-G4 for m1; M2-G1..M2-G4 for m2; M3-G1..M3-G4 for m3; M4-G1..M4-G5 for m4; M5-G1..M5-G5 for m5; M6-G1..M6-G3 for m6)")
 		scaleFlag          = fs.String("scale", "smoke", "Benchmark scale: smoke | medium | full")
@@ -176,6 +181,29 @@ func run(args []string) int {
 		m6MerkleKeys       = fs.Int("m6-merkle-keys", 0, "Override M6-G3 Range Merkle keyspace size (0 = scale default, 250000 for full)")
 		m6MerkleDiverged   = fs.Int("m6-merkle-diverged", 0, "Override M6-G3 heavy partition diverged mutations (0 = scale default, 100000 for full)")
 		m6Seed             = fs.Int64("m6-seed", 42, "Deterministic PRNG seed for -suite m6")
+		liveNodes          = fs.String("live-nodes", "", "Comma-separated live node HTTP(S) base URLs for -suite live3host Cell L1")
+		livePartition      = fs.String("live-partition", "", "Partition ID on live cluster for Cell L1 TransferLeader (auto-discovered if empty)")
+		livePGAddr         = fs.String("live-pg-addr", "", "Live pgwire host:port for -suite live3host Cells L1/L3")
+		liveMongoAddr      = fs.String("live-mongo-addr", "", "Live mongo_gateway host:port for -suite live3host Cell L1")
+		liveNativeAddr     = fs.String("live-native-addr", "", "Live nativewire host:port for -suite live3host Cell L1")
+		liveQueryOnlyURL   = fs.String("live-query-only-url", "", "Live standalone -role=query-only HTTP(S) base URL for Cell L2")
+		liveAsyncURLs      = fs.String("live-async-urls", "", "Comma-separated region=url mappings for Cell L4 (e.g. us-east=http://...,eu-west=http://...)")
+		liveObjStoreURL    = fs.String("live-objstore-url", "", "Live object store HTTP(S) endpoint for provenance reporting")
+		liveObjStorePrefix = fs.String("live-objstore-prefix", "live3host", "Object-store prefix for -suite live3host")
+		liveObjStoreLabel  = fs.String("live-objstore-label", "", "Human-readable object-store provenance label for scorecard")
+		liveR2Status       = fs.String("live-r2-status", "", "Explicit R2 status or typed INFRASTRUCTURE_UNAVAILABLE reason")
+		liveTLSCA          = fs.String("live-tls-ca", "", "CA PEM file for mTLS live3host clients")
+		liveTLSCert        = fs.String("live-tls-cert", "", "Client cert PEM file for mTLS live3host clients")
+		liveTLSKey         = fs.String("live-tls-key", "", "Client key PEM file for mTLS live3host clients")
+		liveDRConfig       = fs.String("live-dr-config", "", "Path to 0600 dr.json config for Cell L3 dr-recover")
+		liveControlPlane   = fs.String("live-controlplane-bin", "", "Path to compiled treedb-controlplane binary for Cell L3 dr-recover")
+		liveCloneSource    = fs.String("live-clone-source", "prod", "Source database name for Cell L3 CLONE DATABASE")
+		liveCloneTarget    = fs.String("live-clone-target", "", "Target database name for Cell L3 CLONE DATABASE (auto-generated if empty)")
+		liveCloneAsOf      = fs.String("live-clone-asof", "", "Optional RFC3339 AS OF SYSTEM TIME for Cell L3 CLONE DATABASE")
+		liveReadTSWall     = fs.Int64("live-read-ts-wall", 0, "Optional HLC wall_time for Cell L2 read_ts (0 = latest)")
+		liveOps            = fs.Int("live-ops", 100, "Operations per wire protocol in Cell L1 (and capped to 50/region in L4)")
+		liveTransferReps   = fs.Int("live-transfer-repeats", 3, "Number of live TransferLeader repeats in Cell L1")
+		liveIncludeDrain   = fs.Bool("live-include-drain", false, "Also verify live POST /admin/drain primary handoff in Cell L1")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -638,8 +666,93 @@ func run(args []string) int {
 		}
 		return 0
 	}
+	if suite == "live3host" {
+		rawCells := strings.TrimSpace(*cellsFlag)
+		if rawCells == "" {
+			rawCells = "L1,L2,L3,L4"
+		}
+		cells, err := splitCSV(rawCells)
+		if err != nil || len(cells) == 0 {
+			fmt.Fprintf(os.Stderr, "error: -cells must specify at least one live3host cell (L1..L4)\n")
+			return 2
+		}
+		var nodes []string
+		if strings.TrimSpace(*liveNodes) != "" {
+			nodes, err = splitCSV(*liveNodes)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error parsing -live-nodes: %v\n", err)
+				return 2
+			}
+		}
+		asyncURLs, err := parseRegionURLMap(*liveAsyncURLs)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error parsing -live-async-urls: %v\n", err)
+			return 2
+		}
+		var readTS *hlc.Timestamp
+		if *liveReadTSWall > 0 {
+			readTS = &hlc.Timestamp{WallTime: *liveReadTSWall, Logical: 1}
+		}
+		report, err := clusterbench.RunLive3HostSuite(ctx, clusterbench.Live3HostConfig{
+			Cells:           cells,
+			Nodes:           nodes,
+			PartitionID:     strings.TrimSpace(*livePartition),
+			PGAddr:          strings.TrimSpace(*livePGAddr),
+			MongoAddr:       strings.TrimSpace(*liveMongoAddr),
+			NativeAddr:      strings.TrimSpace(*liveNativeAddr),
+			QueryOnlyURL:    strings.TrimSpace(*liveQueryOnlyURL),
+			AsyncURLs:       asyncURLs,
+			ObjStoreURL:     strings.TrimSpace(*liveObjStoreURL),
+			ObjStorePrefix:  strings.TrimSpace(*liveObjStorePrefix),
+			ObjStoreLabel:   strings.TrimSpace(*liveObjStoreLabel),
+			R2Status:        strings.TrimSpace(*liveR2Status),
+			TLSCA:           strings.TrimSpace(*liveTLSCA),
+			TLSCert:         strings.TrimSpace(*liveTLSCert),
+			TLSKey:          strings.TrimSpace(*liveTLSKey),
+			DRConfigPath:    strings.TrimSpace(*liveDRConfig),
+			ControlPlaneBin: strings.TrimSpace(*liveControlPlane),
+			CloneSourceDB:   strings.TrimSpace(*liveCloneSource),
+			CloneTargetDB:   strings.TrimSpace(*liveCloneTarget),
+			CloneAsOf:       strings.TrimSpace(*liveCloneAsOf),
+			QueryReadTS:     readTS,
+			OpsPerProtocol:  *liveOps,
+			TransferRepeats: *liveTransferReps,
+			IncludeDrain:    *liveIncludeDrain,
+			DataRoot:        *dataRoot,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "clusterbench live3host suite error: %v\n", err)
+			if report != nil {
+				if *outJSON != "" {
+					_ = report.WriteJSON(*outJSON)
+				}
+				if *outMD != "" {
+					_ = report.WriteMarkdown(*outMD)
+				}
+				fmt.Print(report.RenderMarkdown())
+			}
+			return 1
+		}
+		if *outJSON != "" {
+			if err := report.WriteJSON(*outJSON); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing JSON report %q: %v\n", *outJSON, err)
+				return 1
+			}
+		}
+		if *outMD != "" {
+			if err := report.WriteMarkdown(*outMD); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing Markdown report %q: %v\n", *outMD, err)
+				return 1
+			}
+		}
+		fmt.Print(report.RenderMarkdown())
+		if !report.Passed {
+			return 1
+		}
+		return 0
+	}
 	if suite != "" && suite != "default" {
-		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, m2, m3, m4, m5, or m6)\n", *suiteFlag)
+		fmt.Fprintf(os.Stderr, "error: invalid -suite %q (expected default, m1, m2, m3, m4, m5, m6, or live3host)\n", *suiteFlag)
 		return 2
 	}
 
@@ -1793,5 +1906,75 @@ func runM4QueryOnlyWorker(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "run-m4-queryonly-worker: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+func parseRegionURLMap(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
+			return nil, fmt.Errorf("invalid region=url entry %q", part)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func runSeedLiveObjStore(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("seed-live-objstore", flag.ContinueOnError)
+	var (
+		endpoint = fs.String("endpoint", "", "HTTP(S) object-store base URL (e.g. http://192.168.0.171:26099)")
+		fsDir    = fs.String("fs-dir", "", "Local filesystem object-store directory (mutually exclusive with -endpoint)")
+		prefix   = fs.String("prefix", "live3host", "Object-store prefix")
+		numDocs  = fs.Int("num-docs", 24, "Number of MVCC analytical/vector docs to seed for Cell L2")
+		outJSON  = fs.String("out-json", "", "Optional path to write JSON seed metadata")
+	)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	var (
+		backend objstore.Backend
+		err     error
+	)
+	switch {
+	case strings.TrimSpace(*endpoint) != "" && strings.TrimSpace(*fsDir) != "":
+		fmt.Fprintf(os.Stderr, "seed-live-objstore: specify either -endpoint or -fs-dir, not both\n")
+		return 2
+	case strings.TrimSpace(*endpoint) != "":
+		backend = objstore.NewHTTPBackend(strings.TrimSpace(*endpoint), &http.Client{Timeout: 30 * time.Second}, nil)
+	case strings.TrimSpace(*fsDir) != "":
+		backend, err = objstore.NewFSBackend(strings.TrimSpace(*fsDir))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "seed-live-objstore: open fs backend: %v\n", err)
+			return 1
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "seed-live-objstore: -endpoint or -fs-dir is required\n")
+		return 2
+	}
+	res, err := clusterbench.SeedLive3HostObjStore(ctx, backend, strings.TrimSpace(*prefix), *numDocs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "seed-live-objstore: %v\n", err)
+		return 1
+	}
+	raw, _ := json.MarshalIndent(res, "", "  ")
+	if strings.TrimSpace(*outJSON) != "" {
+		if err := os.WriteFile(strings.TrimSpace(*outJSON), append(raw, '\n'), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "seed-live-objstore write -out-json: %v\n", err)
+			return 1
+		}
+	}
+	fmt.Println(string(raw))
 	return 0
 }
