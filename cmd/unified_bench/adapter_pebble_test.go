@@ -1,0 +1,84 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWaitCompactionsTwoConsecutiveIdleSamples(t *testing.T) {
+	type sample struct {
+		flushes     int64
+		compactions int64
+	}
+	seq := []sample{
+		{flushes: 1, compactions: 0},
+		{flushes: 0, compactions: 1},
+		{flushes: 0, compactions: 0}, // transient idle (streak=1)
+		{flushes: 0, compactions: 1}, // busy again (streak resets to 0)
+		{flushes: 0, compactions: 0}, // idle #1
+		{flushes: 0, compactions: 0}, // idle #2 -> done
+	}
+	idx := 0
+	err := waitForPebbleIdle(2*time.Second, time.Millisecond, func() (int64, int64) {
+		s := seq[idx]
+		if idx < len(seq)-1 {
+			idx++
+		}
+		return s.flushes, s.compactions
+	})
+	if err != nil {
+		t.Fatalf("waitForPebbleIdle returned unexpected error: %v", err)
+	}
+	if idx != len(seq)-1 {
+		t.Fatalf("waitForPebbleIdle returned early at sample %d, want %d", idx, len(seq)-1)
+	}
+}
+
+func TestWaitCompactionsTimeoutReturnsError(t *testing.T) {
+	err := waitForPebbleIdle(15*time.Millisecond, 2*time.Millisecond, func() (int64, int64) {
+		return 1, 2
+	})
+	if err == nil {
+		t.Fatalf("expected timeout error when flushes/compactions never drain")
+	}
+	if !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "compactions_in_progress=2") {
+		t.Fatalf("unexpected timeout error message: %v", err)
+	}
+
+	// Single idle sample right at timeout must still error rather than silently succeed.
+	calls := 0
+	err = waitForPebbleIdle(0, time.Millisecond, func() (int64, int64) {
+		calls++
+		return 0, 0
+	})
+	if err == nil {
+		t.Fatalf("expected timeout error when deadline expires after only 1 idle sample")
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 sample call at 0 timeout, got %d", calls)
+	}
+}
+
+func TestPebbleCheckpointWaitCompactionsIntegration(t *testing.T) {
+	orig := *pebbleCheckpointWaitCompactions
+	*pebbleCheckpointWaitCompactions = true
+	t.Cleanup(func() { *pebbleCheckpointWaitCompactions = orig })
+
+	db, err := NewPebble(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPebble: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	cp, ok := db.(*PebbleWrapper)
+	if !ok {
+		t.Fatalf("NewPebble returned %T, want *PebbleWrapper", db)
+	}
+	if err := cp.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint with -pebble-checkpoint-wait-compactions=true: %v", err)
+	}
+}

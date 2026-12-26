@@ -538,6 +538,9 @@ func TestRunOverwritePreVsPostCompactPreservationTreeDB(t *testing.T) {
 	if !baseRes.BaseLoadCompactTreeDB || !baseRes.TwigDirtyHold {
 		t.Fatalf("expected metadata flags recorded: %+v", baseRes)
 	}
+	if baseRes.CompactFullyCompacted == nil || baseRes.CompactPolicyFullyCompacted == nil || baseRes.CompactRemainingDebt == nil {
+		t.Fatalf("expected TreeDB baseload CompactStorage outcome recorded in BaseLoadResult")
+	}
 	if _, stillSet := os.LookupEnv(envDisableCheckpointAutoVacuum); stillSet {
 		t.Fatalf("%s leaked after RunBaseLoad", envDisableCheckpointAutoVacuum)
 	}
@@ -584,6 +587,9 @@ func TestRunOverwritePreVsPostCompactPreservationTreeDB(t *testing.T) {
 	}
 	if owRes.CompactElapsedSec <= 0 {
 		t.Fatalf("expected positive CompactElapsedSec for treedb FullCompact, got %v", owRes.CompactElapsedSec)
+	}
+	if owRes.CompactFullyCompacted == nil || owRes.CompactPolicyFullyCompacted == nil || owRes.CompactRemainingDebt == nil {
+		t.Fatalf("expected TreeDB overwrite CompactStorage outcome recorded in OverwriteResult")
 	}
 	if owRes.WriteOnlyOpsPerSec <= 0 || owRes.OpsPerSec <= 0 || owRes.TotalOpsPerSec <= 0 {
 		t.Fatalf("expected positive throughput metrics: write_only=%.2f ops=%.2f total=%.2f",
@@ -685,6 +691,9 @@ func TestRunCompactTreeDBSmoke(t *testing.T) {
 	}
 	if compactRes.ElapsedSec <= 0 {
 		t.Fatalf("expected ElapsedSec > 0, got %v", compactRes.ElapsedSec)
+	}
+	if compactRes.CompactFullyCompacted == nil || compactRes.CompactPolicyFullyCompacted == nil || compactRes.CompactRemainingDebt == nil {
+		t.Fatalf("expected TreeDB CompactStorage outcome recorded in CompactResult")
 	}
 	if compactRes.DirBytesBefore <= 0 || compactRes.DirBytes <= 0 {
 		t.Fatalf("expected positive DirBytesBefore (%d) and DirBytes (%d)", compactRes.DirBytesBefore, compactRes.DirBytes)

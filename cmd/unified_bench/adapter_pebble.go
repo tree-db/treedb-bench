@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"fmt"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -82,28 +83,47 @@ func (p *PebbleWrapper) Checkpoint() error {
 		return err
 	}
 	if *pebbleCheckpointWaitCompactions {
-		p.waitCompactions(120 * time.Second)
+		return p.waitCompactions(120 * time.Second)
 	}
 	return nil
 }
 
-func (p *PebbleWrapper) waitCompactions(timeout time.Duration) {
+func (p *PebbleWrapper) waitCompactions(timeout time.Duration) error {
 	if p == nil || p.db == nil {
-		return
+		return nil
 	}
+	return waitForPebbleIdle(timeout, 50*time.Millisecond, func() (int64, int64) {
+		m := p.db.Metrics()
+		return m.Flush.NumInProgress, m.Compact.NumInProgress
+	})
+}
+
+func waitForPebbleIdle(timeout, pollInterval time.Duration, sample func() (flushesInProgress, compactionsInProgress int64)) error {
 	deadline := time.Now().Add(timeout)
 	idleStreak := 0
-	for time.Now().Before(deadline) {
-		m := p.db.Metrics()
-		if m.Flush.NumInProgress == 0 && m.Compact.NumInProgress == 0 {
+	var lastFlushes, lastCompactions int64
+	for {
+		lastFlushes, lastCompactions = sample()
+		if lastFlushes == 0 && lastCompactions == 0 {
 			idleStreak++
 			if idleStreak >= 2 {
-				return
+				return nil
 			}
 		} else {
 			idleStreak = 0
 		}
-		time.Sleep(50 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("pebble checkpoint wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
+				timeout, lastFlushes, lastCompactions, idleStreak)
+		}
+		remaining := time.Until(deadline)
+		sleepFor := pollInterval
+		if remaining < sleepFor {
+			sleepFor = remaining
+		}
+		if sleepFor > 0 {
+			time.Sleep(sleepFor)
+		}
 	}
 }
 

@@ -1163,9 +1163,29 @@ func collectPebbleStats(db *pebble.DB, prev *pebble.Metrics, logicalLiveBytes ui
 	return out
 }
 
+// TreeDBCompactOutcome records whether TreeDB CompactStorage reached zero debt
+// and captures any remaining debt summary reported by the engine.
+type TreeDBCompactOutcome struct {
+	CompactFullyCompacted       *bool                      `json:"compact_fully_compacted,omitempty"`
+	CompactPolicyFullyCompacted *bool                      `json:"compact_policy_fully_compacted,omitempty"`
+	CompactRemainingDebt        *treedb.CompactStorageDebt `json:"compact_remaining_debt,omitempty"`
+}
+
+func makeTreeDBCompactOutcome(stats treedb.CompactStorageStats) TreeDBCompactOutcome {
+	fc := stats.FullyCompacted
+	pfc := stats.PolicyFullyCompacted
+	debt := stats.RemainingDebt
+	return TreeDBCompactOutcome{
+		CompactFullyCompacted:       &fc,
+		CompactPolicyFullyCompacted: &pfc,
+		CompactRemainingDebt:        &debt,
+	}
+}
+
 // BaseLoadResult summarizes the base-load + settle phase.
 type BaseLoadResult struct {
 	RunMetadata
+	TreeDBCompactOutcome
 	Engine                string                 `json:"engine"`
 	WALMode               string                 `json:"wal_mode"`
 	BaseLoadCompactTreeDB bool                   `json:"baseload_compact_treedb,omitempty"`
@@ -1184,7 +1204,8 @@ type BaseLoadResult struct {
 // For Pebble, it runs Flush + full Compact so all skew arms start from an
 // identical zero-debt bottommost-level layout. For TreeDB, it runs Checkpoint
 // by default, and optionally runs CompactStorage(Full) when
-// cfg.BaseLoadCompactTreeDB is enabled for a symmetric debt-free base layout.
+// cfg.BaseLoadCompactTreeDB is enabled (reporting compact_fully_compacted and
+// compact_remaining_debt in JSON so callers can verify zero-debt convergence).
 func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 	valSize, err := validateValSize(cfg.ValueSize)
 	if err != nil {
@@ -1247,16 +1268,19 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 	}
 
 	// Settle cleanly so all skew arms start from identical steady-state layouts.
+	var compactOutcome TreeDBCompactOutcome
 	if h.tdb != nil {
 		if err := h.tdb.Checkpoint(); err != nil {
 			return BaseLoadResult{}, fmt.Errorf("treedb Checkpoint: %w", err)
 		}
 		if cfg.BaseLoadCompactTreeDB {
-			if _, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+			cStats, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
 				Mode: treedb.CompactStorageFull,
-			}); err != nil {
+			})
+			if err != nil {
 				return BaseLoadResult{}, fmt.Errorf("treedb CompactStorage: %w", err)
 			}
+			compactOutcome = makeTreeDBCompactOutcome(cStats)
 		}
 	} else {
 		if err := h.pdb.Flush(); err != nil {
@@ -1293,6 +1317,7 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 
 	return BaseLoadResult{
 		RunMetadata:           buildRunMetadata(cfg),
+		TreeDBCompactOutcome:  compactOutcome,
 		Engine:                cfg.Engine,
 		WALMode:               cfg.WALMode,
 		BaseLoadCompactTreeDB: cfg.BaseLoadCompactTreeDB,
@@ -1311,6 +1336,7 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 // OverwriteResult summarizes one Zipfian overwrite arm.
 type OverwriteResult struct {
 	RunMetadata
+	TreeDBCompactOutcome
 	Engine              string                 `json:"engine"`
 	WALMode             string                 `json:"wal_mode"`
 	Keys                uint64                 `json:"keys"`
@@ -1529,14 +1555,17 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 	ioPostDelta := ioPreDelta
 	statsPost := statsPre
 	var compactElapsed float64
+	var compactOutcome TreeDBCompactOutcome
 	if cfg.FullCompact {
 		tCompactStart := time.Now()
 		if h.tdb != nil {
-			if _, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+			cStats, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
 				Mode: treedb.CompactStorageFull,
-			}); err != nil {
+			})
+			if err != nil {
 				return OverwriteResult{}, fmt.Errorf("treedb CompactStorage: %w", err)
 			}
+			compactOutcome = makeTreeDBCompactOutcome(cStats)
 			compactElapsed = time.Since(tCompactStart).Seconds()
 			ioPost, _, err := readSelfProcIOFn()
 			if err != nil {
@@ -1606,43 +1635,45 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 	writeSettleElapsed := writeElapsed + settleElapsed
 	totalElapsed := writeSettleElapsed + compactElapsed
 	return OverwriteResult{
-		RunMetadata:         buildRunMetadata(cfg),
-		Engine:              cfg.Engine,
-		WALMode:             cfg.WALMode,
-		Keys:                cfg.Keys,
-		WOps:                cfg.WOps,
-		BatchSize:           cfg.BatchSize,
-		ZipfS:               cfg.ZipfS,
-		KeyMapping:          cfg.KeyMapping,
-		DistinctKeys:        distinctKeys,
-		Gamma:               float64(distinctKeys) / float64(cfg.WOps),
-		Top1PctObserved:     float64(top1Hits) / float64(cfg.WOps),
-		LogicalBytes:        logicalWritten,
-		WriteElapsedSec:     writeElapsed,
-		SettleElapsedSec:    settleElapsed,
-		CompactElapsedSec:   compactElapsed,
-		WriteOnlyOpsPerSec:  float64(cfg.WOps) / math.Max(writeElapsed, 1e-9),
-		OpsPerSec:           float64(cfg.WOps) / math.Max(writeSettleElapsed, 1e-9),
-		TotalOpsPerSec:      float64(cfg.WOps) / math.Max(totalElapsed, 1e-9),
-		ProcIOValid:         ioValid,
-		ProcIOPreCompact:    ioPreDelta,
-		ProcIOPostCompact:   ioPostDelta,
-		WAPhysicalPre:       calcWA(ioPreDelta.WriteBytes),
-		WAPhysicalPreNoWAL:  calcWA(subNoWAL(ioPreDelta.WriteBytes, statsPre.WALBytesWritten)),
-		WAPhysicalPost:      calcWA(ioPostDelta.WriteBytes),
-		WAPhysicalPostNoWAL: calcWA(subNoWAL(ioPostDelta.WriteBytes, statsPost.WALBytesWritten)),
-		DirBytesBefore:      bdBefore.TotalBytes,
-		DirBytesAfter:       bdAfter.TotalBytes,
-		BreakdownBefore:     bdBefore,
-		BreakdownAfter:      bdAfter,
-		StatsPreCompact:     statsPre,
-		StatsPostCompact:    statsPost,
+		RunMetadata:          buildRunMetadata(cfg),
+		TreeDBCompactOutcome: compactOutcome,
+		Engine:               cfg.Engine,
+		WALMode:              cfg.WALMode,
+		Keys:                 cfg.Keys,
+		WOps:                 cfg.WOps,
+		BatchSize:            cfg.BatchSize,
+		ZipfS:                cfg.ZipfS,
+		KeyMapping:           cfg.KeyMapping,
+		DistinctKeys:         distinctKeys,
+		Gamma:                float64(distinctKeys) / float64(cfg.WOps),
+		Top1PctObserved:      float64(top1Hits) / float64(cfg.WOps),
+		LogicalBytes:         logicalWritten,
+		WriteElapsedSec:      writeElapsed,
+		SettleElapsedSec:     settleElapsed,
+		CompactElapsedSec:    compactElapsed,
+		WriteOnlyOpsPerSec:   float64(cfg.WOps) / math.Max(writeElapsed, 1e-9),
+		OpsPerSec:            float64(cfg.WOps) / math.Max(writeSettleElapsed, 1e-9),
+		TotalOpsPerSec:       float64(cfg.WOps) / math.Max(totalElapsed, 1e-9),
+		ProcIOValid:          ioValid,
+		ProcIOPreCompact:     ioPreDelta,
+		ProcIOPostCompact:    ioPostDelta,
+		WAPhysicalPre:        calcWA(ioPreDelta.WriteBytes),
+		WAPhysicalPreNoWAL:   calcWA(subNoWAL(ioPreDelta.WriteBytes, statsPre.WALBytesWritten)),
+		WAPhysicalPost:       calcWA(ioPostDelta.WriteBytes),
+		WAPhysicalPostNoWAL:  calcWA(subNoWAL(ioPostDelta.WriteBytes, statsPost.WALBytesWritten)),
+		DirBytesBefore:       bdBefore.TotalBytes,
+		DirBytesAfter:        bdAfter.TotalBytes,
+		BreakdownBefore:      bdBefore,
+		BreakdownAfter:       bdAfter,
+		StatsPreCompact:      statsPre,
+		StatsPostCompact:     statsPost,
 	}, nil
 }
 
 // CompactResult reports incremental full-compaction I/O and disk reclamation for a settled DB.
 type CompactResult struct {
 	RunMetadata
+	TreeDBCompactOutcome
 	Engine          string                 `json:"engine"`
 	WALMode         string                 `json:"wal_mode,omitempty"`
 	ElapsedSec      float64                `json:"elapsed_sec"`
@@ -1687,12 +1718,15 @@ func RunCompact(cfg RunConfig) (CompactResult, error) {
 		return CompactResult{}, err
 	}
 	t0 := time.Now()
+	var compactOutcome TreeDBCompactOutcome
 	if h.tdb != nil {
-		if _, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+		cStats, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
 			Mode: treedb.CompactStorageFull,
-		}); err != nil {
+		})
+		if err != nil {
 			return CompactResult{}, fmt.Errorf("treedb CompactStorage: %w", err)
 		}
+		compactOutcome = makeTreeDBCompactOutcome(cStats)
 	} else {
 		if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
 			return CompactResult{}, fmt.Errorf("pebble Compact: %w", err)
@@ -1720,17 +1754,18 @@ func RunCompact(cfg RunConfig) (CompactResult, error) {
 		return CompactResult{}, err
 	}
 	return CompactResult{
-		RunMetadata:     buildRunMetadata(cfg),
-		Engine:          cfg.Engine,
-		WALMode:         cfg.WALMode,
-		ElapsedSec:      elapsed,
-		ProcIO:          ioEnd.Sub(ioStart),
-		ProcIOValid:     ioValid,
-		DirBytesBefore:  bdBefore.TotalBytes,
-		DirBytes:        bdAfter.TotalBytes,
-		BreakdownBefore: bdBefore,
-		BreakdownAfter:  bdAfter,
-		Stats:           stats,
+		RunMetadata:          buildRunMetadata(cfg),
+		TreeDBCompactOutcome: compactOutcome,
+		Engine:               cfg.Engine,
+		WALMode:              cfg.WALMode,
+		ElapsedSec:           elapsed,
+		ProcIO:               ioEnd.Sub(ioStart),
+		ProcIOValid:          ioValid,
+		DirBytesBefore:       bdBefore.TotalBytes,
+		DirBytes:             bdAfter.TotalBytes,
+		BreakdownBefore:      bdBefore,
+		BreakdownAfter:       bdAfter,
+		Stats:                stats,
 	}, nil
 }
 
@@ -2187,7 +2222,7 @@ func main() {
 	flag.BoolVar(&cfg.DisableTwigLog, "disable-twig-log", false, "TreeDB: set opts.DisableTwigLog = true")
 	flag.BoolVar(&cfg.TwigDirtyHold, "twig-dirty-hold", false, "TreeDB diagnostic: disable background index vacuum (-1) and checkpoint auto-vacuum (TREEDB_DISABLE_CHECKPOINT_AUTO_VACUUM=1)")
 	flag.IntVar(&cfg.TreeDBVlogThreshold, "treedb-vlog-threshold", 0, "TreeDB: opts.ValueLog.PointerThreshold in bytes (0 = engine default)")
-	flag.BoolVar(&cfg.BaseLoadCompactTreeDB, "baseload-compact-treedb", false, "TreeDB: run CompactStorage(Full) at the end of baseload for a symmetric debt-free base layout")
+	flag.BoolVar(&cfg.BaseLoadCompactTreeDB, "baseload-compact-treedb", false, "TreeDB: run CompactStorage(Full) at the end of baseload and emit compact_fully_compacted/compact_remaining_debt")
 	flag.IntVar(&cfg.ScanCount, "scan-count", 10_000, "number of cold SCAN operations")
 	flag.IntVar(&cfg.ScanLen, "scan-len", 50, "keys per SCAN operation")
 	flag.IntVar(&cfg.PointReads, "point-reads", 20_000, "number of cold point lookups (50% present / 50% absent)")
