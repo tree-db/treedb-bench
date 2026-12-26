@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDiscreteZipfSamplerAllSkewsMonotonic(t *testing.T) {
@@ -598,6 +599,11 @@ func TestRunOverwritePreVsPostCompactPreservationTreeDB(t *testing.T) {
 	if owRes.TotalOpsPerSec > owRes.OpsPerSec+1e-6 {
 		t.Fatalf("expected TotalOpsPerSec (%.2f) <= OpsPerSec (%.2f)", owRes.TotalOpsPerSec, owRes.OpsPerSec)
 	}
+	wantTotalOps := float64(owCfg.WOps) / math.Max(owRes.WriteElapsedSec+owRes.SettleElapsedSec+owRes.CompactElapsedSec+owRes.CloseElapsedSec, 1e-9)
+	if math.Abs(owRes.TotalOpsPerSec-wantTotalOps) > 1e-6*math.Max(1, wantTotalOps) {
+		t.Fatalf("TotalOpsPerSec=%.6f want %.6f (must include CloseElapsedSec=%.6f)",
+			owRes.TotalOpsPerSec, wantTotalOps, owRes.CloseElapsedSec)
+	}
 	if !owRes.ProcIOValid {
 		t.Fatalf("expected ProcIOValid=true with stubbed proc IO")
 	}
@@ -649,6 +655,119 @@ func TestRunOverwritePreVsPostCompactPreservationTreeDB(t *testing.T) {
 	}
 	if ptRes.PointReadsVerified != 40 {
 		t.Fatalf("PointReadsVerified=%d want 40", ptRes.PointReadsVerified)
+	}
+
+	// Verify FullCompact=false ALSO preserves post-settlement ProcIOPreCompact
+	// independently of post-Close ProcIOPostCompact.
+	noCompactSamples := []ProcIO{
+		{WriteBytes: 2000, SysCW: 20},
+		{WriteBytes: 7000, SysCW: 70},
+		{WriteBytes: 9500, SysCW: 95},
+	}
+	noCompactIdx := 0
+	readSelfProcIOFn = func() (ProcIO, bool, error) {
+		if noCompactIdx >= len(noCompactSamples) {
+			return ProcIO{}, false, fmt.Errorf("unexpected ReadSelfProcIO call #%d in FullCompact=false", noCompactIdx+1)
+		}
+		s := noCompactSamples[noCompactIdx]
+		noCompactIdx++
+		return s, true, nil
+	}
+	owNoCompactCfg := baseCfg
+	owNoCompactCfg.WOps = 500
+	owNoCompactCfg.ZipfS = 0.8
+	owNoCompactCfg.KeyMapping = "scrambled"
+	owNoCompactCfg.FullCompact = false
+	owNoCompactRes, err := RunOverwrite(owNoCompactCfg)
+	if err != nil {
+		t.Fatalf("RunOverwrite(FullCompact=false): %v", err)
+	}
+	if noCompactIdx != len(noCompactSamples) {
+		t.Fatalf("readSelfProcIOFn called %d times for FullCompact=false, want %d", noCompactIdx, len(noCompactSamples))
+	}
+	if owNoCompactRes.ProcIOPreCompact.WriteBytes != 5000 || owNoCompactRes.ProcIOPreCompact.SysCW != 50 {
+		t.Fatalf("FullCompact=false ProcIOPreCompact=(write=%d, syscw=%d), want (5000, 50)",
+			owNoCompactRes.ProcIOPreCompact.WriteBytes, owNoCompactRes.ProcIOPreCompact.SysCW)
+	}
+	if owNoCompactRes.ProcIOPostCompact.WriteBytes != 7500 || owNoCompactRes.ProcIOPostCompact.SysCW != 75 {
+		t.Fatalf("FullCompact=false ProcIOPostCompact=(write=%d, syscw=%d), want (7500, 75)",
+			owNoCompactRes.ProcIOPostCompact.WriteBytes, owNoCompactRes.ProcIOPostCompact.SysCW)
+	}
+}
+
+func TestWaitPebbleCompactionsIdleTimeoutAndSuccess(t *testing.T) {
+	seq := [][2]int64{{1, 0}, {0, 1}, {0, 0}, {0, 1}, {0, 0}, {0, 0}}
+	i := 0
+	if err := waitForPebbleCompactionsIdle(time.Second, time.Millisecond, func() (int64, int64) {
+		cur := seq[i]
+		if i < len(seq)-1 {
+			i++
+		}
+		return cur[0], cur[1]
+	}); err != nil {
+		t.Fatalf("expected idle convergence, got err: %v", err)
+	}
+	if i != len(seq)-1 {
+		t.Fatalf("stopped early at sample %d, want %d", i, len(seq)-1)
+	}
+
+	err := waitForPebbleCompactionsIdle(15*time.Millisecond, 2*time.Millisecond, func() (int64, int64) {
+		return 0, 3
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "compactions_in_progress=3") {
+		t.Fatalf("expected descriptive timeout error, got: %v", err)
+	}
+}
+
+func TestRejectValSizeMismatchAcrossPhases(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	baseCfg := RunConfig{
+		Engine:          "treedb",
+		WALMode:         "nowal",
+		Dir:             dir,
+		Keys:            200,
+		BatchSize:       50,
+		ValueSize:       128,
+		Seed:            41,
+		FlushThresholdB: 1 << 20,
+		LeafCacheEnts:   256,
+	}
+	if _, err := RunBaseLoad(baseCfg); err != nil {
+		t.Fatalf("RunBaseLoad(128): %v", err)
+	}
+
+	wrongOw := baseCfg
+	wrongOw.WOps = 50
+	wrongOw.ZipfS = 0.99
+	wrongOw.ValueSize = 1024
+	if _, err := RunOverwrite(wrongOw); err == nil || !strings.Contains(err.Error(), "val-size mismatch") {
+		t.Fatalf("expected val-size mismatch error from RunOverwrite, got: %v", err)
+	}
+
+	wrongCompact := baseCfg
+	wrongCompact.ValueSize = 64
+	if _, err := RunCompact(wrongCompact); err == nil || !strings.Contains(err.Error(), "val-size mismatch") {
+		t.Fatalf("expected val-size mismatch error from RunCompact, got: %v", err)
+	}
+
+	wrongRead := baseCfg
+	wrongRead.Mode = "coldpoint"
+	wrongRead.PointReads = 10
+	wrongRead.ValueSize = 1024
+	if _, err := RunColdRead(wrongRead); err == nil || !strings.Contains(err.Error(), "val-size mismatch") {
+		t.Fatalf("expected val-size mismatch error from RunColdRead, got: %v", err)
+	}
+
+	// Matching val-size must still succeed cleanly (confirming prior rejected calls did not corrupt DB).
+	goodRead := baseCfg
+	goodRead.Mode = "coldpoint"
+	goodRead.PointReads = 10
+	res, err := RunColdRead(goodRead)
+	if err != nil {
+		t.Fatalf("RunColdRead(128) after rejected mismatches: %v", err)
+	}
+	if res.PointReadsVerified != 10 {
+		t.Fatalf("PointReadsVerified=%d want 10", res.PointReadsVerified)
 	}
 }
 

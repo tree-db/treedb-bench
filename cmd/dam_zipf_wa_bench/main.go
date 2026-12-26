@@ -55,6 +55,43 @@ func validateValSize(v int) (int, error) {
 	return sz, nil
 }
 
+type datasetMeta struct {
+	Engine    string `json:"engine"`
+	Keys      uint64 `json:"keys"`
+	ValueSize int    `json:"value_size"`
+}
+
+func datasetMetaPath(dbDir string) string {
+	return filepath.Clean(dbDir) + ".dam_zipf_meta.json"
+}
+
+func writeDatasetMeta(dbDir string, meta datasetMeta) error {
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return os.WriteFile(datasetMetaPath(dbDir), raw, 0o644)
+}
+
+func verifyDatasetValSize(dbDir string, valSize int) error {
+	raw, err := os.ReadFile(datasetMetaPath(dbDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read dataset metadata %s: %w", datasetMetaPath(dbDir), err)
+	}
+	var meta datasetMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return fmt.Errorf("parse dataset metadata %s: %w", datasetMetaPath(dbDir), err)
+	}
+	if meta.ValueSize > 0 && meta.ValueSize != valSize {
+		return fmt.Errorf("val-size mismatch for %s: requested %d, dataset was base-loaded with %d", dbDir, valSize, meta.ValueSize)
+	}
+	return nil
+}
+
 // RunMetadata captures distinct host, memory-limit, and engine configuration metadata
 // emitted across benchmark phase JSON outputs for self-describing reproducibility.
 type RunMetadata struct {
@@ -894,6 +931,7 @@ func openEngine(cfg RunConfig) (*engineHandle, error) {
 		)
 		if cfg.TwigDirtyHold {
 			opts.BackgroundIndexVacuumInterval = -1
+			opts.BackgroundStorageCompactionInterval = -1
 			prevAutoVacEnv, hadPrevAutoVacEnv = os.LookupEnv(envDisableCheckpointAutoVacuum)
 			if err := os.Setenv(envDisableCheckpointAutoVacuum, "1"); err != nil {
 				return nil, fmt.Errorf("setenv %s: %w", envDisableCheckpointAutoVacuum, err)
@@ -994,23 +1032,42 @@ func (h *engineHandle) close() error {
 	return nil
 }
 
-func (h *engineHandle) waitPebbleCompactions(timeout time.Duration) {
-	if h.pdb == nil {
-		return
+func (h *engineHandle) waitPebbleCompactions(timeout time.Duration) error {
+	if h == nil || h.pdb == nil {
+		return nil
 	}
+	return waitForPebbleCompactionsIdle(timeout, 100*time.Millisecond, func() (int64, int64) {
+		m := h.pdb.Metrics()
+		return m.Flush.NumInProgress, m.Compact.NumInProgress
+	})
+}
+
+func waitForPebbleCompactionsIdle(timeout, pollInterval time.Duration, sample func() (flushesInProgress, compactionsInProgress int64)) error {
 	deadline := time.Now().Add(timeout)
 	idleStreak := 0
-	for time.Now().Before(deadline) {
-		m := h.pdb.Metrics()
-		if m.Flush.NumInProgress == 0 && m.Compact.NumInProgress == 0 {
+	var lastFlushes, lastCompactions int64
+	for {
+		lastFlushes, lastCompactions = sample()
+		if lastFlushes == 0 && lastCompactions == 0 {
 			idleStreak++
 			if idleStreak >= 2 {
-				return
+				return nil
 			}
 		} else {
 			idleStreak = 0
 		}
-		time.Sleep(100 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("pebble compaction wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
+				timeout, lastFlushes, lastCompactions, idleStreak)
+		}
+		remaining := time.Until(deadline)
+		sleepFor := pollInterval
+		if remaining < sleepFor {
+			sleepFor = remaining
+		}
+		if sleepFor > 0 {
+			time.Sleep(sleepFor)
+		}
 	}
 }
 
@@ -1286,11 +1343,15 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 		if err := h.pdb.Flush(); err != nil {
 			return BaseLoadResult{}, fmt.Errorf("pebble Flush: %w", err)
 		}
-		h.waitPebbleCompactions(120 * time.Second)
+		if err := h.waitPebbleCompactions(120 * time.Second); err != nil {
+			return BaseLoadResult{}, fmt.Errorf("pebble settle wait: %w", err)
+		}
 		if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
 			return BaseLoadResult{}, fmt.Errorf("pebble full Compact: %w", err)
 		}
-		h.waitPebbleCompactions(120 * time.Second)
+		if err := h.waitPebbleCompactions(120 * time.Second); err != nil {
+			return BaseLoadResult{}, fmt.Errorf("pebble full Compact wait: %w", err)
+		}
 	}
 	elapsed := time.Since(t0).Seconds()
 
@@ -1304,6 +1365,13 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 
 	if err := h.close(); err != nil {
 		return BaseLoadResult{}, fmt.Errorf("close: %w", err)
+	}
+	if err := writeDatasetMeta(cfg.Dir, datasetMeta{
+		Engine:    cfg.Engine,
+		Keys:      cfg.Keys,
+		ValueSize: valSize,
+	}); err != nil {
+		return BaseLoadResult{}, fmt.Errorf("write dataset metadata: %w", err)
 	}
 
 	ioEnd, _, err := ReadSelfProcIO()
@@ -1351,6 +1419,7 @@ type OverwriteResult struct {
 	WriteElapsedSec     float64                `json:"write_elapsed_sec"`
 	SettleElapsedSec    float64                `json:"settle_elapsed_sec"`
 	CompactElapsedSec   float64                `json:"compact_elapsed_sec,omitempty"`
+	CloseElapsedSec     float64                `json:"close_elapsed_sec,omitempty"`
 	WriteOnlyOpsPerSec  float64                `json:"write_only_ops_per_sec"`
 	OpsPerSec           float64                `json:"ops_per_sec"`
 	TotalOpsPerSec      float64                `json:"total_ops_per_sec"`
@@ -1373,6 +1442,9 @@ type OverwriteResult struct {
 func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 	valSize, err := validateValSize(cfg.ValueSize)
 	if err != nil {
+		return OverwriteResult{}, err
+	}
+	if err := verifyDatasetValSize(cfg.Dir, valSize); err != nil {
 		return OverwriteResult{}, err
 	}
 	if cfg.BatchSize <= 0 {
@@ -1531,7 +1603,9 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		if err := h.pdb.Flush(); err != nil {
 			return OverwriteResult{}, fmt.Errorf("pebble Flush: %w", err)
 		}
-		h.waitPebbleCompactions(120 * time.Second)
+		if err := h.waitPebbleCompactions(120 * time.Second); err != nil {
+			return OverwriteResult{}, fmt.Errorf("pebble settle wait: %w", err)
+		}
 	}
 	settleElapsed := time.Since(tSettleStart).Seconds()
 
@@ -1577,7 +1651,9 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 			if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
 				return OverwriteResult{}, fmt.Errorf("pebble full Compact: %w", err)
 			}
-			h.waitPebbleCompactions(180 * time.Second)
+			if err := h.waitPebbleCompactions(180 * time.Second); err != nil {
+				return OverwriteResult{}, fmt.Errorf("pebble full Compact wait: %w", err)
+			}
 			compactElapsed = time.Since(tCompactStart).Seconds()
 			ioPost, _, err := readSelfProcIOFn()
 			if err != nil {
@@ -1588,21 +1664,20 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		}
 	}
 
+	tCloseStart := time.Now()
 	if err := h.close(); err != nil {
 		return OverwriteResult{}, fmt.Errorf("close: %w", err)
 	}
+	closeElapsed := time.Since(tCloseStart).Seconds()
 
-	// Re-measure /proc/self/io after Close so any close-time flush/sync bytes are accounted.
+	// Re-measure /proc/self/io after Close so any close-time flush/sync bytes are
+	// accounted in ProcIOPostCompact while preserving ProcIOPreCompact as the
+	// post-settlement, pre-compact/pre-close boundary in both FullCompact modes.
 	ioFinal, _, err := readSelfProcIOFn()
 	if err != nil {
 		return OverwriteResult{}, err
 	}
-	if !cfg.FullCompact {
-		ioPreDelta = ioFinal.Sub(ioStart)
-		ioPostDelta = ioPreDelta
-	} else {
-		ioPostDelta = ioFinal.Sub(ioStart)
-	}
+	ioPostDelta = ioFinal.Sub(ioStart)
 
 	if cfg.VerifyManifest != "" && trackedVersions != nil {
 		entries := make([]VerifyEntry, len(samplePresent))
@@ -1633,7 +1708,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 	}
 
 	writeSettleElapsed := writeElapsed + settleElapsed
-	totalElapsed := writeSettleElapsed + compactElapsed
+	totalElapsed := writeSettleElapsed + compactElapsed + closeElapsed
 	return OverwriteResult{
 		RunMetadata:          buildRunMetadata(cfg),
 		TreeDBCompactOutcome: compactOutcome,
@@ -1651,6 +1726,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		WriteElapsedSec:      writeElapsed,
 		SettleElapsedSec:     settleElapsed,
 		CompactElapsedSec:    compactElapsed,
+		CloseElapsedSec:      closeElapsed,
 		WriteOnlyOpsPerSec:   float64(cfg.WOps) / math.Max(writeElapsed, 1e-9),
 		OpsPerSec:            float64(cfg.WOps) / math.Max(writeSettleElapsed, 1e-9),
 		TotalOpsPerSec:       float64(cfg.WOps) / math.Max(totalElapsed, 1e-9),
@@ -1692,6 +1768,9 @@ func RunCompact(cfg RunConfig) (CompactResult, error) {
 	if err != nil {
 		return CompactResult{}, err
 	}
+	if err := verifyDatasetValSize(cfg.Dir, valSize); err != nil {
+		return CompactResult{}, err
+	}
 	if cfg.Engine != "treedb" && cfg.Engine != "pebble" {
 		return CompactResult{}, fmt.Errorf("compact mode only supported for treedb or pebble, got %q", cfg.Engine)
 	}
@@ -1731,7 +1810,9 @@ func RunCompact(cfg RunConfig) (CompactResult, error) {
 		if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
 			return CompactResult{}, fmt.Errorf("pebble Compact: %w", err)
 		}
-		h.waitPebbleCompactions(180 * time.Second)
+		if err := h.waitPebbleCompactions(180 * time.Second); err != nil {
+			return CompactResult{}, fmt.Errorf("pebble Compact wait: %w", err)
+		}
 	}
 	elapsed := time.Since(t0).Seconds()
 
@@ -1821,6 +1902,9 @@ type ColdReadResult struct {
 func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
 	valSize, err := validateValSize(cfg.ValueSize)
 	if err != nil {
+		return ColdReadResult{}, err
+	}
+	if err := verifyDatasetValSize(cfg.Dir, valSize); err != nil {
 		return ColdReadResult{}, err
 	}
 	switch cfg.Mode {
@@ -2220,7 +2304,7 @@ func main() {
 	flag.Int64Var(&cfg.PebbleCacheB, "pebble-cache-bytes", 256<<20, "Pebble Cache size in bytes")
 	flag.Int64Var(&cfg.PebbleMemTableB, "pebble-memtable-bytes", 64<<20, "Pebble MemTableSize in bytes")
 	flag.BoolVar(&cfg.DisableTwigLog, "disable-twig-log", false, "TreeDB: set opts.DisableTwigLog = true")
-	flag.BoolVar(&cfg.TwigDirtyHold, "twig-dirty-hold", false, "TreeDB diagnostic: disable background index vacuum (-1) and checkpoint auto-vacuum (TREEDB_DISABLE_CHECKPOINT_AUTO_VACUUM=1)")
+	flag.BoolVar(&cfg.TwigDirtyHold, "twig-dirty-hold", false, "TreeDB diagnostic: disable background index vacuum (-1), background storage compaction (-1), and checkpoint auto-vacuum (TREEDB_DISABLE_CHECKPOINT_AUTO_VACUUM=1)")
 	flag.IntVar(&cfg.TreeDBVlogThreshold, "treedb-vlog-threshold", 0, "TreeDB: opts.ValueLog.PointerThreshold in bytes (0 = engine default)")
 	flag.BoolVar(&cfg.BaseLoadCompactTreeDB, "baseload-compact-treedb", false, "TreeDB: run CompactStorage(Full) at the end of baseload and emit compact_fully_compacted/compact_remaining_debt")
 	flag.IntVar(&cfg.ScanCount, "scan-count", 10_000, "number of cold SCAN operations")
