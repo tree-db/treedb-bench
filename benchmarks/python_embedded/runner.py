@@ -593,40 +593,95 @@ def _resolve_cache_state(drop_caches_mode: str) -> tuple[str, str | None]:
     return state, None
 
 
+_SYSTEMD_RUN_USER_MODE: bool = False
+
+
+def _systemd_run_prefix(systemd_run: str, memory_limit_gb: int, *, user: bool) -> list[str]:
+    cmd = [systemd_run]
+    if user:
+        cmd.append("--user")
+    cmd.extend([
+        "--scope",
+        "-p",
+        f"MemoryMax={memory_limit_gb}G",
+        "-p",
+        "MemorySwapMax=0",
+        "--",
+    ])
+    return cmd
+
+
 def check_systemd_memory_limit_support(memory_limit_gb: int) -> tuple[bool, str | None]:
-    """Return ``(supported, reason)`` for ``systemd-run --scope -p MemoryMax=...``."""
+    """Return ``(supported, reason)`` for ``systemd-run [--user] --scope -p MemoryMax=...``."""
+    global _SYSTEMD_RUN_USER_MODE
+    _SYSTEMD_RUN_USER_MODE = False
     if sys.platform != "linux":
         return False, f"--memory-limit-gb={memory_limit_gb} requires Linux systemd/cgroup v2 delegation (host OS is {sys.platform})"
     systemd_run = shutil.which("systemd-run")
     if not systemd_run:
         return False, "systemd-run is not available on PATH"
-    try:
-        proc = subprocess.run(
-            [
-                systemd_run,
-                "--scope",
-                "-p",
-                f"MemoryMax={memory_limit_gb}G",
-                "-p",
-                "MemorySwapMax=0",
-                "--",
-                sys.executable,
-                "-E",
-                "-s",
-                "-c",
-                "pass",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            return False, f"systemd-run cgroup v2 delegation unavailable: {err}"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, f"systemd-run probe failed: {exc}"
-    return True, None
+    expected_bytes = memory_limit_gb * (1024 ** 3)
+    probe_code = (
+        "import sys; from pathlib import Path; "
+        f"exp = {expected_bytes}; "
+        "lines = [l.split(':', 2)[2] for l in Path('/proc/self/cgroup').read_text().splitlines() if l.startswith('0::')]; "
+        "mem = lines[0] if lines else ''; "
+        "cg = None; mnt_root = None\n"
+        "for ml in Path('/proc/self/mountinfo').read_text().splitlines():\n"
+        "  lhs, _, rhs = ml.partition(' - ')\n"
+        "  rparts = rhs.split()\n"
+        "  if not rparts or rparts[0] != 'cgroup2': continue\n"
+        "  lparts = lhs.split()\n"
+        "  root, mp = lparts[3], lparts[4]\n"
+        "  if root == '/': rel = mem.lstrip('/')\n"
+        "  elif mem == root: rel = ''\n"
+        "  elif mem.startswith(root.rstrip('/') + '/'): rel = mem[len(root.rstrip('/')) + 1:]\n"
+        "  else: continue\n"
+        "  cg = Path(mp) / rel if rel else Path(mp); mnt_root = Path(mp); break\n"
+        "if cg is None:\n"
+        "  print(f'no cgroup2 mount for {mem}', file=sys.stderr); sys.exit(2)\n"
+        "m = (cg / 'memory.max').read_text().strip() if (cg / 'memory.max').exists() else ''\n"
+        "s = (cg / 'memory.swap.max').read_text().strip() if (cg / 'memory.swap.max').exists() else ''\n"
+        "if m != str(exp) or s != '0':\n"
+        "  print(f'{cg}: memory.max={m} memory.swap.max={s}', file=sys.stderr); sys.exit(2)\n"
+        "cur = cg.parent\n"
+        "while cur != cur.parent and (cur == mnt_root or mnt_root in cur.parents):\n"
+        "  af = cur / 'memory.max'\n"
+        "  if af.exists():\n"
+        "    av = af.read_text().strip()\n"
+        "    if av.isdigit() and int(av) < exp:\n"
+        "      print(f'ancestor {cur} memory.max={av} < {exp}', file=sys.stderr); sys.exit(2)\n"
+        "  if cur == mnt_root: break\n"
+        "  cur = cur.parent\n"
+    )
+    # Try system scope first when running as root; otherwise prefer rootless --user
+    # scope delegation and fall back to system scope.
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    candidate_modes = (False, True) if is_root else (True, False)
+    last_err = ""
+    for use_user in candidate_modes:
+        try:
+            proc = subprocess.run(
+                [
+                    *_systemd_run_prefix(systemd_run, memory_limit_gb, user=use_user),
+                    sys.executable,
+                    "-E",
+                    "-s",
+                    "-c",
+                    probe_code,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                _SYSTEMD_RUN_USER_MODE = use_user
+                return True, None
+            last_err = (proc.stderr or proc.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_err = str(exc)
+    return False, f"systemd-run cgroup v2 delegation unavailable: {last_err}"
 
 
 def _make_skipped_result(
@@ -1736,13 +1791,7 @@ def _build_worker_cmd(
 
     if use_systemd and args.memory_limit_gb is not None:
         return [
-            "systemd-run",
-            "--scope",
-            "-p",
-            f"MemoryMax={int(args.memory_limit_gb)}G",
-            "-p",
-            "MemorySwapMax=0",
-            "--",
+            *_systemd_run_prefix("systemd-run", int(args.memory_limit_gb), user=_SYSTEMD_RUN_USER_MODE),
             *base_cmd,
         ]
     return base_cmd

@@ -1616,3 +1616,70 @@ def test_polars_sql_null_semantics_for_count_distinct_sum_and_sort(tmp_path: Pat
     assert all(v is None for v in p29_empty[0])
     adapter.close()
     con.close()
+
+
+def test_systemd_memory_limit_uses_user_scope_when_non_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner_mod.sys, "platform", "linux")
+    monkeypatch.setattr(runner_mod.shutil, "which", lambda _name: "/usr/bin/systemd-run")
+    monkeypatch.setattr(runner_mod.os, "geteuid", lambda: 1000, raising=False)
+    seen_cmds: list[list[str]] = []
+
+    class _Proc:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+            self.stdout = ""
+            self.stderr = ""
+
+    def _fake_run(cmd: list[str], **_kw: object) -> _Proc:
+        seen_cmds.append(list(cmd))
+        return _Proc(0 if "--user" in cmd else 1)
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", _fake_run)
+    ok, reason = runner_mod.check_systemd_memory_limit_support(4)
+    assert ok is True and reason is None
+    assert seen_cmds and "--user" in seen_cmds[0]
+    # Verify the probe checks cgroup v2 memory.max & memory.swap.max rather than a no-op.
+    assert str(4 * (1024 ** 3)) in seen_cmds[0][-1]
+    assert "memory.swap.max" in seen_cmds[0][-1]
+
+    # When --user scope probe reports unenforced limits (exit 2), fall back to system scope.
+    fallback_cmds: list[list[str]] = []
+
+    def _fake_run_fallback(cmd: list[str], **_kw: object) -> _Proc:
+        fallback_cmds.append(list(cmd))
+        return _Proc(2 if "--user" in cmd else 0)
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", _fake_run_fallback)
+    ok2, reason2 = runner_mod.check_systemd_memory_limit_support(4)
+    assert ok2 is True and reason2 is None
+    assert len(fallback_cmds) == 2 and "--user" in fallback_cmds[0] and "--user" not in fallback_cmds[1]
+
+    # Restore --user mode to verify _build_worker_cmd includes --user.
+    monkeypatch.setattr(runner_mod.subprocess, "run", _fake_run)
+    ok3, _ = runner_mod.check_systemd_memory_limit_support(4)
+    assert ok3 is True
+
+    args = runner_mod.build_parser().parse_args(
+        ["--tier", "synthetic", "--engines", "duckdb", "--stages", "3a", "--memory-limit-gb", "4"]
+    )
+    worker_cmd = runner_mod._build_worker_cmd(
+        engine_spec="duckdb",
+        stage="stage_3a_queries",
+        parquet_path=tmp_path / "hits.parquet",
+        work_dir=tmp_path / "work",
+        result_path=tmp_path / "res.json",
+        args=args,
+        use_systemd=True,
+    )
+    assert worker_cmd[:6] == [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "-p",
+        "MemoryMax=4G",
+        "-p",
+    ]
+    monkeypatch.setattr(runner_mod, "_SYSTEMD_RUN_USER_MODE", False)
