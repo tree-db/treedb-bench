@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedb "treedb.dev"
 )
 
 var (
@@ -444,6 +444,19 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 		wg.Add(1)
 		go func(w int, s *quicksilverReader) {
 			defer wg.Done()
+			wdb, release, err := workerDB(db)
+			if err != nil {
+				s.err = err
+				cancel()
+				ready.Done()
+				return
+			}
+			defer func() {
+				s.err = errors.Join(s.err, release())
+				if s.err != nil {
+					cancel()
+				}
+			}()
 			var snap kvstore.ReadSnapshot
 			defer func() {
 				if snap != nil {
@@ -462,7 +475,7 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 			ready.Done()
 			<-start
 			deadline := time.Now().Add(c.Duration)
-			getter := db.Get
+			getter := wdb.Get
 			limit := c.Reads / c.Workers
 			if w < c.Reads%c.Workers {
 				limit++
@@ -529,7 +542,7 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 						snap = nil
 					}
 					var e error
-					snap, e = db.(kvstore.ReadSnapshotter).AcquireReadSnapshot()
+					snap, e = wdb.(kvstore.ReadSnapshotter).AcquireReadSnapshot()
 					if e != nil {
 						s.err = e
 						cancel()
@@ -957,7 +970,12 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		}
 		res.Phases = append(res.Phases, p)
 	}
-	writer := func(ctx context.Context) error {
+	writer := func(ctx context.Context) (err error) {
+		wdb, release, err := workerDB(db)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, release()) }()
 		batches := (c.Updates + 999) / 1000
 		t := time.Now()
 		for i := 0; i < batches; i++ {
@@ -973,7 +991,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			}
 			start := time.Now()
 			count := min(1000, c.Updates-i*1000)
-			if e := quicksilverWrite(db, c, i*1000, count, res.UpdateStride, true); e != nil {
+			if e := quicksilverWrite(wdb, c, i*1000, count, res.UpdateStride, true); e != nil {
 				return e
 			}
 			res.UpdateBatches = append(res.UpdateBatches, float64(time.Since(start))/float64(time.Millisecond))
@@ -988,7 +1006,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			// Four checkpoints at approximately quarter intervals (all four at defaults).
 			if (i+1)*4/batches > i*4/batches {
 				start = time.Now()
-				if e := db.(checkpointer).Checkpoint(); e != nil {
+				if e := wdb.(checkpointer).Checkpoint(); e != nil {
 					return e
 				}
 				res.Checkpoints = append(res.Checkpoints, float64(time.Since(start))/float64(time.Millisecond))

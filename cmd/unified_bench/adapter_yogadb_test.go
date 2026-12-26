@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/glycerine/yogadb"
 	"github.com/tree-db/treedb-bench/kvstore"
 )
 
@@ -782,5 +783,35 @@ func TestYogaDBDisableBgFlushFlag(t *testing.T) {
 	}
 	if v, err := reopened.Get([]byte("bg-large")); err != nil || !bytes.Equal(v, largeVal) {
 		t.Fatalf("reopened Get(bg-large) len=%d err=%v", len(v), err)
+	}
+}
+
+func TestYogaDBParallelWorkloads(t *testing.T) {
+	old := yogadb.SessionDebug
+	yogadb.SessionDebug = true
+	t.Cleanup(func() { yogadb.SessionDebug = old })
+	yogadbBenchSaveFlags(t)
+	*yogaDBCacheMB = 16
+	*yogaDBNoSync = true
+
+	run, err := runBenchmark(BenchConfig{
+		Keys: 512, ValueSize: 100, BatchSize: 64, SeedUsed: 1,
+		ReadWorkers: 4, WriteWorkers: 4, CheckpointEveryOps: 128,
+		DBsArg: "yogadb", TestsArg: "random_write_parallel,sequential_write,random_read_parallel",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"random_write_parallel", "random_read_parallel"} {
+		if got := run.Results[name]["YogaDB"]; !(got > 0) {
+			t.Fatalf("%s: expected positive throughput, got %v", name, got)
+		}
+	}
+
+	// Quicksilver also runs a batch writer concurrently with ordinary readers.
+	c := quicksilverSmokeConfig()
+	c.ReadBatch = 1
+	if _, err := runQuicksilverEngine(BenchConfig{}, c, "yogadb", NewYogaDB, t.TempDir()); err != nil {
+		t.Fatal(err)
 	}
 }
