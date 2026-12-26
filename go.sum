@@ -231,8 +231,8 @@ github.com/tree-db/go-crc32-asm v0.1.0 h1:E5SDZL6X4kDosvo+zV4kLtnxV6+Uc0j47wbcfW
 github.com/tree-db/go-crc32-asm v0.1.0/go.mod h1:EpR2vvQOWOcIJAr5BhzfP6mFNkcoFwf5nE2vAKf/CQY=
 github.com/tree-db/minlz v0.2.0 h1:YUPFAGnMrzQOZ+uAro8sLXN+IIR53RwPngH2ERV9+Pc=
 github.com/tree-db/minlz v0.2.0/go.mod h1:TMUh7YuyVaaCNSb9cPWvTVIJNiDAGIaDm81pxSnFMww=
-github.com/tree-db/treedb-distributed v0.0.0-20261225135543-362dec21c5ad h1:hDD2bWoLnYwI4BaTzYHeielvPbLJk2IKub0hwGaVnzM=
-github.com/tree-db/treedb-distributed v0.0.0-20261225135543-362dec21c5ad/go.mod h1:ysgxswsb4YZY0rvIQXEXsjJsE1O9xm+3BASpKmYMAC4=
+github.com/tree-db/treedb-distributed v0.0.0-20261226052718-9914dd11447c h1:sSe0S9hJf70il2/57ZbGCd5PTSJTEKoLh771e/KDIkw=
+github.com/tree-db/treedb-distributed v0.0.0-20261226052718-9914dd11447c/go.mod h1:ysgxswsb4YZY0rvIQXEXsjJsE1O9xm+3BASpKmYMAC4=
 github.com/twpayne/go-geom v1.6.1 h1:iLE+Opv0Ihm/ABIcvQFGIiFBXd76oBIar9drAwHFhR4=
 github.com/twpayne/go-geom v1.6.1/go.mod h1:Kr+Nly6BswFsKM5sd31YaoWS5PeDDH2NftJTK7Gd028=
 github.com/unum-cloud/usearch/golang v0.0.0-20260502205332-29e527731957 h1:IloOsa7abfb6f3i6TQvSh3ayA3LmN0GQNPk+aVwUIrQ=
