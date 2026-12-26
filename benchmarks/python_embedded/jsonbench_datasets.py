@@ -424,6 +424,7 @@ def resolve_jsonbench_dataset(
                 and meta.get("byte_size") == target.stat().st_size
                 and isinstance(meta.get("sha256"), str)
                 and len(meta["sha256"]) == 64
+                and sha256_file(target) == meta["sha256"]
             ):
                 return target
         except Exception:

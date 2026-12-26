@@ -14,7 +14,9 @@ if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
 from jsonbench_datasets import (  # noqa: E402
+    JSONBENCH_TIER_ROW_COUNTS,
     generate_synthetic_bluesky_jsonl,
+    resolve_jsonbench_dataset,
     slice_bluesky_gz_to_jsonl,
 )
 from jsonbench_queries import (  # noqa: E402
@@ -116,7 +118,9 @@ def test_jsonbench_synthetic_e2e_parity(tmp_path: Path) -> None:
         assert r3b["reopen_mode"] != "writable_v1"
 
 
-def test_slicer_rejects_nonstandard_json_constants_and_validates_sidecar(tmp_path: Path) -> None:
+def test_slicer_rejects_nonstandard_json_constants_and_validates_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     gz = tmp_path / "file_0001.json.gz"
     lines = [
         b'{"did":"d1","time_us":1,"val":NaN}\n',
@@ -127,13 +131,26 @@ def test_slicer_rejects_nonstandard_json_constants_and_validates_sidecar(tmp_pat
     with gzip.open(gz, "wb") as fh:
         fh.writelines(lines)
 
-    out = tmp_path / "sliced.jsonl"
-    n, _, _ = slice_bluesky_gz_to_jsonl([gz], out, num_rows=2, skip_invalid=True)
+    out = tmp_path / "bluesky_jb-1m.jsonl"
+    n, _, orig_sha = slice_bluesky_gz_to_jsonl([gz], out, num_rows=2, skip_invalid=True)
     assert n == 2
     meta = json.loads(out.with_suffix(".jsonl.meta.json").read_text())
     assert meta["skipped_invalid_lines"] == 2
     assert b"NaN" not in out.read_bytes()
     assert b"Infinity" not in out.read_bytes()
+
+    # Tampering with a cached slice without changing its byte size must fail
+    # SHA-256 validation and rebuild from source_gz_dir (or raise if no source).
+    monkeypatch.setitem(JSONBENCH_TIER_ROW_COUNTS, "jb-1m", 2)
+    tampered = out.read_bytes().replace(b'"d3"', b'"d9"')
+    assert len(tampered) == out.stat().st_size
+    out.write_bytes(tampered)
+    with pytest.raises(FileNotFoundError):
+        resolve_jsonbench_dataset("jb-1m", tmp_path)
+    rebuilt = resolve_jsonbench_dataset("jb-1m", tmp_path, source_gz_dir=tmp_path)
+    assert rebuilt == out
+    assert json.loads(out.with_suffix(".jsonl.meta.json").read_text())["sha256"] == orig_sha
+    assert b'"d3"' in out.read_bytes()
 
 
 def test_drop_caches_auto_and_incomplete_parity(tmp_path: Path) -> None:
