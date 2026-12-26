@@ -4,14 +4,16 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 var (
-	pebbleNoSync  = flag.Bool("pebble-nosync", false, "Pebble: explicitly choose NoSync (true) or Sync (false) for ordinary point and batch writes")
-	pebbleCacheMB = flag.Int("pebble-cache-mb", 1024, "Pebble: block cache size in MiB")
+	pebbleNoSync                    = flag.Bool("pebble-nosync", false, "Pebble: explicitly choose NoSync (true) or Sync (false) for ordinary point and batch writes")
+	pebbleCacheMB                   = flag.Int("pebble-cache-mb", 1024, "Pebble: block cache size in MiB")
+	pebbleCheckpointWaitCompactions = flag.Bool("pebble-checkpoint-wait-compactions", false, "Pebble: wait for in-progress flushes and compactions to drain after Flush in Checkpoint()")
 )
 
 func init() {
@@ -76,7 +78,33 @@ func (p *PebbleWrapper) RangeDeleteMode() string {
 }
 
 func (p *PebbleWrapper) Checkpoint() error {
-	return p.db.Flush()
+	if err := p.db.Flush(); err != nil {
+		return err
+	}
+	if *pebbleCheckpointWaitCompactions {
+		p.waitCompactions(120 * time.Second)
+	}
+	return nil
+}
+
+func (p *PebbleWrapper) waitCompactions(timeout time.Duration) {
+	if p == nil || p.db == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	idleStreak := 0
+	for time.Now().Before(deadline) {
+		m := p.db.Metrics()
+		if m.Flush.NumInProgress == 0 && m.Compact.NumInProgress == 0 {
+			idleStreak++
+			if idleStreak >= 2 {
+				return
+			}
+		} else {
+			idleStreak = 0
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func (p *PebbleWrapper) CompactStorage(ctx context.Context) error {
