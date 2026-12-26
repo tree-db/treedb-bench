@@ -284,9 +284,18 @@ def normalize_control_report(
     shas = dict(git_shas) if git_shas else {"treedb_bench": "0000000"}
     hw = dict(hardware) if hardware else _default_hardware()
 
+    budget_parts: list[str] = []
+    if block_cache_mb is not None:
+        budget_parts.append(f"TREEDB_COLUMN_BLOCK_CACHE_MB={block_cache_mb}")
+    if gomemlimit:
+        budget_parts.append(f"GOMEMLIMIT={gomemlimit}")
+    if max_memory_gb is not None:
+        budget_parts.append(f"-max-memory-gb={max_memory_gb}")
+    budget_desc = ", ".join(budget_parts) if budget_parts else "unspecified memory budgets"
+
     caveats = [
         "Stage 1 Parquet load is skipped_unsupported on go_control (cmd/clickbench_treedb is TSV-only; runs -skip-load on Stage 2 compacted DB dir).",
-        "Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen and wrapper-default TREEDB_COLUMN_BLOCK_CACHE_MB/GOMEMLIMIT/-max-memory-gb settings; differs from Python Stage 3A reopen mode (read_only_v1) and omits canonical result SHA-256 digests, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.",
+        f"Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen ({budget_desc}); differs from Python Stage 3A reopen mode (read_only_v1) and omits canonical result SHA-256 digests, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.",
         "cmd/clickbench_treedb reports row counts and timings without canonical result SHA-256 digests.",
     ]
 

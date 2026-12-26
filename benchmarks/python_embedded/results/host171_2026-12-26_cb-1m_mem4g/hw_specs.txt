@@ -18,3 +18,6 @@ Mem:            30Gi       4.6Gi       3.2Gi       117Mi        23Gi        25Gi
 Swap:          8.0Gi       2.5Gi       5.5Gi
 NAME      TYPE SIZE USED PRIO
 /swap.img file   8G 2.5G   -1
+parquet_file: hits_cb-1m.parquet (first 1000000 rows of ClickBench hits.parquet via datasets.build_prefix_slice)
+parquet_sha256: cf98a2988fe44e8cb0a71fba7893c5f569ea6037edc5539ee691aab33a8adc98
+go_control_build: git -C treedb-bench checkout e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f && go build -trimpath -o clickbench_treedb ./cmd/clickbench_treedb

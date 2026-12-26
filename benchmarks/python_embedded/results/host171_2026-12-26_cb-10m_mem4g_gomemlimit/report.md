@@ -78,9 +78,9 @@ _No results recorded for this stage in this run._
 
 ```sh
 # 1. Prepare compacted Stage 1+2 DBs under $OUT_PREP/work:
-/home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-10m --engines duckdb,polars,treedb --stages 1,2 --drop-caches auto --parquet /home/mikers/pybench-b6/data/hits_cb-10m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m && \
+/home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-10m --engines duckdb,polars,treedb --stages 1,2 --drop-caches auto --parquet /home/mikers/pybench-b6/data/hits_cb-10m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_prep && \
 mkdir -p /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit && \
-ln -sfn /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m/work /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit/work && \
+ln -sfn /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_prep/work /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit/work && \
 # 2. Run 4 GiB cgroup v2 capped Stage 3A with GOMEMLIMIT=2800MiB (reopening prepared read_only_v1 store):
 GOMEMLIMIT=2800MiB /home/mikers/b9-v0125/venv/bin/python -E -s /home/mikers/b9-v0125/treedb-bench/benchmarks/python_embedded/runner.py --tier cb-10m --engines duckdb,polars,treedb --stages 3a --queries all --tries 3 --drop-caches auto --memory-limit-gb 4 --require-memory-limit --parquet /home/mikers/pybench-b6/data/hits_cb-10m.parquet --out /home/mikers/b9-v0125/out/host171_2026-12-26_cb-10m_mem4g_gomemlimit
 

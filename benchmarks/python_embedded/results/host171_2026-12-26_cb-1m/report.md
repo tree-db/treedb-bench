@@ -118,7 +118,7 @@ _No results recorded for this stage in this run._
 - [tie-sensitive] Parity mismatch for treedb query Q40: raw rows differ beyond tolerance (expected duckdb=0c09a3b83955d33c53a906a9b8665f2ca496475c1738a1de36d4184ffcfe505b rows=10, got treedb=50950b7d40acdc494091689dfcb53de5baf963c22f72f9a74eca5830c2e78139 rows=10)
 - Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root.
 - Stage 1 Parquet load is skipped_unsupported on go_control (cmd/clickbench_treedb is TSV-only; runs -skip-load on Stage 2 compacted DB dir).
-- Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen and wrapper-default TREEDB_COLUMN_BLOCK_CACHE_MB/GOMEMLIMIT/-max-memory-gb settings; differs from Python Stage 3A reopen mode (read_only_v1) and omits canonical result SHA-256 digests, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.
+- Go-native reference (cmd/clickbench_treedb) uses OptionsFor + OpenBackendWithCachedLeafLog with warm_reopen (TREEDB_COLUMN_BLOCK_CACHE_MB=512, GOMEMLIMIT=8GiB, -max-memory-gb=8); differs from Python Stage 3A reopen mode (read_only_v1) and omits canonical result SHA-256 digests, so timing deltas are reference comparisons rather than isolated Python/C-ABI bridge overhead.
 - cmd/clickbench_treedb reports row counts and timings without canonical result SHA-256 digests.
 
 ## Reproduction Commands
