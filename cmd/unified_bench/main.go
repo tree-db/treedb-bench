@@ -2734,6 +2734,20 @@ func (p *periodicCheckpoint) Add(db kvstore.DB, opsDelta int, bytesDelta int64) 
 	return cp.Checkpoint()
 }
 
+// workerDB is called inside the worker goroutine. Engines with goroutine-local
+// sessions provide a private handle. Other engines share the original DB.
+func workerDB(db kvstore.DB) (kvstore.DB, func() error, error) {
+	provider, ok := db.(interface{ ForWorker() (kvstore.DB, error) })
+	if !ok {
+		return db, func() error { return nil }, nil
+	}
+	worker, err := provider.ForWorker()
+	if err != nil {
+		return nil, nil, err
+	}
+	return worker, worker.Close, nil
+}
+
 func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	if cfg.Keys <= 0 {
 		return BenchRun{}, fmt.Errorf("invalid keys: %d", cfg.Keys)
@@ -3906,6 +3920,24 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				wg.Add(1)
 				go func(n int, seqBase uint64, rng *rand.Rand) {
 					defer wg.Done()
+					fail := func(err error) {
+						if stop.CompareAndSwap(false, true) {
+							select {
+							case errCh <- err:
+							default:
+							}
+						}
+					}
+					wdb, release, err := workerDB(db)
+					if err != nil {
+						fail(fmt.Errorf("random_write_parallel: %w", err))
+						return
+					}
+					defer func() {
+						if err := release(); err != nil {
+							fail(fmt.Errorf("random_write_parallel close: %w", err))
+						}
+					}()
 					var k [maxBenchKeyBytes]byte
 					var valBuf []byte
 					if valSrc.unique && cfg.ValueSize > 0 {
@@ -3917,37 +3949,22 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 						if i&8191 == 0 {
 							if err := guard.Checkpoint(); err != nil {
-								if stop.CompareAndSwap(false, true) {
-									select {
-									case errCh <- err:
-									default:
-									}
-								}
+								fail(err)
 								return
 							}
 						}
 						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
 						val := valSrc.valueFor(seqBase+uint64(i), valBuf)
-						if err := db.Set(key, val); err != nil {
-							if stop.CompareAndSwap(false, true) {
-								select {
-								case errCh <- fmt.Errorf("random_write_parallel: %w", err):
-								default:
-								}
-							}
+						if err := wdb.Set(key, val); err != nil {
+							fail(fmt.Errorf("random_write_parallel: %w", err))
 							return
 						}
 						if pc != nil {
 							pcMu.Lock()
-							err := pc.Add(db, 1, int64(len(key)+len(val)))
+							err := pc.Add(wdb, 1, int64(len(key)+len(val)))
 							pcMu.Unlock()
 							if err != nil {
-								if stop.CompareAndSwap(false, true) {
-									select {
-									case errCh <- fmt.Errorf("random_write_parallel checkpoint: %w", err):
-									default:
-									}
-								}
+								fail(fmt.Errorf("random_write_parallel checkpoint: %w", err))
 								return
 							}
 						}
@@ -4549,10 +4566,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("random_read_parallel: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
 			}
 
-			snapshotter, hasSnapshotter := db.(kvstore.ReadSnapshotter)
-			appendGetter, hasAppendGetter := db.(interface {
-				GetAppend(key, dst []byte) ([]byte, error)
-			})
 			baseSeed := testSeed(cfg.SeedUsed, "random_read_parallel")
 			var snapshotAcquireCalls atomic.Uint64
 			var snapshotAcquireNanos atomic.Uint64
@@ -4561,10 +4574,22 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var totalHits atomic.Uint64
 			var totalMisses atomic.Uint64
 
-			runWorker := func(workerRng *rand.Rand, stop *atomic.Bool) error {
+			runWorker := func(wdb kvstore.DB, workerRng *rand.Rand, stop *atomic.Bool) (err error) {
+				if workers > 1 {
+					var release func() error
+					wdb, release, err = workerDB(wdb)
+					if err != nil {
+						return err
+					}
+					defer func() { err = errors.Join(err, release()) }()
+				}
+				snapshotter, hasSnapshotter := wdb.(kvstore.ReadSnapshotter)
+				appendGetter, hasAppendGetter := wdb.(interface {
+					GetAppend(key, dst []byte) ([]byte, error)
+				})
 				getter := interface {
 					Get(key []byte) ([]byte, error)
-				}(db)
+				}(wdb)
 				workerAppendGetter := appendGetter
 				var closeSnapshot func() error
 				if hasSnapshotter {
@@ -4629,7 +4654,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					} else {
 						val, getErr = getter.Get(key)
 					}
-					isHit, hitErr := classifyReadHit(db, key, val, getErr)
+					isHit, hitErr := classifyReadHit(wdb, key, val, getErr)
 					if hitErr != nil {
 						return hitErr
 					}
@@ -4655,7 +4680,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			start := time.Now()
 			if workers == 1 {
-				if err := runWorker(rng, nil); err != nil {
+				if err := runWorker(db, rng, nil); err != nil {
 					return 0, fmt.Errorf("random_read_parallel: %w", err)
 				}
 				recordSnapshotPerf("random_read_parallel", db, treeDBSnapshotPerfMetrics{
@@ -4677,7 +4702,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				wg.Add(1)
 				go func(rng *rand.Rand) {
 					defer wg.Done()
-					if err := runWorker(rng, &stop); err != nil {
+					if err := runWorker(db, rng, &stop); err != nil {
 						if stop.CompareAndSwap(false, true) {
 							select {
 							case errCh <- err:
