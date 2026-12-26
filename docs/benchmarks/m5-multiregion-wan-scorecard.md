@@ -140,3 +140,15 @@ done
 # Gate M5-G1 high-concurrency WAL-buffered throughput companion run
 /tmp/m5bench -suite=m5 -cells=M5-G1 -scale=full -fsync=false -m5-concurrency=12 -m5-regional-writes=1000
 ```
+
+---
+
+## 6. Post-M5 `pprof` Optimization Sprint Re-Validation (`treedb-distributed@9940d458`, `treedb.dev v0.1.25`)
+
+- **Audited revision:** `tree-db/treedb-distributed@9940d45824f7c1d18b23c1b086e2c302cb0c6a83` (`PR #208` unlocked `AsyncWALShipper.MirrorRangeSnapshot` immutable blob transfers under per-range `mirrorMu`, committing final pointer CAS + range DR manifest atomically under `flushMu`), `go1.26.0 linux/amd64`, `CGO_ENABLED=0`.
+- **Binary SHA-256:** `f8335c5c43229587dc1c5aab59e6344c9efe0b681887b4395b92161c3677136a` (executed on exclusive leased `host111` `clease_bbb68dead2b3ccff` on `2026-12-26T08:58Z–08:59Z`, `14 GiB` trimmed pre-run).
+
+| Cell / Metric (`host111` NVMe, `fsync=true`, `64` ranges) | Baseline (`362dec21`) | Post-Sprint (`9940d458`) | Delta / Outcome |
+|---|---|---|---|
+| **M5-G5** `MirrorRangeSnapshot` `flushMu` wait (`mutex.pprof`) | `12.64 s` (`83.5%` of `15.13 s` total) | **`3.18 s` (`57.9%` of `5.50 s` total)** | **`-74.8%` (`3.97×` lower) `MirrorRangeSnapshot` mutex wait; `-63.6%` (`2.75×` lower) total `M5-G5` mutex wait** |
+| **M5-G5** 64-range DR cutover RTO (`5`-run median, local `S3Sim`) | `3,080.38 ms` (`3.080 s`) | **`3,071.71 ms` (`3.072 s`, `PASS`)** | `64/64` ranges recovered, `64` WAL segments replayed, `16` intents rolled forward, `2` stripped, `RPO = 0` at `T_safe`, HTTP `412` zombie fencing verified |

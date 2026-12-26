@@ -132,3 +132,18 @@ for cell in M6-G1 M6-G2 M6-G3; do
     -pprof-dir=/tmp/pprof-$cell
 done
 ```
+
+---
+
+## 7. Post-M6 `pprof` Optimization Sprint Re-Validation (`treedb-distributed@9940d458`, `treedb.dev v0.1.25`)
+
+- **Audited revision:** `tree-db/treedb-distributed@9940d45824f7c1d18b23c1b086e2c302cb0c6a83` (`PR #209` zero-clone `AppendEncode{FieldLWW,PNCounter,ORSet}` + `MergeScratch`-backed stream-encoded `mergeCompositeEncoded`), `go1.26.0 linux/amd64`, `CGO_ENABLED=0`.
+- **Binary SHA-256:** `f8335c5c43229587dc1c5aab59e6344c9efe0b681887b4395b92161c3677136a` (executed on exclusive leased `host111` `clease_bbb68dead2b3ccff` on `2026-12-26T08:59Z–09:01Z`).
+
+| Cell / Metric (`host111` NVMe, `5`-run median / separate `pprof`) | Baseline (`362dec21`) | Post-Sprint (`9940d458`) | Delta / Outcome |
+|---|---|---|---|
+| **M6-G1** `MergeEncoded` / composite `alloc_space` (`pprof`, `fsync=false`) | `571.10 MB` (`74.0%` of `771.90 MB` total) | **`392.81 MB` (`66.8%` of `588.27 MB` total)** | **`-31.2%` (`-178.29 MB`) composite merge allocs; `-23.8%` total `M6-G1` allocs; `-26.3%` CPU (`760 ms -> 560 ms`)** |
+| **M6-G1** Relaxed same-key max-region p99 (`fsync=false`, `150 ms` WAN) | `0.160 ms` (`987.8×` vs. `SSI` `157.81 ms`) | **`0.129 ms` (`1,220.1×` vs. `SSI` `157.09 ms`)** | **`-19.4%` lower max-region p99**; `100%` bit-identical SHA-256, `3,000/3,000` clicks conserved, `0` echo loops |
+| **M6-G1** Durable same-key per-region ops/s & p99 (`fsync=true`, 1 shared NVMe) | `725–726 ops/s`, max p99 `3.646 ms` (`42.5×` vs. `SSI`) | **`746–748 ops/s`, max p99 `3.588 ms` (`43.2×` vs. `SSI`)** | **`+3.0%` durable per-region ops/s**, `100%` bit-identical SHA-256 on disk |
+| **M6-G2** Inbound merge batch p99 & durable throughput (`250k` muts, `512`/batch) | Relaxed `478,126 mut/s` (p99 `2.530 ms`); Durable `69,939 mut/s` (p99 `14.429 ms`) | Relaxed `470,252 mut/s` (**p99 `2.150 ms`**); Durable **`70,901 mut/s`** (**p99 `13.642 ms`**) | **`-15.0%` relaxed batch p99; `-5.5%` durable batch p99 (`+1.4%` durable mut/s)**; `0` echoes, `100%` DB parity |
+| **M6-G3** `1,000`-seed split-brain & `250k`-key Range Merkle (`fsync=false`) | `1,000/1,000` in `125.1 ms`; in-sync `0.023 ms`; `96.84%` sparse savings | **`1,000/1,000` in `122.7 ms`; in-sync `0.016 ms`; `96.84%` sparse savings** (`180,260 keys/s` heavy heal) | All `3/3` gates `PASS`, `0` diverged seeds; next `M6-G1` alloc target is `DecodeCompositeCRDT` / `DecodeORSet` (`209.06 MB` / `35.5%`) |
