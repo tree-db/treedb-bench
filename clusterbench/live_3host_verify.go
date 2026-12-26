@@ -56,6 +56,7 @@ type Live3HostConfig struct {
 	CloneTargetDB   string
 	CloneAsOf       string
 	QueryReadTS     *hlc.Timestamp
+	SeedDocs        int
 	OpsPerProtocol  int
 	TransferRepeats int
 	IncludeDrain    bool
@@ -107,46 +108,46 @@ type Live3HostL1Res struct {
 
 // Live3HostL2Res captures Cell L2 (standalone -role=query-only HTTP /v1/query/plan & /v1/query/hybrid).
 type Live3HostL2Res struct {
-	PlanColdMs         float64          `json:"plan_cold_ms"`
-	PlanWarm           M1LatencySummary `json:"plan_warm"`
-	PlanRowsReturned   int              `json:"plan_rows_returned"`
-	HybridColdMs       float64          `json:"hybrid_cold_ms"`
-	HybridWarm         M1LatencySummary `json:"hybrid_warm"`
-	HybridTop1ID       string           `json:"hybrid_top1_id"`
-	HybridTop1IDB64OK  bool             `json:"hybrid_top1_id_b64_ok"`
-	WriteRejected409   bool             `json:"write_rejected_409"`
-	OLTPPrimaryRPCs    uint64           `json:"oltp_primary_rpcs"`
-	WALBytesWritten    uint64           `json:"wal_bytes_written"`
-	RaftVotes          uint64           `json:"raft_votes"`
-	Passed             bool             `json:"passed"`
+	PlanColdMs        float64          `json:"plan_cold_ms"`
+	PlanWarm          M1LatencySummary `json:"plan_warm"`
+	PlanRowsReturned  int              `json:"plan_rows_returned"`
+	HybridColdMs      float64          `json:"hybrid_cold_ms"`
+	HybridWarm        M1LatencySummary `json:"hybrid_warm"`
+	HybridTop1ID      string           `json:"hybrid_top1_id"`
+	HybridTop1IDB64OK bool             `json:"hybrid_top1_id_b64_ok"`
+	WriteRejected409  bool             `json:"write_rejected_409"`
+	OLTPPrimaryRPCs   uint64           `json:"oltp_primary_rpcs"`
+	WALBytesWritten   uint64           `json:"wal_bytes_written"`
+	RaftVotes         uint64           `json:"raft_votes"`
+	Passed            bool             `json:"passed"`
 }
 
 // Live3HostL3Res captures Cell L3 (SQL CLONE DATABASE over pgwire + dr-recover -config 0600).
 type Live3HostL3Res struct {
-	CloneLatencyMs       float64 `json:"clone_latency_ms"`
-	CloneDuplicate42P04  bool    `json:"clone_duplicate_42p04"`
-	CloneZeroDataCopied  bool    `json:"clone_zero_data_copied"`
-	CloneNewDataBlobs    int     `json:"clone_new_data_blobs"`
-	DRSkipped            bool    `json:"dr_skipped,omitempty"`
-	DRDryRunOK           bool    `json:"dr_dry_run_ok"`
-	DRDryRunRanges       int     `json:"dr_dry_run_ranges"`
-	DRCutoverOK          bool    `json:"dr_cutover_ok"`
-	DRCutoverRTOMs       float64 `json:"dr_cutover_rto_ms"`
-	DRCutoverRanges      int     `json:"dr_cutover_ranges"`
-	DRZeroSecretsInArgv  bool    `json:"dr_zero_secrets_in_argv"`
-	Passed               bool    `json:"passed"`
+	CloneLatencyMs      float64 `json:"clone_latency_ms"`
+	CloneDuplicate42P04 bool    `json:"clone_duplicate_42p04"`
+	CloneZeroDataCopied bool    `json:"clone_zero_data_copied"`
+	CloneNewDataBlobs   int     `json:"clone_new_data_blobs"`
+	DRSkipped           bool    `json:"dr_skipped,omitempty"`
+	DRDryRunOK          bool    `json:"dr_dry_run_ok"`
+	DRDryRunRanges      int     `json:"dr_dry_run_ranges"`
+	DRCutoverOK         bool    `json:"dr_cutover_ok"`
+	DRCutoverRTOMs      float64 `json:"dr_cutover_rto_ms"`
+	DRCutoverRanges     int     `json:"dr_cutover_ranges"`
+	DRZeroSecretsInArgv bool    `json:"dr_zero_secrets_in_argv"`
+	Passed              bool    `json:"passed"`
 }
 
 // Live3HostL4Res captures Cell L4 (cross-host standalone -async-crdt-* + Merkle anti-entropy).
 type Live3HostL4Res struct {
-	Regions              []string                    `json:"regions"`
-	LocalWriteLatency    map[string]M1LatencySummary `json:"local_write_latency"`
-	LocalWriteOps        map[string]int              `json:"local_write_ops"`
-	ConvergenceMs        float64                     `json:"convergence_ms"`
-	MerkleRootsMatch     bool                        `json:"merkle_roots_match"`
-	EchoesSuppressedSum  uint64                      `json:"echoes_suppressed_sum"`
-	RepairErrorsSum      uint64                      `json:"repair_errors_sum"`
-	Passed               bool                        `json:"passed"`
+	Regions             []string                    `json:"regions"`
+	LocalWriteLatency   map[string]M1LatencySummary `json:"local_write_latency"`
+	LocalWriteOps       map[string]int              `json:"local_write_ops"`
+	ConvergenceMs       float64                     `json:"convergence_ms"`
+	MerkleRootsMatch    bool                        `json:"merkle_roots_match"`
+	EchoesSuppressedSum uint64                      `json:"echoes_suppressed_sum"`
+	RepairErrorsSum     uint64                      `json:"repair_errors_sum"`
+	Passed              bool                        `json:"passed"`
 }
 
 // SeedLive3HostResult describes the deterministic snapshot + PITR + DR seed
@@ -728,8 +729,22 @@ func runLive3HostL1(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 	if err != nil {
 		return res, fmt.Errorf("find primary before transfer: %w", err)
 	}
-	curRaftLeaderID := nodeIDs[primIdx]
+	// Pre-align Raft leadership onto nodeIDs[primIdx] via an un-timed warm-up RPC
+	// so every timed repeat is guaranteed to transfer leadership to a distinct voter,
+	// even if the cluster booted with a different node holding Raft leadership.
+	var alignResp node.AdminTransferLeaderResponse
+	if err := m1PostJSON(ctx, httpCli, strings.TrimRight(cfg.Nodes[primIdx], "/")+"/admin/transfer-leader", node.AdminTransferLeaderRequest{
+		PartitionID:  partID,
+		TargetNodeID: nodeIDs[primIdx],
+	}, &alignResp); err != nil {
+		return res, fmt.Errorf("pre-align Raft leader -> node %d: %w", nodeIDs[primIdx], err)
+	}
+	if !alignResp.OK || alignResp.LeaderID != nodeIDs[primIdx] {
+		return res, fmt.Errorf("pre-align Raft leader -> node %d unexpected response: %+v", nodeIDs[primIdx], alignResp)
+	}
+	curRaftLeaderID := alignResp.LeaderID
 	targetCursor := primIdx
+	time.Sleep(50 * time.Millisecond)
 	for rep := 0; rep < cfg.TransferRepeats; rep++ {
 		// Advance to a strictly distinct nodeID so every repeat executes a real
 		// cross-host Raft leadership transfer rather than an idempotent no-op.
@@ -826,6 +841,18 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 	}
 	res.PlanColdMs = float64(time.Since(t0).Microseconds()) / 1000.0
 	res.PlanRowsReturned = len(coldPlanOut.Rows)
+	seedDocs := cfg.SeedDocs
+	if seedDocs <= 0 {
+		seedDocs = 48
+	}
+	seedCats := []string{"compute", "storage", "network"}
+	wantCount := make(map[string]float64, len(seedCats))
+	wantTotal := make(map[string]float64, len(seedCats))
+	for i := 0; i < seedDocs; i++ {
+		c := seedCats[i%len(seedCats)]
+		wantCount[c]++
+		wantTotal[c] += float64((i + 1) * 10)
+	}
 	validatePlanRows := func(rows []map[string]any) error {
 		if len(rows) != 3 {
 			return fmt.Errorf("L2 plan returned %d category rows, want 3", len(rows))
@@ -835,11 +862,11 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 			if got, _ := rows[i]["category"].(string); got != want {
 				return fmt.Errorf("L2 plan row[%d].category = %q, want %q", i, got, want)
 			}
-			if cnt, _ := rows[i]["cnt"].(float64); cnt <= 0 {
-				return fmt.Errorf("L2 plan row[%d] (%s) cnt = %v, want > 0", i, want, rows[i]["cnt"])
+			if cnt, ok := rows[i]["cnt"].(float64); !ok || cnt != wantCount[want] {
+				return fmt.Errorf("L2 plan row[%d] (%s) cnt = %v, want %.0f (seed_docs=%d)", i, want, rows[i]["cnt"], wantCount[want], seedDocs)
 			}
-			if tot, _ := rows[i]["total"].(float64); tot <= 0 {
-				return fmt.Errorf("L2 plan row[%d] (%s) total = %v, want > 0", i, want, rows[i]["total"])
+			if tot, ok := rows[i]["total"].(float64); !ok || tot != wantTotal[want] {
+				return fmt.Errorf("L2 plan row[%d] (%s) total = %v, want %.0f (seed_docs=%d)", i, want, rows[i]["total"], wantTotal[want], seedDocs)
 			}
 		}
 		return nil
@@ -940,27 +967,34 @@ func runLive3HostL2(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 	return res, nil
 }
 
-func countObjstoreDataBlobs(ctx context.Context, endpoint, prefix string) (int, bool) {
+func countObjstoreDataBlobs(ctx context.Context, endpoint, prefix string) (int, error) {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
-		return 0, false
+		return 0, errors.New("object-store endpoint is empty")
 	}
 	b := objstore.NewHTTPBackend(endpoint, &http.Client{Timeout: 10 * time.Second}, nil)
 	lb, ok := any(b).(objstore.ListBackend)
 	if !ok {
-		return 0, false
+		return 0, errors.New("object-store backend does not implement ListBackend")
 	}
+	return countBackendDataBlobs(ctx, lb, prefix)
+}
+
+func countBackendDataBlobs(ctx context.Context, lb objstore.ListBackend, prefix string) (int, error) {
 	objPfx := path.Join(strings.Trim(strings.TrimSpace(prefix), "/"), "objects") + "/"
 	var total int
 	var cursor string
 	for {
 		pg, err := lb.List(ctx, objPfx, cursor, 0)
 		if err != nil {
-			return 0, false
+			return 0, fmt.Errorf("list %q (cursor=%q): %w", objPfx, cursor, err)
 		}
 		total += len(pg.Objects)
-		if !pg.Truncated || pg.NextCursor == "" || pg.NextCursor == cursor {
-			return total, true
+		if !pg.Truncated {
+			return total, nil
+		}
+		if pg.NextCursor == "" || pg.NextCursor == cursor {
+			return 0, fmt.Errorf("incomplete object-store listing for %q: truncated page returned non-advancing cursor %q", objPfx, pg.NextCursor)
 		}
 		cursor = pg.NextCursor
 	}
@@ -981,13 +1015,16 @@ func runLive3HostL3(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 	}
 	res := &Live3HostL3Res{}
 
+	blobsBefore, err := countObjstoreDataBlobs(ctx, cfg.ObjStoreURL, cfg.ObjStorePrefix)
+	if err != nil {
+		return res, fmt.Errorf("L3 baseline zero-copy object-store listing failed: %w", err)
+	}
+
 	pgc, err := dialM1PG(ctx, pgAddr, tlsCfg)
 	if err != nil {
 		return res, fmt.Errorf("L3 dial pgwire %s: %w", pgAddr, err)
 	}
 	defer func() { _ = pgc.Close() }()
-
-	blobsBefore, canMeasureBlobs := countObjstoreDataBlobs(ctx, cfg.ObjStoreURL, cfg.ObjStorePrefix)
 
 	ddl := fmt.Sprintf("CLONE DATABASE %s TO %s", cfg.CloneSourceDB, cfg.CloneTargetDB)
 	if strings.TrimSpace(cfg.CloneAsOf) != "" {
@@ -1001,14 +1038,15 @@ func runLive3HostL3(ctx context.Context, cfg Live3HostConfig, tlsCfg *tls.Config
 		return res, fmt.Errorf("L3 %q failed: %w", ddl, clRes.err)
 	}
 	res.CloneLatencyMs = float64(time.Since(t0).Microseconds()) / 1000.0
-	if canMeasureBlobs {
-		if blobsAfter, ok := countObjstoreDataBlobs(ctx, cfg.ObjStoreURL, cfg.ObjStorePrefix); ok {
-			res.CloneNewDataBlobs = blobsAfter - blobsBefore
-			res.CloneZeroDataCopied = res.CloneNewDataBlobs == 0
-			if !res.CloneZeroDataCopied {
-				return res, fmt.Errorf("L3 CLONE DATABASE uploaded %d new data blobs (expected 0)", res.CloneNewDataBlobs)
-			}
-		}
+
+	blobsAfter, err := countObjstoreDataBlobs(ctx, cfg.ObjStoreURL, cfg.ObjStorePrefix)
+	if err != nil {
+		return res, fmt.Errorf("L3 follow-up zero-copy object-store listing failed: %w", err)
+	}
+	res.CloneNewDataBlobs = blobsAfter - blobsBefore
+	res.CloneZeroDataCopied = res.CloneNewDataBlobs == 0
+	if !res.CloneZeroDataCopied {
+		return res, fmt.Errorf("L3 CLONE DATABASE uploaded %d new data blobs (expected 0)", res.CloneNewDataBlobs)
 	}
 
 	// Duplicate target fails with SQLSTATE 42P04.
@@ -1112,9 +1150,13 @@ func runLive3HostL4(ctx context.Context, cfg Live3HostConfig, httpCli *http.Clie
 			if err != nil {
 				return res, fmt.Errorf("L4 write region=%s i=%d: %w", reg, i, err)
 			}
-			if out.Seq > maxSeqByRegion[reg] {
-				maxSeqByRegion[reg] = out.Seq
+			if out.Region != reg {
+				return res, fmt.Errorf("L4 write region=%s i=%d returned mismatched receipt region %q", reg, i, out.Region)
 			}
+			if out.Seq == 0 || out.Seq <= maxSeqByRegion[reg] {
+				return res, fmt.Errorf("L4 write region=%s i=%d returned non-advancing receipt seq=%d (prev=%d)", reg, i, out.Seq, maxSeqByRegion[reg])
+			}
+			maxSeqByRegion[reg] = out.Seq
 			lats = append(lats, time.Since(t0))
 		}
 		res.LocalWriteLatency[reg] = ComputeM1LatencySummary(lats)

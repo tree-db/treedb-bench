@@ -182,6 +182,7 @@ func TestLive3HostVerify_LoopbackSmoke(t *testing.T) {
 		CloneSourceDB:   seedRes.DatabaseCloneSrc,
 		CloneAsOf:       seedRes.CloneAsOfRFC3339,
 		QueryReadTS:     &readTS,
+		SeedDocs:        12,
 		OpsPerProtocol:  5,
 		TransferRepeats: 3,
 		IncludeDrain:    true,
@@ -216,4 +217,61 @@ func mustFreeTCPAddr(t *testing.T) string {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	return addr
+}
+
+type stubTruncatedListBackend struct {
+	pages []objstore.ListPage
+	idx   int
+}
+
+func (s *stubTruncatedListBackend) List(_ context.Context, _, _ string, _ int) (objstore.ListPage, error) {
+	if s.idx >= len(s.pages) {
+		return objstore.ListPage{}, nil
+	}
+	pg := s.pages[s.idx]
+	s.idx++
+	return pg, nil
+}
+
+func TestCountBackendDataBlobs_RejectsIncompleteTruncatedPage(t *testing.T) {
+	ctx := context.Background()
+	// Truncated page with empty NextCursor must fail closed.
+	_, err := countBackendDataBlobs(ctx, &stubTruncatedListBackend{
+		pages: []objstore.ListPage{{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: ""}},
+	}, "p")
+	if err == nil {
+		t.Fatalf("expected error on truncated page with empty cursor")
+	}
+	// Truncated page with repeated cursor must fail closed.
+	_, err = countBackendDataBlobs(ctx, &stubTruncatedListBackend{
+		pages: []objstore.ListPage{
+			{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: "c1"},
+			{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: "c1"},
+		},
+	}, "p")
+	if err == nil {
+		t.Fatalf("expected error on truncated page with repeated cursor")
+	}
+	// Properly paginated listing succeeds.
+	n, err := countBackendDataBlobs(ctx, &stubTruncatedListBackend{
+		pages: []objstore.ListPage{
+			{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: "c1"},
+			{Objects: []objstore.ObjectEntry{{}}, Truncated: false},
+		},
+	}, "p")
+	if err != nil || n != 2 {
+		t.Fatalf("paginated listing got (%d, %v), want (2, nil)", n, err)
+	}
+}
+
+func TestRunLive3HostL3_RequiresObjStoreBaselineListing(t *testing.T) {
+	_, err := runLive3HostL3(context.Background(), Live3HostConfig{
+		ClonePGAddr:   "127.0.0.1:1",
+		CloneSourceDB: "prod",
+		CloneTargetDB: "staging",
+		ObjStoreURL:   "",
+	}, nil)
+	if err == nil {
+		t.Fatalf("expected L3 to fail closed when ObjStoreURL is unset")
+	}
 }
