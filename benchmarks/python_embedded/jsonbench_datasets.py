@@ -306,6 +306,10 @@ def generate_synthetic_bluesky_jsonl(
     return num_rows, total_bytes, hasher.hexdigest()
 
 
+def _reject_nonstandard_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
 def slice_bluesky_gz_to_jsonl(
     gz_paths: Sequence[Path],
     out_path: Path,
@@ -338,7 +342,10 @@ def slice_bluesky_gz_to_jsonl(
                             skipped += 1
                             continue
                         try:
-                            obj = json.loads(stripped)
+                            obj = json.loads(
+                                stripped,
+                                parse_constant=_reject_nonstandard_json_constant,
+                            )
                         except Exception:
                             skipped += 1
                             continue
@@ -361,10 +368,10 @@ def slice_bluesky_gz_to_jsonl(
             f"Insufficient valid rows across {len(gz_paths)} archive(s): wrote {written}, skipped {skipped}, wanted {num_rows}"
         )
 
-    os.replace(tmp_path, out_path)
     digest = hasher.hexdigest()
     meta_path = out_path.with_suffix(out_path.suffix + ".meta.json")
-    meta_path.write_text(
+    meta_tmp = meta_path.with_suffix(meta_path.suffix + ".tmp")
+    meta_tmp.write_text(
         json.dumps(
             {
                 "row_count": written,
@@ -378,6 +385,8 @@ def slice_bluesky_gz_to_jsonl(
         + "\n",
         encoding="utf-8",
     )
+    os.replace(meta_tmp, meta_path)
+    os.replace(tmp_path, out_path)
     return written, total_bytes, digest
 
 
@@ -405,8 +414,20 @@ def resolve_jsonbench_dataset(
         return target
 
     target = data_dir / f"bluesky_{tier}.jsonl"
-    if target.is_file():
-        return target
+    meta_path = target.with_suffix(target.suffix + ".meta.json")
+    expected_rows = JSONBENCH_TIER_ROW_COUNTS[tier]
+    if target.is_file() and meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                meta.get("row_count") == expected_rows
+                and meta.get("byte_size") == target.stat().st_size
+                and isinstance(meta.get("sha256"), str)
+                and len(meta["sha256"]) == 64
+            ):
+                return target
+        except Exception:
+            pass
 
     if source_gz_dir is not None and source_gz_dir.is_dir():
         gz_files: Iterable[Path] = sorted(source_gz_dir.glob("file_*.json.gz"))
@@ -415,11 +436,11 @@ def resolve_jsonbench_dataset(
             slice_bluesky_gz_to_jsonl(
                 gz_list,
                 target,
-                num_rows=JSONBENCH_TIER_ROW_COUNTS[tier],
+                num_rows=expected_rows,
             )
             return target
 
     raise FileNotFoundError(
-        f"JSONBench dataset for {tier!r} not found at {target}. "
+        f"JSONBench dataset for {tier!r} not found (or missing valid .meta.json) at {target}. "
         f"Pass --jsonl <path> or --source-gz-dir <dir containing file_*.json.gz>."
     )

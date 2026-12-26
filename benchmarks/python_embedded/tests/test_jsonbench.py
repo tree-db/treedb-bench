@@ -107,9 +107,81 @@ def test_jsonbench_synthetic_e2e_parity(tmp_path: Path) -> None:
     assert set(summary["compared_queries"]) == {q.id for q in JSONBENCH_QUERIES}
     assert (out_dir / "jsonbench_report.md").is_file()
 
-    # Every engine Stage 3B extracted all 400 rows with 5 columns.
+    # Every engine Stage 3B extracted all 400 rows with 5 columns and recorded real reopen_mode.
     for eng in engines:
         slug = eng.replace(":", "__")
         r3b = json.loads((out_dir / f"{slug}__stage_3b_extract.json").read_text())
         assert r3b["status"] == "ok"
         assert r3b["timings"]["rows_extracted"] == 400
+        assert r3b["reopen_mode"] != "writable_v1"
+
+
+def test_slicer_rejects_nonstandard_json_constants_and_validates_sidecar(tmp_path: Path) -> None:
+    gz = tmp_path / "file_0001.json.gz"
+    lines = [
+        b'{"did":"d1","time_us":1,"val":NaN}\n',
+        b'{"did":"d2","time_us":2,"val":Infinity}\n',
+        b'{"did":"d3","time_us":3}\n',
+        b'{"did":"d4","time_us":4}\n',
+    ]
+    with gzip.open(gz, "wb") as fh:
+        fh.writelines(lines)
+
+    out = tmp_path / "sliced.jsonl"
+    n, _, _ = slice_bluesky_gz_to_jsonl([gz], out, num_rows=2, skip_invalid=True)
+    assert n == 2
+    meta = json.loads(out.with_suffix(".jsonl.meta.json").read_text())
+    assert meta["skipped_invalid_lines"] == 2
+    assert b"NaN" not in out.read_bytes()
+    assert b"Infinity" not in out.read_bytes()
+
+
+def test_drop_caches_auto_and_incomplete_parity(tmp_path: Path) -> None:
+    pytest.importorskip("duckdb")
+    out_dir = tmp_path / "drop_auto"
+    rc = jsonbench_main(
+        [
+            "--tier",
+            "jb-synthetic",
+            "--synthetic-rows",
+            "50",
+            "--engines",
+            "sqlite",
+            "--stages",
+            "1",
+            "--drop-caches",
+            "auto",
+            "--allow-non-isolated",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    r1 = json.loads((out_dir / "sqlite__stage_1_load.json").read_text())
+    assert r1["status"] == "ok"
+    assert r1["cache_state"] in ("cold", "warm_only_no_root")
+
+    # Stage 3A with duckdb:json_view (ok) + sqlite without prior load (error)
+    # must NOT report parity_status == "ok".
+    parity_dir = tmp_path / "incomplete_parity"
+    rc2 = jsonbench_main(
+        [
+            "--tier",
+            "jb-synthetic",
+            "--synthetic-rows",
+            "50",
+            "--engines",
+            "duckdb:json_view,sqlite",
+            "--stages",
+            "3a",
+            "--tries",
+            "1",
+            "--allow-non-isolated",
+            "--out",
+            str(parity_dir),
+        ]
+    )
+    assert rc2 == 1
+    summary = json.loads((parity_dir / "summary.json").read_text())
+    assert summary["parity_status"] == "incomplete"
+    assert summary["compared_queries"] == []

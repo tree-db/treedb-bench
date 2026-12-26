@@ -13,7 +13,7 @@
   "swap_in_delta": 0,
   "swap_out_delta": 0,
   "memory_limit_bytes": null,
-  "reopen_mode": "writable_v1",
+  "reopen_mode": "read_only_sqlite",
   "status": "ok",
   "error": null,
   "timings": {

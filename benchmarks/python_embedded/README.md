@@ -123,15 +123,15 @@ official `tree-db/JSONBench` Q1–Q5 suite:
 - **Stages:** Stage 1 NDJSON ingest (`COPY ... FORMAT jsonl` on TreeDB), Stage 2 compaction & disk (`WAL-excl` vs `total`), Stage 3A `Q1`–`Q5` warm median latency with canonical SHA-256 parity against DuckDB (UTC), Stage 3B projected Arrow extract (`did, time_us, kind, event, operation`, full on `jb-synthetic`/`jb-1m` and 1M rows on `jb-10m`), and Stage 4B mixed JSON OLTP (`1k` lookups + `1k` durable single-row JSON inserts).
 
 ```sh
-# Synthetic smoke run (no external dataset required)
+# Synthetic smoke run without the optional treedb-embedded wheel
 .venv/bin/python -E -s benchmarks/python_embedded/jsonbench_runner.py \
   --tier jb-synthetic \
-  --engines treedb,treedb:agg_meta,duckdb,duckdb:json_view,polars,sqlite \
+  --engines duckdb,duckdb:json_view,polars,sqlite \
   --stages 1,2,3a,3b,4b \
   --tries 3 \
   --out ./out_jsonbench_synth
 
-# Real Bluesky 1M or 10M run (slices file_*.json.gz automatically if needed)
+# Full run including treedb / treedb:agg_meta (requires installing the treedb-embedded wheel first)
 .venv/bin/python -E -s benchmarks/python_embedded/jsonbench_runner.py \
   --tier jb-1m \
   --source-gz-dir /path/to/bluesky_gz \

@@ -275,6 +275,14 @@ def _engine_version(engine: str) -> str:
     if base == "treedb":
         if _treedb is None:
             return "unavailable"
+        eng_ver = getattr(_treedb, "engine_version", None)
+        if callable(eng_ver):
+            try:
+                v = eng_ver()
+                if v:
+                    return str(v)
+            except Exception:
+                pass
         return str(getattr(_treedb, "__version__", "unknown"))
     if base == "duckdb":
         import duckdb  # type: ignore
@@ -534,8 +542,10 @@ def _run_stage_3b_extract(
     rows_extracted = 0
     nbytes = 0
     extract_format = ""
+    reopen_mode = "ephemeral_file_scan"
 
     if base == "treedb":
+        reopen_mode = "read_only_v1"
         db = _treedb_open(work_dir, read_only=True)
         try:
             sql = f"SELECT {', '.join(JSONBENCH_STAGE_3B_COLUMNS)} FROM {JSONBENCH_TABLE_NAME}{limit_sql}"
@@ -550,9 +560,11 @@ def _run_stage_3b_extract(
             db.close()
     elif base == "duckdb":
         if variant == "json_view":
+            reopen_mode = "ephemeral_json_view"
             con = _duckdb_connect(None)
             con.execute(f"CREATE VIEW {JSONBENCH_TABLE_NAME} AS {_duckdb_json_scan_sql(jsonl_path)}")
         else:
+            reopen_mode = "read_only_duckdb"
             con = _duckdb_connect(work_dir / "bluesky.duckdb", read_only=True)
         try:
             sql = (
@@ -573,6 +585,7 @@ def _run_stage_3b_extract(
     elif base == "polars":
         import polars as pl  # type: ignore
 
+        reopen_mode = "ephemeral_ndjson_scan"
         for _ in range(max(1, tries)):
             t0 = time.perf_counter()
             lf = _polars_scan(jsonl_path).select(
@@ -590,6 +603,7 @@ def _run_stage_3b_extract(
             nbytes = int(tbl.nbytes)
         extract_format = "polars_to_arrow"
     elif base == "sqlite":
+        reopen_mode = "read_only_sqlite"
         con = sqlite3.connect(f"file:{work_dir / 'bluesky.sqlite'}?mode=ro", uri=True)
         try:
             sql = (
@@ -622,6 +636,7 @@ def _run_stage_3b_extract(
     med = statistics.median(attempts)
     return {
         "status": "ok",
+        "reopen_mode": reopen_mode,
         "timings": {
             "extract_median_seconds": round(med, 6),
             "extract_attempts_seconds": [round(x, 6) for x in attempts],
@@ -791,36 +806,44 @@ def _run_worker(args: argparse.Namespace) -> int:
 
     swap_before = read_vmstat_swap()
     cache_state = "warm"
+    cache_drop_err: str | None = None
     if args.drop_caches != "off":
-        dropped, _ = try_drop_caches()
-        cache_state = "cold" if dropped else "warm"
+        cache_state = try_drop_caches()
+        if args.drop_caches == "require" and cache_state != "cold":
+            cache_drop_err = (
+                f"RuntimeError: --drop-caches require could not drop OS page cache (got {cache_state!r})"
+            )
 
-    try:
-        if stage == "stage_1_load":
-            body = _run_stage_1_load(engine, jsonl_path, work_dir)
-        elif stage == "stage_2_compact":
-            body = _run_stage_2_compact(engine, work_dir)
-        elif stage == "stage_3a_queries":
-            body = _run_stage_3a_queries(
-                engine, jsonl_path, work_dir, query_ids=query_ids, tries=int(args.tries)
-            )
-        elif stage == "stage_3b_extract":
-            body = _run_stage_3b_extract(
-                engine, jsonl_path, work_dir, tier=args.tier, tries=int(args.tries)
-            )
-        elif stage == "stage_4b_oltp":
-            body = _run_stage_4b_oltp(
-                engine,
-                work_dir,
-                num_lookups=int(args.oltp_lookups),
-                num_inserts=int(args.oltp_inserts),
-            )
-        else:
-            raise ValueError(f"Unknown stage {stage!r}")
-        err_str = None
-    except Exception as exc:  # pragma: no cover - captured in result JSON
-        body = {"status": "error", "timings": {}}
-        err_str = f"{type(exc).__name__}: {exc}"
+    if cache_drop_err is not None:
+        body: dict[str, Any] = {"status": "error", "timings": {}}
+        err_str: str | None = cache_drop_err
+    else:
+        try:
+            if stage == "stage_1_load":
+                body = _run_stage_1_load(engine, jsonl_path, work_dir)
+            elif stage == "stage_2_compact":
+                body = _run_stage_2_compact(engine, work_dir)
+            elif stage == "stage_3a_queries":
+                body = _run_stage_3a_queries(
+                    engine, jsonl_path, work_dir, query_ids=query_ids, tries=int(args.tries)
+                )
+            elif stage == "stage_3b_extract":
+                body = _run_stage_3b_extract(
+                    engine, jsonl_path, work_dir, tier=args.tier, tries=int(args.tries)
+                )
+            elif stage == "stage_4b_oltp":
+                body = _run_stage_4b_oltp(
+                    engine,
+                    work_dir,
+                    num_lookups=int(args.oltp_lookups),
+                    num_inserts=int(args.oltp_inserts),
+                )
+            else:
+                raise ValueError(f"Unknown stage {stage!r}")
+            err_str = None
+        except Exception as exc:  # pragma: no cover - captured in result JSON
+            body = {"status": "error", "timings": {}}
+            err_str = f"{type(exc).__name__}: {exc}"
 
     swap_after = read_vmstat_swap()
     s_in, s_out = swap_delta(swap_before, swap_after)
@@ -993,6 +1016,9 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
             ]
             if args.allow_non_isolated:
                 cmd.append("--allow-non-isolated")
+            # Remove any stale artifact from a prior run in the same --out dir
+            # so a crashed or OOM-killed worker can never be mistaken for fresh output.
+            res_path.unlink(missing_ok=True)
             proc = subprocess.run(cmd, check=False)
             if not res_path.is_file():
                 any_error = True
@@ -1013,29 +1039,55 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
             ref_key = cand
             break
 
+    requested_qids = [q.strip().upper() for q in args.queries.split(",") if q.strip()]
+    if requested_qids == ["ALL"]:
+        requested_qids = [q.id for q in JSONBENCH_QUERIES]
+
     parity_status = "skipped_no_reference"
     parity_error: str | None = None
     compared_queries: list[str] = []
-    if ref_key is not None:
+    if ref_key is not None and "stage_3a_queries" in stages:
         ref_digests = {
             q["id"]: q["result_sha256"] for q in results[ref_key].get("queries", [])
         }
-        compared_queries = sorted(ref_digests.keys())
         mismatches: list[str] = []
+        missing: list[str] = []
+        actually_compared: set[str] = set()
         for eng in engines:
             k = f"{_engine_slug(eng)}__stage_3a_queries"
-            if k == ref_key or k not in results or results[k].get("status") != "ok":
+            if k == ref_key:
+                for qid in requested_qids:
+                    if qid not in ref_digests:
+                        missing.append(f"{eng}:{qid} missing reference digest")
                 continue
-            for q in results[k].get("queries", []):
-                qid = q["id"]
-                if qid in ref_digests and q["result_sha256"] != ref_digests[qid]:
+            res = results.get(k)
+            if not res or res.get("status") != "ok":
+                missing.append(f"{eng}:stage_3a_queries status={res.get('status') if res else 'missing'}")
+                continue
+            eng_digests = {q["id"]: q["result_sha256"] for q in res.get("queries", [])}
+            for qid in requested_qids:
+                if qid not in ref_digests:
+                    missing.append(f"{eng}:{qid} missing reference digest")
+                    continue
+                if qid not in eng_digests:
+                    missing.append(f"{eng}:{qid} missing digest")
+                    continue
+                actually_compared.add(qid)
+                if eng_digests[qid] != ref_digests[qid]:
                     mismatches.append(
-                        f"{eng}:{qid} sha={q['result_sha256'][:12]} != ref={ref_digests[qid][:12]}"
+                        f"{eng}:{qid} sha={eng_digests[qid][:12]} != ref={ref_digests[qid][:12]}"
                     )
+        compared_queries = sorted(actually_compared)
         if mismatches:
             parity_status = "failed"
-            parity_error = "; ".join(mismatches)
+            parity_error = "; ".join(mismatches + missing)
             any_error = True
+        elif missing:
+            parity_status = "incomplete"
+            parity_error = "; ".join(missing)
+            any_error = True
+        elif not actually_compared and len(engines) <= 1:
+            parity_status = "skipped_single_engine"
         else:
             parity_status = "ok"
 
