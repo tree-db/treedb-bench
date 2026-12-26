@@ -620,6 +620,18 @@ def check_systemd_memory_limit_support(memory_limit_gb: int) -> tuple[bool, str 
     systemd_run = shutil.which("systemd-run")
     if not systemd_run:
         return False, "systemd-run is not available on PATH"
+    expected_bytes = memory_limit_gb * (1024 ** 3)
+    probe_code = (
+        "import sys; from pathlib import Path; "
+        "lines = [l.split(':', 2)[2] for l in Path('/proc/self/cgroup').read_text().splitlines() if l.startswith('0::')]; "
+        "rel = lines[0].lstrip('/') if lines else ''; "
+        "cg = Path('/sys/fs/cgroup') / rel; "
+        "m = (cg / 'memory.max').read_text().strip() if (cg / 'memory.max').exists() else ''; "
+        "s = (cg / 'memory.swap.max').read_text().strip() if (cg / 'memory.swap.max').exists() else ''; "
+        f"ok = (bool(rel) and m == '{expected_bytes}' and s == '0'); "
+        "print(f'memory.max={m} memory.swap.max={s}', file=sys.stderr) if not ok else None; "
+        "sys.exit(0 if ok else 2)"
+    )
     # Try system scope first when running as root; otherwise prefer rootless --user
     # scope delegation and fall back to system scope.
     is_root = hasattr(os, "geteuid") and os.geteuid() == 0
@@ -634,7 +646,7 @@ def check_systemd_memory_limit_support(memory_limit_gb: int) -> tuple[bool, str 
                     "-E",
                     "-s",
                     "-c",
-                    "pass",
+                    probe_code,
                 ],
                 capture_output=True,
                 text=True,
