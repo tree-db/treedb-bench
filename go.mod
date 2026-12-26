@@ -15,7 +15,7 @@ require (
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	github.com/tidwall/buntdb v1.3.2
-	github.com/tree-db/treedb-distributed v0.0.0-20261226082611-9940d45824f7
+	github.com/tree-db/treedb-distributed v0.0.0-20261226153434-c544b130c904
 	github.com/unum-cloud/usearch/golang v0.0.0-20260502205332-29e527731957
 	github.com/yuin/goldmark v1.4.13
 	go.etcd.io/bbolt v1.4.3
