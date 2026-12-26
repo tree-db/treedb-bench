@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"sort"
 	"strconv"
@@ -27,40 +29,147 @@ import (
 )
 
 const (
-	KeySize          = 24
-	ValueSize        = 1024
-	DefaultTau       = 512
-	DefaultPPtr      = 12
-	DefaultPageBytes = 4096
+	KeySize             = 24
+	ValueSize           = 1024
+	minCompactValueSize = 28
+	DefaultTau          = 512
+	DefaultPPtr         = 12
+	DefaultPageBytes    = 4096
 
 	zipfPrefixSize = 4096
 	zipfBlockSize  = 16
 )
 
+func resolvedValSize(v int) int {
+	if v <= 0 {
+		return ValueSize
+	}
+	return v
+}
+
+func validateValSize(v int) (int, error) {
+	sz := resolvedValSize(v)
+	if sz < minCompactValueSize {
+		return 0, fmt.Errorf("val-size %d must be >= %d", sz, minCompactValueSize)
+	}
+	return sz, nil
+}
+
+type datasetMeta struct {
+	Engine    string `json:"engine"`
+	Keys      uint64 `json:"keys"`
+	ValueSize int    `json:"value_size"`
+}
+
+func datasetMetaPath(dbDir string) string {
+	return filepath.Clean(dbDir) + ".dam_zipf_meta.json"
+}
+
+func writeDatasetMeta(dbDir string, meta datasetMeta) error {
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return os.WriteFile(datasetMetaPath(dbDir), raw, 0o644)
+}
+
+func verifyDatasetValSize(dbDir string, valSize int) error {
+	raw, err := os.ReadFile(datasetMetaPath(dbDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read dataset metadata %s: %w", datasetMetaPath(dbDir), err)
+	}
+	var meta datasetMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return fmt.Errorf("parse dataset metadata %s: %w", datasetMetaPath(dbDir), err)
+	}
+	if meta.ValueSize > 0 && meta.ValueSize != valSize {
+		return fmt.Errorf("val-size mismatch for %s: requested %d, dataset was base-loaded with %d", dbDir, valSize, meta.ValueSize)
+	}
+	return nil
+}
+
+// RunMetadata captures distinct host, memory-limit, and engine configuration metadata
+// emitted across benchmark phase JSON outputs for self-describing reproducibility.
+type RunMetadata struct {
+	Host                      string `json:"host,omitempty"`
+	GoMemLimit                string `json:"go_mem_limit,omitempty"`
+	TreeDBFlushThresholdBytes int64  `json:"treedb_flush_threshold_bytes"`
+	TreeDBLeafCacheEntries    int    `json:"treedb_leaf_cache_entries"`
+	PebbleCacheBytes          int64  `json:"pebble_cache_bytes"`
+	PebbleMemTableBytes       int64  `json:"pebble_memtable_bytes"`
+	ValueSize                 int    `json:"value_size"`
+	DisableTwigLog            bool   `json:"disable_twig_log"`
+	TwigDirtyHold             bool   `json:"twig_dirty_hold"`
+	TreeDBVlogThreshold       int    `json:"treedb_vlog_threshold"`
+}
+
+func buildRunMetadata(cfg RunConfig) RunMetadata {
+	host, _ := os.Hostname()
+	goMemLimit := os.Getenv("GOMEMLIMIT")
+	if goMemLimit == "" {
+		if lim := debug.SetMemoryLimit(-1); lim > 0 && lim < math.MaxInt64 {
+			goMemLimit = strconv.FormatInt(lim, 10)
+		}
+	}
+	pebbleCache := cfg.PebbleCacheB
+	if pebbleCache <= 0 {
+		pebbleCache = 256 << 20
+	}
+	pebbleMem := cfg.PebbleMemTableB
+	if pebbleMem <= 0 {
+		pebbleMem = 64 << 20
+	}
+	return RunMetadata{
+		Host:                      host,
+		GoMemLimit:                goMemLimit,
+		TreeDBFlushThresholdBytes: cfg.FlushThresholdB,
+		TreeDBLeafCacheEntries:    cfg.LeafCacheEnts,
+		PebbleCacheBytes:          pebbleCache,
+		PebbleMemTableBytes:       pebbleMem,
+		ValueSize:                 resolvedValSize(cfg.ValueSize),
+		DisableTwigLog:            cfg.DisableTwigLog,
+		TwigDirtyHold:             cfg.TwigDirtyHold,
+		TreeDBVlogThreshold:       cfg.TreeDBVlogThreshold,
+	}
+}
+
 // RunConfig defines the parameters for a single benchmark phase invocation.
 type RunConfig struct {
-	Mode            string  `json:"mode"`
-	Engine          string  `json:"engine"`
-	WALMode         string  `json:"wal_mode"`
-	Dir             string  `json:"dir"`
-	Keys            uint64  `json:"keys"`
-	WOps            uint64  `json:"w_ops"`
-	BatchSize       int     `json:"batch_size"`
-	ZipfS           float64 `json:"zipf_s"`
-	KeyMapping      string  `json:"key_mapping"`
-	Seed            uint64  `json:"seed"`
-	FlushThresholdB int64   `json:"flush_threshold_bytes"`
-	LeafCacheEnts   int     `json:"leaf_cache_entries"`
-	PebbleCacheB    int64   `json:"pebble_cache_bytes"`
-	PebbleMemTableB int64   `json:"pebble_memtable_bytes"`
-	ScanCount       int     `json:"scan_count"`
-	ScanLen         int     `json:"scan_len"`
-	PointReads      int     `json:"point_reads"`
-	VerifyManifest  string  `json:"verify_manifest,omitempty"`
-	FullCompact     bool    `json:"full_compact"`
-	PprofTarget     string  `json:"pprof_target,omitempty"`
-	CPUProfile      string  `json:"cpu_profile,omitempty"`
-	MemProfile      string  `json:"mem_profile,omitempty"`
+	Mode                  string  `json:"mode"`
+	Engine                string  `json:"engine"`
+	WALMode               string  `json:"wal_mode"`
+	Dir                   string  `json:"dir"`
+	Keys                  uint64  `json:"keys"`
+	WOps                  uint64  `json:"w_ops"`
+	BatchSize             int     `json:"batch_size"`
+	ValueSize             int     `json:"value_size"`
+	ZipfS                 float64 `json:"zipf_s"`
+	KeyMapping            string  `json:"key_mapping"`
+	Seed                  uint64  `json:"seed"`
+	FlushThresholdB       int64   `json:"flush_threshold_bytes"`
+	LeafCacheEnts         int     `json:"leaf_cache_entries"`
+	PebbleCacheB          int64   `json:"pebble_cache_bytes"`
+	PebbleMemTableB       int64   `json:"pebble_memtable_bytes"`
+	DisableTwigLog        bool    `json:"disable_twig_log"`
+	TwigDirtyHold         bool    `json:"twig_dirty_hold"`
+	TreeDBVlogThreshold   int     `json:"treedb_vlog_threshold"`
+	BaseLoadCompactTreeDB bool    `json:"baseload_compact_treedb,omitempty"`
+	ScanCount             int     `json:"scan_count"`
+	ScanLen               int     `json:"scan_len"`
+	PointReads            int     `json:"point_reads"`
+	VerifyManifest        string  `json:"verify_manifest,omitempty"`
+	FullCompact           bool    `json:"full_compact"`
+	PprofTarget           string  `json:"pprof_target,omitempty"`
+	CPUProfile            string  `json:"cpu_profile,omitempty"`
+	MemProfile            string  `json:"mem_profile,omitempty"`
+	MutexProfile          string  `json:"mutex_profile,omitempty"`
+	MutexFraction         int     `json:"mutex_fraction,omitempty"`
+	BlockProfile          string  `json:"block_profile,omitempty"`
+	BlockRate             int     `json:"block_rate,omitempty"`
 }
 
 // ProcIO holds byte counters parsed from Linux /proc/self/io.
@@ -134,6 +243,9 @@ func ParseProcIO(r io.Reader) (ProcIO, error) {
 	}
 	return out, nil
 }
+
+// readSelfProcIOFn is a package-local hook for deterministic I/O accounting tests.
+var readSelfProcIOFn = ReadSelfProcIO
 
 // ReadSelfProcIO reads /proc/self/io on Linux, returning zero stats on non-Linux.
 func ReadSelfProcIO() (ProcIO, bool, error) {
@@ -551,51 +663,97 @@ func formatAbsentKey(dst []byte, id uint64) []byte {
 
 const payloadHeaderPrefix = `{"schema":"dam_zipf_v1","table":"accounts_ledger","region":"us-east-1","status":"active","tier":"standard","meta":"treedb-dam-benchmark-structured-record-prefix-compressible-segment","shard_group":"sg-primary-00","policy":"default-retention-365d","key":"`
 
-// fillPayload writes an exact 1024-byte deterministic semi-compressible record
-// uniquely determined by (keyID, version). The first ~512 bytes are structured
-// JSON-like metadata (compressible) and the remaining ~512 bytes are high-entropy
-// deterministic hex/bytes seeded by (keyID, version), yielding ~0.55-0.65 compression.
-func fillPayload(dst []byte, keyID uint64, version uint32) []byte {
-	buf := dst[:ValueSize]
-	n := copy(buf, payloadHeaderPrefix)
-	n += copy(buf[n:], fmt.Sprintf("%021d\",\"ver\":%010d,\"tags\":[\"oltp\",\"dam\",\"zipf\",\"v1\"],\"pad\":\"treedb-zipf-wa-crossover-benchmark-padding-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi\",\"blob\":\"", keyID, version))
+const compactPayloadPadPattern = "dam_zipf_twig_pad_0123456789_"
+
+// fillPayload writes an exact valSize-byte deterministic semi-compressible record
+// uniquely determined by (keyID, version). When valSize == 1024 (the default),
+// it preserves the exact structured JSON-like metadata prefix + high-entropy hex
+// suffix yielding ~0.55-0.65 compression. For other sizes (e.g., 128 or 64 bytes),
+// it writes a compact deterministic key-ID-verifiable format ("k:%012d|v:%08d|" +
+// half compressible repeat bytes + half deterministic hex bytes).
+func fillPayload(dst []byte, keyID uint64, version uint32, valSize int) []byte {
+	sz := resolvedValSize(valSize)
+	if cap(dst) < sz {
+		dst = make([]byte, sz)
+	}
+	buf := dst[:sz]
 	const hexDigits = "0123456789abcdef"
-	state := splitMix64(keyID*0x9e3779b97f4a7c15 ^ uint64(version)*0xbf58476d1ce4e5b9 ^ 0x94d049bb133111eb)
-	for n+2 < ValueSize {
+
+	if sz == ValueSize {
+		n := copy(buf, payloadHeaderPrefix)
+		n += copy(buf[n:], fmt.Sprintf("%021d\",\"ver\":%010d,\"tags\":[\"oltp\",\"dam\",\"zipf\",\"v1\"],\"pad\":\"treedb-zipf-wa-crossover-benchmark-padding-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi\",\"blob\":\"", keyID, version))
+		state := splitMix64(keyID*0x9e3779b97f4a7c15 ^ uint64(version)*0xbf58476d1ce4e5b9 ^ 0x94d049bb133111eb)
+		for n+2 < ValueSize {
+			state = splitMix64(state)
+			for shift := 0; shift < 64 && n+2 < ValueSize; shift += 4 {
+				buf[n] = hexDigits[(state>>shift)&0xf]
+				n++
+			}
+		}
+		if n < ValueSize-1 {
+			buf[n] = '"'
+			n++
+		}
+		if n < ValueSize {
+			buf[n] = '}'
+			n++
+		}
+		for n < ValueSize {
+			buf[n] = ' '
+			n++
+		}
+		return buf
+	}
+
+	n := copy(buf, fmt.Sprintf("k:%012d|v:%08d|", keyID, version))
+	rem := sz - n
+	padEnd := n + rem/2
+	for pIdx := 0; n < padEnd; n++ {
+		buf[n] = compactPayloadPadPattern[pIdx%len(compactPayloadPadPattern)]
+		pIdx++
+	}
+	state := splitMix64(keyID*0x9e3779b97f4a7c15 ^ uint64(version)*0xbf58476d1ce4e5b9 ^ 0x94d049bb133111eb ^ uint64(sz))
+	for n < sz {
 		state = splitMix64(state)
-		for shift := 0; shift < 64 && n+2 < ValueSize; shift += 4 {
+		for shift := 0; shift < 64 && n < sz; shift += 4 {
 			buf[n] = hexDigits[(state>>shift)&0xf]
 			n++
 		}
 	}
-	if n < ValueSize-1 {
-		buf[n] = '"'
-		n++
-	}
-	if n < ValueSize {
-		buf[n] = '}'
-		n++
-	}
-	for n < ValueSize {
-		buf[n] = ' '
-		n++
-	}
 	return buf
 }
 
-func payloadContainsKeyID(val []byte, keyID uint64) bool {
-	if len(val) != ValueSize {
+func payloadContainsKeyID(val []byte, keyID uint64, valSize int) bool {
+	sz := resolvedValSize(valSize)
+	if len(val) != sz {
 		return false
 	}
-	if !bytes.HasPrefix(val, []byte(payloadHeaderPrefix)) {
+	if sz == ValueSize {
+		if !bytes.HasPrefix(val, []byte(payloadHeaderPrefix)) {
+			return false
+		}
+		wantID := fmt.Sprintf("%021d", keyID)
+		off := len(payloadHeaderPrefix)
+		if off+len(wantID) > len(val) {
+			return false
+		}
+		return string(val[off:off+len(wantID)]) == wantID
+	}
+	wantPrefix := fmt.Sprintf("k:%012d|v:", keyID)
+	if !bytes.HasPrefix(val, []byte(wantPrefix)) {
 		return false
 	}
-	wantID := fmt.Sprintf("%021d", keyID)
-	off := len(payloadHeaderPrefix)
-	if off+len(wantID) > len(val) {
+	rest := val[len(wantPrefix):]
+	sep := bytes.IndexByte(rest, '|')
+	if sep < 1 {
 		return false
 	}
-	return string(val[off:off+len(wantID)]) == wantID
+	for _, b := range rest[:sep] {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifyEntry stores the expected final version of a sampled present key.
@@ -724,13 +882,18 @@ func measureDirBreakdown(dir string) (DirBreakdown, error) {
 	return bd, err
 }
 
+const envDisableCheckpointAutoVacuum = "TREEDB_DISABLE_CHECKPOINT_AUTO_VACUUM"
+
 type engineHandle struct {
-	engine      string
-	walMode     string
-	tdb         *treedb.DB
-	pdb         *pebble.DB
-	pebbleCache *pebble.Cache
-	pebbleWO    *pebble.WriteOptions
+	engine            string
+	walMode           string
+	tdb               *treedb.DB
+	pdb               *pebble.DB
+	pebbleCache       *pebble.Cache
+	pebbleWO          *pebble.WriteOptions
+	restoreAutoVacEnv bool
+	prevAutoVacEnv    string
+	hadPrevAutoVacEnv bool
 }
 
 func openEngine(cfg RunConfig) (*engineHandle, error) {
@@ -755,11 +918,45 @@ func openEngine(cfg RunConfig) (*engineHandle, error) {
 		if cfg.LeafCacheEnts != 0 {
 			opts.LeafPageReadCacheEntries = cfg.LeafCacheEnts
 		}
+		if cfg.DisableTwigLog {
+			opts.DisableTwigLog = true
+		}
+		if cfg.TreeDBVlogThreshold > 0 {
+			opts.ValueLog.PointerThreshold = cfg.TreeDBVlogThreshold
+		}
+		var (
+			restoreAutoVacEnv bool
+			prevAutoVacEnv    string
+			hadPrevAutoVacEnv bool
+		)
+		if cfg.TwigDirtyHold {
+			opts.BackgroundIndexVacuumInterval = -1
+			opts.BackgroundStorageCompactionInterval = -1
+			prevAutoVacEnv, hadPrevAutoVacEnv = os.LookupEnv(envDisableCheckpointAutoVacuum)
+			if err := os.Setenv(envDisableCheckpointAutoVacuum, "1"); err != nil {
+				return nil, fmt.Errorf("setenv %s: %w", envDisableCheckpointAutoVacuum, err)
+			}
+			restoreAutoVacEnv = true
+		}
 		db, err := treedb.Open(opts)
 		if err != nil {
+			if restoreAutoVacEnv {
+				if hadPrevAutoVacEnv {
+					_ = os.Setenv(envDisableCheckpointAutoVacuum, prevAutoVacEnv)
+				} else {
+					_ = os.Unsetenv(envDisableCheckpointAutoVacuum)
+				}
+			}
 			return nil, fmt.Errorf("treedb.Open: %w", err)
 		}
-		return &engineHandle{engine: "treedb", walMode: cfg.WALMode, tdb: db}, nil
+		return &engineHandle{
+			engine:            "treedb",
+			walMode:           cfg.WALMode,
+			tdb:               db,
+			restoreAutoVacEnv: restoreAutoVacEnv,
+			prevAutoVacEnv:    prevAutoVacEnv,
+			hadPrevAutoVacEnv: hadPrevAutoVacEnv,
+		}, nil
 
 	case "pebble":
 		cacheBytes := cfg.PebbleCacheB
@@ -807,6 +1004,17 @@ func (h *engineHandle) close() error {
 	if h == nil {
 		return nil
 	}
+	defer func() {
+		if !h.restoreAutoVacEnv {
+			return
+		}
+		h.restoreAutoVacEnv = false
+		if h.hadPrevAutoVacEnv {
+			_ = os.Setenv(envDisableCheckpointAutoVacuum, h.prevAutoVacEnv)
+		} else {
+			_ = os.Unsetenv(envDisableCheckpointAutoVacuum)
+		}
+	}()
 	if h.tdb != nil {
 		err := h.tdb.Close()
 		h.tdb = nil
@@ -824,23 +1032,42 @@ func (h *engineHandle) close() error {
 	return nil
 }
 
-func (h *engineHandle) waitPebbleCompactions(timeout time.Duration) {
-	if h.pdb == nil {
-		return
+func (h *engineHandle) waitPebbleCompactions(timeout time.Duration) error {
+	if h == nil || h.pdb == nil {
+		return nil
 	}
+	return waitForPebbleCompactionsIdle(timeout, 100*time.Millisecond, func() (int64, int64) {
+		m := h.pdb.Metrics()
+		return m.Flush.NumInProgress, m.Compact.NumInProgress
+	})
+}
+
+func waitForPebbleCompactionsIdle(timeout, pollInterval time.Duration, sample func() (flushesInProgress, compactionsInProgress int64)) error {
 	deadline := time.Now().Add(timeout)
 	idleStreak := 0
-	for time.Now().Before(deadline) {
-		m := h.pdb.Metrics()
-		if m.Flush.NumInProgress == 0 && m.Compact.NumInProgress == 0 {
+	var lastFlushes, lastCompactions int64
+	for {
+		lastFlushes, lastCompactions = sample()
+		if lastFlushes == 0 && lastCompactions == 0 {
 			idleStreak++
 			if idleStreak >= 2 {
-				return
+				return nil
 			}
 		} else {
 			idleStreak = 0
 		}
-		time.Sleep(100 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("pebble compaction wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
+				timeout, lastFlushes, lastCompactions, idleStreak)
+		}
+		remaining := time.Until(deadline)
+		sleepFor := pollInterval
+		if remaining < sleepFor {
+			sleepFor = remaining
+		}
+		if sleepFor > 0 {
+			time.Sleep(sleepFor)
+		}
 	}
 }
 
@@ -896,6 +1123,9 @@ func collectTreeDBStats(db *treedb.DB, prevRaw map[string]string) EngineCompress
 			strings.HasPrefix(k, "treedb.cache.vlog_write_mode.stored_bytes.") ||
 			strings.HasPrefix(k, "treedb.cache.vlog_write_mode.stored_ratio.") ||
 			strings.HasPrefix(k, "treedb.cache.vlog_block.ratio.") ||
+			strings.HasPrefix(k, "treedb.cache.checkpoint.") ||
+			strings.HasPrefix(k, "treedb.vacuum.") ||
+			strings.HasPrefix(k, "treedb.vacuum_online.") ||
 			strings.HasPrefix(k, "treedb.leaf_generation.") ||
 			strings.HasPrefix(k, "treedb.command_wal.write.") ||
 			k == "treedb.pages.total" {
@@ -990,23 +1220,54 @@ func collectPebbleStats(db *pebble.DB, prev *pebble.Metrics, logicalLiveBytes ui
 	return out
 }
 
+// TreeDBCompactOutcome records whether TreeDB CompactStorage reached zero debt
+// and captures any remaining debt summary reported by the engine.
+type TreeDBCompactOutcome struct {
+	CompactFullyCompacted       *bool                      `json:"compact_fully_compacted,omitempty"`
+	CompactPolicyFullyCompacted *bool                      `json:"compact_policy_fully_compacted,omitempty"`
+	CompactRemainingDebt        *treedb.CompactStorageDebt `json:"compact_remaining_debt,omitempty"`
+}
+
+func makeTreeDBCompactOutcome(stats treedb.CompactStorageStats) TreeDBCompactOutcome {
+	fc := stats.FullyCompacted
+	pfc := stats.PolicyFullyCompacted
+	debt := stats.RemainingDebt
+	return TreeDBCompactOutcome{
+		CompactFullyCompacted:       &fc,
+		CompactPolicyFullyCompacted: &pfc,
+		CompactRemainingDebt:        &debt,
+	}
+}
+
 // BaseLoadResult summarizes the base-load + settle phase.
 type BaseLoadResult struct {
-	Engine       string                 `json:"engine"`
-	WALMode      string                 `json:"wal_mode"`
-	Keys         uint64                 `json:"keys"`
-	LogicalBytes uint64                 `json:"logical_bytes"`
-	ElapsedSec   float64                `json:"elapsed_sec"`
-	OpsPerSec    float64                `json:"ops_per_sec"`
-	ProcIO       ProcIO                 `json:"proc_io"`
-	ProcIOValid  bool                   `json:"proc_io_valid"`
-	DirBytes     int64                  `json:"dir_bytes"`
-	Breakdown    DirBreakdown           `json:"dir_breakdown"`
-	Stats        EngineCompressionStats `json:"engine_stats"`
+	RunMetadata
+	TreeDBCompactOutcome
+	Engine                string                 `json:"engine"`
+	WALMode               string                 `json:"wal_mode"`
+	BaseLoadCompactTreeDB bool                   `json:"baseload_compact_treedb,omitempty"`
+	Keys                  uint64                 `json:"keys"`
+	LogicalBytes          uint64                 `json:"logical_bytes"`
+	ElapsedSec            float64                `json:"elapsed_sec"`
+	OpsPerSec             float64                `json:"ops_per_sec"`
+	ProcIO                ProcIO                 `json:"proc_io"`
+	ProcIOValid           bool                   `json:"proc_io_valid"`
+	DirBytes              int64                  `json:"dir_bytes"`
+	Breakdown             DirBreakdown           `json:"dir_breakdown"`
+	Stats                 EngineCompressionStats `json:"engine_stats"`
 }
 
 // RunBaseLoad bulk-loads cfg.Keys keys and settles the database cleanly.
+// For Pebble, it runs Flush + full Compact so all skew arms start from an
+// identical zero-debt bottommost-level layout. For TreeDB, it runs Checkpoint
+// by default, and optionally runs CompactStorage(Full) when
+// cfg.BaseLoadCompactTreeDB is enabled (reporting compact_fully_compacted and
+// compact_remaining_debt in JSON so callers can verify zero-debt convergence).
 func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
+	valSize, err := validateValSize(cfg.ValueSize)
+	if err != nil {
+		return BaseLoadResult{}, err
+	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 1000
 	}
@@ -1022,7 +1283,7 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 
 	t0 := time.Now()
 	var keyBuf [KeySize]byte
-	valBuf := make([]byte, ValueSize)
+	valBuf := make([]byte, valSize)
 
 	for start := uint64(0); start < cfg.Keys; start += uint64(cfg.BatchSize) {
 		end := min(cfg.Keys, start+uint64(cfg.BatchSize))
@@ -1030,7 +1291,7 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 			b := h.tdb.NewBatch()
 			for id := start; id < end; id++ {
 				k := formatPresentKey(keyBuf[:], id)
-				v := fillPayload(valBuf, id, 0)
+				v := fillPayload(valBuf, id, 0, valSize)
 				if err := b.Set(k, v); err != nil {
 					_ = b.Close()
 					return BaseLoadResult{}, err
@@ -1047,7 +1308,7 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 			b := h.pdb.NewBatch()
 			for id := start; id < end; id++ {
 				k := formatPresentKey(keyBuf[:], id)
-				v := fillPayload(valBuf, id, 0)
+				v := fillPayload(valBuf, id, 0, valSize)
 				if err := b.Set(k, v, nil); err != nil {
 					_ = b.Close()
 					return BaseLoadResult{}, err
@@ -1064,23 +1325,37 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 	}
 
 	// Settle cleanly so all skew arms start from identical steady-state layouts.
+	var compactOutcome TreeDBCompactOutcome
 	if h.tdb != nil {
 		if err := h.tdb.Checkpoint(); err != nil {
 			return BaseLoadResult{}, fmt.Errorf("treedb Checkpoint: %w", err)
+		}
+		if cfg.BaseLoadCompactTreeDB {
+			cStats, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+				Mode: treedb.CompactStorageFull,
+			})
+			if err != nil {
+				return BaseLoadResult{}, fmt.Errorf("treedb CompactStorage: %w", err)
+			}
+			compactOutcome = makeTreeDBCompactOutcome(cStats)
 		}
 	} else {
 		if err := h.pdb.Flush(); err != nil {
 			return BaseLoadResult{}, fmt.Errorf("pebble Flush: %w", err)
 		}
-		h.waitPebbleCompactions(120 * time.Second)
+		if err := h.waitPebbleCompactions(120 * time.Second); err != nil {
+			return BaseLoadResult{}, fmt.Errorf("pebble settle wait: %w", err)
+		}
 		if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
 			return BaseLoadResult{}, fmt.Errorf("pebble full Compact: %w", err)
 		}
-		h.waitPebbleCompactions(120 * time.Second)
+		if err := h.waitPebbleCompactions(120 * time.Second); err != nil {
+			return BaseLoadResult{}, fmt.Errorf("pebble full Compact wait: %w", err)
+		}
 	}
 	elapsed := time.Since(t0).Seconds()
 
-	logicalBytes := cfg.Keys * (KeySize + ValueSize)
+	logicalBytes := cfg.Keys * uint64(KeySize+valSize)
 	var engStats EngineCompressionStats
 	if h.tdb != nil {
 		engStats = collectTreeDBStats(h.tdb, nil)
@@ -1090,6 +1365,13 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 
 	if err := h.close(); err != nil {
 		return BaseLoadResult{}, fmt.Errorf("close: %w", err)
+	}
+	if err := writeDatasetMeta(cfg.Dir, datasetMeta{
+		Engine:    cfg.Engine,
+		Keys:      cfg.Keys,
+		ValueSize: valSize,
+	}); err != nil {
+		return BaseLoadResult{}, fmt.Errorf("write dataset metadata: %w", err)
 	}
 
 	ioEnd, _, err := ReadSelfProcIO()
@@ -1102,22 +1384,27 @@ func RunBaseLoad(cfg RunConfig) (BaseLoadResult, error) {
 	}
 
 	return BaseLoadResult{
-		Engine:       cfg.Engine,
-		WALMode:      cfg.WALMode,
-		Keys:         cfg.Keys,
-		LogicalBytes: logicalBytes,
-		ElapsedSec:   elapsed,
-		OpsPerSec:    float64(cfg.Keys) / math.Max(elapsed, 1e-9),
-		ProcIO:       ioEnd.Sub(ioStart),
-		ProcIOValid:  ioValid,
-		DirBytes:     bd.TotalBytes,
-		Breakdown:    bd,
-		Stats:        engStats,
+		RunMetadata:           buildRunMetadata(cfg),
+		TreeDBCompactOutcome:  compactOutcome,
+		Engine:                cfg.Engine,
+		WALMode:               cfg.WALMode,
+		BaseLoadCompactTreeDB: cfg.BaseLoadCompactTreeDB,
+		Keys:                  cfg.Keys,
+		LogicalBytes:          logicalBytes,
+		ElapsedSec:            elapsed,
+		OpsPerSec:             float64(cfg.Keys) / math.Max(elapsed, 1e-9),
+		ProcIO:                ioEnd.Sub(ioStart),
+		ProcIOValid:           ioValid,
+		DirBytes:              bd.TotalBytes,
+		Breakdown:             bd,
+		Stats:                 engStats,
 	}, nil
 }
 
 // OverwriteResult summarizes one Zipfian overwrite arm.
 type OverwriteResult struct {
+	RunMetadata
+	TreeDBCompactOutcome
 	Engine              string                 `json:"engine"`
 	WALMode             string                 `json:"wal_mode"`
 	Keys                uint64                 `json:"keys"`
@@ -1132,7 +1419,10 @@ type OverwriteResult struct {
 	WriteElapsedSec     float64                `json:"write_elapsed_sec"`
 	SettleElapsedSec    float64                `json:"settle_elapsed_sec"`
 	CompactElapsedSec   float64                `json:"compact_elapsed_sec,omitempty"`
+	CloseElapsedSec     float64                `json:"close_elapsed_sec,omitempty"`
+	WriteOnlyOpsPerSec  float64                `json:"write_only_ops_per_sec"`
 	OpsPerSec           float64                `json:"ops_per_sec"`
+	TotalOpsPerSec      float64                `json:"total_ops_per_sec"`
 	ProcIOValid         bool                   `json:"proc_io_valid"`
 	ProcIOPreCompact    ProcIO                 `json:"proc_io_pre_compact"`
 	ProcIOPostCompact   ProcIO                 `json:"proc_io_post_compact"`
@@ -1150,6 +1440,13 @@ type OverwriteResult struct {
 
 // RunOverwrite executes W_ops Zipfian overwrite mutations and records WA + telemetry.
 func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
+	valSize, err := validateValSize(cfg.ValueSize)
+	if err != nil {
+		return OverwriteResult{}, err
+	}
+	if err := verifyDatasetValSize(cfg.Dir, valSize); err != nil {
+		return OverwriteResult{}, err
+	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 1000
 	}
@@ -1206,14 +1503,14 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		prevPebbleMetrics = m
 	}
 
-	ioStart, ioValid, err := ReadSelfProcIO()
+	ioStart, ioValid, err := readSelfProcIOFn()
 	if err != nil {
 		return OverwriteResult{}, err
 	}
 
 	rng := rand.New(rand.NewPCG(cfg.Seed+1, cfg.Seed^0xfeedfacecafebeef))
 	var keyBuf [KeySize]byte
-	valBuf := make([]byte, ValueSize)
+	valBuf := make([]byte, valSize)
 	tWriteStart := time.Now()
 	var version uint32 = 1
 
@@ -1242,7 +1539,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 					}
 				}
 				k := formatPresentKey(keyBuf[:], id)
-				v := fillPayload(valBuf, id, version)
+				v := fillPayload(valBuf, id, version, valSize)
 				if err := b.Set(k, v); err != nil {
 					_ = b.Close()
 					return OverwriteResult{}, err
@@ -1278,7 +1575,7 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 					}
 				}
 				k := formatPresentKey(keyBuf[:], id)
-				v := fillPayload(valBuf, id, version)
+				v := fillPayload(valBuf, id, version, valSize)
 				if err := b.Set(k, v, nil); err != nil {
 					_ = b.Close()
 					return OverwriteResult{}, err
@@ -1306,14 +1603,16 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		if err := h.pdb.Flush(); err != nil {
 			return OverwriteResult{}, fmt.Errorf("pebble Flush: %w", err)
 		}
-		h.waitPebbleCompactions(120 * time.Second)
+		if err := h.waitPebbleCompactions(120 * time.Second); err != nil {
+			return OverwriteResult{}, fmt.Errorf("pebble settle wait: %w", err)
+		}
 	}
 	settleElapsed := time.Since(tSettleStart).Seconds()
 
-	logicalLive := cfg.Keys * (KeySize + ValueSize)
-	logicalWritten := cfg.WOps * (KeySize + ValueSize)
+	logicalLive := cfg.Keys * uint64(KeySize+valSize)
+	logicalWritten := cfg.WOps * uint64(KeySize+valSize)
 
-	ioPre, _, err := ReadSelfProcIO()
+	ioPre, _, err := readSelfProcIOFn()
 	if err != nil {
 		return OverwriteResult{}, err
 	}
@@ -1326,40 +1625,59 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		statsPre = collectPebbleStats(h.pdb, prevPebbleMetrics, logicalLive)
 	}
 
-	// Optional Pebble full compaction to expose deferred L0/L1 compaction debt.
+	// Optional full compaction / storage GC to expose deferred debt symmetrically across engines.
 	ioPostDelta := ioPreDelta
 	statsPost := statsPre
 	var compactElapsed float64
-	if cfg.FullCompact && h.pdb != nil {
+	var compactOutcome TreeDBCompactOutcome
+	if cfg.FullCompact {
 		tCompactStart := time.Now()
-		if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
-			return OverwriteResult{}, fmt.Errorf("pebble full Compact: %w", err)
+		if h.tdb != nil {
+			cStats, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+				Mode: treedb.CompactStorageFull,
+			})
+			if err != nil {
+				return OverwriteResult{}, fmt.Errorf("treedb CompactStorage: %w", err)
+			}
+			compactOutcome = makeTreeDBCompactOutcome(cStats)
+			compactElapsed = time.Since(tCompactStart).Seconds()
+			ioPost, _, err := readSelfProcIOFn()
+			if err != nil {
+				return OverwriteResult{}, err
+			}
+			ioPostDelta = ioPost.Sub(ioStart)
+			statsPost = collectTreeDBStats(h.tdb, prevTreeStats)
+		} else if h.pdb != nil {
+			if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
+				return OverwriteResult{}, fmt.Errorf("pebble full Compact: %w", err)
+			}
+			if err := h.waitPebbleCompactions(180 * time.Second); err != nil {
+				return OverwriteResult{}, fmt.Errorf("pebble full Compact wait: %w", err)
+			}
+			compactElapsed = time.Since(tCompactStart).Seconds()
+			ioPost, _, err := readSelfProcIOFn()
+			if err != nil {
+				return OverwriteResult{}, err
+			}
+			ioPostDelta = ioPost.Sub(ioStart)
+			statsPost = collectPebbleStats(h.pdb, prevPebbleMetrics, logicalLive)
 		}
-		h.waitPebbleCompactions(180 * time.Second)
-		compactElapsed = time.Since(tCompactStart).Seconds()
-		ioPost, _, err := ReadSelfProcIO()
-		if err != nil {
-			return OverwriteResult{}, err
-		}
-		ioPostDelta = ioPost.Sub(ioStart)
-		statsPost = collectPebbleStats(h.pdb, prevPebbleMetrics, logicalLive)
 	}
 
+	tCloseStart := time.Now()
 	if err := h.close(); err != nil {
 		return OverwriteResult{}, fmt.Errorf("close: %w", err)
 	}
+	closeElapsed := time.Since(tCloseStart).Seconds()
 
-	// Re-measure /proc/self/io after Close so any close-time flush/sync bytes are accounted.
-	ioFinal, _, err := ReadSelfProcIO()
+	// Re-measure /proc/self/io after Close so any close-time flush/sync bytes are
+	// accounted in ProcIOPostCompact while preserving ProcIOPreCompact as the
+	// post-settlement, pre-compact/pre-close boundary in both FullCompact modes.
+	ioFinal, _, err := readSelfProcIOFn()
 	if err != nil {
 		return OverwriteResult{}, err
 	}
-	if !cfg.FullCompact || h.tdb != nil {
-		ioPreDelta = ioFinal.Sub(ioStart)
-		ioPostDelta = ioPreDelta
-	} else {
-		ioPostDelta = ioFinal.Sub(ioStart)
-	}
+	ioPostDelta = ioFinal.Sub(ioStart)
 
 	if cfg.VerifyManifest != "" && trackedVersions != nil {
 		entries := make([]VerifyEntry, len(samplePresent))
@@ -1389,53 +1707,76 @@ func RunOverwrite(cfg RunConfig) (OverwriteResult, error) {
 		return 0
 	}
 
-	totalElapsed := writeElapsed + settleElapsed
+	writeSettleElapsed := writeElapsed + settleElapsed
+	totalElapsed := writeSettleElapsed + compactElapsed + closeElapsed
 	return OverwriteResult{
-		Engine:              cfg.Engine,
-		WALMode:             cfg.WALMode,
-		Keys:                cfg.Keys,
-		WOps:                cfg.WOps,
-		BatchSize:           cfg.BatchSize,
-		ZipfS:               cfg.ZipfS,
-		KeyMapping:          cfg.KeyMapping,
-		DistinctKeys:        distinctKeys,
-		Gamma:               float64(distinctKeys) / float64(cfg.WOps),
-		Top1PctObserved:     float64(top1Hits) / float64(cfg.WOps),
-		LogicalBytes:        logicalWritten,
-		WriteElapsedSec:     writeElapsed,
-		SettleElapsedSec:    settleElapsed,
-		CompactElapsedSec:   compactElapsed,
-		OpsPerSec:           float64(cfg.WOps) / math.Max(totalElapsed, 1e-9),
-		ProcIOValid:         ioValid,
-		ProcIOPreCompact:    ioPreDelta,
-		ProcIOPostCompact:   ioPostDelta,
-		WAPhysicalPre:       calcWA(ioPreDelta.WriteBytes),
-		WAPhysicalPreNoWAL:  calcWA(subNoWAL(ioPreDelta.WriteBytes, statsPre.WALBytesWritten)),
-		WAPhysicalPost:      calcWA(ioPostDelta.WriteBytes),
-		WAPhysicalPostNoWAL: calcWA(subNoWAL(ioPostDelta.WriteBytes, statsPost.WALBytesWritten)),
-		DirBytesBefore:      bdBefore.TotalBytes,
-		DirBytesAfter:       bdAfter.TotalBytes,
-		BreakdownBefore:     bdBefore,
-		BreakdownAfter:      bdAfter,
-		StatsPreCompact:     statsPre,
-		StatsPostCompact:    statsPost,
+		RunMetadata:          buildRunMetadata(cfg),
+		TreeDBCompactOutcome: compactOutcome,
+		Engine:               cfg.Engine,
+		WALMode:              cfg.WALMode,
+		Keys:                 cfg.Keys,
+		WOps:                 cfg.WOps,
+		BatchSize:            cfg.BatchSize,
+		ZipfS:                cfg.ZipfS,
+		KeyMapping:           cfg.KeyMapping,
+		DistinctKeys:         distinctKeys,
+		Gamma:                float64(distinctKeys) / float64(cfg.WOps),
+		Top1PctObserved:      float64(top1Hits) / float64(cfg.WOps),
+		LogicalBytes:         logicalWritten,
+		WriteElapsedSec:      writeElapsed,
+		SettleElapsedSec:     settleElapsed,
+		CompactElapsedSec:    compactElapsed,
+		CloseElapsedSec:      closeElapsed,
+		WriteOnlyOpsPerSec:   float64(cfg.WOps) / math.Max(writeElapsed, 1e-9),
+		OpsPerSec:            float64(cfg.WOps) / math.Max(writeSettleElapsed, 1e-9),
+		TotalOpsPerSec:       float64(cfg.WOps) / math.Max(totalElapsed, 1e-9),
+		ProcIOValid:          ioValid,
+		ProcIOPreCompact:     ioPreDelta,
+		ProcIOPostCompact:    ioPostDelta,
+		WAPhysicalPre:        calcWA(ioPreDelta.WriteBytes),
+		WAPhysicalPreNoWAL:   calcWA(subNoWAL(ioPreDelta.WriteBytes, statsPre.WALBytesWritten)),
+		WAPhysicalPost:       calcWA(ioPostDelta.WriteBytes),
+		WAPhysicalPostNoWAL:  calcWA(subNoWAL(ioPostDelta.WriteBytes, statsPost.WALBytesWritten)),
+		DirBytesBefore:       bdBefore.TotalBytes,
+		DirBytesAfter:        bdAfter.TotalBytes,
+		BreakdownBefore:      bdBefore,
+		BreakdownAfter:       bdAfter,
+		StatsPreCompact:      statsPre,
+		StatsPostCompact:     statsPost,
 	}, nil
 }
 
-// CompactResult reports incremental full-compaction I/O for a settled Pebble DB.
+// CompactResult reports incremental full-compaction I/O and disk reclamation for a settled DB.
 type CompactResult struct {
-	Engine      string                 `json:"engine"`
-	ElapsedSec  float64                `json:"elapsed_sec"`
-	ProcIO      ProcIO                 `json:"proc_io"`
-	ProcIOValid bool                   `json:"proc_io_valid"`
-	DirBytes    int64                  `json:"dir_bytes"`
-	Stats       EngineCompressionStats `json:"engine_stats"`
+	RunMetadata
+	TreeDBCompactOutcome
+	Engine          string                 `json:"engine"`
+	WALMode         string                 `json:"wal_mode,omitempty"`
+	ElapsedSec      float64                `json:"elapsed_sec"`
+	ProcIO          ProcIO                 `json:"proc_io"`
+	ProcIOValid     bool                   `json:"proc_io_valid"`
+	DirBytesBefore  int64                  `json:"dir_bytes_before"`
+	DirBytes        int64                  `json:"dir_bytes"`
+	BreakdownBefore DirBreakdown           `json:"dir_breakdown_before"`
+	BreakdownAfter  DirBreakdown           `json:"dir_breakdown_after"`
+	Stats           EngineCompressionStats `json:"engine_stats"`
 }
 
-// RunCompact executes a full Pebble compaction on an already-settled DB directory.
+// RunCompact executes a full storage compaction on an already-settled TreeDB or Pebble DB directory.
 func RunCompact(cfg RunConfig) (CompactResult, error) {
-	if cfg.Engine != "pebble" {
-		return CompactResult{}, fmt.Errorf("compact mode only supported for pebble, got %q", cfg.Engine)
+	valSize, err := validateValSize(cfg.ValueSize)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	if err := verifyDatasetValSize(cfg.Dir, valSize); err != nil {
+		return CompactResult{}, err
+	}
+	if cfg.Engine != "treedb" && cfg.Engine != "pebble" {
+		return CompactResult{}, fmt.Errorf("compact mode only supported for treedb or pebble, got %q", cfg.Engine)
+	}
+	bdBefore, err := measureDirBreakdown(cfg.Dir)
+	if err != nil {
+		return CompactResult{}, err
 	}
 	h, err := openEngine(cfg)
 	if err != nil {
@@ -1443,18 +1784,45 @@ func RunCompact(cfg RunConfig) (CompactResult, error) {
 	}
 	defer h.close()
 
-	prev := h.pdb.Metrics()
+	var prevTreeStats map[string]string
+	var prevPebbleMetrics *pebble.Metrics
+	if h.tdb != nil {
+		prevTreeStats = h.tdb.Stats()
+	} else {
+		prevPebbleMetrics = h.pdb.Metrics()
+	}
+
 	ioStart, ioValid, err := ReadSelfProcIO()
 	if err != nil {
 		return CompactResult{}, err
 	}
 	t0 := time.Now()
-	if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
-		return CompactResult{}, fmt.Errorf("pebble Compact: %w", err)
+	var compactOutcome TreeDBCompactOutcome
+	if h.tdb != nil {
+		cStats, err := h.tdb.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+			Mode: treedb.CompactStorageFull,
+		})
+		if err != nil {
+			return CompactResult{}, fmt.Errorf("treedb CompactStorage: %w", err)
+		}
+		compactOutcome = makeTreeDBCompactOutcome(cStats)
+	} else {
+		if err := h.pdb.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true); err != nil {
+			return CompactResult{}, fmt.Errorf("pebble Compact: %w", err)
+		}
+		if err := h.waitPebbleCompactions(180 * time.Second); err != nil {
+			return CompactResult{}, fmt.Errorf("pebble Compact wait: %w", err)
+		}
 	}
-	h.waitPebbleCompactions(180 * time.Second)
 	elapsed := time.Since(t0).Seconds()
-	stats := collectPebbleStats(h.pdb, prev, cfg.Keys*(KeySize+ValueSize))
+
+	var stats EngineCompressionStats
+	if h.tdb != nil {
+		stats = collectTreeDBStats(h.tdb, prevTreeStats)
+	} else {
+		stats = collectPebbleStats(h.pdb, prevPebbleMetrics, cfg.Keys*uint64(KeySize+valSize))
+	}
+
 	if err := h.close(); err != nil {
 		return CompactResult{}, err
 	}
@@ -1462,17 +1830,23 @@ func RunCompact(cfg RunConfig) (CompactResult, error) {
 	if err != nil {
 		return CompactResult{}, err
 	}
-	bd, err := measureDirBreakdown(cfg.Dir)
+	bdAfter, err := measureDirBreakdown(cfg.Dir)
 	if err != nil {
 		return CompactResult{}, err
 	}
 	return CompactResult{
-		Engine:      cfg.Engine,
-		ElapsedSec:  elapsed,
-		ProcIO:      ioEnd.Sub(ioStart),
-		ProcIOValid: ioValid,
-		DirBytes:    bd.TotalBytes,
-		Stats:       stats,
+		RunMetadata:          buildRunMetadata(cfg),
+		TreeDBCompactOutcome: compactOutcome,
+		Engine:               cfg.Engine,
+		WALMode:              cfg.WALMode,
+		ElapsedSec:           elapsed,
+		ProcIO:               ioEnd.Sub(ioStart),
+		ProcIOValid:          ioValid,
+		DirBytesBefore:       bdBefore.TotalBytes,
+		DirBytes:             bdAfter.TotalBytes,
+		BreakdownBefore:      bdBefore,
+		BreakdownAfter:       bdAfter,
+		Stats:                stats,
 	}, nil
 }
 
@@ -1490,37 +1864,55 @@ func percentileUS(sortedNS []int64, p float64) float64 {
 	return float64(sortedNS[idx]) / 1000.0
 }
 
-// ColdReadResult summarizes cold SCAN 50 and cold point-lookup performance & verification.
+// ColdReadResult summarizes cold SCAN 50 and/or cold point-lookup performance & verification.
 type ColdReadResult struct {
-	Engine              string  `json:"engine"`
-	WALMode             string  `json:"wal_mode"`
-	Keys                uint64  `json:"keys"`
-	ScansCompleted      int     `json:"scans_completed"`
-	ScanLen             int     `json:"scan_len"`
-	ScanElapsedSec      float64 `json:"scan_elapsed_sec"`
-	ScanOpsPerSec       float64 `json:"scan_ops_per_sec"`
-	ScanP50US           float64 `json:"scan_p50_us"`
-	ScanP99US           float64 `json:"scan_p99_us"`
-	ScanReadBytes       uint64  `json:"scan_read_bytes"`
-	ScanReadBytesPerOp  float64 `json:"scan_read_bytes_per_scan"`
-	PointReadsVerified  int     `json:"point_reads_verified"`
-	PresentVerified     int     `json:"present_verified"`
-	AbsentVerified      int     `json:"absent_verified"`
-	PointElapsedSec     float64 `json:"point_elapsed_sec"`
-	PointOpsPerSec      float64 `json:"point_ops_per_sec"`
-	PointP50US          float64 `json:"point_p50_us"`
-	PointP99US          float64 `json:"point_p99_us"`
-	PointPresentP50US   float64 `json:"point_present_p50_us"`
-	PointPresentP99US   float64 `json:"point_present_p99_us"`
-	PointAbsentP50US    float64 `json:"point_absent_p50_us"`
-	PointAbsentP99US    float64 `json:"point_absent_p99_us"`
-	PointReadBytes      uint64  `json:"point_read_bytes"`
-	PointReadBytesPerOp float64 `json:"point_read_bytes_per_op"`
-	ProcIOValid         bool    `json:"proc_io_valid"`
+	RunMetadata
+	Mode                string                 `json:"mode,omitempty"`
+	Engine              string                 `json:"engine"`
+	WALMode             string                 `json:"wal_mode"`
+	Keys                uint64                 `json:"keys"`
+	OpenReadBytes       uint64                 `json:"open_read_bytes"`
+	ScansCompleted      int                    `json:"scans_completed"`
+	ScanLen             int                    `json:"scan_len"`
+	ScanElapsedSec      float64                `json:"scan_elapsed_sec"`
+	ScanOpsPerSec       float64                `json:"scan_ops_per_sec"`
+	ScanP50US           float64                `json:"scan_p50_us"`
+	ScanP99US           float64                `json:"scan_p99_us"`
+	ScanReadBytes       uint64                 `json:"scan_read_bytes"`
+	ScanReadBytesPerOp  float64                `json:"scan_read_bytes_per_scan"`
+	PointReadsVerified  int                    `json:"point_reads_verified"`
+	PresentVerified     int                    `json:"present_verified"`
+	AbsentVerified      int                    `json:"absent_verified"`
+	PointElapsedSec     float64                `json:"point_elapsed_sec"`
+	PointOpsPerSec      float64                `json:"point_ops_per_sec"`
+	PointP50US          float64                `json:"point_p50_us"`
+	PointP99US          float64                `json:"point_p99_us"`
+	PointPresentP50US   float64                `json:"point_present_p50_us"`
+	PointPresentP99US   float64                `json:"point_present_p99_us"`
+	PointAbsentP50US    float64                `json:"point_absent_p50_us"`
+	PointAbsentP99US    float64                `json:"point_absent_p99_us"`
+	PointReadBytes      uint64                 `json:"point_read_bytes"`
+	PointReadBytesPerOp float64                `json:"point_read_bytes_per_op"`
+	ProcIOValid         bool                   `json:"proc_io_valid"`
+	Stats               EngineCompressionStats `json:"engine_stats"`
 }
 
-// RunColdRead executes cold SCAN 50 and cold 50/50 present/absent point lookups with 100% verification.
+// RunColdRead executes cold SCAN 50 and/or cold 50/50 present/absent point lookups with 100% verification.
+// When cfg.Mode == "coldscan", PointReads is forced to 0; when cfg.Mode == "coldpoint", ScanCount is forced to 0.
 func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
+	valSize, err := validateValSize(cfg.ValueSize)
+	if err != nil {
+		return ColdReadResult{}, err
+	}
+	if err := verifyDatasetValSize(cfg.Dir, valSize); err != nil {
+		return ColdReadResult{}, err
+	}
+	switch cfg.Mode {
+	case "coldscan":
+		cfg.PointReads = 0
+	case "coldpoint":
+		cfg.ScanCount = 0
+	}
 	if cfg.ScanLen <= 0 {
 		cfg.ScanLen = 50
 	}
@@ -1548,17 +1940,29 @@ func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
 		}
 	}
 
+	ioPreOpen, ioValidOpen, err := ReadSelfProcIO()
+	if err != nil {
+		return ColdReadResult{}, err
+	}
 	h, err := openEngine(cfg)
 	if err != nil {
 		return ColdReadResult{}, err
 	}
 	defer h.close()
+	ioPostOpen, _, err := ReadSelfProcIO()
+	if err != nil {
+		return ColdReadResult{}, err
+	}
 
 	var out ColdReadResult
+	out.RunMetadata = buildRunMetadata(cfg)
+	out.Mode = cfg.Mode
 	out.Engine = cfg.Engine
 	out.WALMode = cfg.WALMode
 	out.Keys = cfg.Keys
 	out.ScanLen = cfg.ScanLen
+	out.ProcIOValid = ioValidOpen
+	out.OpenReadBytes = ioPostOpen.Sub(ioPreOpen).ReadBytes
 
 	// 1. Cold SCAN 50 phase.
 	if cfg.ScanCount > 0 {
@@ -1599,7 +2003,7 @@ func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
 						_ = it.Close()
 						return ColdReadResult{}, fmt.Errorf("treedb scan %d step %d: key=%q want %q", i, count, gotK, want)
 					}
-					if !payloadContainsKeyID(gotV, startID+uint64(count)) {
+					if !payloadContainsKeyID(gotV, startID+uint64(count), valSize) {
 						_ = it.Close()
 						return ColdReadResult{}, fmt.Errorf("treedb scan %d step %d: corrupt payload for key %d (len=%d)", i, count, startID+uint64(count), len(gotV))
 					}
@@ -1625,7 +2029,7 @@ func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
 						_ = it.Close()
 						return ColdReadResult{}, fmt.Errorf("pebble scan %d step %d: key=%q want %q", i, count, gotK, want)
 					}
-					if !payloadContainsKeyID(gotV, startID+uint64(count)) {
+					if !payloadContainsKeyID(gotV, startID+uint64(count), valSize) {
 						_ = it.Close()
 						return ColdReadResult{}, fmt.Errorf("pebble scan %d step %d: corrupt payload for key %d (len=%d)", i, count, startID+uint64(count), len(gotV))
 					}
@@ -1666,7 +2070,7 @@ func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
 		presentLat := make([]int64, 0, len(manifest))
 		absentLat := make([]int64, 0, len(absentIDs))
 		var keyBuf [KeySize]byte
-		expectedVal := make([]byte, ValueSize)
+		expectedVal := make([]byte, valSize)
 
 		ioBefore, ioValid, err := ReadSelfProcIO()
 		if err != nil {
@@ -1682,7 +2086,7 @@ func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
 				ent := manifest[pIdx]
 				pIdx++
 				k := formatPresentKey(keyBuf[:], ent.KeyID)
-				want := fillPayload(expectedVal, ent.KeyID, ent.Version)
+				want := fillPayload(expectedVal, ent.KeyID, ent.Version, valSize)
 				tOp := time.Now()
 				var got []byte
 				if h.tdb != nil {
@@ -1762,14 +2166,57 @@ func RunColdRead(cfg RunConfig) (ColdReadResult, error) {
 		out.PointAbsentP99US = percentileUS(absentLat, 0.99)
 	}
 
+	logicalLive := cfg.Keys * uint64(KeySize+valSize)
+	if h.tdb != nil {
+		out.Stats = collectTreeDBStats(h.tdb, nil)
+	} else {
+		out.Stats = collectPebbleStats(h.pdb, nil, logicalLive)
+	}
+
 	if err := h.close(); err != nil {
 		return ColdReadResult{}, err
 	}
 	return out, nil
 }
 
-// RunPprof executes a dedicated CPU + heap/alloc profile outside timed benchmark cells.
+func writeNamedProfile(path, name string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	var writeErr error
+	if p := pprof.Lookup(name); p != nil {
+		writeErr = p.WriteTo(f, 0)
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
+// RunPprof executes a dedicated CPU + heap/alloc + optional mutex/block profile outside timed benchmark cells.
 func RunPprof(cfg RunConfig) error {
+	if cfg.MutexProfile != "" {
+		frac := cfg.MutexFraction
+		if frac <= 0 {
+			frac = 5
+		}
+		prevMutex := runtime.SetMutexProfileFraction(frac)
+		defer runtime.SetMutexProfileFraction(prevMutex)
+	}
+	if cfg.BlockProfile != "" {
+		rate := cfg.BlockRate
+		if rate <= 0 {
+			rate = 1
+		}
+		runtime.SetBlockProfileRate(rate)
+		defer runtime.SetBlockProfileRate(0)
+	}
+
 	if cfg.CPUProfile != "" {
 		if err := os.MkdirAll(filepath.Dir(cfg.CPUProfile), 0o755); err != nil {
 			return err
@@ -1792,12 +2239,20 @@ func RunPprof(cfg RunConfig) error {
 		}
 	case "coldscan":
 		scanCfg := cfg
+		scanCfg.Mode = "coldscan"
 		scanCfg.PointReads = 0
 		if _, err := RunColdRead(scanCfg); err != nil {
 			return err
 		}
+	case "coldpoint":
+		pointCfg := cfg
+		pointCfg.Mode = "coldpoint"
+		pointCfg.ScanCount = 0
+		if _, err := RunColdRead(pointCfg); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("unsupported pprof-target %q (want overwrite|coldscan)", cfg.PprofTarget)
+		return fmt.Errorf("unsupported pprof-target %q (want overwrite|coldscan|coldpoint)", cfg.PprofTarget)
 	}
 
 	if cfg.MemProfile != "" {
@@ -1809,8 +2264,22 @@ func RunPprof(cfg RunConfig) error {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		if err := pprof.WriteHeapProfile(f); err != nil {
+		wErr := pprof.WriteHeapProfile(f)
+		cErr := f.Close()
+		if wErr != nil {
+			return wErr
+		}
+		if cErr != nil {
+			return cErr
+		}
+	}
+	if cfg.MutexProfile != "" {
+		if err := writeNamedProfile(cfg.MutexProfile, "mutex"); err != nil {
+			return err
+		}
+	}
+	if cfg.BlockProfile != "" {
+		if err := writeNamedProfile(cfg.BlockProfile, "block"); err != nil {
 			return err
 		}
 	}
@@ -1819,13 +2288,14 @@ func RunPprof(cfg RunConfig) error {
 
 func main() {
 	var cfg RunConfig
-	flag.StringVar(&cfg.Mode, "mode", "overwrite", "phase mode: baseload|overwrite|compact|fadvise|coldread|pprof|theory")
+	flag.StringVar(&cfg.Mode, "mode", "overwrite", "phase mode: baseload|overwrite|compact|fadvise|coldread|coldscan|coldpoint|pprof|theory")
 	flag.StringVar(&cfg.Engine, "engine", "treedb", "engine: treedb|pebble")
 	flag.StringVar(&cfg.WALMode, "wal-mode", "nowal", "wal mode: nowal|wal_relaxed")
 	flag.StringVar(&cfg.Dir, "dir", "", "database directory path")
 	flag.Uint64Var(&cfg.Keys, "keys", 6_000_000, "live dataset cardinality N")
 	flag.Uint64Var(&cfg.WOps, "w-ops", 2_000_000, "overwrite mutation count W_ops")
 	flag.IntVar(&cfg.BatchSize, "batch-size", 1000, "keys per batch")
+	flag.IntVar(&cfg.ValueSize, "val-size", ValueSize, "value payload size in bytes (1024 preserves legacy JSON payload; smaller sizes e.g. 128/64 use compact verifiable format)")
 	flag.Float64Var(&cfg.ZipfS, "s", 0.99, "discrete Zipfian exponent s >= 0")
 	flag.StringVar(&cfg.KeyMapping, "key-mapping", "scrambled", "rank-to-key mapping: scrambled|direct")
 	flag.Uint64Var(&cfg.Seed, "seed", 42, "deterministic PRNG seed")
@@ -1833,14 +2303,22 @@ func main() {
 	flag.IntVar(&cfg.LeafCacheEnts, "treedb-leaf-cache-entries", 8192, "TreeDB LeafPageReadCacheEntries")
 	flag.Int64Var(&cfg.PebbleCacheB, "pebble-cache-bytes", 256<<20, "Pebble Cache size in bytes")
 	flag.Int64Var(&cfg.PebbleMemTableB, "pebble-memtable-bytes", 64<<20, "Pebble MemTableSize in bytes")
+	flag.BoolVar(&cfg.DisableTwigLog, "disable-twig-log", false, "TreeDB: set opts.DisableTwigLog = true")
+	flag.BoolVar(&cfg.TwigDirtyHold, "twig-dirty-hold", false, "TreeDB diagnostic: disable background index vacuum (-1), background storage compaction (-1), and checkpoint auto-vacuum (TREEDB_DISABLE_CHECKPOINT_AUTO_VACUUM=1)")
+	flag.IntVar(&cfg.TreeDBVlogThreshold, "treedb-vlog-threshold", 0, "TreeDB: opts.ValueLog.PointerThreshold in bytes (0 = engine default)")
+	flag.BoolVar(&cfg.BaseLoadCompactTreeDB, "baseload-compact-treedb", false, "TreeDB: run CompactStorage(Full) at the end of baseload and emit compact_fully_compacted/compact_remaining_debt")
 	flag.IntVar(&cfg.ScanCount, "scan-count", 10_000, "number of cold SCAN operations")
 	flag.IntVar(&cfg.ScanLen, "scan-len", 50, "keys per SCAN operation")
 	flag.IntVar(&cfg.PointReads, "point-reads", 20_000, "number of cold point lookups (50% present / 50% absent)")
 	flag.StringVar(&cfg.VerifyManifest, "verify-manifest", "", "path to binary expected-version manifest for cold point reads")
-	flag.BoolVar(&cfg.FullCompact, "full-compact", false, "run Pebble full Compact after natural settle inside overwrite mode")
-	flag.StringVar(&cfg.PprofTarget, "pprof-target", "overwrite", "pprof target: overwrite|coldscan")
+	flag.BoolVar(&cfg.FullCompact, "full-compact", false, "run full storage compaction after natural settle inside overwrite mode (both treedb and pebble)")
+	flag.StringVar(&cfg.PprofTarget, "pprof-target", "overwrite", "pprof target: overwrite|coldscan|coldpoint")
 	flag.StringVar(&cfg.CPUProfile, "cpuprofile", "", "write CPU pprof to path")
 	flag.StringVar(&cfg.MemProfile, "memprofile", "", "write heap/alloc pprof to path")
+	flag.StringVar(&cfg.MutexProfile, "mutexprofile", "", "write mutex contention pprof to path")
+	flag.IntVar(&cfg.MutexFraction, "mutex-fraction", 0, "runtime.SetMutexProfileFraction value (defaults to 5 when -mutexprofile is set)")
+	flag.StringVar(&cfg.BlockProfile, "blockprofile", "", "write goroutine block pprof to path")
+	flag.IntVar(&cfg.BlockRate, "block-rate", 0, "runtime.SetBlockProfileRate value in ns (defaults to 1 when -blockprofile is set)")
 
 	// Analytical Theorem 2 flags for -mode=theory.
 	var thK uint64
@@ -1902,18 +2380,43 @@ func main() {
 			os.Exit(1)
 		}
 		emitJSON(res)
+	case "coldscan":
+		scanCfg := cfg
+		scanCfg.PointReads = 0
+		res, err := RunColdRead(scanCfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "coldscan error: %v\n", err)
+			os.Exit(1)
+		}
+		emitJSON(res)
+	case "coldpoint":
+		pointCfg := cfg
+		pointCfg.ScanCount = 0
+		res, err := RunColdRead(pointCfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "coldpoint error: %v\n", err)
+			os.Exit(1)
+		}
+		emitJSON(res)
 	case "pprof":
 		if err := RunPprof(cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "pprof error: %v\n", err)
 			os.Exit(1)
 		}
 		emitJSON(map[string]any{
-			"status":      "ok",
-			"target":      cfg.PprofTarget,
-			"cpu_profile": cfg.CPUProfile,
-			"mem_profile": cfg.MemProfile,
+			"status":        "ok",
+			"target":        cfg.PprofTarget,
+			"cpu_profile":   cfg.CPUProfile,
+			"mem_profile":   cfg.MemProfile,
+			"mutex_profile": cfg.MutexProfile,
+			"block_profile": cfg.BlockProfile,
 		})
 	case "theory":
+		valSize, err := validateValSize(cfg.ValueSize)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "theory val-size error: %v\n", err)
+			os.Exit(1)
+		}
 		z, err := NewDiscreteZipf(cfg.Keys, cfg.ZipfS)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "theory zipf error: %v\n", err)
@@ -1928,13 +2431,17 @@ func main() {
 		if kVal == 0 {
 			kVal = cfg.WOps
 		}
+		tau := float64(DefaultTau)
+		if cfg.TreeDBVlogThreshold > 0 {
+			tau = float64(cfg.TreeDBVlogThreshold)
+		}
 		res := ComputeTheorem2(Theorem2Inputs{
 			N:         cfg.Keys,
 			WOps:      cfg.WOps,
 			K:         kVal,
 			EKey:      KeySize,
-			V:         ValueSize,
-			Tau:       DefaultTau,
+			V:         float64(valSize),
+			Tau:       tau,
 			PPtr:      DefaultPPtr,
 			BLeaf:     DefaultPageBytes,
 			BPage:     DefaultPageBytes,

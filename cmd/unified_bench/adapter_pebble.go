@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"fmt"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 var (
-	pebbleNoSync  = flag.Bool("pebble-nosync", false, "Pebble: explicitly choose NoSync (true) or Sync (false) for ordinary point and batch writes")
-	pebbleCacheMB = flag.Int("pebble-cache-mb", 1024, "Pebble: block cache size in MiB")
+	pebbleNoSync                    = flag.Bool("pebble-nosync", false, "Pebble: explicitly choose NoSync (true) or Sync (false) for ordinary point and batch writes")
+	pebbleCacheMB                   = flag.Int("pebble-cache-mb", 1024, "Pebble: block cache size in MiB")
+	pebbleCheckpointWaitCompactions = flag.Bool("pebble-checkpoint-wait-compactions", false, "Pebble: wait for in-progress flushes and compactions to drain after Flush in Checkpoint()")
 )
 
 func init() {
@@ -76,7 +79,52 @@ func (p *PebbleWrapper) RangeDeleteMode() string {
 }
 
 func (p *PebbleWrapper) Checkpoint() error {
-	return p.db.Flush()
+	if err := p.db.Flush(); err != nil {
+		return err
+	}
+	if *pebbleCheckpointWaitCompactions {
+		return p.waitCompactions(120 * time.Second)
+	}
+	return nil
+}
+
+func (p *PebbleWrapper) waitCompactions(timeout time.Duration) error {
+	if p == nil || p.db == nil {
+		return nil
+	}
+	return waitForPebbleIdle(timeout, 50*time.Millisecond, func() (int64, int64) {
+		m := p.db.Metrics()
+		return m.Flush.NumInProgress, m.Compact.NumInProgress
+	})
+}
+
+func waitForPebbleIdle(timeout, pollInterval time.Duration, sample func() (flushesInProgress, compactionsInProgress int64)) error {
+	deadline := time.Now().Add(timeout)
+	idleStreak := 0
+	var lastFlushes, lastCompactions int64
+	for {
+		lastFlushes, lastCompactions = sample()
+		if lastFlushes == 0 && lastCompactions == 0 {
+			idleStreak++
+			if idleStreak >= 2 {
+				return nil
+			}
+		} else {
+			idleStreak = 0
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("pebble checkpoint wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
+				timeout, lastFlushes, lastCompactions, idleStreak)
+		}
+		remaining := time.Until(deadline)
+		sleepFor := pollInterval
+		if remaining < sleepFor {
+			sleepFor = remaining
+		}
+		if sleepFor > 0 {
+			time.Sleep(sleepFor)
+		}
+	}
 }
 
 func (p *PebbleWrapper) CompactStorage(ctx context.Context) error {

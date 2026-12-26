@@ -371,3 +371,5 @@ rsc.io/pdf v0.1.1 h1:k1MczvYDUvJBe93bYd7wrZLLUEcLZAuF824/I4e5Xr4=
 rsc.io/pdf v0.1.1/go.mod h1:n8OzWcQ6Sp37PL01nO98y4iUCRdTGarVfzxY20ICaU4=
 treedb.dev v0.1.25 h1:7IsS0xihQ9JevQpC0as/o2wzxR3ByS/p2Ltu1WbSjBM=
 treedb.dev v0.1.25/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
+treedb.dev v0.1.26-0.20261226214542-a9186a260be5 h1:qwtymAb+kn/OVYjuRhAWF9E66VEwKzim9A6f2FN9s6c=
+treedb.dev v0.1.26-0.20261226214542-a9186a260be5/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
