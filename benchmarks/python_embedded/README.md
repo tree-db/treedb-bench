@@ -112,3 +112,32 @@ Always invoke with `-E -s` for isolated execution. Each `(engine, stage)` pair r
 ```sh
 .venv/bin/python -E -s -m pytest benchmarks/python_embedded/tests/ -v
 ```
+
+## JSONBench Bluesky Pack (`jsonbench_runner.py`)
+
+`jsonbench_runner.py` extends the embedded Python harness to semi-structured
+Bluesky Firehose NDJSON (`jb-synthetic`, `jb-1m`, `jb-10m`) matching the
+official `tree-db/JSONBench` Q1–Q5 suite:
+
+- **Engines:** `treedb` (lossless `document_format="json"` + declared columnar paths, forced column scan), `treedb:agg_meta` (same lossless JSON with `aggregate_metadata`), `duckdb` (persistent `CREATE TABLE bluesky (j JSON)`), `duckdb:json_view` (ephemeral NDJSON scan), `polars` (lazy `scan_ndjson`), and `sqlite` (`WAL/FULL` + `json_extract`, recommended up to `jb-1m`).
+- **Stages:** Stage 1 NDJSON ingest (`COPY ... FORMAT jsonl` on TreeDB), Stage 2 compaction & disk (`WAL-excl` vs `total`), Stage 3A `Q1`–`Q5` warm median latency with canonical SHA-256 parity against DuckDB (UTC), Stage 3B projected Arrow extract (`did, time_us, kind, event, operation`, full on `jb-synthetic`/`jb-1m` and 1M rows on `jb-10m`), and Stage 4B mixed JSON OLTP (`1k` lookups + `1k` durable single-row JSON inserts).
+
+```sh
+# Synthetic smoke run (no external dataset required)
+.venv/bin/python -E -s benchmarks/python_embedded/jsonbench_runner.py \
+  --tier jb-synthetic \
+  --engines treedb,treedb:agg_meta,duckdb,duckdb:json_view,polars,sqlite \
+  --stages 1,2,3a,3b,4b \
+  --tries 3 \
+  --out ./out_jsonbench_synth
+
+# Real Bluesky 1M or 10M run (slices file_*.json.gz automatically if needed)
+.venv/bin/python -E -s benchmarks/python_embedded/jsonbench_runner.py \
+  --tier jb-1m \
+  --source-gz-dir /path/to/bluesky_gz \
+  --data-dir /path/to/data \
+  --engines treedb,treedb:agg_meta,duckdb,duckdb:json_view,polars,sqlite \
+  --stages 1,2,3a,3b,4b \
+  --tries 3 \
+  --out ./out_jsonbench_1m
+```

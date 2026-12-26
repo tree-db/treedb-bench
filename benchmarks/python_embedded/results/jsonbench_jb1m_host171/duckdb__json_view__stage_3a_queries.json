@@ -1,0 +1,168 @@
+{
+  "schema_version": "treedb_python_embedded_jsonbench/v1",
+  "workload": "jsonbench_bluesky",
+  "tier": "jb-1m",
+  "stage": "stage_3a_queries",
+  "engine": "duckdb:json_view",
+  "engine_version": "2.0.1",
+  "cache_state": "warm",
+  "input_jsonl_bytes": 480778277,
+  "disk_wal_excluded_bytes": null,
+  "disk_total_bytes": null,
+  "peak_rss_bytes": 1155649536,
+  "swap_in_delta": 0,
+  "swap_out_delta": 0,
+  "memory_limit_bytes": null,
+  "reopen_mode": "ephemeral_json_view",
+  "status": "ok",
+  "error": null,
+  "timings": {
+    "reopen_seconds": 0.038131,
+    "query_sum_median_seconds": 1.321604,
+    "per_query_median_seconds": {
+      "Q1": 0.112383,
+      "Q2": 0.36388,
+      "Q3": 0.355027,
+      "Q4": 0.243447,
+      "Q5": 0.246867
+    }
+  },
+  "queries": [
+    {
+      "id": "Q1",
+      "status": "ok",
+      "elapsed_seconds": 0.112383,
+      "attempts_seconds": [
+        0.131826,
+        0.110228,
+        0.112383
+      ],
+      "row_count": 15,
+      "result_sha256": "3cffb6f2f764b506f6784fb46b7d82500b471f30d0a3ae54cd02a84aa9d225cc",
+      "preview": [
+        [
+          "app.bsky.feed.like",
+          448944
+        ],
+        [
+          "app.bsky.graph.follow",
+          360374
+        ],
+        [
+          "app.bsky.feed.post",
+          90816
+        ]
+      ]
+    },
+    {
+      "id": "Q2",
+      "status": "ok",
+      "elapsed_seconds": 0.36388,
+      "attempts_seconds": [
+        0.348526,
+        0.36388,
+        0.39125
+      ],
+      "row_count": 13,
+      "result_sha256": "8f1160a3ac97011b47881885b7d8e8f341a068fec6570acdcfe461137ec56c2f",
+      "preview": [
+        [
+          "app.bsky.feed.like",
+          444523,
+          117617
+        ],
+        [
+          "app.bsky.graph.follow",
+          337978,
+          63957
+        ],
+        [
+          "app.bsky.feed.post",
+          86812,
+          50464
+        ]
+      ]
+    },
+    {
+      "id": "Q3",
+      "status": "ok",
+      "elapsed_seconds": 0.355027,
+      "attempts_seconds": [
+        0.362109,
+        0.355027,
+        0.340575
+      ],
+      "row_count": 3,
+      "result_sha256": "dfa35318d428bfb5f888d5b101c274d3b9f58ca5111e334cfa1624e40fb117c3",
+      "preview": [
+        [
+          "app.bsky.feed.like",
+          16,
+          444523
+        ],
+        [
+          "app.bsky.feed.post",
+          16,
+          86812
+        ],
+        [
+          "app.bsky.feed.repost",
+          16,
+          56993
+        ]
+      ]
+    },
+    {
+      "id": "Q4",
+      "status": "ok",
+      "elapsed_seconds": 0.243447,
+      "attempts_seconds": [
+        0.236628,
+        0.243447,
+        0.244339
+      ],
+      "row_count": 3,
+      "result_sha256": "5c271d5ee767b715334d597800ec9ca0c616c025bfa50dc500d35900f6922a67",
+      "preview": [
+        [
+          "did:plc:yj3sjq3blzpynh27cumnp5ks",
+          1732206349000167
+        ],
+        [
+          "did:plc:l5o3qjrmfztir54cpwlv2eme",
+          1732206349001905
+        ],
+        [
+          "did:plc:s4bwqchfzm6gjqfeb6mexgbu",
+          1732206349003907
+        ]
+      ]
+    },
+    {
+      "id": "Q5",
+      "status": "ok",
+      "elapsed_seconds": 0.246867,
+      "attempts_seconds": [
+        0.246867,
+        0.253839,
+        0.246773
+      ],
+      "row_count": 3,
+      "result_sha256": "56fef46639a755b0587f2d7af8c08eb9dd8a9b5c2d9a34ddf591d608ae285895",
+      "preview": [
+        [
+          "did:plc:tsyymlun4eqjuw7hqrhmwagd",
+          813006
+        ],
+        [
+          "did:plc:3ug235sfy2pz7cawmpsftb65",
+          811602
+        ],
+        [
+          "did:plc:doxhhgtxqiv47tmcovpbcqai",
+          811404
+        ]
+      ]
+    }
+  ]
+}

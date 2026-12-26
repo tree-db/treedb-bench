@@ -1,0 +1,69 @@
+{
+  "schema_version": "treedb_python_embedded_jsonbench_summary/v1",
+  "workload": "jsonbench_bluesky",
+  "tier": "jb-10m",
+  "jsonl_path": "/home/mikers/pybench-b6/data/bluesky_jb-10m.jsonl",
+  "input_jsonl_bytes": 4858503609,
+  "engines": [
+    "treedb",
+    "treedb:agg_meta",
+    "duckdb",
+    "duckdb:json_view",
+    "polars"
+  ],
+  "stages": [
+    "stage_1_load",
+    "stage_2_compact",
+    "stage_3a_queries",
+    "stage_3b_extract"
+  ],
+  "queries": "all",
+  "tries": 3,
+  "git_shas": {
+    "treedb_bench": "0000000"
+  },
+  "git_dirty": false,
+  "hardware": {
+    "hostname": "mikers-CyberPowerPC",
+    "os": "linux",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Core(TM) Ultra 5 225F",
+    "cpu_count": 10,
+    "total_memory_bytes": 32602869760,
+    "python_version": "3.14.4",
+    "storage_kind": "nvme",
+    "swap_total_bytes": 8589930496
+  },
+  "parity_status": "ok",
+  "parity_error": null,
+  "compared_queries": [
+    "Q1",
+    "Q2",
+    "Q3",
+    "Q4",
+    "Q5"
+  ],
+  "result_files": [
+    "duckdb__json_view__stage_1_load.json",
+    "duckdb__json_view__stage_2_compact.json",
+    "duckdb__json_view__stage_3a_queries.json",
+    "duckdb__json_view__stage_3b_extract.json",
+    "duckdb__stage_1_load.json",
+    "duckdb__stage_2_compact.json",
+    "duckdb__stage_3a_queries.json",
+    "duckdb__stage_3b_extract.json",
+    "polars__stage_1_load.json",
+    "polars__stage_2_compact.json",
+    "polars__stage_3a_queries.json",
+    "polars__stage_3b_extract.json",
+    "treedb__agg_meta__stage_1_load.json",
+    "treedb__agg_meta__stage_2_compact.json",
+    "treedb__agg_meta__stage_3a_queries.json",
+    "treedb__agg_meta__stage_3b_extract.json",
+    "treedb__stage_1_load.json",
+    "treedb__stage_2_compact.json",
+    "treedb__stage_3a_queries.json",
+    "treedb__stage_3b_extract.json"
+  ]
+}

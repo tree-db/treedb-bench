@@ -1,0 +1,75 @@
+{
+  "schema_version": "treedb_python_embedded_summary/v1",
+  "tier": "cb-10m",
+  "generated_at": "2026-12-26T18:13:10.478542+00:00",
+  "parquet_path": "/home/mikers/pybench-b6/data/hits_cb-10m.parquet",
+  "input_parquet_bytes": 1466893165,
+  "synthetic_rows": null,
+  "engines": [
+    "treedb"
+  ],
+  "stages": [
+    "stage_1_load",
+    "stage_2_compact",
+    "stage_3a_queries",
+    "stage_3b_extract"
+  ],
+  "queries": "all",
+  "tries": 3,
+  "drop_caches": "auto",
+  "memory_limit_gb": null,
+  "durability_mode": null,
+  "git_shas": {
+    "treedb_bench": "61dbe1a6c9aa64762af5cc78855e897c609e27e1"
+  },
+  "git_dirty": false,
+  "retained_evidence_eligible": true,
+  "hardware": {
+    "hostname": "mikers-CyberPowerPC",
+    "os": "linux",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Core(TM) Ultra 5 225F",
+    "cpu_count": 10,
+    "total_memory_bytes": 32602869760,
+    "python_version": "3.14.4",
+    "storage_kind": "nvme",
+    "swap_total_bytes": 8589930496
+  },
+  "parity_status": "not_checked",
+  "parity_ok": null,
+  "compared_queries": 0,
+  "missing_coverage": [
+    "reference engine 'duckdb' absent"
+  ],
+  "parity_error": null,
+  "parity_warnings": [],
+  "result_files": [
+    "treedb__stage_1_load.json",
+    "treedb__stage_2_compact.json",
+    "treedb__stage_3a_queries.json",
+    "treedb__stage_3b_extract.json"
+  ],
+  "command": [
+    "/home/mikers/pybench-b6/venv/bin/python3",
+    "-E",
+    "-s",
+    "/home/mikers/pybench-b6/treedb-bench/benchmarks/python_embedded/runner.py",
+    "--tier",
+    "cb-10m",
+    "--parquet",
+    "/home/mikers/pybench-b6/data/hits_cb-10m.parquet",
+    "--engines",
+    "treedb",
+    "--stages",
+    "1,2,3a,3b",
+    "--queries",
+    "all",
+    "--tries",
+    "3",
+    "--drop-caches",
+    "auto",
+    "--out",
+    "/home/mikers/wave23-prof/out_cb_cb-10m"
+  ]
+}
