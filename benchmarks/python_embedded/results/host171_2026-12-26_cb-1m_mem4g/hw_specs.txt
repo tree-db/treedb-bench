@@ -1,0 +1,23 @@
+host: host171
+date_utc: 2026-12-26T06:52:46Z
+treedb_tag: v0.1.25 (f6cac9a6d679c0cb63c4688632609fe5cac62759)
+treedb_integrations_sha: d5de4f7fb09cecf878ac1681c7f6911e078f72e0
+treedb_bench_sha: e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f
+wheel_sha256: da37b878edab6c4f9e009d48aaca6549c441f345ab02ead06fd28daab1aee288
+Linux mikers-CyberPowerPC 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 x86_64 GNU/Linux
+CPU(s):                                  10
+On-line CPU(s) list:                     0-9
+Model name:                              Intel(R) Core(TM) Ultra 5 225F
+Thread(s) per core:                      1
+Core(s) per socket:                      10
+Socket(s):                               1
+CPU(s) scaling MHz:                      95%
+NUMA node0 CPU(s):                       0-9
+               total        used        free      shared  buff/cache   available
+Mem:            30Gi       4.6Gi       3.2Gi       117Mi        23Gi        25Gi
+Swap:          8.0Gi       2.5Gi       5.5Gi
+NAME      TYPE SIZE USED PRIO
+/swap.img file   8G 2.5G   -1
+parquet_file: hits_cb-1m.parquet (first 1000000 rows of ClickBench hits.parquet via datasets.build_prefix_slice)
+parquet_sha256: cf98a2988fe44e8cb0a71fba7893c5f569ea6037edc5539ee691aab33a8adc98
+go_control_build: git -C treedb-bench checkout e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f && go -C treedb-bench build -trimpath -o ../clickbench_treedb ./cmd/clickbench_treedb

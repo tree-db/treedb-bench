@@ -1,0 +1,66 @@
+{
+  "schema_version": "treedb_python_embedded_result/v1",
+  "tier": "cb-10m",
+  "engine": "treedb",
+  "engine_version": "v0.1.25",
+  "durability_mode": "strict_durable",
+  "cache_state": "warm_only_no_root",
+  "git_shas": {
+    "treedb_bench": "e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f"
+  },
+  "hardware": {
+    "hostname": "mikers-CyberPowerPC",
+    "os": "linux",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Core(TM) Ultra 5 225F",
+    "cpu_count": 10,
+    "total_memory_bytes": 32602869760,
+    "python_version": "3.14.4",
+    "storage_kind": "nvme",
+    "swap_total_bytes": 8589930496
+  },
+  "timings": {
+    "reopen_seconds": 0.20793618506286293,
+    "oltp_lookup_seconds": 0.021360429003834724,
+    "oltp_insert_seconds": 0.18788206891622394
+  },
+  "disk_wal_excluded_bytes": 971745167,
+  "disk_total_bytes": 975944603,
+  "input_parquet_bytes": 1466893165,
+  "peak_rss_bytes": 183726080,
+  "swap_in_delta": 0,
+  "swap_out_delta": 0,
+  "memory_limit_bytes": null,
+  "reopen_mode": "warm_reopen",
+  "status": "ok",
+  "error": null,
+  "parity_sha256": null,
+  "stage": "stage_4b_oltp",
+  "caveats": [
+    "Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root."
+  ],
+  "metadata": {
+    "worker_pid": 2888995,
+    "parent_pid": 2888059,
+    "isolated": true,
+    "git_dirty": false,
+    "retained_evidence_eligible": true,
+    "cold_drop_performed": false,
+    "stage_4b": {
+      "status": "ok",
+      "table_name": "hits_oltp",
+      "sizing": "columnar",
+      "durability_mode": "strict_durable",
+      "profile": "command_wal_durable",
+      "transaction_mode": "autocommit_cabi_v1",
+      "secondary_index_created": true,
+      "secondary_index_caveat": null,
+      "num_lookups": 1000,
+      "lookup_hits": 1000,
+      "num_inserts": 1000,
+      "oltp_lookup_seconds": 0.021360429003834724,
+      "oltp_insert_seconds": 0.18788206891622394
+    }
+  }
+}
