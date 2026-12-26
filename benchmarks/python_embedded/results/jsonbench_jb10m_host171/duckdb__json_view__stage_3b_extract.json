@@ -1,0 +1,30 @@
+{
+  "schema_version": "treedb_python_embedded_jsonbench/v1",
+  "workload": "jsonbench_bluesky",
+  "tier": "jb-10m",
+  "stage": "stage_3b_extract",
+  "engine": "duckdb:json_view",
+  "engine_version": "2.0.1",
+  "cache_state": "warm",
+  "input_jsonl_bytes": 4858503609,
+  "disk_wal_excluded_bytes": null,
+  "disk_total_bytes": null,
+  "peak_rss_bytes": 494682112,
+  "swap_in_delta": 0,
+  "swap_out_delta": 0,
+  "memory_limit_bytes": null,
+  "reopen_mode": "ephemeral_json_view",
+  "status": "ok",
+  "error": null,
+  "timings": {
+    "extract_median_seconds": 1.505199,
+    "extract_attempts_seconds": [
+      1.521942,
+      1.493829,
+      1.505199
+    ],
+    "rows_extracted": 1000000,
+    "arrow_nbytes": 87832929,
+    "extract_format": "duckdb_arrow_table"
+  }
+}

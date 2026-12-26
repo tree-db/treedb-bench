@@ -1,0 +1,41 @@
+{
+  "schema_version": "treedb_python_embedded_jsonbench/v1",
+  "workload": "jsonbench_bluesky",
+  "tier": "jb-1m",
+  "stage": "stage_2_compact",
+  "engine": "treedb",
+  "engine_version": "unknown",
+  "cache_state": "warm",
+  "input_jsonl_bytes": 480778277,
+  "disk_wal_excluded_bytes": 108435182,
+  "disk_total_bytes": 112634618,
+  "peak_rss_bytes": 683765760,
+  "swap_in_delta": 0,
+  "swap_out_delta": 0,
+  "memory_limit_bytes": null,
+  "reopen_mode": "writable_v1",
+  "status": "ok",
+  "error": null,
+  "timings": {
+    "compact_seconds": 0.299503
+  },
+  "metadata": {
+    "compact_stats": {
+      "compacted": true,
+      "previous_generation": 10,
+      "new_generation": 18,
+      "manifest_records_before": 21,
+      "manifest_records_after": 25,
+      "parts_before": 10,
+      "parts_after": 8,
+      "mutation_parts_before": 0,
+      "mutation_parts_after": 0,
+      "rows_scanned": 1000000,
+      "deleted_rows": 0,
+      "rows_compacted": 1000000,
+      "physical_bytes_read": 484341,
+      "asset_gc_ran": true,
+      "asset_gc_error": ""
+    }
+  }
+}

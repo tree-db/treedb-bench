@@ -1,0 +1,22 @@
+{
+  "schema_version": "treedb_python_embedded_jsonbench/v1",
+  "workload": "jsonbench_bluesky",
+  "tier": "jb-1m",
+  "stage": "stage_1_load",
+  "engine": "treedb",
+  "engine_version": "unknown",
+  "cache_state": "warm",
+  "input_jsonl_bytes": 480778277,
+  "disk_wal_excluded_bytes": 111730283,
+  "disk_total_bytes": 115929719,
+  "peak_rss_bytes": 4178239488,
+  "swap_in_delta": 0,
+  "swap_out_delta": 0,
+  "memory_limit_bytes": null,
+  "reopen_mode": "writable_v1",
+  "status": "ok",
+  "error": null,
+  "timings": {
+    "load_seconds": 1.227918
+  }
+}

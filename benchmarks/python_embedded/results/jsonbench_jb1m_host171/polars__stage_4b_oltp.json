@@ -1,0 +1,23 @@
+{
+  "schema_version": "treedb_python_embedded_jsonbench/v1",
+  "workload": "jsonbench_bluesky",
+  "tier": "jb-1m",
+  "stage": "stage_4b_oltp",
+  "engine": "polars",
+  "engine_version": "2.2.0",
+  "cache_state": "warm",
+  "input_jsonl_bytes": 480778277,
+  "disk_wal_excluded_bytes": null,
+  "disk_total_bytes": null,
+  "peak_rss_bytes": 109195264,
+  "swap_in_delta": 0,
+  "swap_out_delta": 0,
+  "memory_limit_bytes": null,
+  "reopen_mode": "writable_v1",
+  "status": "skipped_unsupported",
+  "error": null,
+  "timings": {},
+  "caveats": [
+    "polars is a read-only file scanner with no durable OLTP mutations."
+  ]
+}
