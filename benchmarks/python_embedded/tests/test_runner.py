@@ -1642,7 +1642,7 @@ def test_systemd_memory_limit_uses_user_scope_when_non_root(
     assert ok is True and reason is None
     assert seen_cmds and "--user" in seen_cmds[0]
 
-    args = runner_mod.parse_args(
+    args = runner_mod.build_parser().parse_args(
         ["--tier", "synthetic", "--engines", "duckdb", "--stages", "3a", "--memory-limit-gb", "4"]
     )
     worker_cmd = runner_mod._build_worker_cmd(
