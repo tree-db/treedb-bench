@@ -202,7 +202,7 @@ func run(args []string) int {
 		liveCloneTarget    = fs.String("live-clone-target", "", "Target database name for Cell L3 CLONE DATABASE (auto-generated if empty)")
 		liveCloneAsOf      = fs.String("live-clone-asof", "", "Optional RFC3339 AS OF SYSTEM TIME for Cell L3 CLONE DATABASE")
 		liveReadTSWall     = fs.Int64("live-read-ts-wall", 0, "Optional HLC wall_time for Cell L2 read_ts (0 = latest)")
-		liveSeedDocs       = fs.Int("live-seed-docs", 48, "Number of seeded analytical docs expected by Cell L2 exact aggregate verification")
+		liveSeedDocs       = fs.Int("live-seed-docs", clusterbench.DefaultLive3HostSeedDocs, "Number of seeded analytical docs expected by Cell L2 exact aggregate verification")
 		liveOps            = fs.Int("live-ops", 100, "Operations per wire protocol in Cell L1 (and capped to 50/region in L4)")
 		liveTransferReps   = fs.Int("live-transfer-repeats", 3, "Number of live TransferLeader repeats in Cell L1")
 		liveIncludeDrain   = fs.Bool("live-include-drain", false, "Also verify live POST /admin/drain primary handoff in Cell L1")
@@ -1941,7 +1941,7 @@ func runSeedLiveObjStore(ctx context.Context, args []string) int {
 		endpoint = fs.String("endpoint", "", "HTTP(S) object-store base URL (e.g. http://192.168.0.171:26099)")
 		fsDir    = fs.String("fs-dir", "", "Local filesystem object-store directory (mutually exclusive with -endpoint)")
 		prefix   = fs.String("prefix", "live3host", "Object-store prefix")
-		numDocs  = fs.Int("num-docs", 24, "Number of MVCC analytical/vector docs to seed for Cell L2")
+		numDocs  = fs.Int("num-docs", clusterbench.DefaultLive3HostSeedDocs, "Number of MVCC analytical/vector docs to seed for Cell L2")
 		outJSON  = fs.String("out-json", "", "Optional path to write JSON seed metadata")
 	)
 	if err := fs.Parse(args); err != nil {

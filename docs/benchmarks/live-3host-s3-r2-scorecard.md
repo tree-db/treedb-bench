@@ -113,52 +113,52 @@ ssh host171 'nohup ./bin/treedb_cluster_bench serve-m2-s3 -listen 0.0.0.0:26099 
 
 # 5. Start Cell L1 3-host mTLS 1.3 cluster (fsync enabled, -clock-source=ntp, explicit -locality)
 #    host111 (Node 1, primary):
-nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=1 -owner-id=node-1 -partition-id=live-p0 -epoch=1 \
+nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=1 -owner-id=node-1 -partition=live-p0 -epoch=1 \
   -data-dir=/tmp/live-l1-n1 -http-addr=0.0.0.0:26181 -raft-addr=0.0.0.0:26141 -pg-addr=0.0.0.0:26151 -mongo-addr=0.0.0.0:26161 -native-addr=0.0.0.0:26171 \
   -peers=1=192.168.0.111:26141,2=192.168.0.171:26142,3=192.168.0.185:26143 -disable-p2p-snapshot=true -disable-wal-sync=false \
   -locality=region=us-east,zone=us-east-1a -clock-source=ntp -clock-max-offset=250ms \
-  -tls-ca=./pki/ca.pem -tls-cert=./pki/server.pem -tls-key=./pki/server.key -tls-require-client-cert >/tmp/l1-n1.log 2>&1 &
+  -tls-ca=./pki/ca.pem -tls-cert=./pki/node-1.crt -tls-key=./pki/node-1.key -tls-require-client-cert >/tmp/l1-n1.log 2>&1 &
 #    host171 (Node 2, follower):
-ssh host171 'nohup ./bin/treedb-node -mode=selfhosted -role=follower -node-id=2 -owner-id=node-2 -partition-id=live-p0 -epoch=1 \
+ssh host171 'nohup ./bin/treedb-node -mode=selfhosted -role=follower -node-id=2 -owner-id=node-2 -partition=live-p0 -epoch=1 \
   -data-dir=/tmp/live-l1-n2 -http-addr=0.0.0.0:26182 -raft-addr=0.0.0.0:26142 \
   -peers=1=192.168.0.111:26141,2=192.168.0.171:26142,3=192.168.0.185:26143 -disable-p2p-snapshot=true -disable-wal-sync=false \
   -locality=region=eu-west,zone=eu-west-1a -clock-source=ntp -clock-max-offset=250ms \
-  -tls-ca=./pki/ca.pem -tls-cert=./pki/server.pem -tls-key=./pki/server.key -tls-require-client-cert >/tmp/l1-n2.log 2>&1 &'
+  -tls-ca=./pki/ca.pem -tls-cert=./pki/node-2.crt -tls-key=./pki/node-2.key -tls-require-client-cert >/tmp/l1-n2.log 2>&1 &'
 #    host185 (Node 3, follower):
-ssh host185 'nohup ./bin/treedb-node -mode=selfhosted -role=follower -node-id=3 -owner-id=node-3 -partition-id=live-p0 -epoch=1 \
+ssh host185 'nohup ./bin/treedb-node -mode=selfhosted -role=follower -node-id=3 -owner-id=node-3 -partition=live-p0 -epoch=1 \
   -data-dir=/tmp/live-l1-n3 -http-addr=0.0.0.0:26183 -raft-addr=0.0.0.0:26143 \
   -peers=1=192.168.0.111:26141,2=192.168.0.171:26142,3=192.168.0.185:26143 -disable-p2p-snapshot=true -disable-wal-sync=false \
   -locality=region=us-east,zone=us-east-1b -clock-source=ntp -clock-max-offset=250ms \
-  -tls-ca=./pki/ca.pem -tls-cert=./pki/server.pem -tls-key=./pki/server.key -tls-require-client-cert >/tmp/l1-n3.log 2>&1 &'
+  -tls-ca=./pki/ca.pem -tls-cert=./pki/node-3.crt -tls-key=./pki/node-3.key -tls-require-client-cert >/tmp/l1-n3.log 2>&1 &'
 
 # 6. Start Cell L2 (-role=query-only), Cell L3 (pgwire + opt-in S3 branch manager + 0600 dr.json), and Cell L4 (2-region mTLS async CRDTs)
-nohup ./bin/treedb-node -mode=cloud-cold -role=query-only -node-id=11 -owner-id=qo-1 -partition-id=qo-1 \
+nohup ./bin/treedb-node -mode=cloud-cold -role=query-only -node-id=11 -owner-id=qo-1 -partition=qo-1 \
   -data-dir=/tmp/live-l2 -http-addr=127.0.0.1:26281 -query-database=livebench \
   -s3-endpoint=http://192.168.0.171:26099 -s3-prefix=live3host >/tmp/l2-qo.log 2>&1 &
 
-nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=1 -owner-id=clone-1 -partition-id=clone-p0 -epoch=1 \
+nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=1 -owner-id=clone-1 -partition=clone-p0 -epoch=1 \
   -data-dir=/tmp/live-l3 -http-addr=127.0.0.1:26381 -raft-addr=127.0.0.1:26341 -pg-addr=127.0.0.1:26351 \
   -peers=1=127.0.0.1:26341 -disable-p2p-snapshot=true -disable-wal-sync=false \
   -s3-endpoint=http://192.168.0.171:26099 -s3-prefix=live3host >/tmp/l3-clone.log 2>&1 &
 
 install -m 0600 /dev/null /tmp/dr.json
 cat <<'EOF' > /tmp/dr.json
-{"s3_endpoint":"http://192.168.0.171:26099","s3_prefix":"live3host-dr","cluster_id":"live3host-cluster","region":"us-east"}
+{"objstore_dr_mirror":"http://192.168.0.171:26099","prefix":"live3host-dr","region":"us-east"}
 EOF
 
-nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=1 -owner-id=crdt-us -partition-id=crdt-us -epoch=1 \
+nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=1 -owner-id=crdt-us -partition=crdt-us -epoch=1 \
   -data-dir=/tmp/live-l4-us -http-addr=0.0.0.0:26481 -raft-addr=127.0.0.1:26441 -peers=1=127.0.0.1:26441 \
   -disable-p2p-snapshot=true -disable-wal-sync=false \
   -async-crdt-region=us-east -async-crdt-table=profiles -async-crdt-policy=LWW_FIELD -async-crdt-repair-interval=2s \
   -async-crdt-peers=eu-west=https://192.168.0.171:26482 \
-  -tls-ca=./pki/ca.pem -tls-cert=./pki/server.pem -tls-key=./pki/server.key -tls-require-client-cert >/tmp/l4-us.log 2>&1 &
+  -tls-ca=./pki/ca.pem -tls-cert=./pki/node-1.crt -tls-key=./pki/node-1.key -tls-require-client-cert >/tmp/l4-us.log 2>&1 &
 
-ssh host171 'nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=2 -owner-id=crdt-eu -partition-id=crdt-eu -epoch=1 \
+ssh host171 'nohup ./bin/treedb-node -mode=selfhosted -role=primary -node-id=2 -owner-id=crdt-eu -partition=crdt-eu -epoch=1 \
   -data-dir=/tmp/live-l4-eu -http-addr=0.0.0.0:26482 -raft-addr=127.0.0.1:26442 -peers=2=127.0.0.1:26442 \
   -disable-p2p-snapshot=true -disable-wal-sync=false \
   -async-crdt-region=eu-west -async-crdt-table=profiles -async-crdt-policy=LWW_FIELD -async-crdt-repair-interval=2s \
   -async-crdt-peers=us-east=https://192.168.0.111:26481 \
-  -tls-ca=./pki/ca.pem -tls-cert=./pki/server.pem -tls-key=./pki/server.key -tls-require-client-cert >/tmp/l4-eu.log 2>&1 &'
+  -tls-ca=./pki/ca.pem -tls-cert=./pki/node-2.crt -tls-key=./pki/node-2.key -tls-require-client-cert >/tmp/l4-eu.log 2>&1 &'
 
 # 7. Run all 4 verification cells (L1 & L4 with mTLS 1.3; L2 & L3 against host171:26099)
 READ_TS_WALL=$(jq -r '.commit_ts.wall_time + 1000000000' /tmp/seed.json)
@@ -167,7 +167,7 @@ CLONE_AS_OF=$(jq -r '.clone_as_of_rfc3339' /tmp/seed.json)
 ./bin/treedb_cluster_bench -suite live3host -cells L1 \
   -live-nodes https://192.168.0.111:26181,https://192.168.0.171:26182,https://192.168.0.185:26183 \
   -live-partition live-p0 -live-pg-addr 192.168.0.111:26151 -live-mongo-addr 192.168.0.111:26161 -live-native-addr 192.168.0.111:26171 \
-  -live-tls-ca ./pki/ca.pem -live-tls-cert ./pki/client.pem -live-tls-key ./pki/client.key \
+  -live-tls-ca ./pki/ca.pem -live-tls-cert ./pki/client.crt -live-tls-key ./pki/client.key \
   -live-ops 100 -live-transfer-repeats 3 -live-include-drain -out-json /tmp/l1.json
 
 ./bin/treedb_cluster_bench -suite live3host -cells L2,L3 \
@@ -179,6 +179,6 @@ CLONE_AS_OF=$(jq -r '.clone_as_of_rfc3339' /tmp/seed.json)
 
 ./bin/treedb_cluster_bench -suite live3host -cells L4 \
   -live-async-urls us-east=https://192.168.0.111:26481,eu-west=https://192.168.0.171:26482 \
-  -live-tls-ca ./pki/ca.pem -live-tls-cert ./pki/client.pem -live-tls-key ./pki/client.key \
+  -live-tls-ca ./pki/ca.pem -live-tls-cert ./pki/client.crt -live-tls-key ./pki/client.key \
   -live-ops 50 -out-json /tmp/l4.json
 ```

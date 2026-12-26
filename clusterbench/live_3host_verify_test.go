@@ -233,34 +233,34 @@ func (s *stubTruncatedListBackend) List(_ context.Context, _, _ string, _ int) (
 	return pg, nil
 }
 
-func TestCountBackendDataBlobs_RejectsIncompleteTruncatedPage(t *testing.T) {
+func TestListBackendDataBlobs_RejectsIncompleteTruncatedPage(t *testing.T) {
 	ctx := context.Background()
 	// Truncated page with empty NextCursor must fail closed.
-	_, err := countBackendDataBlobs(ctx, &stubTruncatedListBackend{
-		pages: []objstore.ListPage{{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: ""}},
+	_, err := listBackendDataBlobs(ctx, &stubTruncatedListBackend{
+		pages: []objstore.ListPage{{Objects: []objstore.ObjectEntry{{Key: "p/objects/a"}}, Truncated: true, NextCursor: ""}},
 	}, "p")
 	if err == nil {
 		t.Fatalf("expected error on truncated page with empty cursor")
 	}
 	// Truncated page with repeated cursor must fail closed.
-	_, err = countBackendDataBlobs(ctx, &stubTruncatedListBackend{
+	_, err = listBackendDataBlobs(ctx, &stubTruncatedListBackend{
 		pages: []objstore.ListPage{
-			{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: "c1"},
-			{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: "c1"},
+			{Objects: []objstore.ObjectEntry{{Key: "p/objects/a"}}, Truncated: true, NextCursor: "c1"},
+			{Objects: []objstore.ObjectEntry{{Key: "p/objects/b"}}, Truncated: true, NextCursor: "c1"},
 		},
 	}, "p")
 	if err == nil {
 		t.Fatalf("expected error on truncated page with repeated cursor")
 	}
-	// Properly paginated listing succeeds.
-	n, err := countBackendDataBlobs(ctx, &stubTruncatedListBackend{
+	// Properly paginated listing returns distinct object keys.
+	keys, err := listBackendDataBlobs(ctx, &stubTruncatedListBackend{
 		pages: []objstore.ListPage{
-			{Objects: []objstore.ObjectEntry{{}}, Truncated: true, NextCursor: "c1"},
-			{Objects: []objstore.ObjectEntry{{}}, Truncated: false},
+			{Objects: []objstore.ObjectEntry{{Key: "p/objects/a"}}, Truncated: true, NextCursor: "c1"},
+			{Objects: []objstore.ObjectEntry{{Key: "p/objects/b"}}, Truncated: false},
 		},
 	}, "p")
-	if err != nil || n != 2 {
-		t.Fatalf("paginated listing got (%d, %v), want (2, nil)", n, err)
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("paginated listing got (%d, %v), want (2, nil)", len(keys), err)
 	}
 }
 
