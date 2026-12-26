@@ -1,0 +1,42 @@
+{
+  "schema_version": "treedb_python_embedded_result/v1",
+  "tier": "cb-1m",
+  "engine": "duckdb:parquet_view",
+  "engine_version": "unknown",
+  "durability_mode": "ephemeral",
+  "cache_state": "warm_only_no_root",
+  "git_shas": {
+    "treedb_bench": "e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f"
+  },
+  "hardware": {
+    "hostname": "mikers-CyberPowerPC",
+    "os": "linux",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Core(TM) Ultra 5 225F",
+    "cpu_count": 10,
+    "total_memory_bytes": 32602869760,
+    "python_version": "3.14.4",
+    "storage_kind": "nvme",
+    "swap_total_bytes": 8589930496
+  },
+  "timings": {},
+  "disk_wal_excluded_bytes": null,
+  "disk_total_bytes": null,
+  "input_parquet_bytes": 119208950,
+  "peak_rss_bytes": 35647488,
+  "swap_in_delta": null,
+  "swap_out_delta": null,
+  "memory_limit_bytes": null,
+  "reopen_mode": "in_memory",
+  "status": "skipped_unsupported",
+  "error": "Stage 4C go_control runs only for TreeDB engines with a verified Stage 2 artifact (got 'duckdb:parquet_view')",
+  "parity_sha256": null,
+  "stage": "stage_4c_go_control",
+  "metadata": {
+    "worker_pid": null,
+    "parent_pid": 2887118,
+    "git_dirty": false,
+    "retained_evidence_eligible": true
+  }
+}

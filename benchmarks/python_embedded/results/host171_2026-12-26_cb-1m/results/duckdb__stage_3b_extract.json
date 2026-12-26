@@ -1,0 +1,66 @@
+{
+  "schema_version": "treedb_python_embedded_result/v1",
+  "tier": "cb-1m",
+  "engine": "duckdb",
+  "engine_version": "2.0.1",
+  "durability_mode": "strict_durable",
+  "cache_state": "warm_only_no_root",
+  "git_shas": {
+    "treedb_bench": "e8e5d92d4d0f087542c1e1fa84dcae149fb9eb2f"
+  },
+  "hardware": {
+    "hostname": "mikers-CyberPowerPC",
+    "os": "linux",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Core(TM) Ultra 5 225F",
+    "cpu_count": 10,
+    "total_memory_bytes": 32602869760,
+    "python_version": "3.14.4",
+    "storage_kind": "nvme",
+    "swap_total_bytes": 8589930496
+  },
+  "timings": {
+    "reopen_seconds": 0.012534648063592613,
+    "extract_seconds": 0.018756112083792686
+  },
+  "disk_wal_excluded_bytes": 144978196,
+  "disk_total_bytes": 144978196,
+  "input_parquet_bytes": 119208950,
+  "peak_rss_bytes": 326963200,
+  "swap_in_delta": 0,
+  "swap_out_delta": 0,
+  "memory_limit_bytes": null,
+  "reopen_mode": "warm_reopen",
+  "status": "ok",
+  "error": null,
+  "parity_sha256": null,
+  "stage": "stage_3b_extract",
+  "caveats": [
+    "Linux page-cache drop unavailable; cache_state recorded as warm_only_no_root."
+  ],
+  "metadata": {
+    "worker_pid": 2887291,
+    "parent_pid": 2887118,
+    "isolated": true,
+    "git_dirty": false,
+    "retained_evidence_eligible": true,
+    "cold_drop_performed": false,
+    "stage_3b": {
+      "status": "ok",
+      "row_count": 1000000,
+      "elapsed_seconds": 0.018756112083792686,
+      "column_names": [
+        "WatchID",
+        "EventTime",
+        "EventDate",
+        "CounterID",
+        "UserID",
+        "RegionID",
+        "SearchPhrase",
+        "URL"
+      ],
+      "extract_format": "arrow"
+    }
+  }
+}
