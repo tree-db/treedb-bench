@@ -1903,7 +1903,11 @@ func buildM4MultiShardEnv(baseDir string, boundaries [][]byte, durable bool, rtt
 		sdir := filepath.Join(baseDir, sid)
 		prof := treedb.ProfileFast
 		if durable {
-			prof = treedb.ProfileDurable
+			// Use ProfileCommandWALRelaxed so IntentStore{Durable: true} owns the
+			// explicit WriteSync() durability barriers on the ordered Command WAL
+			// without ProfileCommandWALDurable forcing redundant per-call fdatasyncs
+			// on post-finalize intent cleanup.
+			prof = treedb.ProfileCommandWALRelaxed
 		}
 		db, err := treedb.Open(treedb.OptionsFor(prof, sdir))
 		if err != nil {
