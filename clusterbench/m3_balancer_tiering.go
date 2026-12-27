@@ -2280,7 +2280,13 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					valStr = fmt.Sprintf("v-%d-%d", wid, opSeq.Add(1))
 				}
 
-				for attempt := 0; attempt < 60; attempt++ {
+				// Bound foreground retries by wall clock (10s) rather than a small
+				// attempt count: fast-failing transient errors (ErrClosed / ErrNotLeader)
+				// during simultaneous Hot<->Cold tiering or Raft leader handoff under
+				// -race on 2-vCPU CI runners can burn 60x25ms in ~1.5s before the
+				// transitioning range finishes mounting/electing.
+				retryDeadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(retryDeadline) && ctx.Err() == nil {
 					lr.mu.RLock()
 					var targetHost *virtuallog.PartitionHost
 					var usedCold bool
@@ -2298,7 +2304,14 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 						continue
 					}
 
-					opCtx, opCancel := context.WithTimeout(ctx, 4*time.Second)
+					opTimeout := 4 * time.Second
+					if rem := time.Until(retryDeadline); rem < opTimeout {
+						if rem < 250*time.Millisecond {
+							rem = 250 * time.Millisecond
+						}
+						opTimeout = rem
+					}
+					opCtx, opCancel := context.WithTimeout(ctx, opTimeout)
 					if isPut {
 						propRes, lastErr = targetHost.Propose(opCtx, idempKey, M2EncodeKVPut(key, []byte(valStr)), nil)
 					} else {
