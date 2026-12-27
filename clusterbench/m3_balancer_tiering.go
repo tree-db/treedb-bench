@@ -2272,6 +2272,8 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					gotStr     string
 					found      bool
 					lastErr    error
+					attempted  bool
+					succeeded  bool
 					propRes    virtuallog.AppendResult
 					opUsedCold bool
 					idempKey   = fmt.Sprintf("m3g2-%s-%d", nonce, opSeq.Add(1))
@@ -2312,6 +2314,7 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 						opTimeout = rem
 					}
 					opCtx, opCancel := context.WithTimeout(ctx, opTimeout)
+					attempted = true
 					if isPut {
 						propRes, lastErr = targetHost.Propose(opCtx, idempKey, M2EncodeKVPut(key, []byte(valStr)), nil)
 					} else {
@@ -2333,14 +2336,15 @@ func RunM3ScaleOutCell(ctx context.Context, cfg M3Config) (*M3ScaleOutResult, er
 					opCancel()
 					if lastErr == nil {
 						opUsedCold = usedCold
+						succeeded = true
 						break
 					}
 					time.Sleep(25 * time.Millisecond)
 				}
 
 				retNS := time.Now().UnixNano()
-				if lastErr != nil {
-					if isPut {
+				if !succeeded {
+					if isPut && attempted {
 						outcome = OutcomeAmbiguous
 					} else {
 						outcome = OutcomeErr
