@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"runtime"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -25,17 +26,36 @@ type PebbleWrapper struct {
 	db             *pebble.DB
 	pointWriteOpts *pebble.WriteOptions
 	batchWriteOpts *pebble.WriteOptions
+	idleNotifyCh   chan struct{}
 }
 
 func NewPebble(dir string) (kvstore.DB, error) {
+	idleNotifyCh := make(chan struct{}, 1)
+	notifyIdle := func() {
+		select {
+		case idleNotifyCh <- struct{}{}:
+		default:
+		}
+	}
 	opts := &pebble.Options{
 		Cache: pebble.NewCache(int64(*pebbleCacheMB) * 1024 * 1024),
+		EventListener: &pebble.EventListener{
+			FlushBegin:      func(pebble.FlushInfo) { notifyIdle() },
+			FlushEnd:        func(pebble.FlushInfo) { notifyIdle() },
+			CompactionBegin: func(pebble.CompactionInfo) { notifyIdle() },
+			CompactionEnd:   func(pebble.CompactionInfo) { notifyIdle() },
+		},
 	}
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		return nil, err
 	}
-	wrapper := &PebbleWrapper{db: db, pointWriteOpts: pebble.NoSync, batchWriteOpts: pebble.NoSync}
+	wrapper := &PebbleWrapper{
+		db:             db,
+		pointWriteOpts: pebble.NoSync,
+		batchWriteOpts: pebble.NoSync,
+		idleNotifyCh:   idleNotifyCh,
+	}
 	if !*pebbleNoSync {
 		wrapper.pointWriteOpts = pebble.Sync
 	}
@@ -88,17 +108,36 @@ func (p *PebbleWrapper) Checkpoint() error {
 	return nil
 }
 
+const (
+	pebbleIdleConfirmRecheckDelay = 100 * time.Microsecond
+	pebbleIdleBusyFallbackPoll    = 5 * time.Millisecond
+)
+
 func (p *PebbleWrapper) waitCompactions(timeout time.Duration) error {
 	if p == nil || p.db == nil {
 		return nil
 	}
-	return waitForPebbleIdle(timeout, 50*time.Millisecond, func() (int64, int64) {
-		m := p.db.Metrics()
-		return m.Flush.NumInProgress, m.Compact.NumInProgress
-	})
+	return waitForPebbleIdleWithNotify(
+		timeout,
+		pebbleIdleBusyFallbackPoll,
+		pebbleIdleConfirmRecheckDelay,
+		p.idleNotifyCh,
+		func() (int64, int64) {
+			m := p.db.Metrics()
+			return m.Flush.NumInProgress, m.Compact.NumInProgress
+		},
+	)
 }
 
 func waitForPebbleIdle(timeout, pollInterval time.Duration, sample func() (flushesInProgress, compactionsInProgress int64)) error {
+	return waitForPebbleIdleWithNotify(timeout, pollInterval, pollInterval, nil, sample)
+}
+
+func waitForPebbleIdleWithNotify(
+	timeout, busyPollInterval, idleConfirmDelay time.Duration,
+	notify <-chan struct{},
+	sample func() (flushesInProgress, compactionsInProgress int64),
+) error {
 	deadline := time.Now().Add(timeout)
 	idleStreak := 0
 	var lastFlushes, lastCompactions int64
@@ -116,13 +155,34 @@ func waitForPebbleIdle(timeout, pollInterval time.Duration, sample func() (flush
 			return fmt.Errorf("pebble checkpoint wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
 				timeout, lastFlushes, lastCompactions, idleStreak)
 		}
-		remaining := time.Until(deadline)
-		sleepFor := pollInterval
-		if remaining < sleepFor {
-			sleepFor = remaining
+		waitFor := busyPollInterval
+		if idleStreak > 0 {
+			// Yield once so any follow-up compaction goroutine woken by FlushEnd or
+			// CompactionEnd can run before the short confirmation recheck.
+			runtime.Gosched()
+			waitFor = idleConfirmDelay
 		}
-		if sleepFor > 0 {
-			time.Sleep(sleepFor)
+		remaining := time.Until(deadline)
+		if remaining < waitFor {
+			waitFor = remaining
+		}
+		if waitFor <= 0 {
+			continue
+		}
+		if notify == nil || idleStreak > 0 {
+			time.Sleep(waitFor)
+			continue
+		}
+		timer := time.NewTimer(waitFor)
+		select {
+		case <-notify:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
 		}
 	}
 }

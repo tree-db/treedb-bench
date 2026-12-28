@@ -87,4 +87,42 @@ func TestPebbleCheckpointWaitCompactionsIntegration(t *testing.T) {
 	if err := cp.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint with -pebble-checkpoint-wait-compactions=true: %v", err)
 	}
+
+	// An already-idle Pebble Checkpoint() must not pay a 50ms polling sleep tax.
+	idleStart := time.Now()
+	if err := cp.Checkpoint(); err != nil {
+		t.Fatalf("idle Checkpoint: %v", err)
+	}
+	if elapsed := time.Since(idleStart); elapsed >= 20*time.Millisecond {
+		t.Fatalf("idle Pebble Checkpoint took %s, expected < 20ms without fixed 50ms polling floor", elapsed)
+	}
+}
+
+func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
+	notify := make(chan struct{}, 1)
+	busy := true
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		busy = false
+		notify <- struct{}{}
+	}()
+	start := time.Now()
+	err := waitForPebbleIdleWithNotify(
+		time.Second,
+		200*time.Millisecond, // large fallback poll to prove notify wakes early
+		100*time.Microsecond,
+		notify,
+		func() (int64, int64) {
+			if busy {
+				return 0, 1
+			}
+			return 0, 0
+		},
+	)
+	if err != nil {
+		t.Fatalf("waitForPebbleIdleWithNotify: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
+		t.Fatalf("waitForPebbleIdleWithNotify took %s, expected event wakeup well below 200ms fallback poll", elapsed)
+	}
 }
