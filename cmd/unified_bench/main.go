@@ -5617,7 +5617,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		dirtySinceCheckpoint[i] = true
 	}
 
-	for _, testName := range finalTestOrder {
+	for testIdx, testName := range finalTestOrder {
 		fn := testFuncs[testName]
 		seed := testSeed(cfg.SeedUsed, testName)
 
@@ -5741,6 +5741,25 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := waitForTreeDBQueueDrain(instances, 2*time.Second); err != nil {
 					return BenchRun{}, err
 				}
+			}
+		} else if testName == "batch_write_steady" && testIdx > 0 {
+			// batch_write_steady includes cp.Checkpoint() inside its timed window and
+			// divides cfg.Keys by elapsed. When prior tests ran without
+			// -checkpoint-between-tests, settle their accumulated debt across all
+			// capable DBs before starting batch_write_steady's timer so the timed
+			// checkpoint measures only batch_write_steady's own writes.
+			for instIdx, inst := range instances {
+				if !dirtySinceCheckpoint[instIdx] {
+					continue
+				}
+				cp, ok := inst.Wrapper.(checkpointer)
+				if !ok {
+					continue
+				}
+				if err := cp.Checkpoint(); err != nil {
+					return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
+				}
+				dirtySinceCheckpoint[instIdx] = false
 			}
 		}
 

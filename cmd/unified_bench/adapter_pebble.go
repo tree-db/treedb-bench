@@ -14,7 +14,7 @@ import (
 var (
 	pebbleNoSync                    = flag.Bool("pebble-nosync", false, "Pebble: explicitly choose NoSync (true) or Sync (false) for ordinary point and batch writes")
 	pebbleCacheMB                   = flag.Int("pebble-cache-mb", 1024, "Pebble: block cache size in MiB")
-	pebbleCheckpointWaitCompactions = flag.Bool("pebble-checkpoint-wait-compactions", false, "Pebble: wait for in-progress flushes and compactions to drain after Flush in Checkpoint()")
+	pebbleCheckpointWaitCompactions = flag.Bool("pebble-checkpoint-wait-compactions", true, "Pebble: wait for in-progress flushes and compactions to drain after Flush in Checkpoint()")
 )
 
 func init() {

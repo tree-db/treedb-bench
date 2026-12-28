@@ -60,6 +60,12 @@ func TestWaitCompactionsTimeoutReturnsError(t *testing.T) {
 	}
 }
 
+func TestPebbleCheckpointWaitCompactionsDefaultTrue(t *testing.T) {
+	if !*pebbleCheckpointWaitCompactions {
+		t.Fatalf("expected -pebble-checkpoint-wait-compactions default true for Checkpoint parity")
+	}
+}
+
 func TestPebbleCheckpointWaitCompactionsIntegration(t *testing.T) {
 	orig := *pebbleCheckpointWaitCompactions
 	*pebbleCheckpointWaitCompactions = true

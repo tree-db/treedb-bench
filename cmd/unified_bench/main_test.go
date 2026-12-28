@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedb "treedb.dev"
 )
 
 type errorBatchReaderDB struct {
@@ -4874,5 +4874,86 @@ func TestRenderTreeDBVlogRewriteString_OmitsPostVacuumBytesWhenDisabled(t *testi
 	}
 	if strings.Contains(out, "maindb/index.db after vacuum") {
 		t.Fatalf("did not expect post-vacuum index line, got:\n%s", out)
+	}
+}
+
+type steadyCheckpointBatchDB struct {
+	checkpointCountingDB
+	commitsSinceCheckpoint int
+	commitsAtCheckpoints   []int
+}
+
+func (d *steadyCheckpointBatchDB) Checkpoint() error {
+	d.checkpointCalls++
+	d.commitsAtCheckpoints = append(d.commitsAtCheckpoints, d.commitsSinceCheckpoint)
+	d.commitsSinceCheckpoint = 0
+	return nil
+}
+
+func (d *steadyCheckpointBatchDB) NewBatch() (kvstore.Batch, error) {
+	return &steadyCheckpointMockBatch{db: d}, nil
+}
+
+type steadyCheckpointMockBatch struct {
+	db *steadyCheckpointBatchDB
+}
+
+func (b *steadyCheckpointMockBatch) Set(_, _ []byte) error         { return nil }
+func (b *steadyCheckpointMockBatch) Delete(_ []byte) error         { return nil }
+func (b *steadyCheckpointMockBatch) DeleteRange(_, _ []byte) error { return nil }
+func (b *steadyCheckpointMockBatch) Commit() error {
+	b.db.commitsSinceCheckpoint++
+	return nil
+}
+func (b *steadyCheckpointMockBatch) CommitSync() error {
+	b.db.commitsSinceCheckpoint++
+	return nil
+}
+func (b *steadyCheckpointMockBatch) Close() error { return nil }
+
+func TestBatchWriteSteadyPreSettlesPriorUncheckpointedTests(t *testing.T) {
+	// Standalone batch_write_steady should perform only its own final checkpoint.
+	standaloneDB := &steadyCheckpointBatchDB{}
+	standaloneKey := fmt.Sprintf("mock_steady_standalone_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, standaloneKey, func(_ string) (kvstore.DB, error) {
+		return standaloneDB, nil
+	})
+	if _, err := runBenchmark(BenchConfig{
+		Keys:      32,
+		ValueSize: 8,
+		BatchSize: 16,
+		DBsArg:    standaloneKey,
+		TestsArg:  "batch_write_steady",
+		SeedUsed:  1,
+	}); err != nil {
+		t.Fatalf("standalone batch_write_steady failed: %v", err)
+	}
+	if standaloneDB.checkpointCalls != 1 {
+		t.Fatalf("standalone checkpointCalls = %d, want 1 (commitsAtCheckpoints=%v)", standaloneDB.checkpointCalls, standaloneDB.commitsAtCheckpoints)
+	}
+
+	// Preceded by an uncheckpointed write test, batch_write_steady must pre-settle
+	// the prior test's dirty writes before starting its own timed window.
+	chainedDB := &steadyCheckpointBatchDB{}
+	chainedKey := fmt.Sprintf("mock_steady_chained_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, chainedKey, func(_ string) (kvstore.DB, error) {
+		return chainedDB, nil
+	})
+	if _, err := runBenchmark(BenchConfig{
+		Keys:                   32,
+		ValueSize:              8,
+		BatchSize:              16,
+		DBsArg:                 chainedKey,
+		TestsArg:               "batch_write,batch_write_steady",
+		CheckpointBetweenTests: false,
+		SeedUsed:               1,
+	}); err != nil {
+		t.Fatalf("chained batch_write,batch_write_steady failed: %v", err)
+	}
+	if chainedDB.checkpointCalls != 2 {
+		t.Fatalf("chained checkpointCalls = %d, want 2 (pre-settle + steady final)", chainedDB.checkpointCalls)
+	}
+	if len(chainedDB.commitsAtCheckpoints) != 2 || chainedDB.commitsAtCheckpoints[0] != 2 || chainedDB.commitsAtCheckpoints[1] != 2 {
+		t.Fatalf("commitsAtCheckpoints = %v, want [2 2] (2 batches settled per phase)", chainedDB.commitsAtCheckpoints)
 	}
 }
