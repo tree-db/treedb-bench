@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -100,10 +101,11 @@ func TestPebbleCheckpointWaitCompactionsIntegration(t *testing.T) {
 
 func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
 	notify := make(chan struct{}, 1)
-	busy := true
+	var busy atomic.Bool
+	busy.Store(true)
 	go func() {
 		time.Sleep(2 * time.Millisecond)
-		busy = false
+		busy.Store(false)
 		notify <- struct{}{}
 	}()
 	start := time.Now()
@@ -113,7 +115,7 @@ func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
 		100*time.Microsecond,
 		notify,
 		func() (int64, int64) {
-			if busy {
+			if busy.Load() {
 				return 0, 1
 			}
 			return 0, 0
