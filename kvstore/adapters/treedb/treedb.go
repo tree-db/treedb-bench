@@ -550,8 +550,9 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 	}()
 
 	type statsResult struct {
-		stats map[string]string
-		err   error
+		stats      map[string]string
+		finishedAt time.Time
+		err        error
 	}
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan statsResult, 1)
@@ -571,7 +572,7 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 			won := runState.CompareAndSwap(0, 1)
 			d.closeMu.Unlock()
 			if won {
-				resCh <- statsResult{err: treedb.ErrClosed}
+				resCh <- statsResult{finishedAt: time.Now(), err: treedb.ErrClosed}
 			}
 			return
 		}
@@ -588,7 +589,7 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 				won := runState.CompareAndSwap(0, 1)
 				d.closeMu.Unlock()
 				if won {
-					resCh <- statsResult{err: treedb.ErrClosed}
+					resCh <- statsResult{finishedAt: time.Now(), err: treedb.ErrClosed}
 				}
 				return
 			}
@@ -598,11 +599,13 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 			}
 			inner := d.DB
 			d.closeMu.Unlock()
+			var st map[string]string
 			if hook != nil {
-				resCh <- statsResult{stats: hook(inner)}
-				return
+				st = hook(inner)
+			} else {
+				st = inner.Stats()
 			}
-			resCh <- statsResult{stats: inner.Stats()}
+			resCh <- statsResult{stats: st, finishedAt: time.Now()}
 			return
 		}
 		if !runState.CompareAndSwap(0, 1) {
@@ -617,29 +620,38 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 		d.closeMu.Unlock()
 		defer d.endTrackedOp()
 
+		var st map[string]string
 		if hook != nil {
-			resCh <- statsResult{stats: hook(inner)}
-			return
+			st = hook(inner)
+		} else {
+			st = inner.Stats()
 		}
-		resCh <- statsResult{stats: inner.Stats()}
+		resCh <- statsResult{stats: st, finishedAt: time.Now()}
 	}()
 
-	select {
-	case res := <-resCh:
+	unwrapStatsRes := func(res statsResult) (map[string]string, error) {
 		if errors.Is(res.err, treedb.ErrClosed) {
 			return nil, nil
 		}
-		return res.stats, res.err
+		if res.err != nil {
+			return nil, res.err
+		}
+		if !res.finishedAt.Before(deadline) {
+			return nil, timeoutErr
+		}
+		return res.stats, nil
+	}
+
+	select {
+	case res := <-resCh:
+		return unwrapStatsRes(res)
 	case <-timer.C:
 		if runState.CompareAndSwap(0, 2) || runState.Load() == 2 {
 			return nil, notStartedErr
 		}
 		select {
 		case res := <-resCh:
-			if errors.Is(res.err, treedb.ErrClosed) {
-				return nil, nil
-			}
-			return res.stats, res.err
+			return unwrapStatsRes(res)
 		default:
 		}
 		return nil, timeoutErr
@@ -729,8 +741,9 @@ func (d *DB) TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error) 
 	}()
 
 	type queueRes struct {
-		pending bool
-		err     error
+		pending    bool
+		finishedAt time.Time
+		err        error
 	}
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan queueRes, 1)
@@ -753,7 +766,7 @@ func (d *DB) TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error) 
 			won := runState.CompareAndSwap(0, 1)
 			d.closeMu.Unlock()
 			if won {
-				resCh <- queueRes{pending: false, err: nil}
+				resCh <- queueRes{pending: false, finishedAt: time.Now(), err: nil}
 			}
 			return
 		}
@@ -771,15 +784,16 @@ func (d *DB) TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error) 
 		if queueHook != nil {
 			p, qErr := queueHook(inner)
 			if errors.Is(qErr, treedb.ErrClosed) {
-				resCh <- queueRes{pending: false, err: nil}
+				resCh <- queueRes{pending: false, finishedAt: time.Now(), err: nil}
 				return
 			}
-			resCh <- queueRes{pending: p, err: qErr}
+			resCh <- queueRes{pending: p, finishedAt: time.Now(), err: qErr}
 			return
 		}
 		if statsHook == nil && inner != nil {
 			if lw, ok := any(inner).(lightweightCacheQueuePendingEngine); ok {
-				resCh <- queueRes{pending: lw.CacheQueuePending()}
+				p := lw.CacheQueuePending()
+				resCh <- queueRes{pending: p, finishedAt: time.Now()}
 				return
 			}
 		}
@@ -789,17 +803,27 @@ func (d *DB) TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error) 
 		} else {
 			stats = inner.Stats()
 		}
-		resCh <- queueRes{pending: treeDBQueuePendingFromStatsMap(stats)}
+		resCh <- queueRes{pending: treeDBQueuePendingFromStatsMap(stats), finishedAt: time.Now()}
 	}()
+
+	unwrapQueueRes := func(res queueRes) (bool, error) {
+		if res.err != nil {
+			return false, res.err
+		}
+		if !res.finishedAt.Before(deadline) {
+			return false, timeoutErr
+		}
+		return res.pending, nil
+	}
 
 	select {
 	case res := <-resCh:
-		return res.pending, res.err
+		return unwrapQueueRes(res)
 	case <-timer.C:
 		if !runState.CompareAndSwap(0, 2) {
 			select {
 			case res := <-resCh:
-				return res.pending, res.err
+				return unwrapQueueRes(res)
 			default:
 			}
 		}
@@ -835,8 +859,12 @@ func (d *DB) CheckpointWithTimeout(timeout time.Duration) error {
 		}
 	}()
 
+	type ckptRes struct {
+		finishedAt time.Time
+		err        error
+	}
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
-	resCh := make(chan error, 1)
+	resCh := make(chan ckptRes, 1)
 	go func() {
 		if runState.Load() != 0 || !time.Now().Before(deadline) {
 			runState.CompareAndSwap(0, 2)
@@ -853,7 +881,7 @@ func (d *DB) CheckpointWithTimeout(timeout time.Duration) error {
 			won := runState.CompareAndSwap(0, 1)
 			d.closeMu.Unlock()
 			if won {
-				resCh <- treedb.ErrClosed
+				resCh <- ckptRes{finishedAt: time.Now(), err: treedb.ErrClosed}
 			}
 			return
 		}
@@ -869,21 +897,33 @@ func (d *DB) CheckpointWithTimeout(timeout time.Duration) error {
 		d.closeMu.Unlock()
 		defer d.endTrackedOp()
 
+		var cErr error
 		if hook != nil {
-			resCh <- hook(inner)
-			return
+			cErr = hook(inner)
+		} else {
+			cErr = inner.Checkpoint()
 		}
-		resCh <- inner.Checkpoint()
+		resCh <- ckptRes{finishedAt: time.Now(), err: cErr}
 	}()
 
+	unwrapCkptRes := func(res ckptRes) error {
+		if res.err != nil {
+			return res.err
+		}
+		if !res.finishedAt.Before(deadline) {
+			return timeoutErr
+		}
+		return nil
+	}
+
 	select {
-	case err := <-resCh:
-		return err
+	case res := <-resCh:
+		return unwrapCkptRes(res)
 	case <-timer.C:
 		if !runState.CompareAndSwap(0, 2) {
 			select {
-			case err := <-resCh:
-				return err
+			case res := <-resCh:
+				return unwrapCkptRes(res)
 			default:
 			}
 		}

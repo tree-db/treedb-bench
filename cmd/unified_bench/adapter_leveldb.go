@@ -196,11 +196,13 @@ type LevelDBWrapper struct {
 	reopening       bool
 	closing         bool
 
-	db          *leveldb.DB
-	dir         string
-	name        string
-	compression opt.Compression
-	writeOpts   *opt.WriteOptions
+	db             *leveldb.DB
+	dir            string
+	name           string
+	compression    opt.Compression
+	initialOpts    opt.Options
+	hasInitialOpts bool
+	writeOpts      *opt.WriteOptions
 
 	closeDoneCh            chan struct{}
 	finalCloseErr          error
@@ -297,12 +299,42 @@ func openLevelDB(dir, name string, compression opt.Compression) (kvstore.DB, err
 	return openLevelDBWithOptions(dir, name, compression, leveldbBenchOptions(compression), *leveldbNoSync)
 }
 
+func cloneLevelDBOptions(src *opt.Options) *opt.Options {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+func (l *LevelDBWrapper) reopenOptions() *opt.Options {
+	if l != nil && l.hasInitialOpts {
+		cp := l.initialOpts
+		return &cp
+	}
+	var comp opt.Compression
+	if l != nil {
+		comp = l.compression
+	}
+	return leveldbBenchOptions(comp)
+}
+
 func openLevelDBWithOptions(dir, name string, compression opt.Compression, opts *opt.Options, noSync bool) (kvstore.DB, error) {
-	db, err := leveldb.OpenFile(dir, opts)
+	if opts == nil {
+		opts = leveldbBenchOptions(compression)
+	}
+	db, err := leveldb.OpenFile(dir, cloneLevelDBOptions(opts))
 	if err != nil {
 		return nil, err
 	}
-	wrapper := &LevelDBWrapper{db: db, dir: dir, name: name, compression: compression}
+	wrapper := &LevelDBWrapper{
+		db:             db,
+		dir:            dir,
+		name:           name,
+		compression:    compression,
+		initialOpts:    *opts,
+		hasInitialOpts: true,
+	}
 	if !noSync {
 		wrapper.writeOpts = leveldbSyncWriteOpts
 	}
@@ -993,7 +1025,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 				if openFn == nil {
 					openFn = leveldb.OpenFile
 				}
-				newDB, openErr = openFn(l.dir, leveldbBenchOptions(l.compression))
+				newDB, openErr = openFn(l.dir, l.reopenOptions())
 			}
 		}
 

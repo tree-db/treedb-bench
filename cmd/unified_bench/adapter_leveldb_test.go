@@ -1139,3 +1139,70 @@ func TestLevelDBPreStartCheckpointTimeoutPreservesOldHandleWithoutLatchingError(
 		t.Fatalf("openFn calls=%d, want 1 (only the subsequent checkpoint)", openCalls.Load())
 	}
 }
+
+func TestLevelDBCheckpointReopenReusesCapturedInitialOptions(t *testing.T) {
+	origBlockSize := *leveldbBlockSize
+	origCacheMB := *leveldbCacheMB
+	origHandles := *leveldbHandles
+	t.Cleanup(func() {
+		*leveldbBlockSize = origBlockSize
+		*leveldbCacheMB = origCacheMB
+		*leveldbHandles = origHandles
+	})
+
+	*leveldbBlockSize = 8192
+	*leveldbCacheMB = 64
+	*leveldbHandles = 128
+
+	factory, err := GetDBFactory("leveldb")
+	if err != nil {
+		t.Fatalf("GetDBFactory(leveldb): %v", err)
+	}
+	openFn, err := prepareDBOpen("leveldb", t.TempDir(), factory)
+	if err != nil {
+		t.Fatalf("prepareDBOpen(leveldb): %v", err)
+	}
+
+	// Mutate flags before openFn() executes and before Checkpoint() reopens.
+	*leveldbBlockSize = 16384
+	*leveldbCacheMB = 256
+	*leveldbHandles = 512
+
+	rawDB, err := openFn()
+	if err != nil {
+		t.Fatalf("openFn: %v", err)
+	}
+	lw, ok := rawDB.(*LevelDBWrapper)
+	if !ok {
+		_ = rawDB.Close()
+		t.Fatalf("openFn returned %T, want *LevelDBWrapper", rawDB)
+	}
+	t.Cleanup(func() { _ = lw.Close() })
+
+	var reopenedBlockSize, reopenedHandles, reopenedCache int
+	origOpenFn := lw.openFn
+	lw.openFn = func(dir string, opts *opt.Options) (*leveldb.DB, error) {
+		reopenedBlockSize = opts.BlockSize
+		reopenedHandles = opts.OpenFilesCacheCapacity
+		reopenedCache = opts.BlockCacheCapacity
+		// Mutate the passed copy to ensure subsequent reopens stay isolated.
+		opts.BlockSize = 32768
+		if origOpenFn != nil {
+			return origOpenFn(dir, opts)
+		}
+		return leveldb.OpenFile(dir, opts)
+	}
+	if err := lw.Checkpoint(); err != nil {
+		t.Fatalf("lw.Checkpoint: %v", err)
+	}
+	if reopenedBlockSize != 8192 || reopenedHandles != 128 || reopenedCache != 32*1024*1024 {
+		t.Fatalf("reopen opts=(BlockSize=%d, Handles=%d, BlockCache=%d), want (8192, 128, %d)",
+			reopenedBlockSize, reopenedHandles, reopenedCache, 32*1024*1024)
+	}
+	if err := lw.Checkpoint(); err != nil {
+		t.Fatalf("second lw.Checkpoint: %v", err)
+	}
+	if reopenedBlockSize != 8192 {
+		t.Fatalf("second reopen BlockSize=%d after caller mutated reopen opts copy, want 8192", reopenedBlockSize)
+	}
+}

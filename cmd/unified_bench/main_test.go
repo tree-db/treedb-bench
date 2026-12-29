@@ -8093,6 +8093,27 @@ func TestEventualAsyncCloseCompletesDeferredDirCleanupAcrossOpenOwnerAndRewrite(
 	}
 }
 
+func TestAdapterCloseGateRunBoundedRejectsPostDeadlineCompletion(t *testing.T) {
+	baseTime := time.Unix(1_700_000_600, 0)
+	var nowUnixNs atomic.Int64
+	nowUnixNs.Store(baseTime.UnixNano())
+
+	var gate adapterCloseGate
+	gate.nowFn = func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	// Simulate an operation that starts before deadline and completes at/after
+	// the operation deadline before the real wall-clock timer channel fires.
+	err := gate.runBounded("mock", "checkpoint", 500*time.Millisecond, errors.New("closed"), func() error {
+		nowUnixNs.Store(baseTime.Add(500 * time.Millisecond).UnixNano())
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "mock checkpoint timed out") {
+		t.Fatalf("runBounded at deadline returned %v, want timeout error", err)
+	}
+}
+
 func TestTreeDBBackendAdapterStatsWithTimeoutWhileCloseBlockedInFinalStats(t *testing.T) {
 	rawDB, err := NewTreeDBBackend(t.TempDir())
 	if err != nil {

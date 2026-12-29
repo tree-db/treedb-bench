@@ -1995,10 +1995,14 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 			}
 		}
 	}()
+	type fallbackStatsSample struct {
+		stats      map[string]string
+		finishedAt time.Time
+	}
 	beforeStartPtr := testBeforeFallbackStatsStartHook.Load()
 	afterExitPtr := testAfterFallbackStatsExitHook.Load()
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
-	statsCh := make(chan map[string]string, 1)
+	statsCh := make(chan fallbackStatsSample, 1)
 	go func() {
 		if afterExitPtr != nil && *afterExitPtr != nil {
 			defer (*afterExitPtr)()
@@ -2022,15 +2026,23 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 			}
 		}()
 		stats := sp.Stats()
+		finishedAt := nowFn()
 		if tracked {
 			released = true
 			inst.endFallbackWorker()
 		}
-		statsCh <- stats
+		statsCh <- fallbackStatsSample{stats: stats, finishedAt: finishedAt}
 	}()
+	unwrapStatsSample := func(res fallbackStatsSample) (map[string]string, error) {
+		if !res.finishedAt.Before(deadline) {
+			timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
+			return nil, errors.Join(timeoutErr, guard.Checkpoint())
+		}
+		return res.stats, guard.Checkpoint()
+	}
 	select {
-	case stats := <-statsCh:
-		return stats, guard.Checkpoint()
+	case res := <-statsCh:
+		return unwrapStatsSample(res)
 	case <-timer.C:
 		if runState.CompareAndSwap(0, 2) {
 			if tracked {
@@ -2044,8 +2056,8 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 			return nil, errors.Join(notStartedErr, guard.Checkpoint())
 		}
 		select {
-		case stats := <-statsCh:
-			return stats, guard.Checkpoint()
+		case res := <-statsCh:
+			return unwrapStatsSample(res)
 		default:
 		}
 		timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
@@ -11050,8 +11062,12 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 			}
 		}
 	}()
+	type queueStatsSample struct {
+		stats      map[string]string
+		finishedAt time.Time
+	}
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
-	statsCh := make(chan map[string]string, 1)
+	statsCh := make(chan queueStatsSample, 1)
 	go func() {
 		if !time.Now().Before(deadline) {
 			if runState.CompareAndSwap(0, 2) {
@@ -11069,18 +11085,31 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 			}
 		}()
 		stats := sp.Stats()
+		finishedAt := time.Now()
 		released = true
 		inst.endFallbackWorker()
-		statsCh <- stats
+		statsCh <- queueStatsSample{stats: stats, finishedAt: finishedAt}
 	}()
+	timeoutErr := fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
 	select {
-	case stats := <-statsCh:
-		return treeDBQueuePendingFromStats(stats), true, nil
+	case res := <-statsCh:
+		if !res.finishedAt.Before(deadline) {
+			return false, true, timeoutErr
+		}
+		return treeDBQueuePendingFromStats(res.stats), true, nil
 	case <-timer.C:
 		if runState.CompareAndSwap(0, 2) {
 			inst.endFallbackWorker()
+			return false, true, timeoutErr
 		}
-		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
+		select {
+		case res := <-statsCh:
+			if res.finishedAt.Before(deadline) {
+				return treeDBQueuePendingFromStats(res.stats), true, nil
+			}
+		default:
+		}
+		return false, true, timeoutErr
 	}
 }
 

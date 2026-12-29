@@ -30,8 +30,16 @@ type adapterCloseGate struct {
 	finalCloseErr          error
 	timedOutCloseErr       error
 	closeWaitTimeout       time.Duration
+	nowFn                  func() time.Time
 	beforeBoundedStartHook func()
 	afterBoundedExitHook   func()
+}
+
+func (g *adapterCloseGate) now() time.Time {
+	if g != nil && g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
 }
 
 func (g *adapterCloseGate) isClosing() bool {
@@ -287,11 +295,12 @@ func (g *adapterCloseGate) runBounded(
 	if timeout <= 0 {
 		return notStartedErr
 	}
-	deadline := time.Now().Add(timeout)
+	start := g.now()
+	deadline := start.Add(timeout)
 	if err := g.enter(closedErr); err != nil {
 		return err
 	}
-	rem := time.Until(deadline)
+	rem := deadline.Sub(g.now())
 	if rem <= 0 {
 		g.leave()
 		return notStartedErr
@@ -305,10 +314,14 @@ func (g *adapterCloseGate) runBounded(
 			}
 		}
 	}()
+	type boundedOpResult struct {
+		finishedAt time.Time
+		err        error
+	}
 	beforeStart := g.beforeBoundedStartHook
 	afterExit := g.afterBoundedExitHook
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
-	resCh := make(chan error, 1)
+	resCh := make(chan boundedOpResult, 1)
 	go func() {
 		if afterExit != nil {
 			defer afterExit()
@@ -316,11 +329,11 @@ func (g *adapterCloseGate) runBounded(
 		if beforeStart != nil {
 			beforeStart()
 		}
-		if !time.Now().Before(deadline) {
+		if !g.now().Before(deadline) {
 			if runState.CompareAndSwap(0, 2) {
 				g.leave()
 			}
-			resCh <- notStartedErr
+			resCh <- boundedOpResult{finishedAt: g.now(), err: notStartedErr}
 			return
 		}
 		if !runState.CompareAndSwap(0, 1) {
@@ -334,13 +347,20 @@ func (g *adapterCloseGate) runBounded(
 			}
 		}()
 		err := fn()
+		finishedAt := g.now()
 		released = true
 		g.leave()
-		resCh <- err
+		resCh <- boundedOpResult{finishedAt: finishedAt, err: err}
 	}()
 	select {
-	case err := <-resCh:
-		return err
+	case res := <-resCh:
+		if res.err != nil {
+			return res.err
+		}
+		if !res.finishedAt.Before(deadline) {
+			return timeoutErr
+		}
+		return nil
 	case <-timer.C:
 		if runState.CompareAndSwap(0, 2) {
 			g.leave()
@@ -348,6 +368,16 @@ func (g *adapterCloseGate) runBounded(
 		}
 		if runState.Load() == 2 {
 			return notStartedErr
+		}
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				return res.err
+			}
+			if res.finishedAt.Before(deadline) {
+				return nil
+			}
+		default:
 		}
 		return timeoutErr
 	}
