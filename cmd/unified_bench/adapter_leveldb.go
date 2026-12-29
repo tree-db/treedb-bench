@@ -100,29 +100,29 @@ func (b *LevelDBBatch) commit(writeOpts *opt.WriteOptions) error {
 	if b == nil || b.wrapper == nil {
 		return leveldb.ErrClosed
 	}
-	b.wrapper.mu.RLock()
-	defer b.wrapper.mu.RUnlock()
-	if b.wrapper.db == nil {
-		return leveldb.ErrClosed
+	db, err := b.wrapper.enterOp()
+	if err != nil {
+		return err
 	}
+	defer b.wrapper.leaveOp()
 	if len(b.ranges) == 0 {
-		return b.wrapper.db.Write(&b.batch, writeOpts)
+		return db.Write(&b.batch, writeOpts)
 	}
 	var batch leveldb.Batch
 	for _, r := range b.ranges {
-		if err := b.appendDeleteRangeOpsLocked(&batch, r.start, r.limit); err != nil {
+		if err := b.appendDeleteRangeOpsWithDB(db, &batch, r.start, r.limit); err != nil {
 			return err
 		}
 	}
-	return b.wrapper.db.Write(&batch, writeOpts)
+	return db.Write(&batch, writeOpts)
 }
 
-func (b *LevelDBBatch) appendDeleteRangeOpsLocked(batch *leveldb.Batch, start, end []byte) error {
+func (b *LevelDBBatch) appendDeleteRangeOpsWithDB(db *leveldb.DB, batch *leveldb.Batch, start, end []byte) error {
 	var slice *util.Range
 	if start != nil || end != nil {
 		slice = &util.Range{Start: start, Limit: end}
 	}
-	it := b.wrapper.db.NewIterator(slice, nil)
+	it := db.NewIterator(slice, nil)
 	defer it.Release()
 	for ok := it.First(); ok; ok = it.Next() {
 		batch.Delete(append([]byte(nil), it.Key()...))
@@ -134,10 +134,10 @@ func (b *LevelDBBatch) appendDeleteRangeOpsLocked(batch *leveldb.Batch, start, e
 }
 
 type LevelDBIterator struct {
-	it          iterator.Iterator
-	reverse     bool
-	releaseLock func()
-	closeOnce   sync.Once
+	wrapper   *LevelDBWrapper
+	it        iterator.Iterator
+	reverse   bool
+	closeOnce sync.Once
 }
 
 func (i *LevelDBIterator) Valid() bool { return i.it.Valid() }
@@ -159,16 +159,26 @@ func (i *LevelDBIterator) ValueCopy(dst []byte) []byte {
 func (i *LevelDBIterator) Close() error {
 	i.closeOnce.Do(func() {
 		i.it.Release()
-		if i.releaseLock != nil {
-			i.releaseLock()
+		if i.wrapper != nil {
+			i.wrapper.leaveHandle()
 		}
 	})
 	return nil
 }
 func (i *LevelDBIterator) Error() error { return i.it.Error() }
 
+var errLevelDBReopenInProgress = errors.New("leveldb: checkpoint reopen in progress")
+
 type LevelDBWrapper struct {
-	mu          sync.RWMutex
+	reopenMu        sync.Mutex
+	stateMu         sync.Mutex
+	stateCond       *sync.Cond
+	activeOps       int
+	activeHandles   int
+	drainingHandles bool
+	reopening       bool
+	closing         bool
+
 	db          *leveldb.DB
 	dir         string
 	name        string
@@ -182,9 +192,9 @@ type LevelDBWrapper struct {
 }
 
 type levelDBReadSnapshot struct {
-	snap        *leveldb.Snapshot
-	releaseLock func()
-	closeOnce   sync.Once
+	wrapper   *LevelDBWrapper
+	snap      *leveldb.Snapshot
+	closeOnce sync.Once
 }
 
 func (s *levelDBReadSnapshot) Get(key []byte) ([]byte, error) {
@@ -221,8 +231,8 @@ func (s *levelDBReadSnapshot) Close() error {
 			s.snap.Release()
 			s.snap = nil
 		}
-		if s.releaseLock != nil {
-			s.releaseLock()
+		if s.wrapper != nil {
+			s.wrapper.leaveHandle()
 		}
 	})
 	return nil
@@ -273,6 +283,72 @@ func NewLevelDBBlockCompressionOff(dir string) (kvstore.DB, error) {
 	return openLevelDB(dir, "LevelDB (block=off)", opt.NoCompression)
 }
 
+func (l *LevelDBWrapper) condLocked() *sync.Cond {
+	if l.stateCond == nil {
+		l.stateCond = sync.NewCond(&l.stateMu)
+	}
+	return l.stateCond
+}
+
+func (l *LevelDBWrapper) enterOp() (*leveldb.DB, error) {
+	if l == nil {
+		return nil, leveldb.ErrClosed
+	}
+	l.stateMu.Lock()
+	for l.reopening && !l.closing {
+		l.condLocked().Wait()
+	}
+	if l.closing || l.db == nil {
+		l.stateMu.Unlock()
+		return nil, leveldb.ErrClosed
+	}
+	l.activeOps++
+	db := l.db
+	l.stateMu.Unlock()
+	return db, nil
+}
+
+func (l *LevelDBWrapper) leaveOp() {
+	l.stateMu.Lock()
+	l.activeOps--
+	if l.activeOps == 0 && l.stateCond != nil {
+		l.stateCond.Broadcast()
+	}
+	l.stateMu.Unlock()
+}
+
+// enterHandle admits a long-lived snapshot or iterator without holding any
+// mutex while the handle remains open. When shutdown or checkpoint reopen has
+// started, new handles are rejected promptly so callers already holding one
+// handle never deadlock waiting behind a pending reopen/close.
+func (l *LevelDBWrapper) enterHandle() (*leveldb.DB, error) {
+	if l == nil {
+		return nil, leveldb.ErrClosed
+	}
+	l.stateMu.Lock()
+	if l.closing || l.db == nil {
+		l.stateMu.Unlock()
+		return nil, leveldb.ErrClosed
+	}
+	if l.drainingHandles || l.reopening {
+		l.stateMu.Unlock()
+		return nil, errLevelDBReopenInProgress
+	}
+	l.activeHandles++
+	db := l.db
+	l.stateMu.Unlock()
+	return db, nil
+}
+
+func (l *LevelDBWrapper) leaveHandle() {
+	l.stateMu.Lock()
+	l.activeHandles--
+	if l.activeHandles == 0 && l.stateCond != nil {
+		l.stateCond.Broadcast()
+	}
+	l.stateMu.Unlock()
+}
+
 func (l *LevelDBWrapper) Name() string {
 	if l.name != "" {
 		return l.name
@@ -280,61 +356,48 @@ func (l *LevelDBWrapper) Name() string {
 	return "LevelDB"
 }
 func (l *LevelDBWrapper) Set(k, v []byte) error {
-	if l == nil {
-		return leveldb.ErrClosed
+	db, err := l.enterOp()
+	if err != nil {
+		return err
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.db == nil {
-		return leveldb.ErrClosed
-	}
-	return l.db.Put(k, v, l.writeOpts)
+	defer l.leaveOp()
+	return db.Put(k, v, l.writeOpts)
 }
 func (l *LevelDBWrapper) Get(k []byte) ([]byte, error) {
-	if l == nil {
-		return nil, leveldb.ErrClosed
+	db, err := l.enterOp()
+	if err != nil {
+		return nil, err
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.db == nil {
-		return nil, leveldb.ErrClosed
-	}
-	return l.db.Get(k, nil)
+	defer l.leaveOp()
+	return db.Get(k, nil)
 }
 func (l *LevelDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
-	if l == nil {
-		return nil, leveldb.ErrClosed
-	}
-	l.mu.RLock()
-	if l.db == nil {
-		l.mu.RUnlock()
-		return nil, leveldb.ErrClosed
-	}
-	snap, err := l.db.GetSnapshot()
+	db, err := l.enterHandle()
 	if err != nil {
-		l.mu.RUnlock()
+		return nil, err
+	}
+	snap, err := db.GetSnapshot()
+	if err != nil {
+		l.leaveHandle()
 		return nil, err
 	}
 	if snap == nil {
-		l.mu.RUnlock()
+		l.leaveHandle()
 		return nil, errors.New("leveldb: GetSnapshot returned nil without error")
 	}
-	return &levelDBReadSnapshot{snap: snap, releaseLock: l.mu.RUnlock}, nil
+	return &levelDBReadSnapshot{wrapper: l, snap: snap}, nil
 }
 func (l *LevelDBWrapper) GetMany(keys [][]byte) ([][]byte, error) {
-	if l == nil {
-		return nil, leveldb.ErrClosed
+	db, err := l.enterOp()
+	if err != nil {
+		return nil, err
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.db == nil {
-		return nil, leveldb.ErrClosed
-	}
+	defer l.leaveOp()
 	out := make([][]byte, len(keys))
 	if len(keys) == 0 {
 		return out, nil
 	}
-	snap, err := l.db.GetSnapshot()
+	snap, err := db.GetSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -353,123 +416,184 @@ func (l *LevelDBWrapper) GetMany(keys [][]byte) ([][]byte, error) {
 	return out, nil
 }
 func (l *LevelDBWrapper) Delete(k []byte) error {
-	if l == nil {
-		return leveldb.ErrClosed
+	db, err := l.enterOp()
+	if err != nil {
+		return err
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.db == nil {
-		return leveldb.ErrClosed
-	}
-	return l.db.Delete(k, l.writeOpts)
+	defer l.leaveOp()
+	return db.Delete(k, l.writeOpts)
 }
 func (l *LevelDBWrapper) RangeDeleteMode() string {
 	return kvstore.RangeDeleteModeFallbackIteratorDelete
 }
-func (l *LevelDBWrapper) closeDBLocked() error {
-	if l.closeFailed {
-		return l.closeErr
-	}
-	if l.db == nil {
+func (l *LevelDBWrapper) closeDBHandle(db *leveldb.DB) error {
+	if db == nil {
 		return nil
 	}
 	closeFn := l.closeFn
 	if closeFn == nil {
-		closeFn = func(db *leveldb.DB) error { return db.Close() }
+		closeFn = func(inner *leveldb.DB) error { return inner.Close() }
 	}
-	if err := closeFn(l.db); err != nil {
-		l.closeFailed = true
-		l.closeErr = err
-		return err
-	}
-	l.db = nil
-	return nil
+	return closeFn(db)
 }
 func (l *LevelDBWrapper) Close() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.closeDBLocked()
+	// Signal closing promptly under stateMu so any waiting or incoming operations
+	// wake/abort immediately without waiting behind reopenMu.
+	l.stateMu.Lock()
+	l.closing = true
+	if l.stateCond != nil {
+		l.stateCond.Broadcast()
+	}
+	l.stateMu.Unlock()
+
+	l.reopenMu.Lock()
+	defer l.reopenMu.Unlock()
+
+	l.stateMu.Lock()
+	for l.activeOps > 0 || l.activeHandles > 0 {
+		l.condLocked().Wait()
+	}
+	if l.closeFailed {
+		err := l.closeErr
+		l.stateMu.Unlock()
+		return err
+	}
+	db := l.db
+	l.stateMu.Unlock()
+
+	if db == nil {
+		return nil
+	}
+	err := l.closeDBHandle(db)
+	l.stateMu.Lock()
+	if err != nil {
+		l.closeFailed = true
+		l.closeErr = err
+	} else {
+		l.db = nil
+	}
+	l.stateMu.Unlock()
+	return err
 }
 func (l *LevelDBWrapper) Checkpoint() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.reopenMu.Lock()
+	defer l.reopenMu.Unlock()
+
+	l.stateMu.Lock()
 	if l.closeFailed {
-		return l.closeErr
+		err := l.closeErr
+		l.stateMu.Unlock()
+		return err
 	}
-	if l.db == nil {
+	if l.closing || l.db == nil {
+		closed := l.closing
+		l.stateMu.Unlock()
+		if closed {
+			return leveldb.ErrClosed
+		}
 		return nil
 	}
-	if err := l.closeDBLocked(); err != nil {
-		return err
+	// Let any live snapshots/iterators drain without blocking point Get/Set calls.
+	l.drainingHandles = true
+	for l.activeHandles > 0 && !l.closing {
+		l.condLocked().Wait()
 	}
-	openFn := l.openFn
-	if openFn == nil {
-		openFn = leveldb.OpenFile
+	if l.closing {
+		l.drainingHandles = false
+		if l.stateCond != nil {
+			l.stateCond.Broadcast()
+		}
+		l.stateMu.Unlock()
+		return leveldb.ErrClosed
 	}
-	db, err := openFn(l.dir, leveldbBenchOptions(l.compression))
-	if err != nil {
-		return err
+	// Pause short-lived point operations while closing and reopening the handle.
+	l.reopening = true
+	for l.activeOps > 0 {
+		l.condLocked().Wait()
 	}
-	l.db = db
-	return nil
+	oldDB := l.db
+	l.stateMu.Unlock()
+
+	closeErr := l.closeDBHandle(oldDB)
+	var newDB *leveldb.DB
+	var openErr error
+	if closeErr == nil {
+		openFn := l.openFn
+		if openFn == nil {
+			openFn = leveldb.OpenFile
+		}
+		newDB, openErr = openFn(l.dir, leveldbBenchOptions(l.compression))
+	}
+
+	l.stateMu.Lock()
+	if closeErr != nil {
+		l.closeFailed = true
+		l.closeErr = closeErr
+	} else {
+		// Clear old handle on clean close; publish newDB only if reopen succeeded.
+		l.db = newDB
+	}
+	l.reopening = false
+	l.drainingHandles = false
+	if l.stateCond != nil {
+		l.stateCond.Broadcast()
+	}
+	l.stateMu.Unlock()
+
+	if closeErr != nil {
+		return closeErr
+	}
+	return openErr
 }
 
 func (l *LevelDBWrapper) CompactStorage(ctx context.Context) error {
 	if l == nil {
 		return kvstore.ErrUnsupported
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.db == nil {
+	db, err := l.enterOp()
+	if err != nil {
 		return kvstore.ErrUnsupported
 	}
+	defer l.leaveOp()
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	return l.db.CompactRange(util.Range{Start: nil, Limit: nil})
+	return db.CompactRange(util.Range{Start: nil, Limit: nil})
 }
 
 var _ kvstore.Compactor = (*LevelDBWrapper)(nil)
 
 func (l *LevelDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
-	if l == nil {
-		return nil, leveldb.ErrClosed
-	}
-	l.mu.RLock()
-	if l.db == nil {
-		l.mu.RUnlock()
-		return nil, leveldb.ErrClosed
+	db, err := l.enterHandle()
+	if err != nil {
+		return nil, err
 	}
 	var slice *util.Range
 	if start != nil || end != nil {
 		slice = &util.Range{Start: start, Limit: end}
 	}
-	it := l.db.NewIterator(slice, nil)
+	it := db.NewIterator(slice, nil)
 	it.First()
-	return &LevelDBIterator{it: it, reverse: false, releaseLock: l.mu.RUnlock}, nil
+	return &LevelDBIterator{wrapper: l, it: it, reverse: false}, nil
 }
 func (l *LevelDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
-	if l == nil {
-		return nil, leveldb.ErrClosed
-	}
-	l.mu.RLock()
-	if l.db == nil {
-		l.mu.RUnlock()
-		return nil, leveldb.ErrClosed
+	db, err := l.enterHandle()
+	if err != nil {
+		return nil, err
 	}
 	var slice *util.Range
 	if start != nil || end != nil {
 		slice = &util.Range{Start: start, Limit: end}
 	}
-	it := l.db.NewIterator(slice, nil)
+	it := db.NewIterator(slice, nil)
 	if end == nil {
 		it.Last()
 	} else {
@@ -482,15 +606,15 @@ func (l *LevelDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, e
 			it.Last()
 		}
 	}
-	return &LevelDBIterator{it: it, reverse: true, releaseLock: l.mu.RUnlock}, nil
+	return &LevelDBIterator{wrapper: l, it: it, reverse: true}, nil
 }
 func (l *LevelDBWrapper) NewBatch() (kvstore.Batch, error) {
 	if l == nil {
 		return nil, leveldb.ErrClosed
 	}
-	l.mu.RLock()
-	closed := l.db == nil
-	l.mu.RUnlock()
+	l.stateMu.Lock()
+	closed := l.closing || (l.db == nil && !l.reopening)
+	l.stateMu.Unlock()
 	if closed {
 		return nil, leveldb.ErrClosed
 	}

@@ -406,6 +406,9 @@ func flushPebbleUntilDeadline(
 		if res.err != nil {
 			return res.err
 		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+		}
 		flushDone = res.done
 	case <-timer.C:
 		return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
@@ -417,6 +420,9 @@ func flushPebbleUntilDeadline(
 		case <-timer.C:
 			return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
 		}
+	}
+	if !time.Now().Before(deadline) {
+		return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
 	}
 	return nil
 }
@@ -510,22 +516,48 @@ func waitForPebbleIdleUntilDeadline(
 	sleepFn func(time.Duration),
 	onWaitNotify func(),
 ) error {
+	return waitForPebbleIdleUntilDeadlineWithClock(
+		deadline,
+		timeout,
+		busyPollInterval,
+		idleConfirmDelay,
+		notify,
+		sample,
+		sleepFn,
+		onWaitNotify,
+		time.Now,
+	)
+}
+
+func waitForPebbleIdleUntilDeadlineWithClock(
+	deadline time.Time,
+	timeout, busyPollInterval, idleConfirmDelay time.Duration,
+	notify <-chan struct{},
+	sample func() (flushesInProgress, compactionsInProgress int64),
+	sleepFn func(time.Duration),
+	onWaitNotify func(),
+	nowFn func() time.Time,
+) error {
 	if sleepFn == nil {
 		sleepFn = time.Sleep
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	idleStreak := 0
 	var lastFlushes, lastCompactions int64
 	for {
 		lastFlushes, lastCompactions = sample()
+		now := nowFn()
 		if lastFlushes == 0 && lastCompactions == 0 {
 			idleStreak++
-			if idleStreak >= 2 {
+			if idleStreak >= 2 && now.Before(deadline) {
 				return nil
 			}
 		} else {
 			idleStreak = 0
 		}
-		if !time.Now().Before(deadline) {
+		if !now.Before(deadline) {
 			return fmt.Errorf("pebble checkpoint wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
 				timeout, lastFlushes, lastCompactions, idleStreak)
 		}
@@ -536,7 +568,7 @@ func waitForPebbleIdleUntilDeadline(
 			runtime.Gosched()
 			waitFor = idleConfirmDelay
 		}
-		remaining := time.Until(deadline)
+		remaining := deadline.Sub(now)
 		if remaining < waitFor {
 			waitFor = remaining
 		}

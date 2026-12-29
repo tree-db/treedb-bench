@@ -262,6 +262,34 @@ func TestPebbleEnterLeaveOpZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestWaitForPebbleIdleRejectsSecondIdleSampleAfterDeadline(t *testing.T) {
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	deadline := base.Add(10 * time.Millisecond)
+	now := base.Add(9950 * time.Microsecond) // 50us before deadline on first sample
+
+	err := waitForPebbleIdleUntilDeadlineWithClock(
+		deadline,
+		10*time.Millisecond,
+		time.Millisecond,
+		pebbleIdleConfirmRecheckDelay,
+		nil,
+		func() (int64, int64) {
+			return 0, 0
+		},
+		func(d time.Duration) {
+			// Advance past deadline during the clipped confirmation sleep.
+			now = deadline.Add(10 * time.Microsecond)
+		},
+		nil,
+		func() time.Time {
+			return now
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected idle confirmation after deadline to fail closed, got %v", err)
+	}
+}
+
 func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T) {
 	startupEntered := make(chan struct{})
 	releaseStartup := make(chan struct{})
@@ -311,7 +339,13 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 		done <- err
 	}()
 
-	<-startupEntered
+	select {
+	case <-startupEntered:
+	case err := <-done:
+		t.Fatalf("runBenchmark returned before entering AsyncFlush startup hook: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for AsyncFlush startup hook entry")
+	}
 	select {
 	case err := <-done:
 		if err == nil || !strings.Contains(err.Error(), "flush timed out") || !strings.Contains(err.Error(), "close timed out") {
@@ -399,7 +433,13 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 		done <- err
 	}()
 
-	<-closeEntered
+	select {
+	case <-closeEntered:
+	case err := <-done:
+		t.Fatalf("runBenchmark returned before entering Pebble closeDBHook: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Pebble closeDBHook entry")
+	}
 	select {
 	case err := <-done:
 		if err == nil || !strings.Contains(err.Error(), "flush timed out") || !strings.Contains(err.Error(), "pebble close timed out") {

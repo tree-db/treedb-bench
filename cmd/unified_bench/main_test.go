@@ -5433,3 +5433,76 @@ func TestPostCloseTreeDBVlogRewriteRetainsDirAndJoinsErrorsOnCloseFailure(t *tes
 		}
 	})
 }
+
+type mockBoundedCloseDB struct {
+	kvstore.DB
+	syncCloseCalls    int
+	boundedCloseCalls int
+	lastTimeout       time.Duration
+	syncErr           error
+	boundedErr        error
+}
+
+func (m *mockBoundedCloseDB) Close() error {
+	m.syncCloseCalls++
+	return m.syncErr
+}
+
+func (m *mockBoundedCloseDB) CloseWithTimeout(timeout time.Duration) error {
+	m.boundedCloseCalls++
+	m.lastTimeout = timeout
+	return m.boundedErr
+}
+
+func TestProcessUsageDBOwnerUsesSyncCloseNormallyAndBoundedCloseForCleanup(t *testing.T) {
+	t.Run("normal_close_and_reopen_use_synchronous_close", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "db")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mock := &mockBoundedCloseDB{}
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "pebble", Wrapper: mock, Dir: dir}}
+		if err := owner.closeForReopen(); err != nil {
+			t.Fatalf("closeForReopen: %v", err)
+		}
+		if mock.syncCloseCalls != 1 || mock.boundedCloseCalls != 0 {
+			t.Fatalf("closeForReopen calls: sync=%d bounded=%d, want sync=1 bounded=0", mock.syncCloseCalls, mock.boundedCloseCalls)
+		}
+		mock2 := &mockBoundedCloseDB{}
+		owner.adoptReopened(mock2)
+		if err := owner.close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		if mock2.syncCloseCalls != 1 || mock2.boundedCloseCalls != 0 {
+			t.Fatalf("normal close calls: sync=%d bounded=%d, want sync=1 bounded=0", mock2.syncCloseCalls, mock2.boundedCloseCalls)
+		}
+		if err := owner.cleanup(false); err != nil {
+			t.Fatalf("cleanup after normal close: %v", err)
+		}
+		if mock2.boundedCloseCalls != 0 {
+			t.Fatalf("cleanup after completed close should not call CloseWithTimeout, got %d", mock2.boundedCloseCalls)
+		}
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected dir removed after synchronous close, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("failure_cleanup_uses_bounded_close_and_retains_dir_on_timeout", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "db")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		timeoutErr := errors.New("close timed out")
+		mock := &mockBoundedCloseDB{boundedErr: timeoutErr}
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "pebble", Wrapper: mock, Dir: dir}}
+		if err := owner.cleanup(false); !errors.Is(err, timeoutErr) {
+			t.Fatalf("cleanup err=%v, want %v", err, timeoutErr)
+		}
+		if mock.syncCloseCalls != 0 || mock.boundedCloseCalls != 1 || mock.lastTimeout != defaultOwnerBoundedCloseTimeout {
+			t.Fatalf("failure cleanup calls: sync=%d bounded=%d timeout=%s", mock.syncCloseCalls, mock.boundedCloseCalls, mock.lastTimeout)
+		}
+		if _, statErr := os.Stat(dir); statErr != nil {
+			t.Fatalf("expected dir retained when bounded cleanup close timed out, statErr=%v", statErr)
+		}
+	})
+}

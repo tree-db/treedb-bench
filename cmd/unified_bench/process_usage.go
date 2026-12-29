@@ -370,6 +370,14 @@ type boundedCloser interface {
 const defaultOwnerBoundedCloseTimeout = 5 * time.Second
 
 func (o *processUsageDBOwner) close() error {
+	return o.closeWithMode(false)
+}
+
+func (o *processUsageDBOwner) closeBoundedForCleanup() error {
+	return o.closeWithMode(true)
+}
+
+func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
 	if o == nil || o.closeAttempted {
 		return nil
 	}
@@ -379,8 +387,12 @@ func (o *processUsageDBOwner) close() error {
 		return nil
 	}
 	var err error
-	if bc, ok := o.instance.Wrapper.(boundedCloser); ok {
-		err = bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout)
+	if bounded {
+		if bc, ok := o.instance.Wrapper.(boundedCloser); ok {
+			err = bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout)
+		} else {
+			err = o.instance.Wrapper.Close()
+		}
 	} else {
 		err = o.instance.Wrapper.Close()
 	}
@@ -438,7 +450,7 @@ func (o *processUsageDBOwner) removeDir() error {
 }
 
 func (o *processUsageDBOwner) cleanup(keepDir bool) error {
-	closeErr := o.close()
+	closeErr := o.closeBoundedForCleanup()
 	if keepDir {
 		return closeErr
 	}

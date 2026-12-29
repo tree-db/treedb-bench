@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
@@ -278,4 +279,123 @@ func TestLevelDBParallelWritesWithPeriodicCheckpoints(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("LevelDB random_write_parallel with periodic checkpoints failed: %v", err)
 	}
+}
+
+func TestLevelDBSnapshotAndIteratorHoldersDoNotDeadlockWithCloseOrCheckpoint(t *testing.T) {
+	t.Run("snapshot_holder_calls_get_while_checkpoint_waits", func(t *testing.T) {
+		rawDB, err := NewLevelDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewLevelDB: %v", err)
+		}
+		wrapper := rawDB.(*LevelDBWrapper)
+		defer func() { _ = wrapper.Close() }()
+
+		if err := wrapper.Set([]byte("k"), []byte("v")); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		snap, err := wrapper.AcquireReadSnapshot()
+		if err != nil {
+			t.Fatalf("AcquireReadSnapshot: %v", err)
+		}
+
+		ckptDone := make(chan error, 1)
+		go func() {
+			ckptDone <- wrapper.Checkpoint()
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			wrapper.stateMu.Lock()
+			draining := wrapper.drainingHandles
+			wrapper.stateMu.Unlock()
+			if draining {
+				break
+			}
+			if !time.Now().Before(deadline) {
+				_ = snap.Close()
+				t.Fatalf("timed out waiting for Checkpoint to enter drainingHandles")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		val, err := wrapper.Get([]byte("k"))
+		if err != nil || string(val) != "v" {
+			_ = snap.Close()
+			t.Fatalf("Get while holding snapshot during Checkpoint drain: val=%q err=%v", val, err)
+		}
+		if _, err := wrapper.AcquireReadSnapshot(); !errors.Is(err, errLevelDBReopenInProgress) {
+			_ = snap.Close()
+			t.Fatalf("nested AcquireReadSnapshot during Checkpoint drain: got %v, want %v", err, errLevelDBReopenInProgress)
+		}
+		if err := snap.Close(); err != nil {
+			t.Fatalf("snap.Close: %v", err)
+		}
+
+		select {
+		case err := <-ckptDone:
+			if err != nil {
+				t.Fatalf("Checkpoint returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for Checkpoint to finish after snapshot release")
+		}
+
+		val, err = wrapper.Get([]byte("k"))
+		if err != nil || string(val) != "v" {
+			t.Fatalf("post-Checkpoint Get: val=%q err=%v", val, err)
+		}
+	})
+
+	t.Run("iterator_holder_calls_get_while_close_waits", func(t *testing.T) {
+		rawDB, err := NewLevelDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewLevelDB: %v", err)
+		}
+		wrapper := rawDB.(*LevelDBWrapper)
+
+		if err := wrapper.Set([]byte("k"), []byte("v")); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		it, err := wrapper.Iterator(nil, nil)
+		if err != nil {
+			t.Fatalf("Iterator: %v", err)
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- wrapper.Close()
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			wrapper.stateMu.Lock()
+			closing := wrapper.closing
+			wrapper.stateMu.Unlock()
+			if closing {
+				break
+			}
+			if !time.Now().Before(deadline) {
+				_ = it.Close()
+				t.Fatalf("timed out waiting for Close to mark closing")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if _, err := wrapper.Get([]byte("k")); !errors.Is(err, leveldb.ErrClosed) {
+			_ = it.Close()
+			t.Fatalf("Get while Close waits for iterator drain: got %v, want %v", err, leveldb.ErrClosed)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("it.Close: %v", err)
+		}
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for Close to finish after iterator release")
+		}
+	})
 }
