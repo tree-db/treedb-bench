@@ -468,6 +468,14 @@ func (w *YogaDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	})
 }
 
+func (w *YogaDBWrapper) PreSyncInPlaceWithTimeout(timeout time.Duration) error {
+	return w.CheckpointWithTimeout(timeout)
+}
+
+func (w *YogaDBWrapper) CheckpointSettlesBackgroundWork() bool {
+	return false
+}
+
 func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
 	if w == nil || w.db == nil {
 		return kvstore.ErrUnsupported

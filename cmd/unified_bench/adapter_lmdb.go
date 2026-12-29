@@ -202,6 +202,18 @@ func (l *LMDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	})
 }
 
+func (l *LMDBWrapper) PreSyncInPlaceWithTimeout(timeout time.Duration) error {
+	return l.CheckpointWithTimeout(timeout)
+}
+
+func (l *LMDBWrapper) CheckpointSettlesBackgroundWork() bool {
+	return true
+}
+
+func (l *LMDBWrapper) ReopenSettlesBackgroundWork() bool {
+	return true
+}
+
 type lmdbReadSnapshot struct {
 	wrapper   *LMDBWrapper
 	txn       *lmdb.Txn

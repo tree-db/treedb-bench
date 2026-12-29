@@ -740,14 +740,25 @@ func clampWarmupKeyCount(shape benchKeyShape, warmupBase uint64, warmupKeys int)
 	return warmupKeys
 }
 
+func cliFatal(v ...any) {
+	drainPendingDeferredDirCleanups(cliDeferredCleanupGrace(), os.Stderr)
+	log.Fatal(v...)
+}
+
+func cliFatalf(format string, v ...any) {
+	drainPendingDeferredDirCleanups(cliDeferredCleanupGrace(), os.Stderr)
+	log.Fatalf(format, v...)
+}
+
 func main() {
+	defer drainPendingDeferredDirCleanups(cliDeferredCleanupGrace(), os.Stderr)
 	flag.Usage = customUsage
 	flag.Parse()
 	if extras := flag.Args(); len(extras) > 0 {
-		log.Fatalf("unexpected positional args: %q (tip: for bool flags, use -flag=false, e.g. -progress=false)", extras)
+		cliFatalf("unexpected positional args: %q (tip: for bool flags, use -flag=false, e.g. -progress=false)", extras)
 	}
 	if err := validateTreeDBPrimaryDirectoryRequest(*suiteArg); err != nil {
-		log.Fatal(err)
+		cliFatal(err)
 	}
 
 	isSet := make(map[string]bool)
@@ -756,16 +767,16 @@ func main() {
 	})
 	explicitFlags = isSet
 	if strings.TrimSpace(*quicksilverMeasureDir) != "" && strings.ToLower(strings.TrimSpace(*suiteArg)) != "quicksilver" {
-		log.Fatal("-quicksilver-measure-dir requires -suite quicksilver")
+		cliFatal("-quicksilver-measure-dir requires -suite quicksilver")
 	}
 	if strings.TrimSpace(*quicksilverVerifyDir) != "" && !strings.EqualFold(strings.TrimSpace(*suiteArg), "quicksilver") {
-		log.Fatal("-quicksilver-verify-dir requires -suite quicksilver")
+		cliFatal("-quicksilver-verify-dir requires -suite quicksilver")
 	}
 	if strings.TrimSpace(*quicksilverVerifyDir) != "" && strings.TrimSpace(*profileDir) != "" {
-		log.Fatal("-quicksilver-verify-dir does not accept -profile-dir")
+		cliFatal("-quicksilver-verify-dir does not accept -profile-dir")
 	}
 	if err := applyProfile(*profileArg, isSet); err != nil {
-		log.Fatalf("profile: %v", err)
+		cliFatalf("profile: %v", err)
 	}
 	if err := validateIsolateDBProcessesConfig(BenchConfig{
 		IsolateDBProcesses: *isolateDBProcesses,
@@ -773,15 +784,15 @@ func main() {
 		MutexProfile:       *mutexProfile,
 		TraceProfile:       *traceProfile,
 	}, *profileDir, *suiteArg); err != nil {
-		log.Fatal(err)
+		cliFatal(err)
 	}
 	if err := applyProfileArtifactDir(*profileDir, isSet); err != nil {
-		log.Fatalf("profile-dir: %v", err)
+		cliFatalf("profile-dir: %v", err)
 	}
 	if strings.TrimSpace(*profileDir) != "" {
 		executionPath, err := normalizeBenchprofExecutionPath(*pathLabel)
 		if err != nil {
-			log.Fatalf("profile-dir: %v", err)
+			cliFatalf("profile-dir: %v", err)
 		}
 		*pathLabel = executionPath
 	}
@@ -803,7 +814,7 @@ func main() {
 	if strings.EqualFold(strings.TrimSpace(*suiteArg), "quicksilver") {
 		c, err := resolveQuicksilverConfig(BenchConfig{Keys: *numKeys, ReadWorkers: *readWorkers, ValueSize: *valSize, BatchSize: *batchSize, SeedUsed: seedUsed}, isSet)
 		if err != nil {
-			log.Fatal(err)
+			cliFatal(err)
 		}
 		fmt.Fprintf(os.Stderr, "Quicksilver: case=%s generation=%s mixture=%s keys=%d commit=%s seed=%d working_set=%s miss_percent=%d\n", c.Case, c.Generation, c.Mixture, c.Keys, c.CommitMode, c.Seed, c.WorkingSet, c.MissPercent)
 		fmt.Fprintf(os.Stderr, "             keys=%s values=%s contents=%s load_batch=1000\n", c.KeyDistribution, c.ValueDistribution, c.ContentDistribution)
@@ -964,149 +975,149 @@ func main() {
 		case "geth_hot_kv", "geth-hot-kv":
 			out, err := runGethHotKVSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("geth_hot_kv suite: %v", err)
+				cliFatalf("geth_hot_kv suite: %v", err)
 			}
 			fmt.Print(out)
 		case "quicksilver":
 			cfg, err := resolveQuicksilverConfig(baseCfg, isSet)
 			if err != nil {
-				log.Fatal(err)
+				cliFatal(err)
 			}
 			out, err := runQuicksilverSuite(baseCfg, cfg, strings.TrimSpace(*profileDir))
 			if err != nil {
-				log.Fatal(err)
+				cliFatal(err)
 			}
 			fmt.Print(out)
 		case "readme":
 			out, err := runReadmeSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("readme suite: %v", err)
+				cliFatalf("readme suite: %v", err)
 			}
 			fmt.Print(out)
 		case "churn":
 			out, err := runChurnSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("churn suite: %v", err)
+				cliFatalf("churn suite: %v", err)
 			}
 			fmt.Print(out)
 		case "churnvacuum":
 			out, err := runChurnVacuumSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("churnvacuum suite: %v", err)
+				cliFatalf("churnvacuum suite: %v", err)
 			}
 			fmt.Print(out)
 		case "flushthrash":
 			out, err := runFlushThrashSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("flushthrash suite: %v", err)
+				cliFatalf("flushthrash suite: %v", err)
 			}
 			fmt.Print(out)
 		case "flushdrain", "flush-drain":
 			out, err := runFlushDrainSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("flushdrain suite: %v", err)
+				cliFatalf("flushdrain suite: %v", err)
 			}
 			fmt.Print(out)
 		case "bigkeys_guard":
 			out, err := runBigKeysGuardSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("bigkeys_guard suite: %v", err)
+				cliFatalf("bigkeys_guard suite: %v", err)
 			}
 			fmt.Print(out)
 		case "longmix":
 			out, err := runLongMixSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("longmix suite: %v", err)
+				cliFatalf("longmix suite: %v", err)
 			}
 			fmt.Print(out)
 		case "sload_readheavy", "sload-readheavy":
 			out, err := runSloadReadHeavySuite(baseCfg)
 			if err != nil {
-				log.Fatalf("sload_readheavy suite: %v", err)
+				cliFatalf("sload_readheavy suite: %v", err)
 			}
 			fmt.Print(out)
 		case "lanes_probe", "lanes-probe":
 			out, err := runLaneProbeSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("lanes_probe suite: %v", err)
+				cliFatalf("lanes_probe suite: %v", err)
 			}
 			fmt.Print(out)
 		case "vlog_queue_lag", "vlog-queue-lag":
 			out, err := runVlogQueueLagSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("vlog_queue_lag suite: %v", err)
+				cliFatalf("vlog_queue_lag suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_saturation", "backend-saturation":
 			out, err := runBackendSaturationSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_saturation suite: %v", err)
+				cliFatalf("backend_saturation suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_materialization_debt", "backend-materialization-debt":
 			out, err := runBackendMaterializationDebtSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_materialization_debt suite: %v", err)
+				cliFatalf("backend_materialization_debt suite: %v", err)
 			}
 			fmt.Print(out)
 		case "maintenance_gc", "maintenance-gc":
 			out, err := runMaintenanceGCSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("maintenance_gc suite: %v", err)
+				cliFatalf("maintenance_gc suite: %v", err)
 			}
 			fmt.Print(out)
 		case "maintenance_coordination", "maintenance-coordination":
 			out, err := runMaintenanceCoordinationSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("maintenance_coordination suite: %v", err)
+				cliFatalf("maintenance_coordination suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_skew_fairness", "backend-skew-fairness":
 			out, err := runBackendSkewFairnessSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_skew_fairness suite: %v", err)
+				cliFatalf("backend_skew_fairness suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_sync_matrix", "backend-sync-matrix":
 			out, err := runBackendSyncMatrixSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_sync_matrix suite: %v", err)
+				cliFatalf("backend_sync_matrix suite: %v", err)
 			}
 			fmt.Print(out)
 		case "publish_watermark", "publish-watermark":
 			out, err := runPublishWatermarkSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("publish_watermark suite: %v", err)
+				cliFatalf("publish_watermark suite: %v", err)
 			}
 			fmt.Print(out)
 		case "hotspot_rebalance", "hotspot-rebalance":
 			out, err := runHotspotRebalanceSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("hotspot_rebalance suite: %v", err)
+				cliFatalf("hotspot_rebalance suite: %v", err)
 			}
 			fmt.Print(out)
 		case "fence_lag", "fence-lag":
 			out, err := runFenceLagSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("fence_lag suite: %v", err)
+				cliFatalf("fence_lag suite: %v", err)
 			}
 			fmt.Print(out)
 		case "storage_ceiling", "storage-ceiling":
 			out, err := runStorageCeilingSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("storage_ceiling suite: %v", err)
+				cliFatalf("storage_ceiling suite: %v", err)
 			}
 			fmt.Print(out)
 		case "vlog_dict", "vlog-dict":
 			out, err := runValueLogDictSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("vlog_dict suite: %v", err)
+				cliFatalf("vlog_dict suite: %v", err)
 			}
 			fmt.Print(out)
 		case "maintenance_budget", "maintenance-budget":
 			out, err := runMaintenanceBudgetSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("maintenance_budget suite: %v", err)
+				cliFatalf("maintenance_budget suite: %v", err)
 			}
 			fmt.Print(out)
 		case "column_store", "column-store":
@@ -1118,7 +1129,7 @@ func main() {
 				RunBenchprof:  true,
 			})
 			if err != nil {
-				log.Fatalf("column_store suite: %v", err)
+				cliFatalf("column_store suite: %v", err)
 			}
 			fmt.Print(out)
 		case "collection_storage", "collection-storage":
@@ -1142,11 +1153,11 @@ func main() {
 				RunBenchprof:             true,
 			})
 			if err != nil {
-				log.Fatalf("collection_storage suite: %v", err)
+				cliFatalf("collection_storage suite: %v", err)
 			}
 			fmt.Print(out)
 		default:
-			log.Fatalf("unknown suite: %q", suite)
+			cliFatalf("unknown suite: %q", suite)
 		}
 		return
 	}
@@ -1154,11 +1165,11 @@ func main() {
 	format := strings.ToLower(strings.TrimSpace(*formatArg))
 	keyCounts, err := resolveKeyCounts(*numKeys, *keyCountsArg, *keyScaleArg, *keysMin, *keysMax)
 	if err != nil {
-		log.Fatalf("keycounts: %v", err)
+		cliFatalf("keycounts: %v", err)
 	}
 
 	if benchConfigHasAnyProfileOutput(baseCfg) && len(keyCounts) > 1 {
-		log.Fatalf("profiling flags require a single key count (got %d): disable sweep keycounts or omit -cpuprofile/-allocsprofile/-checkpoint-cpuprofile/-blockprofile/-mutexprofile/-trace", len(keyCounts))
+		cliFatalf("profiling flags require a single key count (got %d): disable sweep keycounts or omit -cpuprofile/-allocsprofile/-checkpoint-cpuprofile/-blockprofile/-mutexprofile/-trace", len(keyCounts))
 	}
 
 	if strings.TrimSpace(*isolatedResultJSON) != "" {
@@ -1168,10 +1179,10 @@ func main() {
 		cfg.IsolateDBProcesses = false
 		run, err := runBenchmark(cfg)
 		if err != nil {
-			log.Fatalf("benchmark: %v", err)
+			cliFatalf("benchmark: %v", err)
 		}
 		if err := writeIsolatedBenchRunJSON(strings.TrimSpace(*isolatedResultJSON), run); err != nil {
-			log.Fatalf("isolated result: %v", err)
+			cliFatalf("isolated result: %v", err)
 		}
 		return
 	}
@@ -1183,7 +1194,7 @@ func main() {
 			cfg.Progress = false
 			run, err := executeBenchmarkRun(cfg)
 			if err != nil {
-				log.Fatalf("benchmark: %v", err)
+				cliFatalf("benchmark: %v", err)
 			}
 			hasArtifacts := maybeWriteBenchprofArtifacts(*profileDir, []BenchRun{run})
 			fmt.Print(renderMarkdownSingle(run))
@@ -1195,7 +1206,7 @@ func main() {
 
 		run, err := executeBenchmarkRun(cfg)
 		if err != nil {
-			log.Fatalf("benchmark: %v", err)
+			cliFatalf("benchmark: %v", err)
 		}
 		hasArtifacts := maybeWriteBenchprofArtifacts(*profileDir, []BenchRun{run})
 		printResultsTable(run.Instances, run.TestOrder, run.DisplayNames, run.Results)
@@ -1275,7 +1286,7 @@ func main() {
 	cfg.Progress = false
 	runs, err := runSweep(cfg, keyCounts)
 	if err != nil {
-		log.Fatalf("benchmark sweep: %v", err)
+		cliFatalf("benchmark sweep: %v", err)
 	}
 	hasArtifacts := maybeWriteBenchprofArtifacts(*profileDir, runs)
 
@@ -1350,7 +1361,7 @@ func main() {
 	case "markdown":
 		fmt.Print(renderMarkdownSweep(runs))
 	default:
-		log.Fatalf("unknown -format: %q", format)
+		cliFatalf("unknown -format: %q", format)
 	}
 	if hasArtifacts {
 		runBenchprof(*profileDir)
@@ -3181,6 +3192,17 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 }
 
 func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DBInstance, guard *benchGuard, onAbandonedSafeClose func()) (db kvstore.DB, inFlight bool, err error) {
+	return runDBOpenWithGuardAndCallbacks(label, dir, factory, inst, guard, onAbandonedSafeClose, nil)
+}
+
+func runDBOpenWithGuardAndCallbacks(
+	label, dir string,
+	factory DBFactory,
+	inst *DBInstance,
+	guard *benchGuard,
+	onAbandonedSafeClose func(),
+	onAbandonedCloseFailed func(),
+) (db kvstore.DB, inFlight bool, err error) {
 	if factory == nil {
 		return nil, false, fmt.Errorf("nil DB factory for %s", label)
 	}
@@ -3205,7 +3227,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 			if budget <= 0 {
 				budget = defaultOwnerBoundedCloseTimeout
 			}
-			closeErr := closeDBWrapperBoundedAndObserve(label, db, budget, onAbandonedSafeClose)
+			closeErr := closeDBWrapperBoundedAndObserveWithFailure(label, db, budget, onAbandonedSafeClose, onAbandonedCloseFailed)
 			return nil, closeErr != nil, errors.Join(gErr, closeErr)
 		}
 		return db, false, nil
@@ -3306,7 +3328,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 				if budget <= 0 {
 					budget = defaultOwnerBoundedCloseTimeout
 				}
-				_ = closeDBWrapperBoundedAndObserve(label, opened, budget, onAbandonedSafeClose)
+				_ = closeDBWrapperBoundedAndObserveWithFailure(label, opened, budget, onAbandonedSafeClose, onAbandonedCloseFailed)
 			}
 		}
 	}()
@@ -3317,7 +3339,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 			return nil, false, errors.Join(res.err, guard.Checkpoint())
 		}
 		if gErr := guard.Checkpoint(); gErr != nil {
-			closeErr := closeDBWrapperBoundedAndObserve(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose)
+			closeErr := closeDBWrapperBoundedAndObserveWithFailure(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose, onAbandonedCloseFailed)
 			return nil, closeErr != nil, errors.Join(gErr, closeErr)
 		}
 		return res.db, false, nil
@@ -3342,7 +3364,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 			if res.err != nil {
 				return nil, false, errors.Join(res.err, guard.Checkpoint())
 			}
-			closeErr := closeDBWrapperBoundedAndObserve(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose)
+			closeErr := closeDBWrapperBoundedAndObserveWithFailure(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose, onAbandonedCloseFailed)
 			gErr := guard.Checkpoint()
 			if gErr == nil {
 				gErr = fmt.Errorf("%s open timed out after %s", label, rem)
@@ -3530,7 +3552,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 		owner := &processUsageDBOwner{instance: inst, guard: guard}
 		owner.beginPendingOpen()
 		usageOwners = append(usageOwners, owner)
-		db, inFlight, err := runDBOpenWithGuardAndCleanup(name, dir, factory, inst, guard, owner.endSecondaryHandleClosedOK)
+		db, inFlight, err := runDBOpenWithGuardAndCallbacks(name, dir, factory, inst, guard, owner.endSecondaryHandleClosedOK, owner.endSecondaryHandleCloseFailed)
 		if err != nil {
 			if !inFlight {
 				owner.endSecondaryHandleClosedOK()
@@ -6554,27 +6576,36 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 		if testName == "batch_write_steady" {
 			// batch_write_steady includes cp.Checkpoint() inside its timed window and
 			// divides cfg.Keys by elapsed. When prior tests or preload writes ran
-			// without -checkpoint-between-tests, or when a between-test checkpoint was
-			// flush-only (-pebble-checkpoint-wait-compactions=false), settle prior
+			// without -checkpoint-between-tests, or when a between-test checkpoint did
+			// not settle background compactions, clear prior durability and/or
 			// background work in place before starting batch_write_steady's timer.
 			for instIdx, inst := range instances {
-				if !unsettledBackgroundSinceTest[instIdx] {
+				needPreSync := dirtySinceCheckpoint[instIdx]
+				needBgSettle := unsettledBackgroundSinceTest[instIdx]
+				if !needPreSync && !needBgSettle {
 					continue
 				}
 				if err := guard.Checkpoint(); err != nil {
 					return BenchRun{}, err
 				}
-				settled, err := preSettleBeforeBatchWriteSteady(inst, cfg.CheckpointSettleTimeout, guard)
+				settled, preSynced, err := preSettleBeforeBatchWriteSteadyWithState(inst, needPreSync, cfg.CheckpointSettleTimeout, guard)
 				if err != nil {
 					return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
+				}
+				if preSynced {
+					dirtySinceCheckpoint[instIdx] = false
 				}
 				if settled {
 					unsettledBackgroundSinceTest[instIdx] = false
 					if isTreeDBInstance(inst) {
 						dirtySinceCheckpoint[instIdx] = false
 					}
-				} else {
-					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
+				} else if needBgSettle {
+					if preSynced {
+						fmt.Fprintf(os.Stderr, "Note: %s pre-synced durability work before %s, but adapter does not settle background compactions in place; prior compactions may still overlap\n", inst.Name, testName)
+					} else {
+						fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
+					}
 				}
 			}
 		}
@@ -9695,7 +9726,7 @@ func suiteTreeDBCacheStatsAndCleanup(instances []*DBInstance, guard *benchGuard,
 			return "", fmt.Errorf("suite: reopen treedb for stats (%s): %w", item.orig.Name, fErr)
 		}
 		item.owner.beginSecondaryHandle()
-		db, inFlight, openErr := runDBOpenWithGuardAndCleanup(item.reopen.Name, item.reopen.Dir, factory, item.reopen, guard, item.owner.endSecondaryHandleClosedOK)
+		db, inFlight, openErr := runDBOpenWithGuardAndCallbacks(item.reopen.Name, item.reopen.Dir, factory, item.reopen, guard, item.owner.endSecondaryHandleClosedOK, item.owner.endSecondaryHandleCloseFailed)
 		if openErr != nil {
 			if !inFlight {
 				item.owner.endSecondaryHandleClosedOK()
@@ -10229,19 +10260,30 @@ type postCloseTreeDBRewriteHandle interface {
 }
 
 func closePostCloseRewriteHandleBounded(db postCloseTreeDBRewriteHandle, timeout time.Duration, onEventuallyClosedOK func()) error {
+	return closePostCloseRewriteHandleBoundedWithFailure(db, timeout, onEventuallyClosedOK, nil)
+}
+
+func closePostCloseRewriteHandleBoundedWithFailure(
+	db postCloseTreeDBRewriteHandle,
+	timeout time.Duration,
+	onEventuallyClosedOK func(),
+	onEventuallyCloseFailed func(),
+) error {
 	if db == nil {
 		if onEventuallyClosedOK != nil {
 			onEventuallyClosedOK()
 		}
 		return nil
 	}
-	return closeCloserBoundedAndObserve("treedb rewrite handle", db, timeout, onEventuallyClosedOK)
+	return closeCloserBoundedAndObserveWithFailure("treedb rewrite handle", db, timeout, onEventuallyClosedOK, onEventuallyCloseFailed)
 }
 
 func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard *benchGuard, owner *processUsageDBOwner) (rawCloseOK bool, err error) {
 	var onClosedOK func()
+	var onCloseFailed func()
 	if owner != nil {
 		onClosedOK = owner.endSecondaryHandleClosedOK
+		onCloseFailed = owner.endSecondaryHandleCloseFailed
 	}
 	if db == nil {
 		if onClosedOK != nil {
@@ -10251,8 +10293,12 @@ func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard
 	}
 	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
 		cErr := db.Close()
-		if cErr == nil && onClosedOK != nil {
-			onClosedOK()
+		if cErr == nil {
+			if onClosedOK != nil {
+				onClosedOK()
+			}
+		} else if onCloseFailed != nil {
+			onCloseFailed()
 		}
 		return cErr == nil, cErr
 	}
@@ -10269,7 +10315,7 @@ func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard
 				budget = rem
 			}
 		}
-		cErr := closePostCloseRewriteHandleBounded(db, budget, onClosedOK)
+		cErr := closePostCloseRewriteHandleBoundedWithFailure(db, budget, onClosedOK, onCloseFailed)
 		return cErr == nil, errors.Join(gErr, cErr)
 	}
 	if !guard.deadline.IsZero() {
@@ -10277,12 +10323,16 @@ func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard
 		if rem <= 0 {
 			rem = time.Nanosecond
 		}
-		cErr := closePostCloseRewriteHandleBounded(db, rem, onClosedOK)
+		cErr := closePostCloseRewriteHandleBoundedWithFailure(db, rem, onClosedOK, onCloseFailed)
 		return cErr == nil, errors.Join(cErr, guard.Checkpoint())
 	}
 	cErr := db.Close()
-	if cErr == nil && onClosedOK != nil {
-		onClosedOK()
+	if cErr == nil {
+		if onClosedOK != nil {
+			onClosedOK()
+		}
+	} else if onCloseFailed != nil {
+		onCloseFailed()
 	}
 	return cErr == nil, errors.Join(cErr, guard.Checkpoint())
 }
@@ -10405,8 +10455,10 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 			mu.Unlock()
 			if late {
 				var onClosedOK func()
+				var onCloseFailed func()
 				if owner != nil {
 					onClosedOK = owner.endSecondaryHandleClosedOK
+					onCloseFailed = owner.endSecondaryHandleCloseFailed
 				}
 				if opened == nil {
 					if onClosedOK != nil {
@@ -10417,7 +10469,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 					if budget <= 0 {
 						budget = defaultOwnerBoundedCloseTimeout
 					}
-					_ = closePostCloseRewriteHandleBounded(opened, budget, onClosedOK)
+					_ = closePostCloseRewriteHandleBoundedWithFailure(opened, budget, onClosedOK, onCloseFailed)
 				}
 			}
 		}()
@@ -10570,14 +10622,16 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 			mu.Unlock()
 			if late {
 				var onClosedOK func()
+				var onCloseFailed func()
 				if owner != nil {
 					onClosedOK = owner.endSecondaryHandleClosedOK
+					onCloseFailed = owner.endSecondaryHandleCloseFailed
 				}
 				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
 				if budget <= 0 {
 					budget = defaultOwnerBoundedCloseTimeout
 				}
-				_ = closePostCloseRewriteHandleBounded(db, budget, onClosedOK)
+				_ = closePostCloseRewriteHandleBoundedWithFailure(db, budget, onClosedOK, onCloseFailed)
 			}
 		}()
 		timer := time.NewTimer(rem)
@@ -10800,11 +10854,13 @@ func settleBenchInstancesWithGuard(instances []*DBInstance, owners []*processUsa
 			return err
 		}
 		var onAbandonedSafeClose func()
+		var onAbandonedCloseFailed func()
 		if owner != nil {
 			owner.beginSecondaryHandle()
 			onAbandonedSafeClose = owner.endSecondaryHandleClosedOK
+			onAbandonedCloseFailed = owner.endSecondaryHandleCloseFailed
 		}
-		newWrapper, inFlight, err := runDBOpenWithGuardAndCleanup(inst.Name, inst.Dir, factory, inst, guard, onAbandonedSafeClose)
+		newWrapper, inFlight, err := runDBOpenWithGuardAndCallbacks(inst.Name, inst.Dir, factory, inst, guard, onAbandonedSafeClose, onAbandonedCloseFailed)
 		if err != nil {
 			if owner != nil && !inFlight {
 				owner.endSecondaryHandleClosedOK()
@@ -10860,6 +10916,10 @@ type backgroundWorkSettler interface {
 	SettleBackgroundWork(timeout time.Duration) error
 }
 
+type inPlacePreSyncer interface {
+	PreSyncInPlaceWithTimeout(timeout time.Duration) error
+}
+
 type checkpointSettlementReporter interface {
 	CheckpointSettlesBackgroundWork() bool
 }
@@ -10894,18 +10954,28 @@ func checkpointFullySettlesInstance(inst *DBInstance) bool {
 // whose Checkpoint() closes and reopens the DB, discarding in-process caches)
 // are left untouched and reported as unsettled.
 func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, guard *benchGuard) (settled bool, err error) {
+	settled, _, err = preSettleBeforeBatchWriteSteadyWithState(inst, true, timeout, guard)
+	return settled, err
+}
+
+func preSettleBeforeBatchWriteSteadyWithState(
+	inst *DBInstance,
+	needPreSync bool,
+	timeout time.Duration,
+	guard *benchGuard,
+) (settled bool, preSynced bool, err error) {
 	if inst == nil || inst.Wrapper == nil {
-		return false, nil
+		return false, false, nil
 	}
 	settleTimeout := checkpointSettleTimeoutWithGuard(timeout, guard)
 	if settler, ok := inst.Wrapper.(backgroundWorkSettler); ok {
 		if err := settler.SettleBackgroundWork(settleTimeout); err != nil {
-			return false, errors.Join(err, guard.Checkpoint())
+			return false, false, errors.Join(err, guard.Checkpoint())
 		}
 		if err := guard.Checkpoint(); err != nil {
-			return false, err
+			return false, false, err
 		}
-		return true, nil
+		return true, false, nil
 	}
 	if isTreeDBInstance(inst) {
 		nowFn := time.Now
@@ -10926,39 +10996,58 @@ func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, gu
 
 		rem, err := remainingBudget()
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if _, _, err := waitForTreeDBQueueDrainInstanceWithClock(inst, rem, nowFn); err != nil {
-			return false, err
+			return false, false, err
 		}
 
 		rem, err = remainingBudget()
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if cp, ok := inst.Wrapper.(checkpointer); ok {
 			if bcp, ok := cp.(boundedCheckpointer); ok {
 				if err := bcp.CheckpointWithTimeout(rem); err != nil {
-					return false, errors.Join(err, guard.Checkpoint())
+					return false, false, errors.Join(err, guard.Checkpoint())
 				}
 			} else if err := runDBCheckpointWithGuard(cp, guard); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 
 		rem, err = remainingBudget()
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if _, _, err := waitForTreeDBQueueDrainInstanceWithClock(inst, rem, nowFn); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if _, err := remainingBudget(); err != nil {
-			return false, err
+			return false, false, err
 		}
-		return true, nil
+		return true, true, nil
 	}
-	return false, nil
+	if syncer, ok := inst.Wrapper.(inPlacePreSyncer); ok {
+		if needPreSync {
+			if err := guard.Checkpoint(); err != nil {
+				return false, false, err
+			}
+			settleTimeout = checkpointSettleTimeoutWithGuard(timeout, guard)
+			if err := syncer.PreSyncInPlaceWithTimeout(settleTimeout); err != nil {
+				return false, false, errors.Join(err, guard.Checkpoint())
+			}
+			if err := guard.Checkpoint(); err != nil {
+				return false, false, err
+			}
+			preSynced = true
+		}
+		if checkpointFullySettlesInstance(inst) {
+			return true, preSynced, nil
+		}
+		return false, preSynced, nil
+	}
+	return false, false, nil
 }
 
 func checkpointSettleTimeoutOrDefault(timeout time.Duration) time.Duration {

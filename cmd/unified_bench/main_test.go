@@ -8354,3 +8354,269 @@ func (h *ctxCheckingRewriteHandle) Close() error {
 	}
 	return nil
 }
+
+type inPlacePreSyncMockDB struct {
+	steadyCheckpointBatchDB
+	settlesCompactions bool
+	preSyncCalls       atomic.Int32
+}
+
+func (m *inPlacePreSyncMockDB) PreSyncInPlaceWithTimeout(timeout time.Duration) error {
+	if timeout <= 0 {
+		return errors.New("pre-sync timeout <= 0")
+	}
+	m.preSyncCalls.Add(1)
+	m.commitsSinceCheckpoint = 0
+	return nil
+}
+
+func (m *inPlacePreSyncMockDB) CheckpointSettlesBackgroundWork() bool {
+	return m.settlesCompactions
+}
+
+func TestPreSettleBeforeBatchWriteSteadyPreSyncsBadgerAndLMDBAndSkipsRedundantSyncAfterCheckpoint(t *testing.T) {
+	t.Run("badger_and_lmdb_pre_sync_without_checkpoint_between_tests", func(t *testing.T) {
+		var badgerCheckpoints atomic.Int32
+		badgerName := fmt.Sprintf("mock_badger_presync_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, badgerName, func(dir string) (kvstore.DB, error) {
+			raw, err := NewBadger(dir)
+			if err != nil {
+				return nil, err
+			}
+			bw := raw.(*BadgerWrapper)
+			origDB := bw.db
+			bw.checkpointHook = func() error {
+				badgerCheckpoints.Add(1)
+				return origDB.Sync()
+			}
+			return bw, nil
+		})
+
+		lmdbLike := &inPlacePreSyncMockDB{settlesCompactions: true}
+		lmdbName := fmt.Sprintf("mock_lmdb_presync_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, lmdbName, func(string) (kvstore.DB, error) {
+			return lmdbLike, nil
+		})
+
+		if _, err := runBenchmark(BenchConfig{
+			Keys:                   32,
+			ValueSize:              16,
+			BatchSize:              16,
+			CheckpointBetweenTests: false,
+			DBsArg:                 badgerName + "," + lmdbName,
+			TestsArg:               "sequential_write,batch_write_steady",
+			SeedUsed:               1,
+		}); err != nil {
+			t.Fatalf("runBenchmark without CheckpointBetweenTests: %v", err)
+		}
+		// Badger: 1 pre-sync before batch_write_steady + 1 final checkpoint inside batch_write_steady.
+		if got := badgerCheckpoints.Load(); got != 2 {
+			t.Fatalf("Badger sync/checkpoint calls=%d, want 2 (1 pre-sync + 1 inside batch_write_steady)", got)
+		}
+		// LMDB-like: 1 PreSyncInPlaceWithTimeout before batch_write_steady + 1 Checkpoint() inside batch_write_steady.
+		if got := lmdbLike.preSyncCalls.Load(); got != 1 {
+			t.Fatalf("LMDB-like preSyncCalls=%d, want 1", got)
+		}
+		if lmdbLike.checkpointCalls != 1 {
+			t.Fatalf("LMDB-like checkpointCalls=%d, want 1 (only inside batch_write_steady)", lmdbLike.checkpointCalls)
+		}
+
+		// Direct unit check on Badger's separate compaction state: PreSyncInPlaceWithTimeout
+		// clears durability debt (preSynced=true) while leaving background compaction
+		// state unsettled (settled=false).
+		bw := &BadgerWrapper{checkpointHook: func() error { return nil }}
+		settled, preSynced, err := preSettleBeforeBatchWriteSteadyWithState(&DBInstance{Name: "badger", Wrapper: bw}, true, time.Second, &benchGuard{})
+		if err != nil {
+			t.Fatalf("preSettleBeforeBatchWriteSteadyWithState(badger): %v", err)
+		}
+		if settled || !preSynced {
+			t.Fatalf("Badger (settled=%v, preSynced=%v), want (false, true)", settled, preSynced)
+		}
+	})
+
+	t.Run("no_redundant_pre_sync_after_explicit_checkpoint_between_tests", func(t *testing.T) {
+		var badgerCheckpoints atomic.Int32
+		badgerName := fmt.Sprintf("mock_badger_ckpt_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, badgerName, func(dir string) (kvstore.DB, error) {
+			raw, err := NewBadger(dir)
+			if err != nil {
+				return nil, err
+			}
+			bw := raw.(*BadgerWrapper)
+			origDB := bw.db
+			bw.checkpointHook = func() error {
+				badgerCheckpoints.Add(1)
+				return origDB.Sync()
+			}
+			return bw, nil
+		})
+
+		lmdbLike := &inPlacePreSyncMockDB{settlesCompactions: true}
+		lmdbName := fmt.Sprintf("mock_lmdb_ckpt_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, lmdbName, func(string) (kvstore.DB, error) {
+			return lmdbLike, nil
+		})
+
+		if _, err := runBenchmark(BenchConfig{
+			Keys:                   32,
+			ValueSize:              16,
+			BatchSize:              16,
+			CheckpointBetweenTests: true,
+			DBsArg:                 badgerName + "," + lmdbName,
+			TestsArg:               "sequential_write,batch_write_steady",
+			SeedUsed:               1,
+		}); err != nil {
+			t.Fatalf("runBenchmark with CheckpointBetweenTests: %v", err)
+		}
+		// CheckpointBetweenTests checkpoints before sequential_write (1), before batch_write_steady (2),
+		// batch_write_steady runs its internal checkpoint (3), and CheckpointBetweenTests runs After Run (4) —
+		// zero extra pre-sync!
+		if got := badgerCheckpoints.Load(); got != 4 {
+			t.Fatalf("Badger checkpoint calls with CheckpointBetweenTests=%d, want 4 (no redundant pre-sync)", got)
+		}
+		if got := lmdbLike.preSyncCalls.Load(); got != 0 {
+			t.Fatalf("LMDB-like preSyncCalls with CheckpointBetweenTests=%d, want 0", got)
+		}
+		if lmdbLike.checkpointCalls != 4 {
+			t.Fatalf("LMDB-like checkpointCalls with CheckpointBetweenTests=%d, want 4", lmdbLike.checkpointCalls)
+		}
+	})
+}
+
+func TestCLIDeferredDirCleanupDrainsWithinGraceAndReportsRetainedPathOnTimeout(t *testing.T) {
+	resetPendingDeferredDirCleanupsForTest()
+	t.Cleanup(resetPendingDeferredDirCleanupsForTest)
+
+	// 1. Safe close completes within the CLI grace period -> directory removed, nothing reported.
+	dir1, err := os.MkdirTemp("", "cli-deferred-clean-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp dir1: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir1) })
+	releaseClose1 := make(chan struct{})
+	var releaseOnce1 sync.Once
+	t.Cleanup(func() { releaseOnce1.Do(func() { close(releaseClose1) }) })
+
+	owner1 := &processUsageDBOwner{
+		instance: &DBInstance{
+			Name: "delayed_ok",
+			Dir:  dir1,
+			Wrapper: &blockingPlainCloseMockDB{
+				onClose: func() error {
+					<-releaseClose1
+					return nil
+				},
+			},
+			fallbackCloseWaitBudget: 15 * time.Millisecond,
+		},
+	}
+	if cleanupErr := owner1.cleanup(false); cleanupErr == nil {
+		t.Fatal("expected initial bounded cleanup to time out while Close blocked")
+	}
+	if _, statErr := os.Stat(dir1); statErr != nil {
+		t.Fatalf("expected dir1 retained before safe close confirmed, statErr=%v", statErr)
+	}
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		releaseOnce1.Do(func() { close(releaseClose1) })
+	}()
+	var report1 bytes.Buffer
+	drainPendingDeferredDirCleanups(500*time.Millisecond, &report1)
+	if _, statErr := os.Stat(dir1); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected dir1 removed within CLI grace after safe close, statErr=%v", statErr)
+	}
+	if report1.Len() != 0 {
+		t.Fatalf("unexpected retained-path report after clean deferred removal: %q", report1.String())
+	}
+
+	// 2. Cleanup remains pending past CLI grace -> directory retained (not removed) and path reported.
+	dir2, err := os.MkdirTemp("", "cli-deferred-pending-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp dir2: %v", err)
+	}
+	releaseClose2 := make(chan struct{})
+	var releaseOnce2 sync.Once
+	afterDrop2 := make(chan struct{})
+	t.Cleanup(func() {
+		releaseOnce2.Do(func() { close(releaseClose2) })
+		select {
+		case <-afterDrop2:
+		case <-time.After(2 * time.Second):
+		}
+		_ = os.RemoveAll(dir2)
+	})
+
+	owner2 := &processUsageDBOwner{
+		instance: &DBInstance{
+			Name: "still_pending",
+			Dir:  dir2,
+			Wrapper: &blockingPlainCloseMockDB{
+				onClose: func() error {
+					<-releaseClose2
+					return nil
+				},
+			},
+			fallbackCloseWaitBudget: 15 * time.Millisecond,
+		},
+		afterAsyncDropDir: func() {
+			close(afterDrop2)
+		},
+	}
+	if cleanupErr := owner2.cleanup(false); cleanupErr == nil {
+		t.Fatal("expected owner2 bounded cleanup to time out while Close blocked")
+	}
+	var report2 bytes.Buffer
+	drainPendingDeferredDirCleanups(30*time.Millisecond, &report2)
+	if _, statErr := os.Stat(dir2); statErr != nil {
+		t.Fatalf("expected dir2 retained when cleanup remained pending at CLI exit, statErr=%v", statErr)
+	}
+	if !strings.Contains(report2.String(), dir2) || !strings.Contains(report2.String(), "cleanup still pending at exit") {
+		t.Fatalf("report2=%q, want retained path %q and pending message", report2.String(), dir2)
+	}
+
+	// 3. Permanent close failure -> returns immediately without waiting for grace, retains dir, reports path.
+	dir3, err := os.MkdirTemp("", "cli-deferred-fail-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp dir3: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir3) })
+	owner3 := &processUsageDBOwner{
+		instance: &DBInstance{
+			Name: "failed_close",
+			Dir:  dir3,
+			Wrapper: &blockingPlainCloseMockDB{
+				onClose: func() error {
+					return errors.New("permanent close error")
+				},
+			},
+			fallbackCloseWaitBudget: 100 * time.Millisecond,
+		},
+	}
+	if cleanupErr := owner3.cleanup(false); cleanupErr == nil {
+		t.Fatal("expected owner3 cleanup to fail")
+	}
+	start3 := time.Now()
+	var report3 bytes.Buffer
+	drainPendingDeferredDirCleanups(2*time.Second, &report3)
+	if elapsed := time.Since(start3); elapsed > 500*time.Millisecond {
+		t.Fatalf("terminal close failure waited %s, want immediate return without burning grace", elapsed)
+	}
+	if _, statErr := os.Stat(dir3); statErr != nil {
+		t.Fatalf("expected dir3 retained after terminal close failure, statErr=%v", statErr)
+	}
+	if !strings.Contains(report3.String(), dir3) || !strings.Contains(report3.String(), "safe close not confirmed") {
+		t.Fatalf("report3=%q, want retained path %q and unconfirmed-close message", report3.String(), dir3)
+	}
+}
+
+type blockingPlainCloseMockDB struct {
+	fixedNameDB
+	onClose func() error
+}
+
+func (m *blockingPlainCloseMockDB) Close() error {
+	if m.onClose != nil {
+		return m.onClose()
+	}
+	return nil
+}

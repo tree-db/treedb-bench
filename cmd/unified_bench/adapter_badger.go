@@ -219,6 +219,14 @@ func (b *BadgerWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	})
 }
 
+func (b *BadgerWrapper) PreSyncInPlaceWithTimeout(timeout time.Duration) error {
+	return b.CheckpointWithTimeout(timeout)
+}
+
+func (b *BadgerWrapper) CheckpointSettlesBackgroundWork() bool {
+	return false
+}
+
 func (b *BadgerWrapper) Set(k, v []byte) error {
 	db, err := b.enterOp()
 	if err != nil {
