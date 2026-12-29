@@ -5141,6 +5141,65 @@ func TestBatchWriteSteadyFinalCheckpointBoundsTimeoutByBenchGuard(t *testing.T) 
 	}
 }
 
+func TestPeriodicCheckpointOutsideBatchWriteHonorsBenchGuard(t *testing.T) {
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	var sets int
+	db := &steadyBoundedCheckpointDB{
+		onCheckpoint: func(_ time.Duration) error {
+			nowUnixNs.Add(int64(2 * time.Second))
+			return nil
+		},
+	}
+	key := fmt.Sprintf("mock_seq_periodic_guard_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, key, func(_ string) (kvstore.DB, error) {
+		return &setHookBoundedCheckpointDB{
+			steadyBoundedCheckpointDB: db,
+			onSet: func() {
+				sets++
+				if sets == 4 {
+					nowUnixNs.Store(baseTime.Add(800 * time.Millisecond).UnixNano())
+				}
+			},
+		}, nil
+	})
+
+	_, err := runBenchmark(BenchConfig{
+		Keys:               16,
+		ValueSize:          8,
+		BatchSize:          8,
+		CheckpointEveryOps: 4,
+		DBsArg:             key,
+		TestsArg:           "sequential_write",
+		MaxWall:            time.Second,
+		guardNow:           fakeNow,
+		SeedUsed:           1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "max-wall exceeded") {
+		t.Fatalf("expected periodic checkpoint in sequential_write to honor MaxWall guard, got %v", err)
+	}
+	if len(db.boundedTimeouts) != 1 || db.boundedTimeouts[0] != 200*time.Millisecond {
+		t.Fatalf("boundedTimeouts=%v, want [200ms] remaining guard budget", db.boundedTimeouts)
+	}
+}
+
+type setHookBoundedCheckpointDB struct {
+	*steadyBoundedCheckpointDB
+	onSet func()
+}
+
+func (d *setHookBoundedCheckpointDB) Set(k, v []byte) error {
+	if d.onSet != nil {
+		d.onSet()
+	}
+	return d.steadyBoundedCheckpointDB.Set(k, v)
+}
+
 type panicOnSecondCloseDB struct {
 	steadyCheckpointBatchDB
 	closed  bool

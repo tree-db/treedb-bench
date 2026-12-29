@@ -264,3 +264,18 @@ func TestLevelDBCheckpointReopenAndCloseFailureLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestLevelDBParallelWritesWithPeriodicCheckpoints(t *testing.T) {
+	if _, err := runBenchmark(BenchConfig{
+		Keys:               128,
+		ValueSize:          16,
+		BatchSize:          16,
+		WriteWorkers:       4,
+		CheckpointEveryOps: 16,
+		DBsArg:             "leveldb",
+		TestsArg:           "random_write_parallel",
+		SeedUsed:           1,
+	}); err != nil {
+		t.Fatalf("LevelDB random_write_parallel with periodic checkpoints failed: %v", err)
+	}
+}

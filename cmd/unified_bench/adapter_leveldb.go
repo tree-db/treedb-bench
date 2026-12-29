@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"sync"
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/filter"
@@ -36,7 +37,7 @@ var (
 var leveldbSyncWriteOpts = &opt.WriteOptions{Sync: true}
 
 type LevelDBBatch struct {
-	db        *leveldb.DB
+	wrapper   *LevelDBWrapper
 	writeOpts *opt.WriteOptions
 	batch     leveldb.Batch
 	pointOps  int
@@ -96,24 +97,32 @@ func (b *LevelDBBatch) Close() error {
 }
 
 func (b *LevelDBBatch) commit(writeOpts *opt.WriteOptions) error {
+	if b == nil || b.wrapper == nil {
+		return leveldb.ErrClosed
+	}
+	b.wrapper.mu.RLock()
+	defer b.wrapper.mu.RUnlock()
+	if b.wrapper.db == nil {
+		return leveldb.ErrClosed
+	}
 	if len(b.ranges) == 0 {
-		return b.db.Write(&b.batch, writeOpts)
+		return b.wrapper.db.Write(&b.batch, writeOpts)
 	}
 	var batch leveldb.Batch
 	for _, r := range b.ranges {
-		if err := b.appendDeleteRangeOps(&batch, r.start, r.limit); err != nil {
+		if err := b.appendDeleteRangeOpsLocked(&batch, r.start, r.limit); err != nil {
 			return err
 		}
 	}
-	return b.db.Write(&batch, writeOpts)
+	return b.wrapper.db.Write(&batch, writeOpts)
 }
 
-func (b *LevelDBBatch) appendDeleteRangeOps(batch *leveldb.Batch, start, end []byte) error {
+func (b *LevelDBBatch) appendDeleteRangeOpsLocked(batch *leveldb.Batch, start, end []byte) error {
 	var slice *util.Range
 	if start != nil || end != nil {
 		slice = &util.Range{Start: start, Limit: end}
 	}
-	it := b.db.NewIterator(slice, nil)
+	it := b.wrapper.db.NewIterator(slice, nil)
 	defer it.Release()
 	for ok := it.First(); ok; ok = it.Next() {
 		batch.Delete(append([]byte(nil), it.Key()...))
@@ -125,8 +134,10 @@ func (b *LevelDBBatch) appendDeleteRangeOps(batch *leveldb.Batch, start, end []b
 }
 
 type LevelDBIterator struct {
-	it      iterator.Iterator
-	reverse bool
+	it          iterator.Iterator
+	reverse     bool
+	releaseLock func()
+	closeOnce   sync.Once
 }
 
 func (i *LevelDBIterator) Valid() bool { return i.it.Valid() }
@@ -145,10 +156,19 @@ func (i *LevelDBIterator) KeyCopy(dst []byte) []byte {
 func (i *LevelDBIterator) ValueCopy(dst []byte) []byte {
 	return append(dst, i.Value()...)
 }
-func (i *LevelDBIterator) Close() error { i.it.Release(); return nil }
+func (i *LevelDBIterator) Close() error {
+	i.closeOnce.Do(func() {
+		i.it.Release()
+		if i.releaseLock != nil {
+			i.releaseLock()
+		}
+	})
+	return nil
+}
 func (i *LevelDBIterator) Error() error { return i.it.Error() }
 
 type LevelDBWrapper struct {
+	mu          sync.RWMutex
 	db          *leveldb.DB
 	dir         string
 	name        string
@@ -162,7 +182,9 @@ type LevelDBWrapper struct {
 }
 
 type levelDBReadSnapshot struct {
-	snap *leveldb.Snapshot
+	snap        *leveldb.Snapshot
+	releaseLock func()
+	closeOnce   sync.Once
 }
 
 func (s *levelDBReadSnapshot) Get(key []byte) ([]byte, error) {
@@ -191,11 +213,18 @@ func (s *levelDBReadSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
 }
 
 func (s *levelDBReadSnapshot) Close() error {
-	if s == nil || s.snap == nil {
+	if s == nil {
 		return nil
 	}
-	s.snap.Release()
-	s.snap = nil
+	s.closeOnce.Do(func() {
+		if s.snap != nil {
+			s.snap.Release()
+			s.snap = nil
+		}
+		if s.releaseLock != nil {
+			s.releaseLock()
+		}
+	})
 	return nil
 }
 
@@ -251,32 +280,54 @@ func (l *LevelDBWrapper) Name() string {
 	return "LevelDB"
 }
 func (l *LevelDBWrapper) Set(k, v []byte) error {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return leveldb.ErrClosed
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.db == nil {
 		return leveldb.ErrClosed
 	}
 	return l.db.Put(k, v, l.writeOpts)
 }
 func (l *LevelDBWrapper) Get(k []byte) ([]byte, error) {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return nil, leveldb.ErrClosed
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.db == nil {
 		return nil, leveldb.ErrClosed
 	}
 	return l.db.Get(k, nil)
 }
 func (l *LevelDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return nil, leveldb.ErrClosed
+	}
+	l.mu.RLock()
+	if l.db == nil {
+		l.mu.RUnlock()
 		return nil, leveldb.ErrClosed
 	}
 	snap, err := l.db.GetSnapshot()
 	if err != nil {
+		l.mu.RUnlock()
 		return nil, err
 	}
 	if snap == nil {
+		l.mu.RUnlock()
 		return nil, errors.New("leveldb: GetSnapshot returned nil without error")
 	}
-	return &levelDBReadSnapshot{snap: snap}, nil
+	return &levelDBReadSnapshot{snap: snap, releaseLock: l.mu.RUnlock}, nil
 }
 func (l *LevelDBWrapper) GetMany(keys [][]byte) ([][]byte, error) {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return nil, leveldb.ErrClosed
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.db == nil {
 		return nil, leveldb.ErrClosed
 	}
 	out := make([][]byte, len(keys))
@@ -302,7 +353,12 @@ func (l *LevelDBWrapper) GetMany(keys [][]byte) ([][]byte, error) {
 	return out, nil
 }
 func (l *LevelDBWrapper) Delete(k []byte) error {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return leveldb.ErrClosed
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.db == nil {
 		return leveldb.ErrClosed
 	}
 	return l.db.Delete(k, l.writeOpts)
@@ -310,10 +366,7 @@ func (l *LevelDBWrapper) Delete(k []byte) error {
 func (l *LevelDBWrapper) RangeDeleteMode() string {
 	return kvstore.RangeDeleteModeFallbackIteratorDelete
 }
-func (l *LevelDBWrapper) closeDB() error {
-	if l == nil {
-		return nil
-	}
+func (l *LevelDBWrapper) closeDBLocked() error {
 	if l.closeFailed {
 		return l.closeErr
 	}
@@ -332,18 +385,27 @@ func (l *LevelDBWrapper) closeDB() error {
 	l.db = nil
 	return nil
 }
-func (l *LevelDBWrapper) Close() error { return l.closeDB() }
+func (l *LevelDBWrapper) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closeDBLocked()
+}
 func (l *LevelDBWrapper) Checkpoint() error {
 	if l == nil {
 		return nil
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.closeFailed {
 		return l.closeErr
 	}
 	if l.db == nil {
 		return nil
 	}
-	if err := l.closeDB(); err != nil {
+	if err := l.closeDBLocked(); err != nil {
 		return err
 	}
 	openFn := l.openFn
@@ -359,7 +421,12 @@ func (l *LevelDBWrapper) Checkpoint() error {
 }
 
 func (l *LevelDBWrapper) CompactStorage(ctx context.Context) error {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return kvstore.ErrUnsupported
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.db == nil {
 		return kvstore.ErrUnsupported
 	}
 	if ctx != nil {
@@ -373,7 +440,12 @@ func (l *LevelDBWrapper) CompactStorage(ctx context.Context) error {
 var _ kvstore.Compactor = (*LevelDBWrapper)(nil)
 
 func (l *LevelDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return nil, leveldb.ErrClosed
+	}
+	l.mu.RLock()
+	if l.db == nil {
+		l.mu.RUnlock()
 		return nil, leveldb.ErrClosed
 	}
 	var slice *util.Range
@@ -382,10 +454,15 @@ func (l *LevelDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	}
 	it := l.db.NewIterator(slice, nil)
 	it.First()
-	return &LevelDBIterator{it: it, reverse: false}, nil
+	return &LevelDBIterator{it: it, reverse: false, releaseLock: l.mu.RUnlock}, nil
 }
 func (l *LevelDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
-	if l == nil || l.db == nil {
+	if l == nil {
+		return nil, leveldb.ErrClosed
+	}
+	l.mu.RLock()
+	if l.db == nil {
+		l.mu.RUnlock()
 		return nil, leveldb.ErrClosed
 	}
 	var slice *util.Range
@@ -405,13 +482,19 @@ func (l *LevelDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, e
 			it.Last()
 		}
 	}
-	return &LevelDBIterator{it: it, reverse: true}, nil
+	return &LevelDBIterator{it: it, reverse: true, releaseLock: l.mu.RUnlock}, nil
 }
 func (l *LevelDBWrapper) NewBatch() (kvstore.Batch, error) {
-	if l == nil || l.db == nil {
+	if l == nil {
 		return nil, leveldb.ErrClosed
 	}
-	return &LevelDBBatch{db: l.db, writeOpts: l.writeOpts}, nil
+	l.mu.RLock()
+	closed := l.db == nil
+	l.mu.RUnlock()
+	if closed {
+		return nil, leveldb.ErrClosed
+	}
+	return &LevelDBBatch{wrapper: l, writeOpts: l.writeOpts}, nil
 }
 
 func verifyRangeIteration(db kvstore.DB, rs kvstore.RangeScanner, prefix []byte, n int) (retErr error) {

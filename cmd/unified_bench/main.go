@@ -2584,11 +2584,7 @@ type periodicCheckpoint struct {
 	bytes int64
 }
 
-func newPeriodicCheckpoint(cfg BenchConfig) *periodicCheckpoint {
-	return newPeriodicCheckpointWithGuard(cfg, nil)
-}
-
-func newPeriodicCheckpointWithGuard(cfg BenchConfig, guard *benchGuard) *periodicCheckpoint {
+func newPeriodicCheckpoint(cfg BenchConfig, guard *benchGuard) *periodicCheckpoint {
 	if cfg.CheckpointEveryOps <= 0 && cfg.CheckpointEveryBytes <= 0 {
 		return nil
 	}
@@ -3312,7 +3308,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 		start := time.Now()
-		pc := newPeriodicCheckpointWithGuard(cfg, guard)
+		pc := newPeriodicCheckpoint(cfg, guard)
 		if steady && pc == nil && cfg.BatchWriteSteadyCheckpointBytes > 0 {
 			pc = &periodicCheckpoint{everyBytes: cfg.BatchWriteSteadyCheckpointBytes, guard: guard}
 		}
@@ -3508,7 +3504,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 		if cp, ok := db.(checkpointer); ok {
-			if err := cp.Checkpoint(); err != nil {
+			if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 				return fmt.Errorf("load checkpoint: %w", err)
 			}
 		}
@@ -3615,7 +3611,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return math.NaN(), nil
 		}
 		mode := batchDeleteRangeMode(db)
-		pc := newPeriodicCheckpoint(cfg)
+		pc := newPeriodicCheckpoint(cfg, guard)
 		var startBuf, endBuf [maxBenchKeyBytes]byte
 		start := time.Now()
 		deletedRanges := 0
@@ -3851,7 +3847,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("sequential_write values: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var k [maxBenchKeyBytes]byte
 			var valBuf []byte
 			if valSrc.unique && cfg.ValueSize > 0 {
@@ -3880,7 +3876,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("random_write values: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var k [maxBenchKeyBytes]byte
 			var valBuf []byte
 			if valSrc.unique && cfg.ValueSize > 0 {
@@ -3917,7 +3913,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					valBuf = make([]byte, cfg.ValueSize)
 				}
 				rng := rand.New(rand.NewSource(cfg.SeedUsed))
-				pc := newPeriodicCheckpoint(cfg)
+				pc := newPeriodicCheckpoint(cfg, guard)
 				var k [maxBenchKeyBytes]byte
 				for i := 0; i < cfg.Keys; i++ {
 					if i&8191 == 0 {
@@ -3945,7 +3941,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			rem := total % workers
 
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var pcMu sync.Mutex
 
 			var stop atomic.Bool
@@ -4029,7 +4025,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("dataset_write_random: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			perOpBytes := int64(datasetKeySize + cfg.ValueSize)
 			for i := 0; i < len(datasetRandomKeys); i++ {
 				if i&8191 == 0 {
@@ -4051,7 +4047,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("dataset_write_sorted: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			perOpBytes := int64(datasetKeySize + cfg.ValueSize)
 			for i := 0; i < len(datasetSortedKeys); i++ {
 				if i&8191 == 0 {
@@ -4146,7 +4142,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				batchSetValSlab = make([]byte, batchSize*cfg.ValueSize)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			valPos := uint64(0)
 
 			for i := 0; i < total; i += batchSize {
@@ -4248,7 +4244,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			allKeys := packedBenchKeys{data: allKeysData, ends: allKeysEnds}
 			// Reset timer to exclude setup
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -4300,7 +4296,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("batch_small_seq values: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			total := cfg.Keys
 			batchSize := 100 // Pathological: small enough to hurt if not buffered, sequential to trigger streaming
 			var k [maxBenchKeyBytes]byte
@@ -4360,7 +4356,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return 0, fmt.Errorf("update_fork_choice values: %w", err)
 			}
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
 			if batchSize <= 0 {
@@ -4458,7 +4454,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return 0, fmt.Errorf("dataset_update_fork_choice values: %w", err)
 			}
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			perOpBytes := int64(datasetKeySize + cfg.ValueSize)
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
@@ -4564,7 +4560,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		},
 		"random_delete": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var k [maxBenchKeyBytes]byte
 			for i := 0; i < cfg.Keys; i++ {
 				if i&8191 == 0 {
@@ -6158,7 +6154,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 
 			start := time.Now()
-			checkpointErr := cp.Checkpoint()
+			checkpointErr := runDBCheckpointWithGuard(cp, guard)
 			elapsed := time.Since(start)
 
 			if checkpointCPUFile != nil {
@@ -9508,7 +9504,7 @@ func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, gu
 		if !ok {
 			return true, nil
 		}
-		if err := cp.Checkpoint(); err != nil {
+		if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 			return false, err
 		}
 		settleTimeout = checkpointSettleTimeoutWithGuard(timeout, guard)

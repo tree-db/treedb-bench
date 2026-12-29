@@ -1,10 +1,15 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 func TestWaitCompactionsTwoConsecutiveIdleSamples(t *testing.T) {
@@ -221,4 +226,84 @@ func TestSettlePebbleBackgroundWorkAppliesDeadlineToBlockingAsyncFlushStartupAnd
 	if _, lateErr := wrapper.startTrackedAsyncFlush(); lateErr == nil {
 		t.Fatalf("expected startTrackedAsyncFlush after Close to fail")
 	}
+}
+
+func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T) {
+	startupEntered := make(chan struct{})
+	releaseStartup := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseStartup) })
+	})
+
+	var openedDir string
+	key := fmt.Sprintf("mock_pebble_blocked_startup_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+		openedDir = dir
+		raw, err := NewPebble(dir)
+		if err != nil {
+			return nil, err
+		}
+		pw := raw.(*PebbleWrapper)
+		pw.closeWaitTimeout = 15 * time.Millisecond
+		pw.asyncFlushHook = func() (<-chan struct{}, error) {
+			close(startupEntered)
+			<-releaseStartup
+			return nil, nil
+		}
+		return pw, nil
+	})
+
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := runBenchmark(BenchConfig{
+			Keys:      16,
+			ValueSize: 8,
+			BatchSize: 8,
+			DBsArg:    key,
+			TestsArg:  "batch_write_steady",
+			KeepDir:   false,
+			MaxWall:   20 * time.Millisecond,
+			guardNow:  fakeNow,
+			SeedUsed:  1,
+		})
+		done <- err
+	}()
+
+	<-startupEntered
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "flush timed out") || !strings.Contains(err.Error(), "close timed out") {
+			t.Fatalf("expected joined flush + close timeout error while startup stayed blocked, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runBenchmark hung waiting for permanently blocked AsyncFlush startup")
+	}
+
+	// Directory must be retained while Pebble's close was deferred due to in-flight startup.
+	if _, statErr := os.Stat(openedDir); statErr != nil {
+		t.Fatalf("expected Pebble directory retained while in-flight startup prevented Close, statErr=%v", statErr)
+	}
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseStartup) })
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			wrapperClosed := false
+			// Allow the deferred lateCloseDB.Close() to release locks before RemoveAll.
+			if err := os.RemoveAll(openedDir); err == nil {
+				wrapperClosed = true
+			}
+			if wrapperClosed {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 }
