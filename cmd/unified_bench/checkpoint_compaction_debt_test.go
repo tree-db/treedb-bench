@@ -94,12 +94,18 @@ func registerTempHiddenDB(t *testing.T, name string, factory DBFactory) {
 	t.Helper()
 	norm := normalizeDBNameForLookup(name)
 	prev, hadPrev := dbFactories[norm]
+	prevPrep, hadPrevPrep := dbOpenPreparers[norm]
 	RegisterHiddenDB(norm, factory)
 	t.Cleanup(func() {
 		if hadPrev {
 			dbFactories[norm] = prev
 		} else {
 			delete(dbFactories, norm)
+		}
+		if hadPrevPrep {
+			dbOpenPreparers[norm] = prevPrep
+		} else {
+			delete(dbOpenPreparers, norm)
 		}
 	})
 }

@@ -12,9 +12,9 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
-	"github.com/tree-db/treedb-bench/kvstore"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/storage"
+	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 func TestComparatorWriteDurability(t *testing.T) {
@@ -84,15 +84,42 @@ func TestComparatorWriteDurability(t *testing.T) {
 						requireComparatorOK(t, "close original LevelDB handle", wrapper.Close())
 						journal = &levelDBObservedStorage{Storage: storage.NewMemStorage()}
 						t.Cleanup(func() { requireComparatorOK(t, "close test storage", journal.Close()) })
-						wrapper.db, err = leveldb.Open(journal, leveldbBenchOptions(wrapper.compression))
-						requireComparatorOK(t, "open observed LevelDB", err)
+						observedDB, openErr := leveldb.Open(journal, leveldbBenchOptions(wrapper.compression))
+						requireComparatorOK(t, "open observed LevelDB", openErr)
+						db = &LevelDBWrapper{
+							db:          observedDB,
+							name:        wrapper.name,
+							compression: wrapper.compression,
+							writeOpts:   wrapper.writeOpts,
+						}
 						syncs = &journal.syncs
 					case *PebbleWrapper:
 						pointSync = tc.pebblePoint
 						requireComparatorOK(t, "close original Pebble handle", wrapper.Close())
 						fs := &pebbleObservedFS{FS: vfs.NewMem()}
-						wrapper.db, err = pebble.Open("db", &pebble.Options{FS: fs})
-						requireComparatorOK(t, "open observed Pebble", err)
+						idleNotifyCh := make(chan struct{}, 1)
+						notifyIdle := func() {
+							select {
+							case idleNotifyCh <- struct{}{}:
+							default:
+							}
+						}
+						observedDB, openErr := pebble.Open("db", &pebble.Options{
+							FS: fs,
+							EventListener: &pebble.EventListener{
+								FlushBegin:      func(pebble.FlushInfo) { notifyIdle() },
+								FlushEnd:        func(pebble.FlushInfo) { notifyIdle() },
+								CompactionBegin: func(pebble.CompactionInfo) { notifyIdle() },
+								CompactionEnd:   func(pebble.CompactionInfo) { notifyIdle() },
+							},
+						})
+						requireComparatorOK(t, "open observed Pebble", openErr)
+						db = &PebbleWrapper{
+							db:             observedDB,
+							pointWriteOpts: wrapper.pointWriteOpts,
+							batchWriteOpts: wrapper.batchWriteOpts,
+							idleNotifyCh:   idleNotifyCh,
+						}
 						syncs = &fs.syncs
 					}
 					t.Cleanup(func() { requireComparatorOK(t, "close adapter", db.Close()) })

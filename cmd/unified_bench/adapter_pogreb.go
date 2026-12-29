@@ -13,36 +13,27 @@ var (
 )
 
 func init() {
-	RegisterDB("pogreb", NewPogreb)
+	RegisterPreparedDB("pogreb", preparePogrebOpen)
 }
 
 type PogrebWrapper struct {
 	db *pogreb.DB
 }
 
+func preparePogrebOpen(dir string) (DBPreparedOpen, error) {
+	noSync := *pogrebNoSync
+	return func() (kvstore.DB, error) {
+		return openPogrebWithOptions(dir, noSync)
+	}, nil
+}
+
 func NewPogreb(dir string) (kvstore.DB, error) {
-	// pogreb doesn't expose many options for sync control in Put, but has BackgroundSync in Options.
-	opts := &pogreb.Options{
-		BackgroundSyncInterval: 0, // default
-	}
-	if *pogrebNoSync {
-		// If we want less durability, we might set BackgroundSyncInterval to something non-zero
-		// But Pogreb's Put is typically WAL-based or mmap based?
-		// Pogreb docs say: "fsync is called on every Put unless BackgroundSyncInterval is set."
-		opts.BackgroundSyncInterval = -1 // Wait, -1 means disabled? 0 is disabled (fsync every write).
-		// Actually typical usage:
-		// "If BackgroundSyncInterval is greater than 0, the DB will sync changes to disk periodically."
-		opts.BackgroundSyncInterval = 500 // ms? No, it's a Duration usually, but here it's time.Duration?
-		// In pogreb source options.go: BackgroundSyncInterval time.Duration.
-		// So let's just assume we can pass a value.
-	}
+	return openPogrebWithOptions(dir, *pogrebNoSync)
+}
 
-	// Re-checking pogreb options:
-	// type Options struct { BackgroundSyncInterval time.Duration }
-	// If 0, Put calls fsync.
-
+func openPogrebWithOptions(dir string, noSync bool) (kvstore.DB, error) {
 	realOpts := &pogreb.Options{}
-	if *pogrebNoSync {
+	if noSync {
 		realOpts.BackgroundSyncInterval = 1 * time.Second
 	}
 

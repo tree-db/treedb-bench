@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-bench/kvstore"
 )
@@ -74,8 +75,14 @@ func TestRocksDBOwnedSnapshotsAndDurability(t *testing.T) {
 	if err = r.SetSync(key, []byte("new")); err != nil {
 		t.Fatal(err)
 	}
+	if r.CheckpointSettlesBackgroundWork() {
+		t.Fatalf("RocksDB CheckpointSettlesBackgroundWork() = true, want false for flush-only checkpoint")
+	}
 	if err = r.Checkpoint(); err != nil {
 		t.Fatal(err)
+	}
+	if err = r.SettleBackgroundWork(time.Second); err != nil {
+		t.Fatalf("RocksDB SettleBackgroundWork: %v", err)
 	}
 	got, err = s.Get(key)
 	if err != nil || !bytes.Equal(got, want) {

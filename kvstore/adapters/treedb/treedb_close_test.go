@@ -6,10 +6,14 @@ import (
 	"math"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedb "treedb.dev"
 )
 
 func TestAdapterGetAfterCloseDoesNotError(t *testing.T) {
@@ -375,5 +379,277 @@ func TestAdapterSetReadWorkers_ClampsAndNormalizes(t *testing.T) {
 	adapter.SetReadWorkers(int(overMax))
 	if got := adapter.readWorkers.Load(); got != math.MaxInt32 {
 		t.Fatalf("expected clamped readWorkers=%d got=%d", math.MaxInt32, got)
+	}
+}
+
+func TestAdapterCheckpointWithTimeoutDoesNotRaceClose(t *testing.T) {
+	ckptEntered := make(chan struct{})
+	releaseCkpt := make(chan struct{})
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var releaseCkptOnce, releaseCloseOnce sync.Once
+	t.Cleanup(func() {
+		releaseCkptOnce.Do(func() { close(releaseCkpt) })
+		releaseCloseOnce.Do(func() { close(releaseClose) })
+	})
+
+	var ckptActive atomic.Bool
+	var racedWithCkpt atomic.Bool
+	var lateClosed atomic.Bool
+
+	adapter := &DB{
+		CloseWaitTimeout: 15 * time.Millisecond,
+		CheckpointHook: func(*treedb.DB) error {
+			ckptActive.Store(true)
+			close(ckptEntered)
+			<-releaseCkpt
+			ckptActive.Store(false)
+			return nil
+		},
+		CloseHook: func(*treedb.DB) error {
+			if ckptActive.Load() {
+				racedWithCkpt.Store(true)
+			}
+			close(closeEntered)
+			<-releaseClose
+			lateClosed.Store(true)
+			return nil
+		},
+	}
+
+	// Launch a plain Checkpoint in a goroutine to verify finishing Checkpoint
+	// returns promptly without blocking on the deferred underlying CloseHook.
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- adapter.Checkpoint()
+	}()
+	<-ckptEntered
+
+	// Bounded CloseWithTimeout must time out while Checkpoint is active without
+	// invoking CloseHook.
+	closeErr := adapter.CloseWithTimeout(15 * time.Millisecond)
+	if closeErr == nil || !strings.Contains(closeErr.Error(), "close timed out") {
+		t.Fatalf("expected bounded CloseWithTimeout timeout while Checkpoint still running, got %v", closeErr)
+	}
+	if lateClosed.Load() {
+		t.Fatalf("CloseHook ran while Checkpoint was still in flight")
+	}
+
+	// Concurrent synchronous Close() must wait until underlying shutdown finishes
+	// rather than returning nil while shutdown is still pending.
+	syncCloseDone := make(chan error, 1)
+	go func() {
+		syncCloseDone <- adapter.Close()
+	}()
+	select {
+	case earlyErr := <-syncCloseDone:
+		t.Fatalf("synchronous Close returned early while Checkpoint was still in flight: %v", earlyErr)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	// Unblock Checkpoint: Checkpoint() must return promptly even while CloseHook
+	// is still blocked on releaseClose (go lateCloseFn() runs asynchronously).
+	releaseCkptOnce.Do(func() { close(releaseCkpt) })
+	<-closeEntered
+	select {
+	case ckptErr := <-ckptDone:
+		if ckptErr != nil {
+			t.Fatalf("Checkpoint err=%v, want nil", ckptErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("finishing Checkpoint blocked waiting for deferred CloseHook")
+	}
+
+	releaseCloseOnce.Do(func() { close(releaseClose) })
+	if syncErr := <-syncCloseDone; syncErr != nil {
+		t.Fatalf("synchronous Close err=%v, want nil", syncErr)
+	}
+	if !lateClosed.Load() {
+		t.Fatalf("expected deferred CloseHook to finish")
+	}
+	if racedWithCkpt.Load() {
+		t.Fatalf("CloseHook overlapped with in-flight CheckpointHook")
+	}
+}
+
+func TestAdapterQueuePendingAndStatsWithTimeoutTrackInFlightOpAgainstClose(t *testing.T) {
+	statsEntered := make(chan struct{})
+	releaseStats := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseStats) })
+	})
+
+	var statsActive atomic.Bool
+	var racedWithStats atomic.Bool
+	var closed atomic.Bool
+
+	adapter := &DB{
+		CloseWaitTimeout: 15 * time.Millisecond,
+		StatsHook: func(*treedb.DB) map[string]string {
+			statsActive.Store(true)
+			close(statsEntered)
+			<-releaseStats
+			statsActive.Store(false)
+			return map[string]string{"treedb.cache.queue_len": "0"}
+		},
+		CloseHook: func(*treedb.DB) error {
+			if statsActive.Load() {
+				racedWithStats.Store(true)
+			}
+			closed.Store(true)
+			return nil
+		},
+	}
+
+	_, err := adapter.TreeDBQueuePendingWithTimeout(15 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected TreeDBQueuePendingWithTimeout timeout, got %v", err)
+	}
+	<-statsEntered
+
+	closeErr := adapter.CloseWithTimeout(15 * time.Millisecond)
+	if closeErr == nil || !strings.Contains(closeErr.Error(), "close timed out") {
+		t.Fatalf("expected CloseWithTimeout to wait and time out while stats sample is still active, got %v", closeErr)
+	}
+	if closed.Load() {
+		t.Fatalf("CloseHook ran while blocked StatsHook was still active")
+	}
+
+	releaseOnce.Do(func() { close(releaseStats) })
+	if syncErr := adapter.Close(); syncErr != nil {
+		t.Fatalf("synchronous Close after releasing StatsHook failed: %v", syncErr)
+	}
+	if !closed.Load() {
+		t.Fatalf("expected CloseHook to run once StatsHook completed")
+	}
+	if racedWithStats.Load() {
+		t.Fatalf("CloseHook overlapped with in-flight StatsHook")
+	}
+}
+
+func TestAdapterBoundedWorkersCancelWhenUnstartedBeforeTimeout(t *testing.T) {
+	var ckptCalls atomic.Int32
+	var statsCalls atomic.Int32
+	var queueCalls atomic.Int32
+	var closeCalls atomic.Int32
+
+	adapter := &DB{
+		CloseWaitTimeout: 50 * time.Millisecond,
+		CheckpointHook: func(*treedb.DB) error {
+			ckptCalls.Add(1)
+			return nil
+		},
+		StatsHook: func(*treedb.DB) map[string]string {
+			statsCalls.Add(1)
+			return map[string]string{"treedb.cache.queue_len": "1"}
+		},
+		QueuePendingHook: func(*treedb.DB) (bool, error) {
+			queueCalls.Add(1)
+			return true, nil
+		},
+		CloseHook: func(*treedb.DB) error {
+			closeCalls.Add(1)
+			return nil
+		},
+	}
+
+	// Hold closeMu across all three timeout expirations to simulate workers
+	// delayed by scheduling or blocked on closeMu until their deadlines pass.
+	adapter.closeMu.Lock()
+	var unlocked atomic.Bool
+	t.Cleanup(func() {
+		if unlocked.CompareAndSwap(false, true) {
+			adapter.closeMu.Unlock()
+		}
+	})
+
+	if err := adapter.CheckpointWithTimeout(15 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected CheckpointWithTimeout timeout while closeMu held, got %v", err)
+	}
+	if _, err := adapter.StatsWithTimeout(15 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected StatsWithTimeout timeout while closeMu held, got %v", err)
+	}
+	if _, err := adapter.TreeDBQueuePendingWithTimeout(15 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected TreeDBQueuePendingWithTimeout timeout while closeMu held, got %v", err)
+	}
+
+	unlocked.Store(true)
+	adapter.closeMu.Unlock()
+
+	// Give any unstarted goroutines that were waiting on closeMu time to wake
+	// and observe their pre-start cancellation without running storage hooks.
+	time.Sleep(30 * time.Millisecond)
+
+	if got := ckptCalls.Load(); got != 0 {
+		t.Fatalf("CheckpointHook ran %d time(s) after pre-start timeout cancellation, want 0", got)
+	}
+	if got := statsCalls.Load(); got != 0 {
+		t.Fatalf("StatsHook ran %d time(s) after pre-start timeout cancellation, want 0", got)
+	}
+	if got := queueCalls.Load(); got != 0 {
+		t.Fatalf("QueuePendingHook ran %d time(s) after pre-start timeout cancellation, want 0", got)
+	}
+
+	adapter.closeMu.Lock()
+	inFlight := adapter.inFlightCheckpoints
+	adapter.closeMu.Unlock()
+	if inFlight != 0 {
+		t.Fatalf("inFlightCheckpoints=%d after canceled unstarted workers, want 0", inFlight)
+	}
+
+	if err := adapter.CloseWithTimeout(50 * time.Millisecond); err != nil {
+		t.Fatalf("CloseWithTimeout after canceled unstarted workers failed: %v", err)
+	}
+	if got := closeCalls.Load(); got != 1 {
+		t.Fatalf("CloseHook calls=%d, want 1", got)
+	}
+}
+
+func TestAdapterStatsWithTimeoutDistinguishesCompletedLateFromInFlightTimeout(t *testing.T) {
+	base := time.Unix(1_700_000_900, 0)
+	var nowUnixNs atomic.Int64
+	nowUnixNs.Store(base.UnixNano())
+
+	lateAdapter := &DB{
+		NameStr: "TreeDB",
+		nowFn: func() time.Time {
+			return time.Unix(0, nowUnixNs.Load())
+		},
+		StatsHook: func(*treedb.DB) map[string]string {
+			nowUnixNs.Store(base.Add(500 * time.Millisecond).UnixNano())
+			return map[string]string{"ok": "1"}
+		},
+		CloseHook: func(*treedb.DB) error { return nil },
+	}
+	if _, err := lateAdapter.StatsWithTimeout(250 * time.Millisecond); !errors.Is(err, ErrStatsCompletedAfterDeadline) {
+		t.Fatalf("completed-late StatsWithTimeout err=%v, want ErrStatsCompletedAfterDeadline", err)
+	}
+	lateAdapter.closeMu.Lock()
+	inFlight := lateAdapter.inFlightCheckpoints
+	lateAdapter.closeMu.Unlock()
+	if inFlight != 0 {
+		t.Fatalf("inFlightCheckpoints=%d after completed-late stats return, want 0", inFlight)
+	}
+
+	releaseStalled := make(chan struct{})
+	stalledAdapter := &DB{
+		NameStr: "TreeDB",
+		StatsHook: func(*treedb.DB) map[string]string {
+			<-releaseStalled
+			return map[string]string{"ok": "1"}
+		},
+		CloseHook: func(*treedb.DB) error { return nil },
+	}
+	defer func() {
+		close(releaseStalled)
+		_ = stalledAdapter.Close()
+	}()
+	_, err := stalledAdapter.StatsWithTimeout(20 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "stats timed out") {
+		t.Fatalf("in-flight stalled StatsWithTimeout err=%v, want timeout", err)
+	}
+	if errors.Is(err, ErrStatsCompletedAfterDeadline) || errors.Is(err, ErrStatsCanceledBeforeStart) {
+		t.Fatalf("in-flight stalled StatsWithTimeout err=%v must not wrap completed-late or canceled-before-start", err)
 	}
 }

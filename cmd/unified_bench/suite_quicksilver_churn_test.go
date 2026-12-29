@@ -315,6 +315,12 @@ func (d quicksilverFailRetainedWriterDB) NewBatch() (kvstore.Batch, error) {
 	return nil, errors.New("injected retained mutation failure")
 }
 func (d quicksilverFailRetainedWriterDB) Checkpoint() error { return d.DB.(checkpointer).Checkpoint() }
+func (d quicksilverFailRetainedWriterDB) CheckpointWithTimeout(timeout time.Duration) error {
+	return d.DB.(boundedCheckpointer).CheckpointWithTimeout(timeout)
+}
+func (d quicksilverFailRetainedWriterDB) CloseWithTimeout(timeout time.Duration) error {
+	return d.DB.(boundedCloser).CloseWithTimeout(timeout)
+}
 func (d quicksilverFailRetainedWriterDB) Iterator(a, b []byte) (kvstore.Iterator, error) {
 	return d.DB.(kvstore.RangeScanner).Iterator(a, b)
 }
@@ -387,5 +393,51 @@ func TestQuicksilverRetainedConcurrentGeneration(t *testing.T) {
 		if err := quicksilverCheckRead(&c, 0, nil, false, true, state); err == nil {
 			t.Fatal("retained hit accepted missing value")
 		}
+	}
+}
+
+type quicksilverStatsCountingWrapper struct {
+	*PebbleWrapper
+	statsCalls int
+}
+
+func (w *quicksilverStatsCountingWrapper) Stats() map[string]string {
+	w.statsCalls++
+	return map[string]string{"phase": "stats"}
+}
+
+func TestQuicksilverReadPhaseSkipsPostPhaseStatsOnWriterError(t *testing.T) {
+	c := quicksilverRealisticSmokeConfig()
+	c.Keys, c.Reads, c.Updates, c.Workers, c.ReadBatch = 16, 16, 4, 1, 1
+	c.Duration = 50 * time.Millisecond
+	rawDB, err := NewPebble(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPebble: %v", err)
+	}
+	defer func() { _ = rawDB.Close() }()
+
+	wrapped := &quicksilverStatsCountingWrapper{PebbleWrapper: rawDB.(*PebbleWrapper)}
+	writerCheckpointErr := errors.New("writer quarter-boundary checkpoint timed out")
+	p, phaseErr := quicksilverReadPhase(
+		wrapped,
+		c,
+		newQuicksilverFixture(c),
+		3,
+		nil,
+		func(context.Context) error {
+			return writerCheckpointErr
+		},
+		nil,
+	)
+	if !errors.Is(phaseErr, writerCheckpointErr) {
+		t.Fatalf("quicksilverReadPhase err=%v, want %v", phaseErr, writerCheckpointErr)
+	}
+	// StatsBefore runs once before the phase starts; post-phase StatsAfter must
+	// be skipped when writerErr != nil.
+	if wrapped.statsCalls != 1 {
+		t.Fatalf("statsCalls=%d, want 1 (only StatsBefore, skipping post-error StatsAfter)", wrapped.statsCalls)
+	}
+	if p.StatsAfter != nil {
+		t.Fatalf("expected nil StatsAfter on writer failure, got %v", p.StatsAfter)
 	}
 }

@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedb "treedb.dev"
 )
 
 // testAllocMetrics captures per-(test, DB) Go heap allocation deltas measured
@@ -469,6 +469,7 @@ type isolatedBenchRunPayload struct {
 	CheckpointDurations       map[string]map[string]time.Duration          `json:"checkpoint_durations,omitempty"`
 	CheckpointSettleDurations map[string]map[string]time.Duration          `json:"checkpoint_settle_durations,omitempty"`
 	CheckpointTreeDBStats     map[string]map[string]map[string]string      `json:"checkpoint_treedb_stats,omitempty"`
+	BatchWriteSteadyPreSettle map[string]batchWriteSteadyPreSettleReport   `json:"batch_write_steady_pre_settle,omitempty"`
 	VacuumDurations           map[string]map[string]time.Duration          `json:"vacuum_durations,omitempty"`
 	VacuumIndexBytes          map[string]map[string][2]uint64              `json:"vacuum_index_bytes,omitempty"`
 	TreeDBDiskUsage           map[string]treeDBDiskUsage                   `json:"treedb_disk_usage,omitempty"`
@@ -525,6 +526,7 @@ func encodeBenchRunForIsolation(run BenchRun) isolatedBenchRunPayload {
 		CheckpointDurations:       run.CheckpointDurations,
 		CheckpointSettleDurations: run.CheckpointSettleDurations,
 		CheckpointTreeDBStats:     run.CheckpointTreeDBStats,
+		BatchWriteSteadyPreSettle: run.BatchWriteSteadyPreSettle,
 		VacuumDurations:           run.VacuumDurations,
 		VacuumIndexBytes:          run.VacuumIndexBytes,
 		TreeDBDiskUsage:           run.TreeDBDiskUsage,
@@ -572,6 +574,7 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 		CheckpointDurations:       make(map[string]map[string]time.Duration),
 		CheckpointSettleDurations: make(map[string]map[string]time.Duration),
 		CheckpointTreeDBStats:     make(map[string]map[string]map[string]string),
+		BatchWriteSteadyPreSettle: make(map[string]batchWriteSteadyPreSettleReport),
 		VacuumDurations:           make(map[string]map[string]time.Duration),
 		VacuumIndexBytes:          make(map[string]map[string][2]uint64),
 		TreeDBDiskUsage:           make(map[string]treeDBDiskUsage),
@@ -649,6 +652,9 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 			for dbName, snap := range perDB {
 				dst[dbName] = snap
 			}
+		}
+		for dbName, rep := range p.BatchWriteSteadyPreSettle {
+			merged.BatchWriteSteadyPreSettle[dbName] = rep
 		}
 		for label, perDB := range p.VacuumDurations {
 			dst := merged.VacuumDurations[label]

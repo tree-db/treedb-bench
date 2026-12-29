@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -204,7 +205,7 @@ func runValueLogDictSuite(baseCfg BenchConfig) (string, error) {
 	return sb.String(), nil
 }
 
-func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize int) (valueLogDictSuiteResult, error) {
+func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize int) (result valueLogDictSuiteResult, resultErr error) {
 	restore := snapshotTreeDBFlags()
 	defer restore.restore()
 
@@ -218,13 +219,16 @@ func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize in
 	if err != nil {
 		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: temp dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	owner := &processUsageDBOwner{instance: &DBInstance{Name: "treedb", Dir: dir}}
+	defer func() {
+		resultErr = errors.Join(resultErr, owner.cleanup(false))
+	}()
 
 	db, err := factory(dir)
 	if err != nil {
 		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: open: %w", err)
 	}
-	defer func() { _ = db.Close() }()
+	owner.instance.Wrapper = db
 
 	batcher, ok := db.(kvstore.Batcher)
 	if !ok {
@@ -253,7 +257,7 @@ func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize in
 
 	if tc.dictOn {
 		// Best-effort wait for a dictionary to be trained + published.
-		if err := waitForDictPublish(db, 5*time.Second); err != nil {
+		if err := waitForDictPublishWithInst(owner.instance, db, 5*time.Second); err != nil {
 			return valueLogDictSuiteResult{}, err
 		}
 	}
@@ -305,8 +309,8 @@ func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize in
 	mbPerSec := float64(measureKeys*tc.valueSz) / elapsed.Seconds() / (1024 * 1024)
 
 	// Close to flush buffers before inspecting on-disk sizes.
-	if err := db.Close(); err != nil {
-		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: close: %w", err)
+	if err := owner.close(); err != nil {
+		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: %w", err)
 	}
 
 	walAfter, err := walDirBreakdown(filepath.Join(dir, "wal"))
@@ -467,6 +471,8 @@ func fillSparseNoise(rng *rand.Rand, dst []byte, stride, noise int, pattern []by
 }
 
 func writeBatches(batcher kvstore.Batcher, keyBase, count, batchSize int, values [][]byte, valPos int) (int, error) {
+	unpin := pinBatchTargetOSThreadIfRequired(batcher)
+	defer unpin()
 	total := count
 	var k [8]byte
 	for i := 0; i < total; i += batchSize {
@@ -498,16 +504,73 @@ func writeBatches(batcher kvstore.Batcher, keyBase, count, batchSize int, values
 	return valPos, nil
 }
 
+// isBestEffortDictPollExpiry reports whether err came solely from expiry of the
+// best-effort dictionary polling window—either after a stats sample already
+// completed or before a stats sample started—rather than from an in-flight
+// timed-out stats call or another sampling error.
+func isBestEffortDictPollExpiry(err error) bool {
+	if err == nil || errors.Is(err, errStatsSampleTimedOut) {
+		return false
+	}
+	var check func(error) (hasLeaf bool, allExpiry bool)
+	check = func(e error) (bool, bool) {
+		if e == nil {
+			return false, true
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			children := multi.Unwrap()
+			if len(children) == 0 {
+				return false, true
+			}
+			sawLeaf := false
+			for _, child := range children {
+				childHasLeaf, childOK := check(child)
+				if !childOK {
+					return true, false
+				}
+				if childHasLeaf {
+					sawLeaf = true
+				}
+			}
+			return sawLeaf, true
+		}
+		if errors.Is(e, errBenchGuardMaxWall) || isStatsNotStartedError(e) || isStatsCompletedLateError(e) {
+			return true, true
+		}
+		return true, false
+	}
+	hasLeaf, allExpiry := check(err)
+	return hasLeaf && allExpiry
+}
+
 func waitForDictPublish(db kvstore.DB, timeout time.Duration) error {
+	return waitForDictPublishWithInstAndClock(nil, db, timeout, time.Now)
+}
+
+func waitForDictPublishWithInst(inst *DBInstance, db kvstore.DB, timeout time.Duration) error {
+	return waitForDictPublishWithInstAndClock(inst, db, timeout, time.Now)
+}
+
+func waitForDictPublishWithInstAndClock(inst *DBInstance, db kvstore.DB, timeout time.Duration, nowFn func() time.Time) error {
 	const (
 		interval = 50 * time.Millisecond
 	)
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		stats := getTreeDBStats(db)
+	deadline := nowFn().Add(timeout)
+	statsGuard := &benchGuard{deadline: deadline, maxWall: timeout, nowFn: nowFn}
+	for nowFn().Before(deadline) {
+		stats, statsErr := sampleDBStatsWithGuard(inst, db, statsGuard, inst != nil)
+		if statsErr != nil {
+			if isBestEffortDictPollExpiry(statsErr) {
+				return nil
+			}
+			return statsErr
+		}
 		if parseUint(stats, "treedb.cache.vlog_dict.last_applied_dict_id") != 0 {
 			return nil
 		}
@@ -516,7 +579,14 @@ func waitForDictPublish(db kvstore.DB, timeout time.Duration) error {
 		if parseUint(stats, "treedb.cache.vlog_dict.pause_remaining_bytes") != 0 {
 			return nil
 		}
-		time.Sleep(interval)
+		rem := deadline.Sub(nowFn())
+		if rem <= 0 {
+			break
+		}
+		if rem > interval {
+			rem = interval
+		}
+		time.Sleep(rem)
 	}
 	// Some workloads may legitimately refuse to publish dicts (e.g. no-op dict,
 	// invalid dict). Do not fail the suite.

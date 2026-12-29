@@ -9,10 +9,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tree-db/treedb-bench/kvstore"
 	treedb "treedb.dev"
 )
+
+const defaultTreeDBAdapterCloseWait = 5 * time.Second
 
 // DB adapts TreeDB's public API to kvstore interfaces.
 type DB struct {
@@ -20,6 +23,28 @@ type DB struct {
 	NameStr          string
 	readWorkers      atomic.Int32
 	readBatchGetMany func(db *treedb.DB, keys [][]byte) ([][]byte, error)
+
+	closeMu                sync.Mutex
+	closing                bool
+	underlyingCloseStarted bool
+	closeDoneCh            chan struct{}
+	finalCloseErr          error
+	timedOutCloseErr       error
+	inFlightCheckpoints    int
+	checkpointsDoneCh      chan struct{}
+	CloseWaitTimeout       time.Duration
+	CheckpointHook         func(*treedb.DB) error
+	CloseHook              func(*treedb.DB) error
+	StatsHook              func(*treedb.DB) map[string]string
+	QueuePendingHook       func(*treedb.DB) (bool, error)
+	nowFn                  func() time.Time
+}
+
+func (d *DB) now() time.Time {
+	if d != nil && d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
 }
 
 const (
@@ -107,8 +132,192 @@ func (d *DB) Name() string {
 	return "TreeDB"
 }
 
+func (d *DB) buildUnderlyingCloseRunnerLocked() func() {
+	inner := d.DB
+	closeHook := d.CloseHook
+	doneCh := d.closeDoneCh
+	return func() {
+		var err error
+		if closeHook != nil {
+			err = closeHook(inner)
+		} else if inner != nil {
+			err = inner.Close()
+		}
+		d.closeMu.Lock()
+		d.finalCloseErr = err
+		close(doneCh)
+		d.closeMu.Unlock()
+	}
+}
+
+func (d *DB) startCloseOnce() chan struct{} {
+	var runClose func()
+	d.closeMu.Lock()
+	if d.closing {
+		doneCh := d.closeDoneCh
+		d.closeMu.Unlock()
+		return doneCh
+	}
+	d.closing = true
+	doneCh := make(chan struct{})
+	d.closeDoneCh = doneCh
+	if d.inFlightCheckpoints == 0 && !d.underlyingCloseStarted {
+		d.underlyingCloseStarted = true
+		runClose = d.buildUnderlyingCloseRunnerLocked()
+	}
+	d.closeMu.Unlock()
+
+	if runClose != nil {
+		go runClose()
+	}
+	return doneCh
+}
+
+// Close synchronously waits for any in-flight Checkpoint calls to finish and
+// closes the underlying TreeDB handle once. Concurrent callers wait for the
+// shared shutdown outcome rather than returning nil while shutdown is pending.
 func (d *DB) Close() error {
-	return d.DB.Close()
+	if d == nil {
+		return nil
+	}
+	doneCh := d.startCloseOnce()
+	<-doneCh
+	d.closeMu.Lock()
+	err := d.finalCloseErr
+	d.closeMu.Unlock()
+	return err
+}
+
+// WaitCloseOutcome waits for an already-initiated Close or CloseWithTimeout to
+// finish and returns the underlying close result without starting a new close.
+func (d *DB) WaitCloseOutcome() error {
+	if d == nil {
+		return nil
+	}
+	d.closeMu.Lock()
+	doneCh := d.closeDoneCh
+	d.closeMu.Unlock()
+	if doneCh == nil {
+		return errors.New("treedb adapter: close not started")
+	}
+	<-doneCh
+	d.closeMu.Lock()
+	err := d.finalCloseErr
+	d.closeMu.Unlock()
+	return err
+}
+
+// CloseWithTimeout initiates shutdown and waits up to timeout (or
+// CloseWaitTimeout when configured) for in-flight Checkpoint calls and the
+// underlying Close to complete. When the deadline expires first, it returns a
+// timeout error without racing an active Checkpoint; the underlying handle
+// closes asynchronously once in-flight checkpoints drain.
+func (d *DB) CloseWithTimeout(timeout time.Duration) error {
+	if d == nil {
+		return nil
+	}
+	d.closeMu.Lock()
+	if d.timedOutCloseErr != nil {
+		err := d.timedOutCloseErr
+		d.closeMu.Unlock()
+		return err
+	}
+	waitBudget := timeout
+	if d.CloseWaitTimeout > 0 {
+		waitBudget = d.CloseWaitTimeout
+	}
+	if waitBudget <= 0 {
+		waitBudget = defaultTreeDBAdapterCloseWait
+	}
+	d.closeMu.Unlock()
+
+	doneCh := d.startCloseOnce()
+	timer := time.NewTimer(waitBudget)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	select {
+	case <-doneCh:
+		d.closeMu.Lock()
+		if d.timedOutCloseErr != nil {
+			err := d.timedOutCloseErr
+			d.closeMu.Unlock()
+			return err
+		}
+		err := d.finalCloseErr
+		d.closeMu.Unlock()
+		return err
+	case <-timer.C:
+		timeoutErr := fmt.Errorf("treedb close timed out after %s", waitBudget)
+		d.closeMu.Lock()
+		if d.timedOutCloseErr == nil {
+			d.timedOutCloseErr = timeoutErr
+		} else {
+			timeoutErr = d.timedOutCloseErr
+		}
+		d.closeMu.Unlock()
+		return timeoutErr
+	}
+}
+
+func (d *DB) beginTrackedOp(hasHook bool) (*treedb.DB, error) {
+	d.closeMu.Lock()
+	if d.closing || (d.DB == nil && !hasHook) {
+		d.closeMu.Unlock()
+		return nil, treedb.ErrClosed
+	}
+	if d.inFlightCheckpoints == 0 {
+		d.checkpointsDoneCh = make(chan struct{})
+	}
+	d.inFlightCheckpoints++
+	inner := d.DB
+	d.closeMu.Unlock()
+	return inner, nil
+}
+
+func (d *DB) endTrackedOp() {
+	var lateCloseFn func()
+	d.closeMu.Lock()
+	d.inFlightCheckpoints--
+	if d.inFlightCheckpoints == 0 {
+		if d.checkpointsDoneCh != nil {
+			close(d.checkpointsDoneCh)
+			d.checkpointsDoneCh = nil
+		}
+		if d.closing && !d.underlyingCloseStarted {
+			d.underlyingCloseStarted = true
+			lateCloseFn = d.buildUnderlyingCloseRunnerLocked()
+		}
+	}
+	d.closeMu.Unlock()
+	if lateCloseFn != nil {
+		// Run deferred shutdown asynchronously so the finishing tracked
+		// operation can return its own result without waiting for inner.Close().
+		go lateCloseFn()
+	}
+}
+
+func (d *DB) runTrackedCheckpoint() error {
+	d.closeMu.Lock()
+	hook := d.CheckpointHook
+	d.closeMu.Unlock()
+
+	inner, err := d.beginTrackedOp(hook != nil)
+	if err != nil {
+		return err
+	}
+	defer d.endTrackedOp()
+
+	if hook != nil {
+		return hook(inner)
+	}
+	return inner.Checkpoint()
 }
 
 func (d *DB) Get(key []byte) ([]byte, error) {
@@ -320,22 +529,490 @@ func (d *DB) DeleteSync(key []byte) error {
 // work has run.
 func (d *DB) Stats() map[string]string { return d.DB.Stats() }
 
+// ErrStatsCanceledBeforeStart indicates that a StatsWithTimeout call expired
+// before admitting/starting an underlying Stats snapshot.
+var ErrStatsCanceledBeforeStart = errors.New("treedb stats canceled before start")
+
+// ErrStatsCompletedAfterDeadline indicates that a StatsWithTimeout call's
+// underlying Stats snapshot finished and released its tracked slot, but only
+// at or after the requested deadline.
+var ErrStatsCompletedAfterDeadline = errors.New("treedb stats completed after deadline")
+
+// StatsWithTimeout collects diagnostic stats within timeout while keeping the
+// worker tracked against Close/CloseWithTimeout until the underlying call exits.
+// Workers that have not started before timeout expires are canceled before
+// acquiring a tracked operation slot.
+func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) {
+	if d == nil {
+		return nil, nil
+	}
+	timeoutErr := fmt.Errorf("treedb stats timed out after %s", timeout)
+	notStartedErr := fmt.Errorf("%w: treedb stats timed out after %s", ErrStatsCanceledBeforeStart, timeout)
+	completedLateErr := fmt.Errorf("%w: treedb stats timed out after %s", ErrStatsCompletedAfterDeadline, timeout)
+	if timeout <= 0 {
+		return nil, notStartedErr
+	}
+	deadline := d.now().Add(timeout)
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	type statsResult struct {
+		stats      map[string]string
+		finishedAt time.Time
+		err        error
+	}
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	resCh := make(chan statsResult, 1)
+	go func() {
+		if runState.Load() != 0 || !d.now().Before(deadline) {
+			runState.CompareAndSwap(0, 2)
+			return
+		}
+		d.closeMu.Lock()
+		if runState.Load() != 0 || !d.now().Before(deadline) {
+			runState.CompareAndSwap(0, 2)
+			d.closeMu.Unlock()
+			return
+		}
+		hook := d.StatsHook
+		if d.DB == nil && hook == nil {
+			won := runState.CompareAndSwap(0, 1)
+			d.closeMu.Unlock()
+			if won {
+				resCh <- statsResult{finishedAt: d.now(), err: treedb.ErrClosed}
+			}
+			return
+		}
+		if d.closing {
+			closedClean := false
+			if d.closeDoneCh != nil && d.timedOutCloseErr == nil {
+				select {
+				case <-d.closeDoneCh:
+					closedClean = true
+				default:
+				}
+			}
+			if !closedClean {
+				won := runState.CompareAndSwap(0, 1)
+				d.closeMu.Unlock()
+				if won {
+					resCh <- statsResult{finishedAt: d.now(), err: treedb.ErrClosed}
+				}
+				return
+			}
+			if !runState.CompareAndSwap(0, 1) {
+				d.closeMu.Unlock()
+				return
+			}
+			inner := d.DB
+			d.closeMu.Unlock()
+			var st map[string]string
+			if hook != nil {
+				st = hook(inner)
+			} else {
+				st = inner.Stats()
+			}
+			resCh <- statsResult{stats: st, finishedAt: d.now()}
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			d.closeMu.Unlock()
+			return
+		}
+		if d.inFlightCheckpoints == 0 {
+			d.checkpointsDoneCh = make(chan struct{})
+		}
+		d.inFlightCheckpoints++
+		inner := d.DB
+		d.closeMu.Unlock()
+		released := false
+		defer func() {
+			if !released {
+				d.endTrackedOp()
+			}
+		}()
+
+		var st map[string]string
+		if hook != nil {
+			st = hook(inner)
+		} else {
+			st = inner.Stats()
+		}
+		finishedAt := d.now()
+		released = true
+		d.endTrackedOp()
+		resCh <- statsResult{stats: st, finishedAt: finishedAt}
+	}()
+
+	unwrapStatsRes := func(res statsResult) (map[string]string, error) {
+		if errors.Is(res.err, treedb.ErrClosed) {
+			return nil, nil
+		}
+		if res.err != nil {
+			return nil, res.err
+		}
+		if !res.finishedAt.Before(deadline) {
+			return nil, completedLateErr
+		}
+		return res.stats, nil
+	}
+
+	select {
+	case res := <-resCh:
+		return unwrapStatsRes(res)
+	case <-timer.C:
+		if runState.CompareAndSwap(0, 2) || runState.Load() == 2 {
+			return nil, notStartedErr
+		}
+		select {
+		case res := <-resCh:
+			return unwrapStatsRes(res)
+		default:
+		}
+		return nil, timeoutErr
+	}
+}
+
+type lightweightCacheQueuePendingEngine interface {
+	CacheQueuePending() bool
+}
+
+func treeDBQueuePendingFromStatsMap(stats map[string]string) bool {
+	if len(stats) == 0 {
+		return false
+	}
+	for _, key := range []string{
+		"treedb.cache.queue_len",
+		"treedb.cache.queue_backlog_bytes",
+		"treedb.cache.flush_apply.coordinator.active",
+		"treedb.cache.flush_apply.coordinator.active_workers",
+		"treedb.cache.flush_apply.coordinator.in_flight_bytes",
+	} {
+		raw, ok := stats[key]
+		if !ok {
+			continue
+		}
+		if v, err := parseQueueStatInt64(raw); err == nil && v > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func parseQueueStatInt64(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("empty stat")
+	}
+	var neg bool
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if s[0] == '+' {
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, errors.New("invalid stat")
+	}
+	var val int64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, errors.New("non-digit stat")
+		}
+		digit := int64(c - '0')
+		if val > (math.MaxInt64-digit)/10 {
+			return 0, errors.New("stat overflow")
+		}
+		val = val*10 + digit
+	}
+	if neg {
+		return -val, nil
+	}
+	return val, nil
+}
+
+// TreeDBQueuePendingWithTimeout checks whether cached TreeDB write/flush queues
+// have pending work within timeout, preferring a lightweight queue probe when
+// supported and keeping any sampling worker tracked against Close. Workers that
+// have not started before timeout expires are canceled without starting work.
+func (d *DB) TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error) {
+	if d == nil {
+		return false, nil
+	}
+	timeoutErr := fmt.Errorf("treedb queue sample timed out after %s", timeout)
+	if timeout <= 0 {
+		return false, timeoutErr
+	}
+	deadline := time.Now().Add(timeout)
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	type queueRes struct {
+		pending    bool
+		finishedAt time.Time
+		err        error
+	}
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	resCh := make(chan queueRes, 1)
+	go func() {
+		if runState.Load() != 0 || !time.Now().Before(deadline) {
+			runState.CompareAndSwap(0, 2)
+			return
+		}
+		d.closeMu.Lock()
+		if runState.Load() != 0 || !time.Now().Before(deadline) {
+			runState.CompareAndSwap(0, 2)
+			d.closeMu.Unlock()
+			return
+		}
+		queueHook := d.QueuePendingHook
+		statsHook := d.StatsHook
+		inner := d.DB
+		hasHook := queueHook != nil || statsHook != nil
+		if d.closing || (inner == nil && !hasHook) {
+			won := runState.CompareAndSwap(0, 1)
+			d.closeMu.Unlock()
+			if won {
+				resCh <- queueRes{pending: false, finishedAt: time.Now(), err: nil}
+			}
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			d.closeMu.Unlock()
+			return
+		}
+		if d.inFlightCheckpoints == 0 {
+			d.checkpointsDoneCh = make(chan struct{})
+		}
+		d.inFlightCheckpoints++
+		d.closeMu.Unlock()
+		defer d.endTrackedOp()
+
+		if queueHook != nil {
+			p, qErr := queueHook(inner)
+			if errors.Is(qErr, treedb.ErrClosed) {
+				resCh <- queueRes{pending: false, finishedAt: time.Now(), err: nil}
+				return
+			}
+			resCh <- queueRes{pending: p, finishedAt: time.Now(), err: qErr}
+			return
+		}
+		if statsHook == nil && inner != nil {
+			if lw, ok := any(inner).(lightweightCacheQueuePendingEngine); ok {
+				p := lw.CacheQueuePending()
+				resCh <- queueRes{pending: p, finishedAt: time.Now()}
+				return
+			}
+		}
+		var stats map[string]string
+		if statsHook != nil {
+			stats = statsHook(inner)
+		} else {
+			stats = inner.Stats()
+		}
+		resCh <- queueRes{pending: treeDBQueuePendingFromStatsMap(stats), finishedAt: time.Now()}
+	}()
+
+	unwrapQueueRes := func(res queueRes) (bool, error) {
+		if res.err != nil {
+			return false, res.err
+		}
+		if !res.finishedAt.Before(deadline) {
+			return false, timeoutErr
+		}
+		return res.pending, nil
+	}
+
+	select {
+	case res := <-resCh:
+		return unwrapQueueRes(res)
+	case <-timer.C:
+		if !runState.CompareAndSwap(0, 2) {
+			select {
+			case res := <-resCh:
+				return unwrapQueueRes(res)
+			default:
+			}
+		}
+		return false, timeoutErr
+	}
+}
+
 func (d *DB) Print() error { return d.DB.Print() }
 
-func (d *DB) Checkpoint() error { return d.DB.Checkpoint() }
+func (d *DB) Checkpoint() error {
+	if d == nil {
+		return nil
+	}
+	return d.runTrackedCheckpoint()
+}
 
-func (d *DB) VacuumIndexOnline(ctx context.Context) error { return d.DB.VacuumIndexOnline(ctx) }
+func (d *DB) CheckpointWithTimeout(timeout time.Duration) error {
+	if d == nil {
+		return nil
+	}
+	timeoutErr := fmt.Errorf("treedb checkpoint timed out after %s", timeout)
+	if timeout <= 0 {
+		return timeoutErr
+	}
+	deadline := time.Now().Add(timeout)
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	type ckptRes struct {
+		finishedAt time.Time
+		err        error
+	}
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	resCh := make(chan ckptRes, 1)
+	go func() {
+		if runState.Load() != 0 || !time.Now().Before(deadline) {
+			runState.CompareAndSwap(0, 2)
+			return
+		}
+		d.closeMu.Lock()
+		if runState.Load() != 0 || !time.Now().Before(deadline) {
+			runState.CompareAndSwap(0, 2)
+			d.closeMu.Unlock()
+			return
+		}
+		hook := d.CheckpointHook
+		if d.closing || (d.DB == nil && hook == nil) {
+			won := runState.CompareAndSwap(0, 1)
+			d.closeMu.Unlock()
+			if won {
+				resCh <- ckptRes{finishedAt: time.Now(), err: treedb.ErrClosed}
+			}
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			d.closeMu.Unlock()
+			return
+		}
+		if d.inFlightCheckpoints == 0 {
+			d.checkpointsDoneCh = make(chan struct{})
+		}
+		d.inFlightCheckpoints++
+		inner := d.DB
+		d.closeMu.Unlock()
+		defer d.endTrackedOp()
+
+		var cErr error
+		if hook != nil {
+			cErr = hook(inner)
+		} else {
+			cErr = inner.Checkpoint()
+		}
+		resCh <- ckptRes{finishedAt: time.Now(), err: cErr}
+	}()
+
+	unwrapCkptRes := func(res ckptRes) error {
+		if res.err != nil {
+			return res.err
+		}
+		if !res.finishedAt.Before(deadline) {
+			return timeoutErr
+		}
+		return nil
+	}
+
+	select {
+	case res := <-resCh:
+		return unwrapCkptRes(res)
+	case <-timer.C:
+		if !runState.CompareAndSwap(0, 2) {
+			select {
+			case res := <-resCh:
+				return unwrapCkptRes(res)
+			default:
+			}
+		}
+		return timeoutErr
+	}
+}
+
+func (d *DB) VacuumIndexOnline(ctx context.Context) error {
+	if d == nil {
+		return kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return inner.VacuumIndexOnline(ctx)
+}
+
+func (d *DB) CompactIndex() error {
+	if d == nil {
+		return kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	return inner.CompactIndex()
+}
+
+func (d *DB) FragmentationReport() (map[string]string, error) {
+	if d == nil {
+		return nil, kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return nil, kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	return inner.FragmentationReport()
+}
 
 type vacuumIndexOnlineIfNeededEngine interface {
 	VacuumIndexOnlineIfNeeded(ctx context.Context) (treedb.VacuumOnlineStats, error)
 }
 
 func (d *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) error {
-	if v, ok := any(d.DB).(vacuumIndexOnlineIfNeededEngine); ok {
+	if d == nil {
+		return kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if v, ok := any(inner).(vacuumIndexOnlineIfNeededEngine); ok {
 		_, err := v.VacuumIndexOnlineIfNeeded(ctx)
 		return err
 	}
-	return d.DB.VacuumIndexOnline(ctx)
+	return inner.VacuumIndexOnline(ctx)
 }
 
 func (d *DB) CompactStorage(ctx context.Context) error {
@@ -344,13 +1021,18 @@ func (d *DB) CompactStorage(ctx context.Context) error {
 }
 
 func (d *DB) CompactStorageWithReport(ctx context.Context) (kvstore.CompactStorageReport, error) {
-	if d == nil || d.DB == nil {
+	if d == nil {
 		return kvstore.CompactStorageReport{}, kvstore.ErrUnsupported
 	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.CompactStorageReport{}, kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	stats, err := d.DB.CompactStorage(ctx, treedb.CompactStorageOptions{
+	stats, err := inner.CompactStorage(ctx, treedb.CompactStorageOptions{
 		Mode: treedb.CompactStorageFull,
 	})
 	if err != nil {

@@ -8,7 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 // Private diagnostic opt-in. It adds no benchmark/gate schema or CLI option.
@@ -355,37 +359,674 @@ func validateProcessUsageOutputPath(path string, cfg BenchConfig, dbName string)
 // Selected-mode ownership only. A failed original Close is never retried and
 // its directory is retained because release of the DB's resources is unproved.
 type processUsageDBOwner struct {
-	instance        *DBInstance
-	closeAttempted  bool
-	closeOK         bool
-	removeAttempted bool
+	mu                sync.Mutex
+	instance          *DBInstance
+	guard             *benchGuard
+	closeAttempted    bool
+	closeOK           bool
+	closeTerminalFail bool
+	removeAttempted   bool
+	removeCompleted   bool
+	pendingDropDir    bool
+	asyncRemoveErr    error
+	dropResolvedCh    chan struct{}
+	removeDirFn       func(string) error
+	afterAsyncDropDir func()
+}
+
+type boundedCloser interface {
+	CloseWithTimeout(timeout time.Duration) error
+}
+
+type eventualCloseObserver interface {
+	WaitCloseOutcome() error
+}
+
+const (
+	defaultOwnerBoundedCloseTimeout = 5 * time.Second
+	defaultExpiredOwnerCloseGrace   = 750 * time.Millisecond
+	defaultCLIDeferredCleanupGrace  = 5 * time.Second
+)
+
+var (
+	ownerBoundedCloseTimeoutNs atomic.Int64
+	cliDeferredCleanupGraceNs  atomic.Int64
+
+	pendingDeferredDirMu     sync.Mutex
+	pendingDeferredDirOwners []*processUsageDBOwner
+)
+
+func init() {
+	ownerBoundedCloseTimeoutNs.Store(int64(defaultOwnerBoundedCloseTimeout))
+	cliDeferredCleanupGraceNs.Store(int64(defaultCLIDeferredCleanupGrace))
+}
+
+func cliDeferredCleanupGrace() time.Duration {
+	d := time.Duration(cliDeferredCleanupGraceNs.Load())
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+func registerPendingDeferredDirOwner(o *processUsageDBOwner) {
+	if o == nil {
+		return
+	}
+	pendingDeferredDirMu.Lock()
+	defer pendingDeferredDirMu.Unlock()
+	for _, existing := range pendingDeferredDirOwners {
+		if existing == o {
+			return
+		}
+	}
+	pendingDeferredDirOwners = append(pendingDeferredDirOwners, o)
+}
+
+func unregisterPendingDeferredDirOwner(o *processUsageDBOwner) {
+	if o == nil {
+		return
+	}
+	pendingDeferredDirMu.Lock()
+	defer pendingDeferredDirMu.Unlock()
+	out := pendingDeferredDirOwners[:0]
+	for _, existing := range pendingDeferredDirOwners {
+		if existing != o {
+			out = append(out, existing)
+		}
+	}
+	for i := len(out); i < len(pendingDeferredDirOwners); i++ {
+		pendingDeferredDirOwners[i] = nil
+	}
+	pendingDeferredDirOwners = out
+}
+
+func resetPendingDeferredDirCleanupsForTest() {
+	pendingDeferredDirMu.Lock()
+	for i := range pendingDeferredDirOwners {
+		pendingDeferredDirOwners[i] = nil
+	}
+	pendingDeferredDirOwners = nil
+	pendingDeferredDirMu.Unlock()
+}
+
+// drainPendingDeferredDirCleanups gives deferred directory removals (queued
+// when a guarded open or close outlived its benchmark deadline without
+// -keep-dir) a bounded grace period at the CLI boundary. Directories are only
+// removed after a confirmed safe close; any directory whose cleanup remains
+// pending or unconfirmed at exit is retained and reported to report.
+func drainPendingDeferredDirCleanups(grace time.Duration, report io.Writer) {
+	pendingDeferredDirMu.Lock()
+	if len(pendingDeferredDirOwners) == 0 {
+		pendingDeferredDirMu.Unlock()
+		return
+	}
+	owners := append([]*processUsageDBOwner(nil), pendingDeferredDirOwners...)
+	pendingDeferredDirMu.Unlock()
+
+	var deadline time.Time
+	if grace > 0 {
+		deadline = time.Now().Add(grace)
+	}
+
+	for _, o := range owners {
+		if o == nil {
+			continue
+		}
+		o.mu.Lock()
+		var waitCh chan struct{}
+		// Wait whenever deferred deletion was requested and has neither
+		// completed nor hit a terminal close failure—including when an async
+		// callback has already claimed removeAttempted and is mid-deletion.
+		if o.pendingDropDir && !o.removeCompleted && !o.closeTerminalFail && grace > 0 {
+			if !o.closeOK || o.removeAttempted {
+				waitCh = o.ensureDropResolvedChLocked()
+			}
+		}
+		o.mu.Unlock()
+
+		if waitCh != nil {
+			if rem := time.Until(deadline); rem > 0 {
+				timer := time.NewTimer(rem)
+				select {
+				case <-waitCh:
+				case <-timer.C:
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			}
+		}
+
+		// If safe close was confirmed before/during grace without an async
+		// callback claiming removeAttempted yet, complete removal synchronously.
+		o.mu.Lock()
+		var syncRemoveDir string
+		var afterDrop func()
+		if o.pendingDropDir && o.closeOK && !o.removeAttempted && o.instance != nil && o.instance.Dir != "" {
+			o.removeAttempted = true
+			syncRemoveDir = o.instance.Dir
+			afterDrop = o.afterAsyncDropDir
+		}
+		o.mu.Unlock()
+		if syncRemoveDir != "" {
+			rmErr := o.removeDirFilesystem(syncRemoveDir)
+			if afterDrop != nil {
+				afterDrop()
+			}
+			o.mu.Lock()
+			o.asyncRemoveErr = rmErr
+			o.removeCompleted = true
+			o.notifyDropResolvedLocked()
+			o.mu.Unlock()
+		}
+
+		o.mu.Lock()
+		name := "db"
+		dir := ""
+		if o.instance != nil {
+			if o.instance.Name != "" {
+				name = o.instance.Name
+			}
+			dir = o.instance.Dir
+		}
+		pending := o.pendingDropDir
+		claimed := o.removeAttempted
+		completed := o.removeCompleted
+		rmErr := o.asyncRemoveErr
+		terminalFail := o.closeTerminalFail
+		closedOK := o.closeOK
+		o.mu.Unlock()
+
+		unregisterPendingDeferredDirOwner(o)
+		if !pending || dir == "" || report == nil {
+			continue
+		}
+		if completed && rmErr == nil {
+			continue
+		}
+		if completed || (!claimed && (terminalFail || !closedOK)) {
+			if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+		}
+		switch {
+		case completed && rmErr != nil:
+			fmt.Fprintf(report, "Note: retaining %s directory %s (remove after close failed: %v)\n", name, dir, rmErr)
+		case claimed && !completed:
+			fmt.Fprintf(report, "Note: retaining %s directory %s (directory deletion still in progress at exit)\n", name, dir)
+		case terminalFail:
+			fmt.Fprintf(report, "Note: retaining %s directory %s (safe close not confirmed before exit)\n", name, dir)
+		case !closedOK:
+			fmt.Fprintf(report, "Note: retaining %s directory %s (cleanup still pending at exit)\n", name, dir)
+		}
+	}
+}
+
+func expiredOwnerCloseBudget() time.Duration {
+	maxCleanup := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+	if maxCleanup <= 0 {
+		maxCleanup = defaultOwnerBoundedCloseTimeout
+	}
+	if maxCleanup < defaultExpiredOwnerCloseGrace {
+		return maxCleanup
+	}
+	return defaultExpiredOwnerCloseGrace
+}
+
+func closeCloserBoundedAndObserve(label string, closer io.Closer, timeout time.Duration, onEventuallyClosedOK func()) error {
+	return closeCloserBoundedAndObserveWithFailure(label, closer, timeout, onEventuallyClosedOK, nil)
+}
+
+func closeCloserBoundedAndObserveWithFailure(
+	label string,
+	closer io.Closer,
+	timeout time.Duration,
+	onEventuallyClosedOK func(),
+	onEventuallyCloseFailed func(),
+) error {
+	if closer == nil {
+		if onEventuallyClosedOK != nil {
+			onEventuallyClosedOK()
+		}
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = time.Nanosecond
+	}
+	if bc, ok := closer.(boundedCloser); ok {
+		err := bc.CloseWithTimeout(timeout)
+		if err == nil {
+			if onEventuallyClosedOK != nil {
+				onEventuallyClosedOK()
+			}
+			return nil
+		}
+		if obs, ok := closer.(eventualCloseObserver); ok {
+			if onEventuallyClosedOK != nil || onEventuallyCloseFailed != nil {
+				go func() {
+					if obs.WaitCloseOutcome() == nil {
+						if onEventuallyClosedOK != nil {
+							onEventuallyClosedOK()
+						}
+					} else if onEventuallyCloseFailed != nil {
+						onEventuallyCloseFailed()
+					}
+				}()
+			}
+		} else if onEventuallyCloseFailed != nil {
+			onEventuallyCloseFailed()
+		}
+		return err
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- closer.Close()
+	}()
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case err := <-doneCh:
+		if err == nil {
+			if onEventuallyClosedOK != nil {
+				onEventuallyClosedOK()
+			}
+		} else if onEventuallyCloseFailed != nil {
+			onEventuallyCloseFailed()
+		}
+		return err
+	case <-timer.C:
+		if onEventuallyClosedOK != nil || onEventuallyCloseFailed != nil {
+			go func() {
+				if <-doneCh == nil {
+					if onEventuallyClosedOK != nil {
+						onEventuallyClosedOK()
+					}
+				} else if onEventuallyCloseFailed != nil {
+					onEventuallyCloseFailed()
+				}
+			}()
+		}
+		return fmt.Errorf("%s close timed out after %s", label, timeout)
+	}
+}
+
+func closeDBWrapperBoundedAndObserve(label string, wrapper kvstore.DB, timeout time.Duration, onEventuallyClosedOK func()) error {
+	return closeDBWrapperBoundedAndObserveWithFailure(label, wrapper, timeout, onEventuallyClosedOK, nil)
+}
+
+func closeDBWrapperBoundedAndObserveWithFailure(
+	label string,
+	wrapper kvstore.DB,
+	timeout time.Duration,
+	onEventuallyClosedOK func(),
+	onEventuallyCloseFailed func(),
+) error {
+	if wrapper == nil {
+		if onEventuallyClosedOK != nil {
+			onEventuallyClosedOK()
+		}
+		return nil
+	}
+	return closeCloserBoundedAndObserveWithFailure(label, wrapper, timeout, onEventuallyClosedOK, onEventuallyCloseFailed)
+}
+
+func closeDBWrapperBounded(label string, wrapper kvstore.DB, timeout time.Duration) error {
+	return closeDBWrapperBoundedAndObserve(label, wrapper, timeout, nil)
 }
 
 func (o *processUsageDBOwner) close() error {
+	return o.closeWithGuard(nil)
+}
+
+func (o *processUsageDBOwner) isCloseAttempted() bool {
+	if o == nil {
+		return true
+	}
+	o.mu.Lock()
+	attempted := o.closeAttempted
+	o.mu.Unlock()
+	return attempted
+}
+
+func (o *processUsageDBOwner) closeWithGuard(guard *benchGuard) error {
+	if o.isCloseAttempted() {
+		return nil
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return o.closeWithMode(false, 0, time.Time{}, nil)
+	}
+	if guard.deadline.IsZero() {
+		if err := guard.Checkpoint(); err != nil {
+			return errors.Join(err, o.closeBoundedForCleanupWithGuard(guard))
+		}
+		err := o.closeWithMode(false, 0, time.Time{}, nil)
+		return errors.Join(err, guard.Checkpoint())
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return errors.Join(err, o.closeBoundedForCleanupWithGuard(guard))
+	}
+	rem := guard.deadline.Sub(guard.now())
+	if rem <= 0 {
+		return errors.Join(guard.Checkpoint(), o.closeBoundedForCleanupWithGuard(guard))
+	}
+	err := o.closeWithMode(true, rem, guard.deadline, guardNowFn(guard))
+	if err != nil {
+		return errors.Join(err, guard.Checkpoint())
+	}
+	return guard.Checkpoint()
+}
+
+func (o *processUsageDBOwner) closeBoundedForCleanup() error {
+	if o == nil {
+		return nil
+	}
+	return o.closeBoundedForCleanupWithGuard(o.guard)
+}
+
+func (o *processUsageDBOwner) closeBoundedForCleanupWithGuard(guard *benchGuard) error {
+	if o == nil {
+		return nil
+	}
+	if guard == nil {
+		guard = o.guard
+	}
+	var budget time.Duration
+	var deadline time.Time
+	var nowFn func() time.Time
+	if guard != nil && !guard.deadline.IsZero() {
+		nowFn = guardNowFn(guard)
+		rem := guard.deadline.Sub(nowFn())
+		if rem <= 0 {
+			budget = expiredOwnerCloseBudget()
+		} else {
+			maxCleanup := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+			if maxCleanup <= 0 {
+				maxCleanup = defaultOwnerBoundedCloseTimeout
+			}
+			if rem < maxCleanup {
+				budget = rem
+				deadline = guard.deadline
+			} else {
+				budget = maxCleanup
+			}
+		}
+	}
+	return o.closeWithMode(true, budget, deadline, nowFn)
+}
+
+func (o *processUsageDBOwner) closeWithMode(bounded bool, explicitBudget time.Duration, deadline time.Time, nowFn func() time.Time) error {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
 	if o.closeAttempted {
+		o.mu.Unlock()
 		return nil
 	}
 	o.closeAttempted = true
-	if err := o.instance.Wrapper.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", o.instance.Name, err)
+	inst := o.instance
+	if inst == nil {
+		o.closeOK = true
+		o.mu.Unlock()
+		return nil
 	}
+	wrapper := inst.Wrapper
+	fallbackBudget := inst.fallbackCloseWaitBudget
+	instName := inst.Name
+	o.mu.Unlock()
+
+	if wrapper == nil {
+		_, _ = inst.waitFallbackWorkersForClose(0, false)
+		o.mu.Lock()
+		o.closeOK = true
+		o.mu.Unlock()
+		return nil
+	}
+	var err error
+	if bounded {
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		waitBudget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+		if waitBudget <= 0 {
+			waitBudget = defaultOwnerBoundedCloseTimeout
+		}
+		if explicitBudget > 0 && (explicitBudget < waitBudget || !deadline.IsZero()) {
+			waitBudget = explicitBudget
+		}
+		if fallbackBudget > 0 {
+			waitBudget = fallbackBudget
+		}
+		waitStart := nowFn()
+		waited, waitErr := inst.waitFallbackWorkersForClose(waitBudget, true)
+		if waitErr != nil {
+			go func() {
+				_, _ = inst.waitFallbackWorkersForClose(0, false)
+				if wrapper.Close() == nil {
+					o.endSecondaryHandleClosedOK()
+				} else {
+					o.endSecondaryHandleCloseFailed()
+				}
+			}()
+			return fmt.Errorf("close %s: %w", instName, waitErr)
+		}
+		rem := waitBudget
+		if !deadline.IsZero() {
+			rem = deadline.Sub(nowFn())
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
+		} else if waited {
+			rem = waitBudget - nowFn().Sub(waitStart)
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
+		}
+		err = closeDBWrapperBoundedAndObserveWithFailure(instName, wrapper, rem, o.endSecondaryHandleClosedOK, o.endSecondaryHandleCloseFailed)
+		if err != nil {
+			return fmt.Errorf("close %s: %w", instName, err)
+		}
+		return nil
+	} else {
+		_, _ = inst.waitFallbackWorkersForClose(0, false)
+		err = wrapper.Close()
+	}
+	if err != nil {
+		o.endSecondaryHandleCloseFailed()
+		return fmt.Errorf("close %s: %w", instName, err)
+	}
+	o.mu.Lock()
 	o.closeOK = true
+	o.closeTerminalFail = false
+	o.notifyDropResolvedLocked()
+	o.mu.Unlock()
 	return nil
 }
 
+func (o *processUsageDBOwner) ensureDropResolvedChLocked() chan struct{} {
+	if o.dropResolvedCh == nil {
+		o.dropResolvedCh = make(chan struct{})
+	}
+	return o.dropResolvedCh
+}
+
+func (o *processUsageDBOwner) notifyDropResolvedLocked() {
+	if o.dropResolvedCh != nil {
+		select {
+		case <-o.dropResolvedCh:
+		default:
+			close(o.dropResolvedCh)
+		}
+	}
+}
+
+func (o *processUsageDBOwner) closeForReopen() error {
+	return o.closeForReopenWithGuard(nil)
+}
+
+func (o *processUsageDBOwner) closeForReopenWithGuard(guard *benchGuard) error {
+	if err := o.closeWithGuard(guard); err != nil {
+		return err
+	}
+	if o != nil {
+		o.mu.Lock()
+		if o.instance != nil {
+			o.instance.Wrapper = nil
+		}
+		o.mu.Unlock()
+	}
+	return nil
+}
+
+func (o *processUsageDBOwner) beginPendingOpen() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.closeAttempted = true
+	o.closeOK = false
+	o.closeTerminalFail = false
+	o.dropResolvedCh = nil
+	o.mu.Unlock()
+}
+
+func (o *processUsageDBOwner) removeDirFilesystem(dir string) error {
+	if o != nil && o.removeDirFn != nil {
+		return o.removeDirFn(dir)
+	}
+	return os.RemoveAll(dir)
+}
+
+func (o *processUsageDBOwner) adoptReopened(wrapper kvstore.DB) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	if o.instance != nil {
+		o.instance.Wrapper = wrapper
+		o.instance.resetFallbackWorkersAfterReopen()
+	}
+	o.closeAttempted = false
+	o.closeOK = false
+	o.closeTerminalFail = false
+	o.removeAttempted = false
+	o.removeCompleted = false
+	o.pendingDropDir = false
+	o.asyncRemoveErr = nil
+	o.dropResolvedCh = nil
+	o.mu.Unlock()
+}
+
+func (o *processUsageDBOwner) beginSecondaryHandle() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.closeAttempted = true
+	o.closeOK = false
+	o.closeTerminalFail = false
+	o.dropResolvedCh = nil
+	o.mu.Unlock()
+}
+
+func (o *processUsageDBOwner) endSecondaryHandleClosedOK() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.closeOK = true
+	o.closeTerminalFail = false
+	var dir string
+	var afterDrop func()
+	shouldDrop := o.pendingDropDir && !o.removeAttempted && o.instance != nil && o.instance.Dir != ""
+	if shouldDrop {
+		o.removeAttempted = true
+		dir = o.instance.Dir
+		afterDrop = o.afterAsyncDropDir
+	}
+	o.mu.Unlock()
+	if shouldDrop {
+		rmErr := o.removeDirFilesystem(dir)
+		if afterDrop != nil {
+			afterDrop()
+		}
+		o.mu.Lock()
+		o.asyncRemoveErr = rmErr
+		o.removeCompleted = true
+		o.notifyDropResolvedLocked()
+		o.mu.Unlock()
+		if rmErr == nil {
+			unregisterPendingDeferredDirOwner(o)
+		}
+		return
+	}
+	o.mu.Lock()
+	if !o.removeAttempted {
+		o.notifyDropResolvedLocked()
+	}
+	o.mu.Unlock()
+}
+
+func (o *processUsageDBOwner) endSecondaryHandleCloseFailed() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	if !o.closeOK {
+		o.closeTerminalFail = true
+	}
+	o.notifyDropResolvedLocked()
+	o.mu.Unlock()
+}
+
 func (o *processUsageDBOwner) removeDir() error {
-	if !o.closeOK || o.removeAttempted {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	if o.instance == nil || o.instance.Dir == "" || o.removeAttempted {
+		o.mu.Unlock()
+		return nil
+	}
+	if !o.closeOK {
+		o.pendingDropDir = true
+		_ = o.ensureDropResolvedChLocked()
+		if o.closeTerminalFail {
+			o.notifyDropResolvedLocked()
+		}
+		o.mu.Unlock()
+		registerPendingDeferredDirOwner(o)
 		return nil
 	}
 	o.removeAttempted = true
-	if err := os.RemoveAll(o.instance.Dir); err != nil {
-		return fmt.Errorf("remove %s directory: %w", o.instance.Name, err)
+	name := o.instance.Name
+	dir := o.instance.Dir
+	o.mu.Unlock()
+	err := o.removeDirFilesystem(dir)
+	o.mu.Lock()
+	o.asyncRemoveErr = err
+	o.removeCompleted = true
+	o.notifyDropResolvedLocked()
+	o.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("remove %s directory: %w", name, err)
 	}
 	return nil
 }
 
 func (o *processUsageDBOwner) cleanup(keepDir bool) error {
-	closeErr := o.close()
+	closeErr := o.closeBoundedForCleanup()
 	if keepDir {
 		return closeErr
 	}

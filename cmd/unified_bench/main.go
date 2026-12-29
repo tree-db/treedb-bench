@@ -143,6 +143,100 @@ type DBInstance struct {
 	Dir                          string
 	TreeDBVlogCompressionMode    treedb.ValueLogCompressionMode
 	TreeDBVlogCompressionModeSet bool
+
+	fallbackWorkMu          sync.Mutex
+	fallbackWorkCond        *sync.Cond
+	fallbackWorkersActive   int
+	fallbackClosing         bool
+	fallbackCloseWaitBudget time.Duration
+}
+
+func (inst *DBInstance) fallbackCondLocked() *sync.Cond {
+	if inst.fallbackWorkCond == nil {
+		inst.fallbackWorkCond = sync.NewCond(&inst.fallbackWorkMu)
+	}
+	return inst.fallbackWorkCond
+}
+
+func (inst *DBInstance) beginFallbackWorker() error {
+	if inst == nil {
+		return errors.New("db instance is nil")
+	}
+	inst.fallbackWorkMu.Lock()
+	defer inst.fallbackWorkMu.Unlock()
+	if inst.fallbackClosing {
+		return errors.New("db instance is closing")
+	}
+	inst.fallbackWorkersActive++
+	return nil
+}
+
+func (inst *DBInstance) endFallbackWorker() {
+	if inst == nil {
+		return
+	}
+	inst.fallbackWorkMu.Lock()
+	if inst.fallbackWorkersActive > 0 {
+		inst.fallbackWorkersActive--
+	}
+	if inst.fallbackWorkersActive == 0 && inst.fallbackWorkCond != nil {
+		inst.fallbackWorkCond.Broadcast()
+	}
+	inst.fallbackWorkMu.Unlock()
+}
+
+func (inst *DBInstance) waitFallbackWorkersForClose(timeout time.Duration, bounded bool) (bool, error) {
+	if inst == nil {
+		return false, nil
+	}
+	inst.fallbackWorkMu.Lock()
+	inst.fallbackClosing = true
+	if inst.fallbackWorkersActive == 0 {
+		inst.fallbackWorkMu.Unlock()
+		return false, nil
+	}
+	if !bounded {
+		for inst.fallbackWorkersActive > 0 {
+			inst.fallbackCondLocked().Wait()
+		}
+		inst.fallbackWorkMu.Unlock()
+		return true, nil
+	}
+	if timeout <= 0 {
+		active := inst.fallbackWorkersActive
+		inst.fallbackWorkMu.Unlock()
+		return true, fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
+	}
+	deadline := time.Now().Add(timeout)
+	wake := time.AfterFunc(timeout, func() {
+		inst.fallbackWorkMu.Lock()
+		if inst.fallbackWorkCond != nil {
+			inst.fallbackWorkCond.Broadcast()
+		}
+		inst.fallbackWorkMu.Unlock()
+	})
+	defer wake.Stop()
+	for inst.fallbackWorkersActive > 0 {
+		if !time.Now().Before(deadline) {
+			active := inst.fallbackWorkersActive
+			inst.fallbackWorkMu.Unlock()
+			return true, fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
+		}
+		inst.fallbackCondLocked().Wait()
+	}
+	inst.fallbackWorkMu.Unlock()
+	return true, nil
+}
+
+func (inst *DBInstance) resetFallbackWorkersAfterReopen() {
+	if inst == nil {
+		return
+	}
+	inst.fallbackWorkMu.Lock()
+	if inst.fallbackWorkersActive == 0 {
+		inst.fallbackClosing = false
+	}
+	inst.fallbackWorkMu.Unlock()
 }
 
 type BenchConfig struct {
@@ -181,6 +275,7 @@ type BenchConfig struct {
 	QuicksilverMeasureDir string
 	QuicksilverVerifyDir  string
 	KeepDir               bool
+	deferCleanupOnSuccess bool
 	Progress              bool
 	SeedUsed              int64
 
@@ -205,6 +300,7 @@ type BenchConfig struct {
 
 	MaxWall  time.Duration
 	MaxRSSMB int
+	guardNow func() time.Time
 
 	CheckpointBetweenTests          bool
 	CheckpointSettleBeforeTests     map[string]struct{}
@@ -250,6 +346,7 @@ type BenchRun struct {
 	CheckpointDurations       map[string]map[string]time.Duration
 	CheckpointSettleDurations map[string]map[string]time.Duration
 	CheckpointTreeDBStats     map[string]map[string]map[string]string
+	BatchWriteSteadyPreSettle map[string]batchWriteSteadyPreSettleReport
 	VacuumDurations           map[string]map[string]time.Duration
 	VacuumIndexBytes          map[string]map[string][2]uint64 // [0]=before, [1]=after (best-effort; treedb only)
 	TreeDBDiskUsage           map[string]treeDBDiskUsage
@@ -333,6 +430,7 @@ type benchprofExportRun struct {
 	CheckpointDurationsSeconds map[string]map[string]float64                `json:"checkpoint_durations_seconds,omitempty"`
 	CheckpointSettleSeconds    map[string]map[string]float64                `json:"checkpoint_settle_seconds,omitempty"`
 	CheckpointTreeDBStats      map[string]map[string]map[string]string      `json:"checkpoint_treedb_stats,omitempty"`
+	BatchWriteSteadyPreSettle  map[string]batchWriteSteadyPreSettleReport   `json:"batch_write_steady_pre_settle,omitempty"`
 	TreeDBPerf                 map[string]map[string]treeDBPerfMetrics      `json:"treedb_perf,omitempty"`
 	TreeDBStats                map[string]map[string]string                 `json:"treedb_stats,omitempty"`
 	BatchDeleteRange           map[string]map[string]batchDeleteRangeReport `json:"batch_delete_range,omitempty"`
@@ -341,6 +439,15 @@ type benchprofExportRun struct {
 	MemoryUsage                map[string]dbMemoryReport                    `json:"memory_usage,omitempty"`
 	TestAllocs                 map[string]map[string]testAllocMetrics       `json:"test_allocs,omitempty"`
 	CollectionWorkloads        []benchprofCollectionWorkload                `json:"collection_workloads,omitempty"`
+}
+
+type batchWriteSteadyPreSettleReport struct {
+	DurabilityNeeded    bool `json:"durability_needed"`
+	DurabilityPreSynced bool `json:"durability_pre_synced"`
+	DurabilitySettled   bool `json:"durability_settled"`
+	BackgroundNeeded    bool `json:"background_needed"`
+	BackgroundSettled   bool `json:"background_settled"`
+	PriorWorkMayOverlap bool `json:"prior_work_may_overlap"`
 }
 
 type scanDiag struct {
@@ -644,14 +751,25 @@ func clampWarmupKeyCount(shape benchKeyShape, warmupBase uint64, warmupKeys int)
 	return warmupKeys
 }
 
+func cliFatal(v ...any) {
+	drainPendingDeferredDirCleanups(cliDeferredCleanupGrace(), os.Stderr)
+	log.Fatal(v...)
+}
+
+func cliFatalf(format string, v ...any) {
+	drainPendingDeferredDirCleanups(cliDeferredCleanupGrace(), os.Stderr)
+	log.Fatalf(format, v...)
+}
+
 func main() {
+	defer drainPendingDeferredDirCleanups(cliDeferredCleanupGrace(), os.Stderr)
 	flag.Usage = customUsage
 	flag.Parse()
 	if extras := flag.Args(); len(extras) > 0 {
-		log.Fatalf("unexpected positional args: %q (tip: for bool flags, use -flag=false, e.g. -progress=false)", extras)
+		cliFatalf("unexpected positional args: %q (tip: for bool flags, use -flag=false, e.g. -progress=false)", extras)
 	}
 	if err := validateTreeDBPrimaryDirectoryRequest(*suiteArg); err != nil {
-		log.Fatal(err)
+		cliFatal(err)
 	}
 
 	isSet := make(map[string]bool)
@@ -660,16 +778,16 @@ func main() {
 	})
 	explicitFlags = isSet
 	if strings.TrimSpace(*quicksilverMeasureDir) != "" && strings.ToLower(strings.TrimSpace(*suiteArg)) != "quicksilver" {
-		log.Fatal("-quicksilver-measure-dir requires -suite quicksilver")
+		cliFatal("-quicksilver-measure-dir requires -suite quicksilver")
 	}
 	if strings.TrimSpace(*quicksilverVerifyDir) != "" && !strings.EqualFold(strings.TrimSpace(*suiteArg), "quicksilver") {
-		log.Fatal("-quicksilver-verify-dir requires -suite quicksilver")
+		cliFatal("-quicksilver-verify-dir requires -suite quicksilver")
 	}
 	if strings.TrimSpace(*quicksilverVerifyDir) != "" && strings.TrimSpace(*profileDir) != "" {
-		log.Fatal("-quicksilver-verify-dir does not accept -profile-dir")
+		cliFatal("-quicksilver-verify-dir does not accept -profile-dir")
 	}
 	if err := applyProfile(*profileArg, isSet); err != nil {
-		log.Fatalf("profile: %v", err)
+		cliFatalf("profile: %v", err)
 	}
 	if err := validateIsolateDBProcessesConfig(BenchConfig{
 		IsolateDBProcesses: *isolateDBProcesses,
@@ -677,15 +795,15 @@ func main() {
 		MutexProfile:       *mutexProfile,
 		TraceProfile:       *traceProfile,
 	}, *profileDir, *suiteArg); err != nil {
-		log.Fatal(err)
+		cliFatal(err)
 	}
 	if err := applyProfileArtifactDir(*profileDir, isSet); err != nil {
-		log.Fatalf("profile-dir: %v", err)
+		cliFatalf("profile-dir: %v", err)
 	}
 	if strings.TrimSpace(*profileDir) != "" {
 		executionPath, err := normalizeBenchprofExecutionPath(*pathLabel)
 		if err != nil {
-			log.Fatalf("profile-dir: %v", err)
+			cliFatalf("profile-dir: %v", err)
 		}
 		*pathLabel = executionPath
 	}
@@ -707,7 +825,7 @@ func main() {
 	if strings.EqualFold(strings.TrimSpace(*suiteArg), "quicksilver") {
 		c, err := resolveQuicksilverConfig(BenchConfig{Keys: *numKeys, ReadWorkers: *readWorkers, ValueSize: *valSize, BatchSize: *batchSize, SeedUsed: seedUsed}, isSet)
 		if err != nil {
-			log.Fatal(err)
+			cliFatal(err)
 		}
 		fmt.Fprintf(os.Stderr, "Quicksilver: case=%s generation=%s mixture=%s keys=%d commit=%s seed=%d working_set=%s miss_percent=%d\n", c.Case, c.Generation, c.Mixture, c.Keys, c.CommitMode, c.Seed, c.WorkingSet, c.MissPercent)
 		fmt.Fprintf(os.Stderr, "             keys=%s values=%s contents=%s load_batch=1000\n", c.KeyDistribution, c.ValueDistribution, c.ContentDistribution)
@@ -868,149 +986,149 @@ func main() {
 		case "geth_hot_kv", "geth-hot-kv":
 			out, err := runGethHotKVSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("geth_hot_kv suite: %v", err)
+				cliFatalf("geth_hot_kv suite: %v", err)
 			}
 			fmt.Print(out)
 		case "quicksilver":
 			cfg, err := resolveQuicksilverConfig(baseCfg, isSet)
 			if err != nil {
-				log.Fatal(err)
+				cliFatal(err)
 			}
 			out, err := runQuicksilverSuite(baseCfg, cfg, strings.TrimSpace(*profileDir))
 			if err != nil {
-				log.Fatal(err)
+				cliFatal(err)
 			}
 			fmt.Print(out)
 		case "readme":
 			out, err := runReadmeSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("readme suite: %v", err)
+				cliFatalf("readme suite: %v", err)
 			}
 			fmt.Print(out)
 		case "churn":
 			out, err := runChurnSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("churn suite: %v", err)
+				cliFatalf("churn suite: %v", err)
 			}
 			fmt.Print(out)
 		case "churnvacuum":
 			out, err := runChurnVacuumSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("churnvacuum suite: %v", err)
+				cliFatalf("churnvacuum suite: %v", err)
 			}
 			fmt.Print(out)
 		case "flushthrash":
 			out, err := runFlushThrashSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("flushthrash suite: %v", err)
+				cliFatalf("flushthrash suite: %v", err)
 			}
 			fmt.Print(out)
 		case "flushdrain", "flush-drain":
 			out, err := runFlushDrainSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("flushdrain suite: %v", err)
+				cliFatalf("flushdrain suite: %v", err)
 			}
 			fmt.Print(out)
 		case "bigkeys_guard":
 			out, err := runBigKeysGuardSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("bigkeys_guard suite: %v", err)
+				cliFatalf("bigkeys_guard suite: %v", err)
 			}
 			fmt.Print(out)
 		case "longmix":
 			out, err := runLongMixSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("longmix suite: %v", err)
+				cliFatalf("longmix suite: %v", err)
 			}
 			fmt.Print(out)
 		case "sload_readheavy", "sload-readheavy":
 			out, err := runSloadReadHeavySuite(baseCfg)
 			if err != nil {
-				log.Fatalf("sload_readheavy suite: %v", err)
+				cliFatalf("sload_readheavy suite: %v", err)
 			}
 			fmt.Print(out)
 		case "lanes_probe", "lanes-probe":
 			out, err := runLaneProbeSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("lanes_probe suite: %v", err)
+				cliFatalf("lanes_probe suite: %v", err)
 			}
 			fmt.Print(out)
 		case "vlog_queue_lag", "vlog-queue-lag":
 			out, err := runVlogQueueLagSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("vlog_queue_lag suite: %v", err)
+				cliFatalf("vlog_queue_lag suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_saturation", "backend-saturation":
 			out, err := runBackendSaturationSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_saturation suite: %v", err)
+				cliFatalf("backend_saturation suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_materialization_debt", "backend-materialization-debt":
 			out, err := runBackendMaterializationDebtSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_materialization_debt suite: %v", err)
+				cliFatalf("backend_materialization_debt suite: %v", err)
 			}
 			fmt.Print(out)
 		case "maintenance_gc", "maintenance-gc":
 			out, err := runMaintenanceGCSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("maintenance_gc suite: %v", err)
+				cliFatalf("maintenance_gc suite: %v", err)
 			}
 			fmt.Print(out)
 		case "maintenance_coordination", "maintenance-coordination":
 			out, err := runMaintenanceCoordinationSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("maintenance_coordination suite: %v", err)
+				cliFatalf("maintenance_coordination suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_skew_fairness", "backend-skew-fairness":
 			out, err := runBackendSkewFairnessSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_skew_fairness suite: %v", err)
+				cliFatalf("backend_skew_fairness suite: %v", err)
 			}
 			fmt.Print(out)
 		case "backend_sync_matrix", "backend-sync-matrix":
 			out, err := runBackendSyncMatrixSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("backend_sync_matrix suite: %v", err)
+				cliFatalf("backend_sync_matrix suite: %v", err)
 			}
 			fmt.Print(out)
 		case "publish_watermark", "publish-watermark":
 			out, err := runPublishWatermarkSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("publish_watermark suite: %v", err)
+				cliFatalf("publish_watermark suite: %v", err)
 			}
 			fmt.Print(out)
 		case "hotspot_rebalance", "hotspot-rebalance":
 			out, err := runHotspotRebalanceSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("hotspot_rebalance suite: %v", err)
+				cliFatalf("hotspot_rebalance suite: %v", err)
 			}
 			fmt.Print(out)
 		case "fence_lag", "fence-lag":
 			out, err := runFenceLagSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("fence_lag suite: %v", err)
+				cliFatalf("fence_lag suite: %v", err)
 			}
 			fmt.Print(out)
 		case "storage_ceiling", "storage-ceiling":
 			out, err := runStorageCeilingSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("storage_ceiling suite: %v", err)
+				cliFatalf("storage_ceiling suite: %v", err)
 			}
 			fmt.Print(out)
 		case "vlog_dict", "vlog-dict":
 			out, err := runValueLogDictSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("vlog_dict suite: %v", err)
+				cliFatalf("vlog_dict suite: %v", err)
 			}
 			fmt.Print(out)
 		case "maintenance_budget", "maintenance-budget":
 			out, err := runMaintenanceBudgetSuite(baseCfg)
 			if err != nil {
-				log.Fatalf("maintenance_budget suite: %v", err)
+				cliFatalf("maintenance_budget suite: %v", err)
 			}
 			fmt.Print(out)
 		case "column_store", "column-store":
@@ -1022,7 +1140,7 @@ func main() {
 				RunBenchprof:  true,
 			})
 			if err != nil {
-				log.Fatalf("column_store suite: %v", err)
+				cliFatalf("column_store suite: %v", err)
 			}
 			fmt.Print(out)
 		case "collection_storage", "collection-storage":
@@ -1046,11 +1164,11 @@ func main() {
 				RunBenchprof:             true,
 			})
 			if err != nil {
-				log.Fatalf("collection_storage suite: %v", err)
+				cliFatalf("collection_storage suite: %v", err)
 			}
 			fmt.Print(out)
 		default:
-			log.Fatalf("unknown suite: %q", suite)
+			cliFatalf("unknown suite: %q", suite)
 		}
 		return
 	}
@@ -1058,11 +1176,11 @@ func main() {
 	format := strings.ToLower(strings.TrimSpace(*formatArg))
 	keyCounts, err := resolveKeyCounts(*numKeys, *keyCountsArg, *keyScaleArg, *keysMin, *keysMax)
 	if err != nil {
-		log.Fatalf("keycounts: %v", err)
+		cliFatalf("keycounts: %v", err)
 	}
 
 	if benchConfigHasAnyProfileOutput(baseCfg) && len(keyCounts) > 1 {
-		log.Fatalf("profiling flags require a single key count (got %d): disable sweep keycounts or omit -cpuprofile/-allocsprofile/-checkpoint-cpuprofile/-blockprofile/-mutexprofile/-trace", len(keyCounts))
+		cliFatalf("profiling flags require a single key count (got %d): disable sweep keycounts or omit -cpuprofile/-allocsprofile/-checkpoint-cpuprofile/-blockprofile/-mutexprofile/-trace", len(keyCounts))
 	}
 
 	if strings.TrimSpace(*isolatedResultJSON) != "" {
@@ -1072,10 +1190,10 @@ func main() {
 		cfg.IsolateDBProcesses = false
 		run, err := runBenchmark(cfg)
 		if err != nil {
-			log.Fatalf("benchmark: %v", err)
+			cliFatalf("benchmark: %v", err)
 		}
 		if err := writeIsolatedBenchRunJSON(strings.TrimSpace(*isolatedResultJSON), run); err != nil {
-			log.Fatalf("isolated result: %v", err)
+			cliFatalf("isolated result: %v", err)
 		}
 		return
 	}
@@ -1087,7 +1205,7 @@ func main() {
 			cfg.Progress = false
 			run, err := executeBenchmarkRun(cfg)
 			if err != nil {
-				log.Fatalf("benchmark: %v", err)
+				cliFatalf("benchmark: %v", err)
 			}
 			hasArtifacts := maybeWriteBenchprofArtifacts(*profileDir, []BenchRun{run})
 			fmt.Print(renderMarkdownSingle(run))
@@ -1099,7 +1217,7 @@ func main() {
 
 		run, err := executeBenchmarkRun(cfg)
 		if err != nil {
-			log.Fatalf("benchmark: %v", err)
+			cliFatalf("benchmark: %v", err)
 		}
 		hasArtifacts := maybeWriteBenchprofArtifacts(*profileDir, []BenchRun{run})
 		printResultsTable(run.Instances, run.TestOrder, run.DisplayNames, run.Results)
@@ -1179,7 +1297,7 @@ func main() {
 	cfg.Progress = false
 	runs, err := runSweep(cfg, keyCounts)
 	if err != nil {
-		log.Fatalf("benchmark sweep: %v", err)
+		cliFatalf("benchmark sweep: %v", err)
 	}
 	hasArtifacts := maybeWriteBenchprofArtifacts(*profileDir, runs)
 
@@ -1254,7 +1372,7 @@ func main() {
 	case "markdown":
 		fmt.Print(renderMarkdownSweep(runs))
 	default:
-		log.Fatalf("unknown -format: %q", format)
+		cliFatalf("unknown -format: %q", format)
 	}
 	if hasArtifacts {
 		runBenchprof(*profileDir)
@@ -1738,6 +1856,7 @@ func writeBenchprofArtifactsToPaths(jsonPath, markdownPath, executionPath string
 			CheckpointDurationsSeconds: benchprofJSONDurationSeconds(run.CheckpointDurations),
 			CheckpointSettleSeconds:    benchprofJSONDurationSeconds(run.CheckpointSettleDurations),
 			CheckpointTreeDBStats:      selectedBenchprofCheckpointTreeDBStats(run.CheckpointTreeDBStats),
+			BatchWriteSteadyPreSettle:  run.BatchWriteSteadyPreSettle,
 			TreeDBPerf:                 run.TreeDBPerf,
 			TreeDBStats:                selectedBenchprofTreeDBStats(run.TreeDBStats),
 			BatchDeleteRange:           run.BatchDeleteRange,
@@ -1820,17 +1939,200 @@ func recordDuration(dst map[string]map[string]time.Duration, label, dbName strin
 	perDB[dbName] = d
 }
 
-func recordCheckpointTreeDBStats(dst map[string]map[string]map[string]string, label string, db kvstore.DB) {
-	if dst == nil || label == "" || db == nil {
-		return
+type boundedStatsProvider interface {
+	StatsWithTimeout(timeout time.Duration) (map[string]string, error)
+}
+
+var (
+	errStatsSampleNotStarted    = errors.New("stats deadline expired before sample started")
+	errStatsSampleCompletedLate = errors.New("stats sample completed after deadline")
+	errStatsSampleTimedOut      = errors.New("stats sample timed out")
+
+	testBeforeFallbackStatsStartHook atomic.Pointer[func()]
+	testAfterFallbackStatsExitHook   atomic.Pointer[func()]
+)
+
+func isStatsNotStartedError(err error) bool {
+	return err != nil && (errors.Is(err, errStatsSampleNotStarted) ||
+		errors.Is(err, treedbadapter.ErrStatsCanceledBeforeStart) ||
+		errors.Is(err, errBoundedOpCanceledBeforeStart))
+}
+
+func isStatsCompletedLateError(err error) bool {
+	return err != nil && (errors.Is(err, errStatsSampleCompletedLate) ||
+		errors.Is(err, treedbadapter.ErrStatsCompletedAfterDeadline) ||
+		errors.Is(err, errBoundedOpCompletedAfterDeadline))
+}
+
+func isStatsTimeoutError(err error) bool {
+	return err != nil && !isStatsNotStartedError(err) && !isStatsCompletedLateError(err) &&
+		(errors.Is(err, errStatsSampleTimedOut) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "stats timed out"))
+}
+
+func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, trackOnInst bool) (map[string]string, error) {
+	if db == nil && inst != nil {
+		db = inst.Wrapper
+	}
+	if db == nil {
+		return nil, nil
 	}
 	sp, ok := db.(kvstore.StatsProvider)
 	if !ok {
-		return
+		return nil, nil
 	}
-	selected := treedbstats.Selected(sp.Stats())
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return sp.Stats(), nil
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return nil, err
+	}
+	if guard.deadline.IsZero() {
+		stats := sp.Stats()
+		return stats, guard.Checkpoint()
+	}
+	nowFn := guardNowFn(guard)
+	deadline := guard.deadline
+	rem := deadline.Sub(nowFn())
+	if rem <= 0 {
+		notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
+		return nil, errors.Join(notStartedErr, guard.Checkpoint())
+	}
+	if bsp, ok := db.(boundedStatsProvider); ok {
+		stats, err := bsp.StatsWithTimeout(rem)
+		if err != nil {
+			if isStatsNotStartedError(err) && !errors.Is(err, errStatsSampleNotStarted) {
+				err = fmt.Errorf("%w: %w", errStatsSampleNotStarted, err)
+			} else if isStatsCompletedLateError(err) && !errors.Is(err, errStatsSampleCompletedLate) {
+				err = fmt.Errorf("%w: %w", errStatsSampleCompletedLate, err)
+			} else if isStatsTimeoutError(err) && !errors.Is(err, errStatsSampleTimedOut) {
+				err = fmt.Errorf("%w: %w", errStatsSampleTimedOut, err)
+			}
+			return nil, errors.Join(err, guard.Checkpoint())
+		}
+		return stats, guard.Checkpoint()
+	}
+	tracked := false
+	if trackOnInst && inst != nil {
+		if err := inst.beginFallbackWorker(); err != nil {
+			return nil, errors.Join(err, guard.Checkpoint())
+		}
+		tracked = true
+	}
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	type fallbackStatsSample struct {
+		stats      map[string]string
+		finishedAt time.Time
+	}
+	beforeStartPtr := testBeforeFallbackStatsStartHook.Load()
+	afterExitPtr := testAfterFallbackStatsExitHook.Load()
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
+	statsCh := make(chan fallbackStatsSample, 1)
+	go func() {
+		if afterExitPtr != nil && *afterExitPtr != nil {
+			defer (*afterExitPtr)()
+		}
+		if beforeStartPtr != nil && *beforeStartPtr != nil {
+			(*beforeStartPtr)()
+		}
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
+		if !nowFn().Before(deadline) {
+			runState = 2
+			claimMu.Unlock()
+			if tracked {
+				inst.endFallbackWorker()
+			}
+			return
+		}
+		runState = 1
+		claimMu.Unlock()
+		released := false
+		defer func() {
+			if tracked && !released {
+				inst.endFallbackWorker()
+			}
+		}()
+		stats := sp.Stats()
+		finishedAt := nowFn()
+		if tracked {
+			released = true
+			inst.endFallbackWorker()
+		}
+		statsCh <- fallbackStatsSample{stats: stats, finishedAt: finishedAt}
+	}()
+	unwrapStatsSample := func(res fallbackStatsSample) (map[string]string, error) {
+		if !res.finishedAt.Before(deadline) {
+			completedLateErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleCompletedLate, rem)
+			return nil, errors.Join(completedLateErr, guard.Checkpoint())
+		}
+		return res.stats, guard.Checkpoint()
+	}
+	select {
+	case res := <-statsCh:
+		return unwrapStatsSample(res)
+	case <-timer.C:
+		claimMu.Lock()
+		if runState == 0 {
+			runState = 2
+			claimMu.Unlock()
+			if tracked {
+				inst.endFallbackWorker()
+			}
+			notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
+			return nil, errors.Join(notStartedErr, guard.Checkpoint())
+		}
+		canceled := runState == 2
+		claimMu.Unlock()
+		if canceled {
+			notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
+			return nil, errors.Join(notStartedErr, guard.Checkpoint())
+		}
+		select {
+		case res := <-statsCh:
+			return unwrapStatsSample(res)
+		default:
+		}
+		timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
+		return nil, errors.Join(timeoutErr, guard.Checkpoint())
+	}
+}
+
+func recordCheckpointTreeDBStats(dst map[string]map[string]map[string]string, label string, db kvstore.DB) {
+	_ = recordCheckpointTreeDBStatsWithGuard(dst, label, nil, db, nil)
+}
+
+func recordCheckpointTreeDBStatsWithGuard(
+	dst map[string]map[string]map[string]string,
+	label string,
+	inst *DBInstance,
+	db kvstore.DB,
+	guard *benchGuard,
+) error {
+	if dst == nil || label == "" || db == nil {
+		return nil
+	}
+	if _, ok := db.(kvstore.StatsProvider); !ok {
+		return nil
+	}
+	rawStats, err := sampleDBStatsWithGuard(inst, db, guard, true)
+	if err != nil {
+		return err
+	}
+	selected := treedbstats.Selected(rawStats)
 	if len(selected) == 0 {
-		return
+		return nil
 	}
 	copySnap := make(map[string]string, len(selected))
 	for k, v := range selected {
@@ -1842,6 +2144,7 @@ func recordCheckpointTreeDBStats(dst map[string]map[string]map[string]string, la
 		dst[label] = perDB
 	}
 	perDB[db.Name()] = copySnap
+	return nil
 }
 
 func validateBenchprofExecutionPath(executionPath string) error {
@@ -1864,16 +2167,22 @@ func normalizeBenchprofExecutionPath(executionPath string) (string, error) {
 }
 
 func printTreeDBCacheStats(w io.Writer, inst *DBInstance, prefix string) {
+	_ = printTreeDBCacheStatsWithGuard(w, inst, prefix, nil)
+}
+
+func printTreeDBCacheStatsWithGuard(w io.Writer, inst *DBInstance, prefix string, guard *benchGuard) error {
 	if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
-		return
+		return nil
 	}
-	sp, ok := inst.Wrapper.(kvstore.StatsProvider)
-	if !ok {
-		return
+	if _, ok := inst.Wrapper.(kvstore.StatsProvider); !ok {
+		return nil
 	}
-	stats := sp.Stats()
+	stats, err := sampleDBStatsWithGuard(inst, inst.Wrapper, guard, true)
+	if err != nil {
+		return err
+	}
 	if len(stats) == 0 {
-		return
+		return nil
 	}
 
 	// Keep this intentionally small and stable; full dumps are available via
@@ -2384,6 +2693,7 @@ func printTreeDBCacheStats(w io.Writer, inst *DBInstance, prefix string) {
 		fmt.Fprintf(w, " %s=%s", k, v)
 	}
 	fmt.Fprintln(w)
+	return nil
 }
 
 func resolveKeyCounts(keys int, keyCountsArg, keyScaleArg string, keysMin, keysMax int) ([]int, error) {
@@ -2508,18 +2818,32 @@ func runSweep(baseCfg BenchConfig, keyCounts []int) ([]BenchRun, error) {
 type benchGuard struct {
 	maxWall  time.Duration
 	deadline time.Time
+	nowFn    func() time.Time
 
 	maxRSSMB    int
 	maxRSSBytes uint64
+	rssFn       func() (uint64, bool, error)
+}
+
+func (g *benchGuard) now() time.Time {
+	if g != nil && g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
 }
 
 func newBenchGuard(cfg BenchConfig) *benchGuard {
+	nowFn := cfg.guardNow
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	g := &benchGuard{
 		maxWall:  cfg.MaxWall,
+		nowFn:    nowFn,
 		maxRSSMB: cfg.MaxRSSMB,
 	}
 	if cfg.MaxWall > 0 {
-		g.deadline = time.Now().Add(cfg.MaxWall)
+		g.deadline = g.now().Add(cfg.MaxWall)
 	}
 	if cfg.MaxRSSMB > 0 {
 		g.maxRSSBytes = uint64(cfg.MaxRSSMB) * 1024 * 1024
@@ -2527,15 +2851,21 @@ func newBenchGuard(cfg BenchConfig) *benchGuard {
 	return g
 }
 
+var errBenchGuardMaxWall = errors.New("guard: max-wall exceeded")
+
 func (g *benchGuard) Checkpoint() error {
 	if g == nil {
 		return nil
 	}
-	if !g.deadline.IsZero() && time.Now().After(g.deadline) {
-		return fmt.Errorf("guard: max-wall exceeded (%s)", g.maxWall)
+	if !g.deadline.IsZero() && g.now().After(g.deadline) {
+		return fmt.Errorf("%w (%s)", errBenchGuardMaxWall, g.maxWall)
 	}
 	if g.maxRSSBytes > 0 {
-		rss, ok, err := currentRSSBytes()
+		rssFn := g.rssFn
+		if rssFn == nil {
+			rssFn = currentRSSBytes
+		}
+		rss, ok, err := rssFn()
 		if err != nil {
 			return fmt.Errorf("guard: rss: %w", err)
 		}
@@ -2561,21 +2891,27 @@ type vacuumIndexOnlineIfNeeded interface {
 	VacuumIndexOnlineIfNeeded(ctx context.Context) error
 }
 
+type compactIndexRunner interface {
+	CompactIndex() error
+}
+
 type periodicCheckpoint struct {
 	everyOps   int
 	everyBytes int64
+	guard      *benchGuard
 
 	ops   int
 	bytes int64
 }
 
-func newPeriodicCheckpoint(cfg BenchConfig) *periodicCheckpoint {
+func newPeriodicCheckpoint(cfg BenchConfig, guard *benchGuard) *periodicCheckpoint {
 	if cfg.CheckpointEveryOps <= 0 && cfg.CheckpointEveryBytes <= 0 {
 		return nil
 	}
 	return &periodicCheckpoint{
 		everyOps:   cfg.CheckpointEveryOps,
 		everyBytes: cfg.CheckpointEveryBytes,
+		guard:      guard,
 	}
 }
 
@@ -2644,11 +2980,21 @@ func parseTreeDBMmapReadUint64Stat(stats map[string]string, suffix string) (uint
 }
 
 func snapshotSelectedTreeDBStats(db kvstore.DB) treeDBSelectedStats {
-	sp, ok := db.(kvstore.StatsProvider)
-	if !ok {
-		return treeDBSelectedStats{}
+	snap, _ := snapshotSelectedTreeDBStatsWithGuard(nil, db, nil)
+	return snap
+}
+
+func snapshotSelectedTreeDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard) (treeDBSelectedStats, error) {
+	if db == nil && inst != nil {
+		db = inst.Wrapper
 	}
-	stats := sp.Stats()
+	if _, ok := db.(kvstore.StatsProvider); !ok {
+		return treeDBSelectedStats{}, nil
+	}
+	stats, err := sampleDBStatsWithGuard(inst, db, guard, true)
+	if err != nil {
+		return treeDBSelectedStats{}, err
+	}
 	var snap treeDBSelectedStats
 	snap.mmapHits, _ = parseTreeDBMmapReadUint64Stat(stats, "hits")
 	snap.mmapMissOutOfRange, _ = parseTreeDBMmapReadUint64Stat(stats, "miss_out_of_range")
@@ -2657,7 +3003,7 @@ func snapshotSelectedTreeDBStats(db kvstore.DB) treeDBSelectedStats {
 	snap.mmapFallbackReadAt, _ = parseTreeDBMmapReadUint64Stat(stats, "fallback_readat")
 	snap.leafGenerationsPin, _ = parseInt64StatValue(stats, "treedb.leaf_generation.generations.pinned")
 	snap.leafPinsTotal, _ = parseInt64StatValue(stats, "treedb.leaf_generation.pins.total")
-	return snap
+	return snap, nil
 }
 
 func computeTreeDBPerfMetrics(before, after treeDBSelectedStats, snapshot treeDBSnapshotPerfMetrics) treeDBPerfMetrics {
@@ -2731,12 +3077,425 @@ func (p *periodicCheckpoint) Add(db kvstore.DB, opsDelta int, bytesDelta int64) 
 	if !ok {
 		return nil
 	}
-	return cp.Checkpoint()
+	return runDBCheckpointWithGuard(cp, p.guard)
+}
+
+type boundedCheckpointer interface {
+	CheckpointWithTimeout(timeout time.Duration) error
+}
+
+func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
+	if cp == nil {
+		return nil
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return cp.Checkpoint()
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return err
+	}
+	var err error
+	if !guard.deadline.IsZero() {
+		bcp, ok := cp.(boundedCheckpointer)
+		if !ok {
+			return fmt.Errorf("checkpoint adapter %T does not implement CheckpointWithTimeout required to enforce -max-wall", cp)
+		}
+		remaining := guard.deadline.Sub(guard.now())
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		err = bcp.CheckpointWithTimeout(remaining)
+	} else {
+		err = cp.Checkpoint()
+	}
+	return errors.Join(err, guard.Checkpoint())
+}
+
+var (
+	testBeforeOpenStartHook     atomic.Pointer[func()]
+	testAfterOpenWorkerExitHook atomic.Pointer[func()]
+)
+
+func runInstMaintenanceWithGuard(
+	inst *DBInstance,
+	opLabel string,
+	guard *benchGuard,
+	fn func(context.Context) error,
+) error {
+	label := opLabel
+	if inst != nil && inst.Name != "" {
+		label = inst.Name + " " + opLabel
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return fn(context.Background())
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return err
+	}
+	if guard.deadline.IsZero() {
+		err := fn(context.Background())
+		return errors.Join(err, guard.Checkpoint())
+	}
+	nowFn := guardNowFn(guard)
+	deadline := guard.deadline
+	rem := deadline.Sub(nowFn())
+	if rem <= 0 {
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("%s timed out after %s", label, rem)
+	}
+	ctx, cancel := contextWithBenchGuard(guard)
+	defer cancel()
+
+	tracked := false
+	if inst != nil {
+		if err := inst.beginFallbackWorker(); err != nil {
+			return errors.Join(err, guard.Checkpoint())
+		}
+		tracked = true
+	}
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
+	resCh := make(chan error, 1)
+	go func() {
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
+		if !nowFn().Before(deadline) {
+			runState = 2
+			claimMu.Unlock()
+			if tracked {
+				inst.endFallbackWorker()
+			}
+			return
+		}
+		runState = 1
+		claimMu.Unlock()
+		released := false
+		defer func() {
+			if tracked && !released {
+				inst.endFallbackWorker()
+			}
+		}()
+		err := fn(ctx)
+		if tracked {
+			released = true
+			inst.endFallbackWorker()
+		}
+		resCh <- err
+	}()
+	select {
+	case err := <-resCh:
+		return errors.Join(err, guard.Checkpoint())
+	case <-timer.C:
+		cancel()
+		claimMu.Lock()
+		canceledHere := runState == 0
+		if canceledHere {
+			runState = 2
+		}
+		claimMu.Unlock()
+		if canceledHere && tracked {
+			inst.endFallbackWorker()
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("%s timed out after %s", label, rem)
+	}
+}
+
+func contextWithBenchGuard(guard *benchGuard) (context.Context, context.CancelFunc) {
+	if guard == nil || guard.deadline.IsZero() {
+		return context.Background(), func() {}
+	}
+	if guard.nowFn != nil {
+		rem := guard.deadline.Sub(guard.now())
+		if rem <= 0 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, func() {}
+		}
+		return context.WithTimeout(context.Background(), rem)
+	}
+	return context.WithDeadline(context.Background(), guard.deadline)
+}
+
+func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, guard *benchGuard) (db kvstore.DB, inFlight bool, err error) {
+	return runDBOpenWithGuardAndCleanup(label, dir, factory, inst, guard, nil)
+}
+
+func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DBInstance, guard *benchGuard, onAbandonedSafeClose func()) (db kvstore.DB, inFlight bool, err error) {
+	return runDBOpenWithGuardAndCallbacks(label, dir, factory, inst, guard, onAbandonedSafeClose, nil)
+}
+
+func runDBOpenWithGuardAndCallbacks(
+	label, dir string,
+	factory DBFactory,
+	inst *DBInstance,
+	guard *benchGuard,
+	onAbandonedSafeClose func(),
+	onAbandonedCloseFailed func(),
+) (db kvstore.DB, inFlight bool, err error) {
+	if factory == nil {
+		return nil, false, fmt.Errorf("nil DB factory for %s", label)
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		db, err := factory(dir)
+		return db, false, err
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return nil, false, err
+	}
+	openFn, prepErr := prepareDBOpen(label, dir, factory)
+	if prepErr != nil {
+		return nil, false, errors.Join(prepErr, guard.Checkpoint())
+	}
+	if guard.deadline.IsZero() {
+		db, err := openFn()
+		if err != nil {
+			return nil, false, errors.Join(err, guard.Checkpoint())
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+			if budget <= 0 {
+				budget = defaultOwnerBoundedCloseTimeout
+			}
+			closeErr := closeDBWrapperBoundedAndObserveWithFailure(label, db, budget, onAbandonedSafeClose, onAbandonedCloseFailed)
+			return nil, closeErr != nil, errors.Join(gErr, closeErr)
+		}
+		return db, false, nil
+	}
+
+	nowFn := guardNowFn(guard)
+	deadline := guard.deadline
+	rem := deadline.Sub(nowFn())
+	if rem <= 0 {
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return nil, false, gErr
+		}
+		return nil, false, fmt.Errorf("%s open timed out after %s", label, rem)
+	}
+
+	type openResult struct {
+		db  kvstore.DB
+		err error
+	}
+	var mu sync.Mutex
+	const (
+		openPending  = 0
+		openStarted  = 1
+		openCanceled = 2
+	)
+	openState := openPending
+	abandoned := false
+	resCh := make(chan openResult, 1)
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	acquiredWorker := false
+	if inst != nil {
+		inst.resetFallbackWorkersAfterReopen()
+		if err := inst.beginFallbackWorker(); err != nil {
+			return nil, false, err
+		}
+		acquiredWorker = true
+	}
+	beforeStartPtr := testBeforeOpenStartHook.Load()
+	afterExitPtr := testAfterOpenWorkerExitHook.Load()
+	go func() {
+		defer func() {
+			mu.Lock()
+			needEnd := acquiredWorker
+			acquiredWorker = false
+			mu.Unlock()
+			if needEnd {
+				inst.endFallbackWorker()
+			}
+			if afterExitPtr != nil && *afterExitPtr != nil {
+				(*afterExitPtr)()
+			}
+		}()
+		if beforeStartPtr != nil && *beforeStartPtr != nil {
+			(*beforeStartPtr)()
+		}
+		mu.Lock()
+		if openState != openPending || !nowFn().Before(deadline) {
+			if openState == openPending {
+				openState = openCanceled
+				if acquiredWorker {
+					acquiredWorker = false
+					inst.endFallbackWorker()
+				}
+			}
+			mu.Unlock()
+			return
+		}
+		openState = openStarted
+		mu.Unlock()
+
+		opened, openErr := openFn()
+		mu.Lock()
+		late := abandoned
+		if !late {
+			if acquiredWorker {
+				acquiredWorker = false
+				inst.endFallbackWorker()
+			}
+			resCh <- openResult{db: opened, err: openErr}
+		}
+		mu.Unlock()
+		if late {
+			if opened == nil {
+				if onAbandonedSafeClose != nil {
+					onAbandonedSafeClose()
+				}
+			} else {
+				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+				if budget <= 0 {
+					budget = defaultOwnerBoundedCloseTimeout
+				}
+				_ = closeDBWrapperBoundedAndObserveWithFailure(label, opened, budget, onAbandonedSafeClose, onAbandonedCloseFailed)
+			}
+		}
+	}()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return nil, false, errors.Join(res.err, guard.Checkpoint())
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			closeErr := closeDBWrapperBoundedAndObserveWithFailure(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose, onAbandonedCloseFailed)
+			return nil, closeErr != nil, errors.Join(gErr, closeErr)
+		}
+		return res.db, false, nil
+	case <-timer.C:
+		mu.Lock()
+		if openState != openStarted {
+			openState = openCanceled
+			if acquiredWorker {
+				acquiredWorker = false
+				inst.endFallbackWorker()
+			}
+			mu.Unlock()
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("%s open timed out after %s", label, rem)
+			}
+			return nil, false, gErr
+		}
+		select {
+		case res := <-resCh:
+			mu.Unlock()
+			if res.err != nil {
+				return nil, false, errors.Join(res.err, guard.Checkpoint())
+			}
+			closeErr := closeDBWrapperBoundedAndObserveWithFailure(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose, onAbandonedCloseFailed)
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("%s open timed out after %s", label, rem)
+			}
+			return nil, closeErr != nil, errors.Join(gErr, closeErr)
+		default:
+			abandoned = true
+			mu.Unlock()
+		}
+		gErr := guard.Checkpoint()
+		if gErr == nil {
+			gErr = fmt.Errorf("%s open timed out after %s", label, rem)
+		}
+		return nil, true, gErr
+	}
+}
+
+func runDBCloseWithGuard(db kvstore.DB, guard *benchGuard) error {
+	if db == nil {
+		return nil
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return db.Close()
+	}
+	if err := guard.Checkpoint(); err != nil {
+		budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+		if budget <= 0 {
+			budget = defaultOwnerBoundedCloseTimeout
+		}
+		if !guard.deadline.IsZero() {
+			rem := guard.deadline.Sub(guard.now())
+			if rem <= 0 {
+				budget = expiredOwnerCloseBudget()
+			} else if rem < budget {
+				budget = rem
+			}
+		}
+		return errors.Join(err, closeDBWrapperBounded(db.Name(), db, budget))
+	}
+	var err error
+	if !guard.deadline.IsZero() {
+		remaining := guard.deadline.Sub(guard.now())
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		err = closeDBWrapperBounded(db.Name(), db, remaining)
+	} else {
+		err = db.Close()
+	}
+	return errors.Join(err, guard.Checkpoint())
+}
+
+const defaultTimedOutWorkerCloseWait = 50 * time.Millisecond
+
+func closeWorkerDB(worker kvstore.DB, guard *benchGuard) error {
+	if worker == nil {
+		return nil
+	}
+	if guard != nil && (!guard.deadline.IsZero() || guard.maxRSSBytes > 0) {
+		if bc, ok := worker.(boundedCloser); ok {
+			budget := defaultOwnerBoundedCloseTimeout
+			if guard.Checkpoint() != nil {
+				budget = defaultTimedOutWorkerCloseWait
+			} else if !guard.deadline.IsZero() {
+				rem := guard.deadline.Sub(guard.now())
+				if rem < budget {
+					budget = rem
+				}
+			}
+			if budget < defaultTimedOutWorkerCloseWait {
+				budget = defaultTimedOutWorkerCloseWait
+			}
+			return bc.CloseWithTimeout(budget)
+		}
+	}
+	return worker.Close()
 }
 
 // workerDB is called inside the worker goroutine. Engines with goroutine-local
 // sessions provide a private handle. Other engines share the original DB.
 func workerDB(db kvstore.DB) (kvstore.DB, func() error, error) {
+	return workerDBWithGuard(db, nil)
+}
+
+func workerDBWithGuard(db kvstore.DB, guard *benchGuard) (kvstore.DB, func() error, error) {
 	provider, ok := db.(interface{ ForWorker() (kvstore.DB, error) })
 	if !ok {
 		return db, func() error { return nil }, nil
@@ -2745,10 +3504,14 @@ func workerDB(db kvstore.DB) (kvstore.DB, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return worker, worker.Close, nil
+	return worker, func() error { return closeWorkerDB(worker, guard) }, nil
 }
 
 func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
+	return runBenchmarkWithGuard(cfg, nil)
+}
+
+func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun, resultErr error) {
 	if cfg.Keys <= 0 {
 		return BenchRun{}, fmt.Errorf("invalid keys: %d", cfg.Keys)
 	}
@@ -2791,20 +3554,30 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		return BenchRun{}, err
 	}
 
-	// Initialize DBs
-	instances := make([]*DBInstance, 0)
-	// Only the selected diagnostic adds cleanup to original early-return paths.
-	// Owners track the actual instance, not an interface value or a global key.
-	var usageOwners []*processUsageDBOwner
-	if usage != nil {
-		defer func() {
-			for _, owner := range usageOwners {
-				resultErr = errors.Join(resultErr, owner.cleanup(cfg.KeepDir))
-			}
-		}()
+	if guard == nil {
+		guard = newBenchGuard(cfg)
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return BenchRun{}, err
 	}
 
+	// Initialize DBs
+	instances := make([]*DBInstance, 0)
+	// Track ownership for every opened DB so early error returns close still-open
+	// adapters once and remove temporary directories (unless KeepDir or Close failed)
+	// without masking the primary error or double-closing after normal shutdown.
+	var usageOwners []*processUsageDBOwner
+	defer func() {
+		keep := cfg.KeepDir || (resultErr == nil && cfg.deferCleanupOnSuccess)
+		for _, owner := range usageOwners {
+			resultErr = errors.Join(resultErr, owner.cleanup(keep))
+		}
+	}()
+
 	for _, name := range dbNames {
+		if err := guard.Checkpoint(); err != nil {
+			return BenchRun{}, err
+		}
 		factory, err := GetDBFactory(name)
 		if err != nil {
 			return BenchRun{}, err
@@ -2815,31 +3588,53 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return BenchRun{}, fmt.Errorf("temp dir: %w", err)
 		}
 
-		db, err := factory(dir)
+		vlogCompressionMode, vlogCompressionModeSet := selectedTreeDBVlogCompressionMode(name)
+		inst := &DBInstance{
+			Name:                         name,
+			Dir:                          dir,
+			TreeDBVlogCompressionMode:    vlogCompressionMode,
+			TreeDBVlogCompressionModeSet: vlogCompressionModeSet,
+		}
+		owner := &processUsageDBOwner{instance: inst, guard: guard}
+		owner.beginPendingOpen()
+		usageOwners = append(usageOwners, owner)
+		db, inFlight, err := runDBOpenWithGuardAndCallbacks(name, dir, factory, inst, guard, owner.endSecondaryHandleClosedOK, owner.endSecondaryHandleCloseFailed)
 		if err != nil {
-			if usage != nil {
-				return BenchRun{}, errors.Join(fmt.Errorf("init %s: %w", name, err), os.RemoveAll(dir))
+			if !inFlight {
+				owner.endSecondaryHandleClosedOK()
 			}
-			_ = os.RemoveAll(dir)
 			return BenchRun{}, fmt.Errorf("init %s: %w", name, err)
 		}
-		vlogCompressionMode, vlogCompressionModeSet := selectedTreeDBVlogCompressionMode(name)
-		instances = append(instances, &DBInstance{Name: name, Wrapper: db, Dir: dir, TreeDBVlogCompressionMode: vlogCompressionMode, TreeDBVlogCompressionModeSet: vlogCompressionModeSet})
-		if usage != nil {
-			usageOwners = append(usageOwners, &processUsageDBOwner{instance: instances[len(instances)-1]})
-		}
+		owner.adoptReopened(db)
+		instances = append(instances, inst)
 	}
+	_ = usage
 	if len(instances) == 0 {
 		return BenchRun{}, fmt.Errorf("no DBs selected")
+	}
+	instanceForDB := func(db kvstore.DB) *DBInstance {
+		if db == nil {
+			return nil
+		}
+		for _, inst := range instances {
+			if inst != nil && inst.Wrapper == db {
+				return inst
+			}
+		}
+		for _, inst := range instances {
+			if inst != nil && inst.Wrapper != nil && inst.Wrapper.Name() == db.Name() {
+				return inst
+			}
+		}
+		return &DBInstance{Name: db.Name(), Wrapper: db}
 	}
 
 	// Define Tests
 	type TestFunc func(db kvstore.DB, rng *rand.Rand) (float64, error)
-
-	guard := newBenchGuard(cfg)
 	checkpointDurations := make(map[string]map[string]time.Duration)
 	checkpointSettleDurations := make(map[string]map[string]time.Duration)
 	checkpointTreeDBStats := make(map[string]map[string]map[string]string)
+	batchWriteSteadyPreSettle := make(map[string]batchWriteSteadyPreSettleReport)
 	vacuumDurations := make(map[string]map[string]time.Duration)
 	vacuumIndexBytes := make(map[string]map[string][2]uint64)
 	treeDBPerf := make(map[string]map[string]treeDBPerfMetrics)
@@ -2847,6 +3642,22 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	batchDeleteRangeReports := make(map[string]map[string]batchDeleteRangeReport)
 	readHitReports := make(map[string]map[string]readHitReport)
 	testAllocs := make(map[string]map[string]testAllocMetrics)
+	dirtySinceCheckpoint := make([]bool, len(instances))
+	unsettledBackgroundSinceTest := make([]bool, len(instances))
+	recordCompletedCheckpointForDB := func(db kvstore.DB) {
+		if db == nil {
+			return
+		}
+		for idx, candidate := range instances {
+			if candidate != nil && candidate.Wrapper == db {
+				dirtySinceCheckpoint[idx] = false
+				if checkpointFullySettlesInstance(candidate) {
+					unsettledBackgroundSinceTest[idx] = false
+				}
+				return
+			}
+		}
+	}
 	var lastTestActualOps int
 
 	keyspacePlan := planBenchKeyspaces(cfg.Keys, cfg.AllowCrossPhaseOverlap)
@@ -3023,6 +3834,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if steady {
 			testLabel = "batch_write_steady"
 		}
+		unpinThread := pinBatchTargetOSThreadIfRequired(db)
+		defer unpinThread()
 		valSrc, err := getWriteValueSource()
 		if err != nil {
 			return 0, fmt.Errorf("%s values: %w", testLabel, err)
@@ -3084,18 +3897,20 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}()
 
-		treeDBDictPublished := func() bool {
-			sp, ok := db.(kvstore.StatsProvider)
-			if !ok {
-				return false
+		treeDBDictPublished := func() (bool, error) {
+			if _, ok := db.(kvstore.StatsProvider); !ok {
+				return false, nil
 			}
-			stats := sp.Stats()
+			stats, err := sampleDBStatsWithGuard(instanceForDB(db), db, guard, true)
+			if err != nil {
+				return false, err
+			}
 			raw := strings.TrimSpace(stats["treedb.cache.vlog_dict.last_applied_dict_id"])
 			if raw == "" {
-				return false
+				return false, nil
 			}
 			v, err := strconv.ParseUint(raw, 10, 64)
-			return err == nil && v != 0
+			return err == nil && v != 0, nil
 		}
 		shouldWarmupDictBatchWrite := func() bool {
 			if !cfg.BatchWriteDictWarmup {
@@ -3104,7 +3919,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if total <= 0 {
 				return false
 			}
-			if _, ok := db.(*treedbadapter.DB); !ok {
+			if !isTreeDBInstance(instanceForDB(db)) {
 				return false
 			}
 			mode, _, err := parseTreeDBVlogCompressionMode(*treedbVlogCompression)
@@ -3143,6 +3958,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 				warmupKeyPack = packedBenchKeys{data: data, ends: ends}
 			}
+			warmupCommitted := false
 			for i := 0; i < warmupKeys; i += cfg.BatchSize {
 				if batch == nil {
 					if err := openBatch(); err != nil {
@@ -3226,6 +4042,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := batch.Commit(); err != nil {
 					return 0, fmt.Errorf("%s warmup: commit: %w", testLabel, err)
 				}
+				warmupCommitted = true
 				oracleFor(db).addInterval(warmupBase+uint64(i), warmupBase+uint64(end))
 				if resetBatch == nil {
 					if err := batch.Close(); err != nil {
@@ -3233,13 +4050,35 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 					batch = nil
 				}
-				if treeDBDictPublished() {
+				published, pubErr := treeDBDictPublished()
+				if pubErr != nil {
+					return 0, fmt.Errorf("%s warmup: stats: %w", testLabel, pubErr)
+				}
+				if published {
 					break
 				}
 			}
 			deadline := time.Now().Add(5 * time.Second)
-			for !treeDBDictPublished() && time.Now().Before(deadline) {
+			for time.Now().Before(deadline) {
+				published, pubErr := treeDBDictPublished()
+				if pubErr != nil {
+					return 0, fmt.Errorf("%s warmup: stats: %w", testLabel, pubErr)
+				}
+				if published {
+					break
+				}
+				if err := guard.Checkpoint(); err != nil {
+					return 0, err
+				}
 				time.Sleep(5 * time.Millisecond)
+			}
+			if steady && warmupCommitted {
+				if err := guard.Checkpoint(); err != nil {
+					return 0, err
+				}
+				if _, err := preSettleBeforeBatchWriteSteady(instanceForDB(db), cfg.CheckpointSettleTimeout, guard); err != nil {
+					return 0, fmt.Errorf("%s warmup settle: %w", testLabel, err)
+				}
 			}
 			valPos = 0
 		}
@@ -3268,15 +4107,52 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 		start := time.Now()
-		pc := newPeriodicCheckpoint(cfg)
+		pc := newPeriodicCheckpoint(cfg, guard)
 		if steady && pc == nil && cfg.BatchWriteSteadyCheckpointBytes > 0 {
-			pc = &periodicCheckpoint{everyBytes: cfg.BatchWriteSteadyCheckpointBytes}
+			pc = &periodicCheckpoint{everyBytes: cfg.BatchWriteSteadyCheckpointBytes, guard: guard}
 		}
+		scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 		for i := 0; i < total; i += cfg.BatchSize {
 			if i&8191 == 0 {
 				if err := guard.Checkpoint(); err != nil {
 					return 0, err
 				}
+			}
+			end := i + cfg.BatchSize
+			if end > total {
+				end = total
+			}
+			var batchKeyBytes int64
+			if hasScopedBatch {
+				if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+					var key [maxBenchKeyBytes]byte
+					for j := i; j < end; j++ {
+						var keyView []byte
+						if precomputeKeys {
+							keyView = keyPack.at(j)
+						} else {
+							keyView = encodeKey(key[:0], keyspacePlan.BatchWriteBase+uint64(j))
+						}
+						batchKeyBytes += int64(len(keyView))
+						var dst []byte
+						if batchSetValSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = batchSetValSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
+						valPos++
+						if err := ops.set(keyView, value); err != nil {
+							return fmt.Errorf("%s: set: %w", testLabel, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					return 0, err
+				}
+				if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
+					return 0, fmt.Errorf("%s checkpoint: %w", testLabel, err)
+				}
+				continue
 			}
 			if batch == nil {
 				if err := openBatch(); err != nil {
@@ -3294,11 +4170,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 
-			end := i + cfg.BatchSize
-			if end > total {
-				end = total
-			}
-			var batchKeyBytes int64
 			if setView != nil {
 				var valSlab []byte
 				if valSrc.unique && cfg.ValueSize > 0 {
@@ -3380,9 +4251,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 		if steady {
 			if cp, ok := db.(checkpointer); ok {
-				if err := cp.Checkpoint(); err != nil {
+				if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 					return 0, fmt.Errorf("%s final checkpoint: %w", testLabel, err)
 				}
+				recordCompletedCheckpointForDB(db)
 			}
 		}
 		elapsed := time.Since(start)
@@ -3421,6 +4293,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if valSrc == nil {
 			return errors.New("batch_delete_range: empty value source")
 		}
+		unpinThread := pinBatchTargetOSThreadIfRequired(batcher)
+		defer unpinThread()
 		var k [maxBenchKeyBytes]byte
 		var batchValSlab []byte
 		if valSrc.unique && cfg.ValueSize > 0 && cfg.BatchSize > 0 {
@@ -3464,7 +4338,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 		if cp, ok := db.(checkpointer); ok {
-			if err := cp.Checkpoint(); err != nil {
+			if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 				return fmt.Errorf("load checkpoint: %w", err)
 			}
 		}
@@ -3499,6 +4373,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	}
 	batchDeleteRangePreps := make(map[string]batchDeleteRangePrep)
 	probeBatchDeleteRange := func(batcher kvstore.Batcher) (bool, error) {
+		unpinThread := pinBatchTargetOSThreadIfRequired(batcher)
+		defer unpinThread()
 		probeBatch, err := batcher.NewBatch()
 		if err != nil {
 			return false, fmt.Errorf("batch_delete_range: new batch probe: %w", err)
@@ -3571,7 +4447,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return math.NaN(), nil
 		}
 		mode := batchDeleteRangeMode(db)
-		pc := newPeriodicCheckpoint(cfg)
+		unpinThread := pinBatchTargetOSThreadIfRequired(batcher)
+		defer unpinThread()
+		pc := newPeriodicCheckpoint(cfg, guard)
 		var startBuf, endBuf [maxBenchKeyBytes]byte
 		start := time.Now()
 		deletedRanges := 0
@@ -3755,19 +4633,38 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	}
 	testFuncs := map[string]TestFunc{
 		"vacuum_index": func(db kvstore.DB, _ *rand.Rand) (float64, error) {
-			td, ok := db.(*treedbadapter.DB)
-			if !ok || td == nil || td.DB == nil {
+			inst := instanceForDB(db)
+			if td, ok := db.(*treedbadapter.DB); ok {
+				if td == nil || td.DB == nil {
+					return math.NaN(), nil
+				}
+				err := runInstMaintenanceWithGuard(inst, "vacuum_index", guard, func(vacCtx context.Context) error {
+					switch td.DB.ResolvedProfile() {
+					case treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed:
+						return td.VacuumIndexOnline(vacCtx)
+					default:
+						return td.CompactIndex()
+					}
+				})
+				if err != nil {
+					return 0, fmt.Errorf("vacuum_index: %w", err)
+				}
 				return math.NaN(), nil
 			}
-			var err error
-			switch td.DB.ResolvedProfile() {
-			case treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed:
-				err = td.DB.VacuumIndexOnline(context.Background())
-			default:
-				err = td.DB.CompactIndex()
+			if vac, ok := db.(vacuumIndexOnline); ok {
+				if err := runInstMaintenanceWithGuard(inst, "vacuum_index", guard, vac.VacuumIndexOnline); err != nil {
+					return 0, fmt.Errorf("vacuum_index: %w", err)
+				}
+				return math.NaN(), nil
 			}
-			if err != nil {
-				return 0, fmt.Errorf("vacuum_index: %w", err)
+			if ci, ok := db.(compactIndexRunner); ok {
+				err := runInstMaintenanceWithGuard(inst, "vacuum_index", guard, func(context.Context) error {
+					return ci.CompactIndex()
+				})
+				if err != nil {
+					return 0, fmt.Errorf("vacuum_index: %w", err)
+				}
+				return math.NaN(), nil
 			}
 			return math.NaN(), nil
 		},
@@ -3776,10 +4673,19 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if !ok || td == nil || td.DB == nil {
 				return math.NaN(), nil
 			}
-			rep, err := td.DB.FragmentationReport()
+			repCh := make(chan map[string]string, 1)
+			err := runInstMaintenanceWithGuard(instanceForDB(db), "fragmentation_report_pre", guard, func(context.Context) error {
+				rep, rErr := td.FragmentationReport()
+				if rErr != nil {
+					return rErr
+				}
+				repCh <- rep
+				return nil
+			})
 			if err != nil {
 				return 0, fmt.Errorf("fragmentation_report_pre: %w", err)
 			}
+			rep := <-repCh
 			if err := treedbdb.ValidateFragmentationReport(rep); err != nil {
 				return 0, fmt.Errorf("fragmentation_report_pre validate: %w", err)
 			}
@@ -3791,10 +4697,19 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if !ok || td == nil || td.DB == nil {
 				return math.NaN(), nil
 			}
-			rep, err := td.DB.FragmentationReport()
+			repCh := make(chan map[string]string, 1)
+			err := runInstMaintenanceWithGuard(instanceForDB(db), "fragmentation_report_post", guard, func(context.Context) error {
+				rep, rErr := td.FragmentationReport()
+				if rErr != nil {
+					return rErr
+				}
+				repCh <- rep
+				return nil
+			})
 			if err != nil {
 				return 0, fmt.Errorf("fragmentation_report_post: %w", err)
 			}
+			rep := <-repCh
 			if err := treedbdb.ValidateFragmentationReport(rep); err != nil {
 				return 0, fmt.Errorf("fragmentation_report_post validate: %w", err)
 			}
@@ -3807,7 +4722,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("sequential_write values: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var k [maxBenchKeyBytes]byte
 			var valBuf []byte
 			if valSrc.unique && cfg.ValueSize > 0 {
@@ -3836,7 +4751,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("random_write values: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var k [maxBenchKeyBytes]byte
 			var valBuf []byte
 			if valSrc.unique && cfg.ValueSize > 0 {
@@ -3873,7 +4788,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					valBuf = make([]byte, cfg.ValueSize)
 				}
 				rng := rand.New(rand.NewSource(cfg.SeedUsed))
-				pc := newPeriodicCheckpoint(cfg)
+				pc := newPeriodicCheckpoint(cfg, guard)
 				var k [maxBenchKeyBytes]byte
 				for i := 0; i < cfg.Keys; i++ {
 					if i&8191 == 0 {
@@ -3901,7 +4816,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			rem := total % workers
 
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var pcMu sync.Mutex
 
 			var stop atomic.Bool
@@ -3928,7 +4843,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							}
 						}
 					}
-					wdb, release, err := workerDB(db)
+					wdb, release, err := workerDBWithGuard(db, guard)
 					if err != nil {
 						fail(fmt.Errorf("random_write_parallel: %w", err))
 						return
@@ -3985,7 +4900,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("dataset_write_random: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			perOpBytes := int64(datasetKeySize + cfg.ValueSize)
 			for i := 0; i < len(datasetRandomKeys); i++ {
 				if i&8191 == 0 {
@@ -4007,7 +4922,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("dataset_write_sorted: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			perOpBytes := int64(datasetKeySize + cfg.ValueSize)
 			for i := 0; i < len(datasetSortedKeys); i++ {
 				if i&8191 == 0 {
@@ -4065,6 +4980,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			type resettableBatch interface {
 				Reset()
 			}
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			var (
 				batch      kvstore.Batch
 				setView    func(key, value []byte) error
@@ -4102,14 +5019,45 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				batchSetValSlab = make([]byte, batchSize*cfg.ValueSize)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			valPos := uint64(0)
+			scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
+				}
+				end := i + batchSize
+				if end > total {
+					end = total
+				}
+				var batchKeyBytes int64
+				if hasScopedBatch {
+					if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := allKeys.at(j)
+							batchKeyBytes += int64(len(key))
+							var dst []byte
+							if batchSetValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchSetValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("batch_random: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+					if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
+						return 0, fmt.Errorf("batch_random checkpoint: %w", err)
+					}
+					continue
 				}
 				if batch == nil {
 					if err := openBatch(); err != nil {
@@ -4127,11 +5075,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 				}
 
-				end := i + batchSize
-				if end > total {
-					end = total
-				}
-				var batchKeyBytes int64
 				if setView != nil {
 					var valSlab []byte
 					if valSrc.unique && cfg.ValueSize > 0 {
@@ -4187,6 +5130,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if !ok {
 				return math.NaN(), nil
 			}
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
 
@@ -4204,7 +5149,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			allKeys := packedBenchKeys{data: allKeysData, ends: allKeysEnds}
 			// Reset timer to exclude setup
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
+			scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -4212,16 +5158,34 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						return 0, err
 					}
 				}
-				batch, err := batcher.NewBatch()
-				if err != nil {
-					return 0, fmt.Errorf("batch_delete: new batch: %w", err)
-				}
-
 				end := i + batchSize
 				if end > total {
 					end = total
 				}
 				var batchKeyBytes int64
+				if hasScopedBatch {
+					if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := allKeys.at(j)
+							batchKeyBytes += int64(len(key))
+							if err := ops.del(key); err != nil {
+								return fmt.Errorf("batch_delete: delete: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+					if err := pc.Add(db, end-i, batchKeyBytes); err != nil {
+						return 0, fmt.Errorf("batch_delete checkpoint: %w", err)
+					}
+					continue
+				}
+				batch, err := batcher.NewBatch()
+				if err != nil {
+					return 0, fmt.Errorf("batch_delete: new batch: %w", err)
+				}
+
 				for j := i; j < end; j++ {
 					key := allKeys.at(j)
 					batchKeyBytes += int64(len(key))
@@ -4251,12 +5215,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if !ok {
 				return math.NaN(), nil
 			}
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("batch_small_seq values: %w", err)
 			}
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			total := cfg.Keys
 			batchSize := 100 // Pathological: small enough to hurt if not buffered, sequential to trigger streaming
 			var k [maxBenchKeyBytes]byte
@@ -4265,6 +5231,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				batchValSlab = make([]byte, batchSize*cfg.ValueSize)
 			}
 			valPos := uint64(0)
+			scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -4272,16 +5239,41 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						return 0, err
 					}
 				}
-				batch, err := batcher.NewBatch()
-				if err != nil {
-					return 0, fmt.Errorf("batch_small_seq: new batch: %w", err)
-				}
-
 				end := i + batchSize
 				if end > total {
 					end = total
 				}
 				var batchKeyBytes int64
+				if hasScopedBatch {
+					if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := encodeKey(k[:0], keyspacePlan.SeqWriteBase+uint64(j)) // Sequential
+							batchKeyBytes += int64(len(key))
+							var dst []byte
+							if batchValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("batch_small_seq: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+					if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
+						return 0, fmt.Errorf("batch_small_seq checkpoint: %w", err)
+					}
+					continue
+				}
+				batch, err := batcher.NewBatch()
+				if err != nil {
+					return 0, fmt.Errorf("batch_small_seq: new batch: %w", err)
+				}
+
 				for j := i; j < end; j++ {
 					key := encodeKey(k[:0], keyspacePlan.SeqWriteBase+uint64(j)) // Sequential
 					batchKeyBytes += int64(len(key))
@@ -4311,12 +5303,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return float64(total) / time.Since(start).Seconds(), nil
 		},
 		"update_fork_choice": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			start := time.Now()
 			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("update_fork_choice values: %w", err)
 			}
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
 			if batchSize <= 0 {
@@ -4350,7 +5344,27 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 
 				var batchKeyBytes int64
-				if batcher, ok := db.(kvstore.Batcher); ok {
+				if scopedExec, ok := db.(scopedBatchExecutor); ok {
+					if err := scopedExec.runScopedBatch(true, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
+							batchKeyBytes += int64(len(key))
+							var dst []byte
+							if batchValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("update_fork_choice: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+				} else if batcher, ok := db.(kvstore.Batcher); ok {
 					batch, err := batcher.NewBatch()
 					if err != nil {
 						return 0, fmt.Errorf("update_fork_choice: new batch: %w", err)
@@ -4409,12 +5423,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		"dataset_update_fork_choice": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			// Like update_fork_choice but uses a 32-byte random key dataset to more
 			// closely match geth key distributions.
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			start := time.Now()
 			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("dataset_update_fork_choice values: %w", err)
 			}
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			perOpBytes := int64(datasetKeySize + cfg.ValueSize)
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
@@ -4465,7 +5481,26 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					end = total
 				}
 
-				if batcher, ok := db.(kvstore.Batcher); ok {
+				if scopedExec, ok := db.(scopedBatchExecutor); ok {
+					if err := scopedExec.runScopedBatch(true, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := datasetKeys[rng.Intn(len(datasetKeys))]
+							var dst []byte
+							if batchValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("dataset_update_fork_choice: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+				} else if batcher, ok := db.(kvstore.Batcher); ok {
 					batch, err := batcher.NewBatch()
 					if err != nil {
 						return 0, fmt.Errorf("dataset_update_fork_choice: new batch: %w", err)
@@ -4520,7 +5555,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		},
 		"random_delete": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			start := time.Now()
-			pc := newPeriodicCheckpoint(cfg)
+			pc := newPeriodicCheckpoint(cfg, guard)
 			var k [maxBenchKeyBytes]byte
 			for i := 0; i < cfg.Keys; i++ {
 				if i&8191 == 0 {
@@ -4577,7 +5612,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			runWorker := func(wdb kvstore.DB, workerRng *rand.Rand, stop *atomic.Bool) (err error) {
 				if workers > 1 {
 					var release func() error
-					wdb, release, err = workerDB(wdb)
+					wdb, release, err = workerDBWithGuard(wdb, guard)
 					if err != nil {
 						return err
 					}
@@ -5612,9 +6647,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	// For live progress table
 	liveTbl := newLiveTable(os.Stderr, instances, finalTestOrder, displayNames)
 
-	dirtySinceCheckpoint := make([]bool, len(instances))
-	for i := range dirtySinceCheckpoint {
-		dirtySinceCheckpoint[i] = true
+	if needsEncodedPreload {
+		for i := range instances {
+			dirtySinceCheckpoint[i] = true
+			unsettledBackgroundSinceTest[i] = true
+		}
 	}
 
 	for _, testName := range finalTestOrder {
@@ -5623,15 +6660,31 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 		if cfg.SettleBeforeScans && !settledBeforeScans && isSettleBeforeScanTest(testName) {
 			fmt.Fprintf(os.Stderr, "Settling DBs (Close/Open) before %s...\n", testName)
-			if err := settleBenchInstances(instances); err != nil {
+			durabilitySettledBeforeReopen := make([]bool, len(instances))
+			bgSettledBeforeReopen := make([]bool, len(instances))
+			for i, inst := range instances {
+				durabilitySettledBeforeReopen[i] = reopenSettlesDurabilityInstance(inst)
+				bgSettledBeforeReopen[i] = reopenFullySettlesInstance(inst)
+			}
+			if err := settleBenchInstancesWithGuard(instances, usageOwners, guard); err != nil {
 				return BenchRun{}, err
+			}
+			for i, inst := range instances {
+				if durabilitySettledBeforeReopen[i] && reopenSettlesDurabilityInstance(inst) {
+					dirtySinceCheckpoint[i] = false
+				}
+				if bgSettledBeforeReopen[i] && reopenFullySettlesInstance(inst) {
+					unsettledBackgroundSinceTest[i] = false
+				}
 			}
 			settledBeforeScans = true
 		}
 
 		if cfg.TreeDBCacheStatsBeforeReads && containsAny([]string{testName}, "random_read", "random_read_mixed", "random_read_low_hit", "random_read_miss", "random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch", "dataset_read_random", "full_scan", "prefix_scan", "prefix_scan_keys_only", "full_scan2", "prefix_scan2") {
 			for _, inst := range instances {
-				printTreeDBCacheStats(os.Stderr, inst, "pre-"+testName+" treedb.cache")
+				if err := printTreeDBCacheStatsWithGuard(os.Stderr, inst, "pre-"+testName+" treedb.cache", guard); err != nil {
+					return BenchRun{}, fmt.Errorf("cache stats %s before %s: %w", inst.Name, testName, err)
+				}
 			}
 		}
 
@@ -5651,7 +6704,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						return BenchRun{}, err
 					}
 					settleTimeout := checkpointSettleTimeoutWithGuard(cfg.CheckpointSettleTimeout, guard)
-					settleDur, settled, settleErr := waitForTreeDBQueueDrainInstance(inst, settleTimeout)
+					settleDur, settled, settleErr := waitForTreeDBQueueDrainInstanceWithClock(inst, settleTimeout, guardNowFn(guard))
 					if settleErr != nil {
 						return BenchRun{}, fmt.Errorf("settle %s before checkpoint %s: %w", inst.Name, testName, settleErr)
 					}
@@ -5675,7 +6728,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 
 				start := time.Now()
-				checkpointErr := cp.Checkpoint()
+				checkpointErr := runDBCheckpointWithGuard(cp, guard)
 				elapsed := time.Since(start)
 
 				if checkpointCPUFile != nil {
@@ -5687,8 +6740,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return BenchRun{}, fmt.Errorf("checkpoint %s before %s: %w", inst.Name, testName, checkpointErr)
 				}
 				dirtySinceCheckpoint[instIdx] = false
+				if checkpointFullySettlesInstance(inst) {
+					unsettledBackgroundSinceTest[instIdx] = false
+				}
 				chkMap[inst.Wrapper.Name()] = elapsed
-				recordCheckpointTreeDBStats(checkpointTreeDBStats, testName, inst.Wrapper)
+				if err := recordCheckpointTreeDBStatsWithGuard(checkpointTreeDBStats, testName, inst, inst.Wrapper, guard); err != nil {
+					return BenchRun{}, fmt.Errorf("checkpoint stats %s before %s: %w", inst.Name, testName, err)
+				}
 			}
 			checkpointDurations[testName] = chkMap
 
@@ -5714,8 +6772,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 
 					start := time.Now()
-					if err := runVacuum(context.Background()); err != nil {
-						return BenchRun{}, fmt.Errorf("vacuum %s before %s: %w", inst.Name, testName, err)
+					vacErr := runInstMaintenanceWithGuard(inst, "vacuum", guard, runVacuum)
+					if vacErr != nil {
+						return BenchRun{}, fmt.Errorf("vacuum %s before %s: %w", inst.Name, testName, vacErr)
 					}
 					vacMap[inst.Wrapper.Name()] = time.Since(start)
 
@@ -5738,9 +6797,61 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// For read tests we want the post-checkpoint state to reflect settled
 			// persisted-tree reads rather than transient queued memtables.
 			if isSettleBeforeScanTest(testName) {
-				if err := waitForTreeDBQueueDrain(instances, 2*time.Second); err != nil {
+				if err := waitForTreeDBQueueDrainWithGuard(instances, 2*time.Second, guard); err != nil {
 					return BenchRun{}, err
 				}
+			}
+		}
+
+		if testName == "batch_write_steady" {
+			// batch_write_steady includes cp.Checkpoint() inside its timed window and
+			// divides cfg.Keys by elapsed. When prior tests or preload writes ran
+			// without -checkpoint-between-tests, or when a between-test checkpoint did
+			// not settle background compactions, clear prior durability and/or
+			// background work in place before starting batch_write_steady's timer.
+			for instIdx, inst := range instances {
+				dbName := inst.Name
+				if inst.Wrapper != nil && inst.Wrapper.Name() != "" {
+					dbName = inst.Wrapper.Name()
+				}
+				needPreSync := dirtySinceCheckpoint[instIdx]
+				needBgSettle := unsettledBackgroundSinceTest[instIdx]
+				report := batchWriteSteadyPreSettleReport{
+					DurabilityNeeded:  needPreSync,
+					BackgroundNeeded:  needBgSettle,
+					DurabilitySettled: !needPreSync,
+					BackgroundSettled: !needBgSettle,
+				}
+				if needPreSync || needBgSettle {
+					if err := guard.Checkpoint(); err != nil {
+						return BenchRun{}, err
+					}
+					settled, preSynced, err := preSettleBeforeBatchWriteSteadyWithState(inst, needPreSync, cfg.CheckpointSettleTimeout, guard)
+					if err != nil {
+						return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
+					}
+					if preSynced {
+						dirtySinceCheckpoint[instIdx] = false
+						report.DurabilityPreSynced = true
+						report.DurabilitySettled = true
+					}
+					if settled {
+						unsettledBackgroundSinceTest[instIdx] = false
+						report.BackgroundSettled = true
+						if isTreeDBInstance(inst) {
+							dirtySinceCheckpoint[instIdx] = false
+							report.DurabilitySettled = true
+						}
+					} else if needBgSettle {
+						if preSynced {
+							fmt.Fprintf(os.Stderr, "Note: %s pre-synced durability work before %s, but adapter does not settle background compactions in place; prior compactions may still overlap\n", inst.Name, testName)
+						} else {
+							fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
+						}
+					}
+				}
+				report.PriorWorkMayOverlap = !report.DurabilitySettled || !report.BackgroundSettled
+				batchWriteSteadyPreSettle[dbName] = report
 			}
 		}
 
@@ -5763,7 +6874,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err := guard.Checkpoint(); err != nil {
 				return BenchRun{}, err
 			}
-			dirtySinceCheckpoint[instIdx] = true
+			if !isReadOnlyBenchTest(testName) {
+				dirtySinceCheckpoint[instIdx] = true
+				unsettledBackgroundSinceTest[instIdx] = true
+			}
 			if testName == "batch_delete_range" {
 				if err := prepareBatchDeleteRange(inst.Wrapper); err != nil {
 					return BenchRun{}, fmt.Errorf("prepare %s on %s: %w", testName, inst.Name, err)
@@ -5772,7 +6886,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			var treeStatsBefore treeDBSelectedStats
 			if isTreeDBInstance(inst) {
-				treeStatsBefore = snapshotSelectedTreeDBStats(inst.Wrapper)
+				var statsErr error
+				treeStatsBefore, statsErr = snapshotSelectedTreeDBStatsWithGuard(inst, inst.Wrapper, guard)
+				if statsErr != nil {
+					return BenchRun{}, fmt.Errorf("stats %s before %s: %w", inst.Name, testName, statsErr)
+				}
 			}
 
 			// Create a fresh PRNG for each DB so they get the same sequence
@@ -5981,7 +7099,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 
 			if isTreeDBInstance(inst) {
-				treeStatsAfter := snapshotSelectedTreeDBStats(inst.Wrapper)
+				treeStatsAfter, statsErr := snapshotSelectedTreeDBStatsWithGuard(inst, inst.Wrapper, guard)
+				if statsErr != nil {
+					return BenchRun{}, fmt.Errorf("stats %s after %s: %w", inst.Name, testName, statsErr)
+				}
 				snapshotPerf := snapshotPerfByTest[testName][inst.Wrapper.Name()]
 				metrics := computeTreeDBPerfMetrics(treeStatsBefore, treeStatsAfter, snapshotPerf)
 				if !treeDBPerfMetricsEmpty(metrics) {
@@ -6042,7 +7163,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 		if cfg.TreeDBCacheStatsAfterTests {
 			for _, inst := range instances {
-				printTreeDBCacheStats(os.Stderr, inst, "post-"+testName+" treedb.cache")
+				if err := printTreeDBCacheStatsWithGuard(os.Stderr, inst, "post-"+testName+" treedb.cache", guard); err != nil {
+					return BenchRun{}, fmt.Errorf("cache stats %s after %s: %w", inst.Name, testName, err)
+				}
 			}
 		}
 	}
@@ -6066,7 +7189,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return BenchRun{}, err
 				}
 				settleTimeout := checkpointSettleTimeoutWithGuard(cfg.CheckpointSettleTimeout, guard)
-				settleDur, settled, settleErr := waitForTreeDBQueueDrainInstance(inst, settleTimeout)
+				settleDur, settled, settleErr := waitForTreeDBQueueDrainInstanceWithClock(inst, settleTimeout, guardNowFn(guard))
 				if settleErr != nil {
 					return BenchRun{}, fmt.Errorf("settle %s before checkpoint %s: %w", inst.Name, checkpointPostRunLabel, settleErr)
 				}
@@ -6090,7 +7213,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 
 			start := time.Now()
-			checkpointErr := cp.Checkpoint()
+			checkpointErr := runDBCheckpointWithGuard(cp, guard)
 			elapsed := time.Since(start)
 
 			if checkpointCPUFile != nil {
@@ -6103,7 +7226,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			dirtySinceCheckpoint[instIdx] = false
 			chkMap[inst.Wrapper.Name()] = elapsed
-			recordCheckpointTreeDBStats(checkpointTreeDBStats, checkpointPostRunLabel, inst.Wrapper)
+			if err := recordCheckpointTreeDBStatsWithGuard(checkpointTreeDBStats, checkpointPostRunLabel, inst, inst.Wrapper, guard); err != nil {
+				return BenchRun{}, fmt.Errorf("checkpoint stats %s after run: %w", inst.Name, err)
+			}
 		}
 		if len(chkMap) > 0 {
 			checkpointDurations[checkpointPostRunLabel] = chkMap
@@ -6120,27 +7245,40 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	memoryUsage := captureEndOfRunMemoryUsage(instances, captureProcessMemoryReport)
 	for i, inst := range instances {
 		wrapperName := inst.Wrapper.Name()
-		sp, hasStatsProvider := inst.Wrapper.(kvstore.StatsProvider)
+		_, hasStatsProvider := inst.Wrapper.(kvstore.StatsProvider)
 		var statsSnapshot map[string]string
 		if hasStatsProvider {
 			if dirtySinceCheckpoint[i] {
 				if cp, ok := inst.Wrapper.(checkpointer); ok {
-					if err := cp.Checkpoint(); err != nil {
+					if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 						return BenchRun{}, fmt.Errorf("checkpoint %s before final stats: %w", inst.Name, err)
 					}
 					dirtySinceCheckpoint[i] = false
 				}
 			}
-			statsSnapshot = sp.Stats()
+			var statsErr error
+			statsSnapshot, statsErr = sampleDBStatsWithGuard(inst, inst.Wrapper, guard, true)
+			if statsErr != nil {
+				return BenchRun{}, fmt.Errorf("stats %s: %w", inst.Name, statsErr)
+			}
 		}
 		if cfg.CompactAfterRun {
 			beforeUsage, _ := computeDirDiskUsage(inst.Dir)
 			if detailed, ok := inst.Wrapper.(kvstore.DetailedCompactor); ok {
 				compactStart := time.Now()
-				report, err := detailed.CompactStorageWithReport(context.Background())
+				repCh := make(chan kvstore.CompactStorageReport, 1)
+				err := runInstMaintenanceWithGuard(inst, "compact", guard, func(cmpCtx context.Context) error {
+					rep, cErr := detailed.CompactStorageWithReport(cmpCtx)
+					if cErr != nil {
+						return cErr
+					}
+					repCh <- rep
+					return nil
+				})
 				if err != nil {
 					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
 				}
+				report := <-repCh
 				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
 				fully := report.FullyCompacted
 				policyFully := report.PolicyFullyCompacted
@@ -6156,8 +7294,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			} else if compactor, ok := inst.Wrapper.(kvstore.Compactor); ok {
 				compactStart := time.Now()
-				if err := compactor.CompactStorage(context.Background()); err != nil {
-					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
+				cmpErr := runInstMaintenanceWithGuard(inst, "compact", guard, compactor.CompactStorage)
+				if cmpErr != nil {
+					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, cmpErr)
 				}
 				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
 				compactionReport[wrapperName] = dbCompactionReport{
@@ -6172,15 +7311,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 		}
-		if usage != nil {
-			if err := usageOwners[i].close(); err != nil {
-				return BenchRun{}, err
-			}
-		} else if err := inst.Wrapper.Close(); err != nil {
-			return BenchRun{}, fmt.Errorf("close %s: %w", inst.Name, err)
+		if err := usageOwners[i].closeWithGuard(guard); err != nil {
+			return BenchRun{}, err
 		}
 		if hasStatsProvider && isTreeDBInstance(inst) {
-			if postCloseStats := sp.Stats(); len(postCloseStats) > 0 {
+			postCloseStats, statsErr := sampleDBStatsWithGuard(inst, inst.Wrapper, guard, false)
+			if statsErr != nil {
+				return BenchRun{}, fmt.Errorf("post-close stats %s: %w", inst.Name, statsErr)
+			}
+			if len(postCloseStats) > 0 {
 				statsSnapshot = postCloseStats
 			}
 		}
@@ -6211,20 +7350,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return BenchRun{}, err
 			}
-			db, err := treedb.Open(opts)
-			if err != nil {
-				return BenchRun{}, fmt.Errorf("open treedb for compact storage: %w", err)
-			}
-			stats, compactErr := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
-				Mode:          treedb.CompactStorageFull,
-				SyncEachPhase: true,
+			stats, err := runPostCloseTreeDBCompactStorageWithGuard(usageOwners[i], guard, func() (postCloseTreeDBRewriteHandle, error) {
+				return treedb.Open(opts)
 			})
-			closeErr := db.Close()
-			if compactErr != nil {
-				return BenchRun{}, fmt.Errorf("treedb compact storage: %w", compactErr)
-			}
-			if closeErr != nil {
-				return BenchRun{}, fmt.Errorf("close treedb after compact storage: %w", closeErr)
+			if err != nil {
+				return BenchRun{}, err
 			}
 
 			afterUsage, _ := computeDirDiskUsage(inst.Dir)
@@ -6233,14 +7363,16 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var afterVacuumTree treeDBDiskUsage
 			vacuumRan := false
 			if *treedbVacuumAfterVlogRewriteRun {
-				if err := treedb.VacuumIndexOffline(opts); err != nil {
+				if err := runPostCloseTreeDBOfflineVacuumWithGuard(usageOwners[i], guard, func() error {
+					return treedb.VacuumIndexOffline(opts)
+				}); err != nil {
 					return BenchRun{}, err
 				}
 				vacuumRan = true
 				afterVacuumUsage, _ = computeDirDiskUsage(inst.Dir)
 				afterVacuumTree, _ = computeTreeDBDiskUsage(inst.Dir)
 			}
-			treedbRewrite[inst.Wrapper.Name()] = treeDBVlogRewriteReport{
+			treedbRewrite[wrapperName] = treeDBVlogRewriteReport{
 				Dir:             inst.Dir,
 				BeforeUsage:     beforeUsage,
 				AfterUsage:      afterUsage,
@@ -6273,13 +7405,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 		}
-		if !cfg.KeepDir {
-			if usage != nil {
-				if err := usageOwners[i].removeDir(); err != nil {
-					return BenchRun{}, err
-				}
-			} else {
-				_ = os.RemoveAll(inst.Dir)
+		if !cfg.KeepDir && !cfg.deferCleanupOnSuccess {
+			if err := usageOwners[i].removeDir(); err != nil {
+				return BenchRun{}, err
 			}
 		}
 	}
@@ -6293,6 +7421,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		CheckpointDurations:       checkpointDurations,
 		CheckpointSettleDurations: checkpointSettleDurations,
 		CheckpointTreeDBStats:     checkpointTreeDBStats,
+		BatchWriteSteadyPreSettle: batchWriteSteadyPreSettle,
 		VacuumDurations:           vacuumDurations,
 		VacuumIndexBytes:          vacuumIndexBytes,
 		TreeDBDiskUsage:           treedbDisk,
@@ -8640,7 +9769,7 @@ func runFlushThrashSuite(baseCfg BenchConfig) (string, error) {
 	// runaway memory usage or severe commit thrash.
 	cfg := baseCfg
 	cfg.Progress = false
-	cfg.KeepDir = true
+	cfg.deferCleanupOnSuccess = true
 	cfg.DBsArg = "treedb,leveldb"
 	cfg.TestsArg = "random_write,batch_write"
 
@@ -8655,18 +9784,15 @@ func runFlushThrashSuite(baseCfg BenchConfig) (string, error) {
 	*treedbFlushThreshold = thrashFlushThresholdBytes
 	defer func() { *treedbFlushThreshold = prevFlush }()
 
-	run, err := runBenchmark(cfg)
+	suiteGuard := newBenchGuard(cfg)
+	run, err := runBenchmarkWithGuard(cfg, suiteGuard)
 	if err != nil {
 		return "", err
 	}
 
-	diag, diagErr := suiteTreeDBCacheStats(run.Instances)
-	cleanErr := suiteCleanupDirs(run.Instances)
+	diag, diagErr := suiteTreeDBCacheStatsAndCleanup(run.Instances, suiteGuard, baseCfg.KeepDir)
 	if diagErr != nil {
 		return "", diagErr
-	}
-	if cleanErr != nil {
-		return "", cleanErr
 	}
 
 	var sb strings.Builder
@@ -8697,7 +9823,7 @@ func runBigKeysGuardSuite(baseCfg BenchConfig) (string, error) {
 	// big keycount led to stalls or runaway memory/backlog.
 	cfg := baseCfg
 	cfg.Progress = false
-	cfg.KeepDir = true
+	cfg.deferCleanupOnSuccess = true
 	cfg.DBsArg = "treedb"
 	cfg.TestsArg = "random_write,batch_write"
 
@@ -8717,18 +9843,15 @@ func runBigKeysGuardSuite(baseCfg BenchConfig) (string, error) {
 	*treedbFlushThreshold = guardFlushThresholdBytes
 	defer func() { *treedbFlushThreshold = prevFlush }()
 
-	run, err := runBenchmark(cfg)
+	suiteGuard := newBenchGuard(cfg)
+	run, err := runBenchmarkWithGuard(cfg, suiteGuard)
 	if err != nil {
 		return "", err
 	}
 
-	diag, diagErr := suiteTreeDBCacheStats(run.Instances)
-	cleanErr := suiteCleanupDirs(run.Instances)
+	diag, diagErr := suiteTreeDBCacheStatsAndCleanup(run.Instances, suiteGuard, baseCfg.KeepDir)
 	if diagErr != nil {
 		return "", diagErr
-	}
-	if cleanErr != nil {
-		return "", cleanErr
 	}
 
 	var sb strings.Builder
@@ -8807,22 +9930,62 @@ func runSloadReadHeavySuite(baseCfg BenchConfig) (string, error) {
 }
 
 func suiteTreeDBCacheStats(instances []*DBInstance) (string, error) {
-	var sb strings.Builder
+	return suiteTreeDBCacheStatsAndCleanup(instances, nil, true)
+}
+
+func suiteTreeDBCacheStatsAndCleanup(instances []*DBInstance, guard *benchGuard, keepDir bool) (out string, err error) {
+	type suiteDirItem struct {
+		orig   *DBInstance
+		reopen *DBInstance
+		owner  *processUsageDBOwner
+	}
+	items := make([]suiteDirItem, 0, len(instances))
 	for _, inst := range instances {
-		if inst == nil || inst.Dir == "" || !isTreeDBInstance(inst) {
+		if inst == nil || inst.Dir == "" {
 			continue
 		}
-		factory, err := GetDBFactory(inst.Name)
-		if err != nil {
-			return "", fmt.Errorf("suite: reopen treedb for stats (%s): %w", inst.Name, err)
+		reopenInst := &DBInstance{Name: inst.Name, Dir: inst.Dir}
+		owner := &processUsageDBOwner{
+			instance:       reopenInst,
+			guard:          guard,
+			closeAttempted: true,
+			closeOK:        true,
 		}
-		db, err := factory(inst.Dir)
-		if err != nil {
-			return "", fmt.Errorf("suite: reopen treedb for stats (%s): %w", inst.Name, err)
+		items = append(items, suiteDirItem{orig: inst, reopen: reopenInst, owner: owner})
+	}
+	defer func() {
+		for _, item := range items {
+			err = errors.Join(err, item.owner.cleanup(keepDir))
 		}
-		sp, ok := db.(kvstore.StatsProvider)
-		if ok {
-			stats := sp.Stats()
+	}()
+
+	var sb strings.Builder
+	for _, item := range items {
+		if !isTreeDBInstance(item.orig) {
+			continue
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return "", gErr
+		}
+		factory, fErr := GetDBFactory(item.orig.Name)
+		if fErr != nil {
+			return "", fmt.Errorf("suite: reopen treedb for stats (%s): %w", item.orig.Name, fErr)
+		}
+		item.owner.beginSecondaryHandle()
+		db, inFlight, openErr := runDBOpenWithGuardAndCallbacks(item.reopen.Name, item.reopen.Dir, factory, item.reopen, guard, item.owner.endSecondaryHandleClosedOK, item.owner.endSecondaryHandleCloseFailed)
+		if openErr != nil {
+			if !inFlight {
+				item.owner.endSecondaryHandleClosedOK()
+			}
+			return "", fmt.Errorf("suite: reopen treedb for stats (%s): %w", item.orig.Name, openErr)
+		}
+		item.owner.adoptReopened(db)
+		if _, ok := db.(kvstore.StatsProvider); ok {
+			stats, statsErr := sampleDBStatsWithGuard(item.reopen, db, guard, true)
+			if statsErr != nil {
+				closeErr := item.owner.closeForReopenWithGuard(guard)
+				return "", errors.Join(fmt.Errorf("suite: treedb stats (%s): %w", item.orig.Name, statsErr), closeErr)
+			}
 			keys := make([]string, 0, len(stats))
 			for k := range stats {
 				if strings.HasPrefix(k, "treedb.cache.") {
@@ -8837,14 +10000,20 @@ func suiteTreeDBCacheStats(instances []*DBInstance) (string, error) {
 				sb.WriteString("\n")
 			}
 		}
-		_ = db.Close()
+		if closeErr := item.owner.closeForReopenWithGuard(guard); closeErr != nil {
+			return "", fmt.Errorf("suite: close treedb after stats (%s): %w", item.orig.Name, closeErr)
+		}
 	}
 	return sb.String(), nil
 }
 
 func suiteCleanupDirs(instances []*DBInstance) error {
+	return suiteCleanupDirsExcept(instances, nil)
+}
+
+func suiteCleanupDirsExcept(instances []*DBInstance, retainedDirs map[string]bool) error {
 	for _, inst := range instances {
-		if inst == nil {
+		if inst == nil || retainedDirs[inst.Dir] {
 			continue
 		}
 		if err := os.RemoveAll(inst.Dir); err != nil {
@@ -9317,23 +10486,638 @@ func isSettleBeforeScanTest(testName string) bool {
 	}
 }
 
-func settleBenchInstances(instances []*DBInstance) error {
-	for _, inst := range instances {
+func isReadOnlyBenchTest(testName string) bool {
+	switch testName {
+	case "fragmentation_report_pre", "fragmentation_report_post",
+		"full_scan", "full_scan2",
+		"prefix_scan", "prefix_scan_keys_only", "prefix_scan2",
+		"random_read", "random_read_mixed", "random_read_low_hit", "random_read_miss",
+		"random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch",
+		"dataset_read_random":
+		return true
+	default:
+		return false
+	}
+}
+
+type postCloseTreeDBRewriteHandle interface {
+	CompactStorage(ctx context.Context, opts treedb.CompactStorageOptions) (treedb.CompactStorageStats, error)
+	Close() error
+}
+
+func closePostCloseRewriteHandleBounded(db postCloseTreeDBRewriteHandle, timeout time.Duration, onEventuallyClosedOK func()) error {
+	return closePostCloseRewriteHandleBoundedWithFailure(db, timeout, onEventuallyClosedOK, nil)
+}
+
+func closePostCloseRewriteHandleBoundedWithFailure(
+	db postCloseTreeDBRewriteHandle,
+	timeout time.Duration,
+	onEventuallyClosedOK func(),
+	onEventuallyCloseFailed func(),
+) error {
+	if db == nil {
+		if onEventuallyClosedOK != nil {
+			onEventuallyClosedOK()
+		}
+		return nil
+	}
+	return closeCloserBoundedAndObserveWithFailure("treedb rewrite handle", db, timeout, onEventuallyClosedOK, onEventuallyCloseFailed)
+}
+
+func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard *benchGuard, owner *processUsageDBOwner) (rawCloseOK bool, err error) {
+	var onClosedOK func()
+	var onCloseFailed func()
+	if owner != nil {
+		onClosedOK = owner.endSecondaryHandleClosedOK
+		onCloseFailed = owner.endSecondaryHandleCloseFailed
+	}
+	if db == nil {
+		if onClosedOK != nil {
+			onClosedOK()
+		}
+		return true, nil
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		cErr := db.Close()
+		if cErr == nil {
+			if onClosedOK != nil {
+				onClosedOK()
+			}
+		} else if onCloseFailed != nil {
+			onCloseFailed()
+		}
+		return cErr == nil, cErr
+	}
+	if gErr := guard.Checkpoint(); gErr != nil {
+		budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+		if budget <= 0 {
+			budget = defaultOwnerBoundedCloseTimeout
+		}
+		if !guard.deadline.IsZero() {
+			rem := guard.deadline.Sub(guard.now())
+			if rem <= 0 {
+				budget = expiredOwnerCloseBudget()
+			} else if rem < budget {
+				budget = rem
+			}
+		}
+		cErr := closePostCloseRewriteHandleBoundedWithFailure(db, budget, onClosedOK, onCloseFailed)
+		return cErr == nil, errors.Join(gErr, cErr)
+	}
+	if !guard.deadline.IsZero() {
+		rem := guard.deadline.Sub(guard.now())
+		if rem <= 0 {
+			rem = time.Nanosecond
+		}
+		cErr := closePostCloseRewriteHandleBoundedWithFailure(db, rem, onClosedOK, onCloseFailed)
+		return cErr == nil, errors.Join(cErr, guard.Checkpoint())
+	}
+	cErr := db.Close()
+	if cErr == nil {
+		if onClosedOK != nil {
+			onClosedOK()
+		}
+	} else if onCloseFailed != nil {
+		onCloseFailed()
+	}
+	return cErr == nil, errors.Join(cErr, guard.Checkpoint())
+}
+
+var (
+	testBeforePostCloseCompactStartHook     atomic.Pointer[func()]
+	testAfterPostCloseCompactWorkerExitHook atomic.Pointer[func()]
+)
+
+func runPostCloseTreeDBCompactStorage(
+	owner *processUsageDBOwner,
+	openFn func() (postCloseTreeDBRewriteHandle, error),
+) (treedb.CompactStorageStats, error) {
+	return runPostCloseTreeDBCompactStorageWithGuard(owner, nil, openFn)
+}
+
+func runPostCloseTreeDBCompactStorageWithGuard(
+	owner *processUsageDBOwner,
+	guard *benchGuard,
+	openFn func() (postCloseTreeDBRewriteHandle, error),
+) (treedb.CompactStorageStats, error) {
+	if guard != nil {
+		if err := guard.Checkpoint(); err != nil {
+			return treedb.CompactStorageStats{}, err
+		}
+	}
+	owner.beginSecondaryHandle()
+
+	var db postCloseTreeDBRewriteHandle
+	if guard == nil || guard.deadline.IsZero() {
+		opened, err := openFn()
+		if err != nil {
+			owner.endSecondaryHandleClosedOK()
+			return treedb.CompactStorageStats{}, errors.Join(
+				fmt.Errorf("open treedb for compact storage: %w", err),
+				guard.Checkpoint(),
+			)
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			_, cErr := closePostCloseRewriteHandleWithGuard(opened, guard, owner)
+			return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+		}
+		db = opened
+	} else {
+		nowFn := guardNowFn(guard)
+		deadline := guard.deadline
+		rem := deadline.Sub(nowFn())
+		if rem <= 0 {
+			owner.endSecondaryHandleClosedOK()
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+			}
+			return treedb.CompactStorageStats{}, gErr
+		}
+		type openRes struct {
+			db  postCloseTreeDBRewriteHandle
+			err error
+		}
+		var mu sync.Mutex
+		openState := 0 // 0=pending, 1=started, 2=canceled
+		abandoned := false
+		resCh := make(chan openRes, 1)
+		timer := time.NewTimer(rem)
+		defer func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}()
+		var inst *DBInstance
+		if owner != nil {
+			inst = owner.instance
+		}
+		acquired := false
+		if inst != nil {
+			inst.resetFallbackWorkersAfterReopen()
+			if err := inst.beginFallbackWorker(); err != nil {
+				owner.endSecondaryHandleClosedOK()
+				return treedb.CompactStorageStats{}, err
+			}
+			acquired = true
+		}
+		go func() {
+			defer func() {
+				mu.Lock()
+				needEnd := acquired
+				acquired = false
+				mu.Unlock()
+				if needEnd {
+					inst.endFallbackWorker()
+				}
+			}()
+			mu.Lock()
+			if openState != 0 || !nowFn().Before(deadline) {
+				if openState == 0 {
+					openState = 2
+					if acquired {
+						acquired = false
+						inst.endFallbackWorker()
+					}
+				}
+				mu.Unlock()
+				return
+			}
+			openState = 1
+			mu.Unlock()
+			opened, openErr := openFn()
+			mu.Lock()
+			late := abandoned
+			if !late {
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+				resCh <- openRes{db: opened, err: openErr}
+			}
+			mu.Unlock()
+			if late {
+				var onClosedOK func()
+				var onCloseFailed func()
+				if owner != nil {
+					onClosedOK = owner.endSecondaryHandleClosedOK
+					onCloseFailed = owner.endSecondaryHandleCloseFailed
+				}
+				if opened == nil {
+					if onClosedOK != nil {
+						onClosedOK()
+					}
+				} else {
+					budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+					if budget <= 0 {
+						budget = defaultOwnerBoundedCloseTimeout
+					}
+					_ = closePostCloseRewriteHandleBoundedWithFailure(opened, budget, onClosedOK, onCloseFailed)
+				}
+			}
+		}()
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				owner.endSecondaryHandleClosedOK()
+				return treedb.CompactStorageStats{}, errors.Join(
+					fmt.Errorf("open treedb for compact storage: %w", res.err),
+					guard.Checkpoint(),
+				)
+			}
+			if gErr := guard.Checkpoint(); gErr != nil {
+				_, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard, owner)
+				return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+			}
+			db = res.db
+		case <-timer.C:
+			mu.Lock()
+			if openState != 1 {
+				openState = 2
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+				mu.Unlock()
+				owner.endSecondaryHandleClosedOK()
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+				}
+				return treedb.CompactStorageStats{}, gErr
+			}
+			select {
+			case res := <-resCh:
+				mu.Unlock()
+				if res.err != nil {
+					owner.endSecondaryHandleClosedOK()
+					return treedb.CompactStorageStats{}, errors.Join(
+						fmt.Errorf("open treedb for compact storage: %w", res.err),
+						guard.Checkpoint(),
+					)
+				}
+				_, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard, owner)
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+				}
+				return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+			default:
+				abandoned = true
+				mu.Unlock()
+			}
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+			}
+			return treedb.CompactStorageStats{}, gErr
+		}
+	}
+
+	ctx, cancel := contextWithBenchGuard(guard)
+	defer cancel()
+
+	var stats treedb.CompactStorageStats
+	var compactErr error
+	if guard == nil || guard.deadline.IsZero() {
+		stats, compactErr = db.CompactStorage(ctx, treedb.CompactStorageOptions{
+			Mode:          treedb.CompactStorageFull,
+			SyncEachPhase: true,
+		})
+	} else {
+		nowFn := guardNowFn(guard)
+		deadline := guard.deadline
+		rem := deadline.Sub(nowFn())
+		if rem <= 0 {
+			_, cErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("treedb compact storage timed out after %s", rem)
+			}
+			return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+		}
+		type cmpRes struct {
+			stats treedb.CompactStorageStats
+			err   error
+		}
+		var mu sync.Mutex
+		cmpState := 0 // 0=pending, 1=started, 2=canceled
+		abandoned := false
+		cmpCh := make(chan cmpRes, 1)
+		var inst *DBInstance
+		if owner != nil {
+			inst = owner.instance
+		}
+		acquired := false
+		if inst != nil {
+			inst.resetFallbackWorkersAfterReopen()
+			if err := inst.beginFallbackWorker(); err != nil {
+				_, cErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
+				return treedb.CompactStorageStats{}, errors.Join(err, cErr)
+			}
+			acquired = true
+		}
+		beforeCompactPtr := testBeforePostCloseCompactStartHook.Load()
+		afterCompactExitPtr := testAfterPostCloseCompactWorkerExitHook.Load()
+		go func() {
+			defer func() {
+				mu.Lock()
+				needEnd := acquired
+				acquired = false
+				mu.Unlock()
+				if needEnd {
+					inst.endFallbackWorker()
+				}
+				if afterCompactExitPtr != nil && *afterCompactExitPtr != nil {
+					(*afterCompactExitPtr)()
+				}
+			}()
+			if beforeCompactPtr != nil && *beforeCompactPtr != nil {
+				(*beforeCompactPtr)()
+			}
+			mu.Lock()
+			if cmpState != 0 || !nowFn().Before(deadline) {
+				if cmpState == 0 {
+					cmpState = 2
+					if acquired {
+						acquired = false
+						inst.endFallbackWorker()
+					}
+				}
+				mu.Unlock()
+				return
+			}
+			cmpState = 1
+			mu.Unlock()
+			st, cErr := db.CompactStorage(ctx, treedb.CompactStorageOptions{
+				Mode:          treedb.CompactStorageFull,
+				SyncEachPhase: true,
+			})
+			mu.Lock()
+			late := abandoned
+			if !late {
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+				cmpCh <- cmpRes{stats: st, err: cErr}
+			}
+			mu.Unlock()
+			if late {
+				var onClosedOK func()
+				var onCloseFailed func()
+				if owner != nil {
+					onClosedOK = owner.endSecondaryHandleClosedOK
+					onCloseFailed = owner.endSecondaryHandleCloseFailed
+				}
+				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+				if budget <= 0 {
+					budget = defaultOwnerBoundedCloseTimeout
+				}
+				_ = closePostCloseRewriteHandleBoundedWithFailure(db, budget, onClosedOK, onCloseFailed)
+			}
+		}()
+		timer := time.NewTimer(rem)
+		defer func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}()
+		select {
+		case res := <-cmpCh:
+			stats = res.stats
+			compactErr = res.err
+		case <-timer.C:
+			cancel()
+			mu.Lock()
+			if cmpState != 1 {
+				cmpState = 2
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+				mu.Unlock()
+				_, cErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("treedb compact storage timed out after %s", rem)
+				}
+				return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+			}
+			select {
+			case res := <-cmpCh:
+				mu.Unlock()
+				stats = res.stats
+				compactErr = res.err
+			default:
+				abandoned = true
+				mu.Unlock()
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("treedb compact storage timed out after %s", rem)
+				}
+				return treedb.CompactStorageStats{}, gErr
+			}
+		}
+	}
+
+	_, closeErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
+	if compactErr != nil && closeErr != nil {
+		return treedb.CompactStorageStats{}, errors.Join(
+			fmt.Errorf("treedb compact storage: %w", compactErr),
+			fmt.Errorf("close treedb after compact storage: %w", closeErr),
+		)
+	}
+	if compactErr != nil {
+		return treedb.CompactStorageStats{}, fmt.Errorf("treedb compact storage: %w", compactErr)
+	}
+	if closeErr != nil {
+		return treedb.CompactStorageStats{}, fmt.Errorf("close treedb after compact storage: %w", closeErr)
+	}
+	return stats, guard.Checkpoint()
+}
+
+func runPostCloseTreeDBOfflineVacuumWithGuard(
+	owner *processUsageDBOwner,
+	guard *benchGuard,
+	vacuumFn func() error,
+) error {
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return vacuumFn()
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return err
+	}
+	if guard.deadline.IsZero() {
+		err := vacuumFn()
+		return errors.Join(err, guard.Checkpoint())
+	}
+	nowFn := guardNowFn(guard)
+	deadline := guard.deadline
+	rem := deadline.Sub(nowFn())
+	if rem <= 0 {
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("treedb offline vacuum timed out after %s", rem)
+	}
+	owner.beginSecondaryHandle()
+	var mu sync.Mutex
+	runState := 0 // 0=pending, 1=started, 2=canceled
+	abandoned := false
+	resCh := make(chan error, 1)
+	var inst *DBInstance
+	if owner != nil {
+		inst = owner.instance
+	}
+	acquired := false
+	if inst != nil {
+		inst.resetFallbackWorkersAfterReopen()
+		if err := inst.beginFallbackWorker(); err != nil {
+			owner.endSecondaryHandleClosedOK()
+			return err
+		}
+		acquired = true
+	}
+	go func() {
+		defer func() {
+			mu.Lock()
+			needEnd := acquired
+			acquired = false
+			mu.Unlock()
+			if needEnd {
+				inst.endFallbackWorker()
+			}
+		}()
+		mu.Lock()
+		if runState != 0 || !nowFn().Before(deadline) {
+			if runState == 0 {
+				runState = 2
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+			}
+			mu.Unlock()
+			return
+		}
+		runState = 1
+		mu.Unlock()
+		vacErr := vacuumFn()
+		mu.Lock()
+		late := abandoned
+		if !late {
+			if acquired {
+				acquired = false
+				inst.endFallbackWorker()
+			}
+			resCh <- vacErr
+		}
+		mu.Unlock()
+		if late {
+			owner.endSecondaryHandleClosedOK()
+		}
+	}()
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case err := <-resCh:
+		owner.endSecondaryHandleClosedOK()
+		return errors.Join(err, guard.Checkpoint())
+	case <-timer.C:
+		mu.Lock()
+		if runState != 1 {
+			runState = 2
+			if acquired {
+				acquired = false
+				inst.endFallbackWorker()
+			}
+			mu.Unlock()
+			owner.endSecondaryHandleClosedOK()
+		} else {
+			select {
+			case err := <-resCh:
+				mu.Unlock()
+				owner.endSecondaryHandleClosedOK()
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("treedb offline vacuum timed out after %s", rem)
+				}
+				return errors.Join(err, gErr)
+			default:
+				abandoned = true
+				mu.Unlock()
+			}
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("treedb offline vacuum timed out after %s", rem)
+	}
+}
+
+func settleBenchInstances(instances []*DBInstance, owners []*processUsageDBOwner) error {
+	return settleBenchInstancesWithGuard(instances, owners, nil)
+}
+
+func settleBenchInstancesWithGuard(instances []*DBInstance, owners []*processUsageDBOwner, guard *benchGuard) error {
+	for i, inst := range instances {
 		if inst == nil || inst.Wrapper == nil {
 			continue
 		}
-		if err := inst.Wrapper.Close(); err != nil {
-			return fmt.Errorf("settle/close %s: %w", inst.Name, err)
+		var owner *processUsageDBOwner
+		if i < len(owners) {
+			owner = owners[i]
+		}
+		if owner != nil {
+			if err := owner.closeForReopenWithGuard(guard); err != nil {
+				return fmt.Errorf("settle/close %s: %w", inst.Name, err)
+			}
+		} else {
+			if err := runDBCloseWithGuard(inst.Wrapper, guard); err != nil {
+				return fmt.Errorf("settle/close %s: %w", inst.Name, err)
+			}
+			inst.Wrapper = nil
+		}
+		if err := guard.Checkpoint(); err != nil {
+			return err
 		}
 		factory, err := GetDBFactory(inst.Name)
 		if err != nil {
 			return err
 		}
-		newWrapper, err := factory(inst.Dir)
+		var onAbandonedSafeClose func()
+		var onAbandonedCloseFailed func()
+		if owner != nil {
+			owner.beginSecondaryHandle()
+			onAbandonedSafeClose = owner.endSecondaryHandleClosedOK
+			onAbandonedCloseFailed = owner.endSecondaryHandleCloseFailed
+		}
+		newWrapper, inFlight, err := runDBOpenWithGuardAndCallbacks(inst.Name, inst.Dir, factory, inst, guard, onAbandonedSafeClose, onAbandonedCloseFailed)
 		if err != nil {
+			if owner != nil && !inFlight {
+				owner.endSecondaryHandleClosedOK()
+			}
 			return fmt.Errorf("settle/reopen %s: %w", inst.Name, err)
 		}
-		inst.Wrapper = newWrapper
+		if owner != nil {
+			owner.adoptReopened(newWrapper)
+		} else {
+			inst.Wrapper = newWrapper
+		}
 	}
 	return nil
 }
@@ -9374,6 +11158,203 @@ func validateCheckpointSettleBeforeTests(cfg BenchConfig, finalTestOrder []strin
 	return fmt.Errorf("unknown checkpoint settle label(s): %s", strings.Join(unknown, ","))
 }
 
+type backgroundWorkSettler interface {
+	SettleBackgroundWork(timeout time.Duration) error
+}
+
+type inPlacePreSyncer interface {
+	PreSyncInPlaceWithTimeout(timeout time.Duration) error
+}
+
+type checkpointSettlementReporter interface {
+	CheckpointSettlesBackgroundWork() bool
+}
+
+type reopenSettlementReporter interface {
+	ReopenSettlesBackgroundWork() bool
+}
+
+type reopenDurabilityReporter interface {
+	ReopenSettlesDurability() bool
+}
+
+type batchOSThreadPinner interface {
+	RequiresPinnedBatchOSThread() bool
+}
+
+var testBatchOSThreadPinHooks atomic.Pointer[struct {
+	onPin   func()
+	onUnpin func()
+}]
+
+// scopedBatchOps exposes scoped Set/Delete methods valid only while a
+// runScopedBatch callback executes on the caller's pinned OS thread.
+type scopedBatchOps struct {
+	set func(key, value []byte) error
+	del func(key []byte) error
+}
+
+// scopedBatchExecutor runs a single write batch inside a callback on the
+// caller's thread so thread-affine adapters (such as LMDB) validate OS thread
+// ownership once per batch instead of per mutation.
+type scopedBatchExecutor interface {
+	runScopedBatch(sync bool, fn func(ops scopedBatchOps) error) error
+}
+
+func pinBatchTargetOSThreadIfRequired(target any) func() {
+	if target == nil {
+		return func() {}
+	}
+	if p, ok := target.(batchOSThreadPinner); ok && p.RequiresPinnedBatchOSThread() {
+		runtime.LockOSThread()
+		if hooks := testBatchOSThreadPinHooks.Load(); hooks != nil && hooks.onPin != nil {
+			hooks.onPin()
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				if hooks := testBatchOSThreadPinHooks.Load(); hooks != nil && hooks.onUnpin != nil {
+					hooks.onUnpin()
+				}
+				runtime.UnlockOSThread()
+			})
+		}
+	}
+	return func() {}
+}
+
+func reopenSettlesDurabilityInstance(inst *DBInstance) bool {
+	if inst == nil || inst.Wrapper == nil {
+		return true
+	}
+	if r, ok := inst.Wrapper.(reopenDurabilityReporter); ok {
+		return r.ReopenSettlesDurability()
+	}
+	return true
+}
+
+func reopenFullySettlesInstance(inst *DBInstance) bool {
+	if inst == nil || inst.Wrapper == nil {
+		return true
+	}
+	if r, ok := inst.Wrapper.(reopenSettlementReporter); ok {
+		return r.ReopenSettlesBackgroundWork()
+	}
+	return false
+}
+
+func checkpointFullySettlesInstance(inst *DBInstance) bool {
+	if inst == nil || inst.Wrapper == nil {
+		return true
+	}
+	if r, ok := inst.Wrapper.(checkpointSettlementReporter); ok {
+		return r.CheckpointSettlesBackgroundWork()
+	}
+	return isTreeDBInstance(inst)
+}
+
+// preSettleBeforeBatchWriteSteady drains prior uncheckpointed background work
+// in place before batch_write_steady starts its timed window. Adapters without
+// an explicit in-place background-work settlement capability (such as LevelDB,
+// whose Checkpoint() closes and reopens the DB, discarding in-process caches)
+// are left untouched and reported as unsettled.
+func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, guard *benchGuard) (settled bool, err error) {
+	settled, _, err = preSettleBeforeBatchWriteSteadyWithState(inst, true, timeout, guard)
+	return settled, err
+}
+
+func preSettleBeforeBatchWriteSteadyWithState(
+	inst *DBInstance,
+	needPreSync bool,
+	timeout time.Duration,
+	guard *benchGuard,
+) (settled bool, preSynced bool, err error) {
+	if inst == nil || inst.Wrapper == nil {
+		return false, false, nil
+	}
+	settleTimeout := checkpointSettleTimeoutWithGuard(timeout, guard)
+	if settler, ok := inst.Wrapper.(backgroundWorkSettler); ok {
+		if err := settler.SettleBackgroundWork(settleTimeout); err != nil {
+			return false, false, errors.Join(err, guard.Checkpoint())
+		}
+		if err := guard.Checkpoint(); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
+	}
+	if isTreeDBInstance(inst) {
+		nowFn := time.Now
+		if guard != nil && guard.nowFn != nil {
+			nowFn = guard.nowFn
+		}
+		settleDeadline := nowFn().Add(settleTimeout)
+		remainingBudget := func() (time.Duration, error) {
+			if err := guard.Checkpoint(); err != nil {
+				return 0, err
+			}
+			rem := settleDeadline.Sub(nowFn())
+			if rem <= 0 {
+				return 0, fmt.Errorf("checkpoint settle timeout: treedb pre-settlement exceeded %s", settleTimeout)
+			}
+			return rem, nil
+		}
+
+		rem, err := remainingBudget()
+		if err != nil {
+			return false, false, err
+		}
+		if _, _, err := waitForTreeDBQueueDrainInstanceWithClock(inst, rem, nowFn); err != nil {
+			return false, false, err
+		}
+
+		rem, err = remainingBudget()
+		if err != nil {
+			return false, false, err
+		}
+		if cp, ok := inst.Wrapper.(checkpointer); ok {
+			if bcp, ok := cp.(boundedCheckpointer); ok {
+				if err := bcp.CheckpointWithTimeout(rem); err != nil {
+					return false, false, errors.Join(err, guard.Checkpoint())
+				}
+			} else if err := runDBCheckpointWithGuard(cp, guard); err != nil {
+				return false, false, err
+			}
+		}
+
+		rem, err = remainingBudget()
+		if err != nil {
+			return false, false, err
+		}
+		if _, _, err := waitForTreeDBQueueDrainInstanceWithClock(inst, rem, nowFn); err != nil {
+			return false, false, err
+		}
+		if _, err := remainingBudget(); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
+	}
+	if syncer, ok := inst.Wrapper.(inPlacePreSyncer); ok {
+		if needPreSync {
+			if err := guard.Checkpoint(); err != nil {
+				return false, false, err
+			}
+			settleTimeout = checkpointSettleTimeoutWithGuard(timeout, guard)
+			if err := syncer.PreSyncInPlaceWithTimeout(settleTimeout); err != nil {
+				return false, false, errors.Join(err, guard.Checkpoint())
+			}
+			if err := guard.Checkpoint(); err != nil {
+				return false, false, err
+			}
+			preSynced = true
+		}
+		if checkpointFullySettlesInstance(inst) {
+			return true, preSynced, nil
+		}
+		return false, preSynced, nil
+	}
+	return false, false, nil
+}
+
 func checkpointSettleTimeoutOrDefault(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
 		return defaultCheckpointSettleTimeout
@@ -9386,7 +11367,7 @@ func checkpointSettleTimeoutWithGuard(timeout time.Duration, guard *benchGuard) 
 	if guard == nil || guard.deadline.IsZero() {
 		return timeout
 	}
-	remaining := time.Until(guard.deadline)
+	remaining := guard.deadline.Sub(guard.now())
 	if remaining <= 0 {
 		return time.Nanosecond
 	}
@@ -9396,89 +11377,274 @@ func checkpointSettleTimeoutWithGuard(timeout time.Duration, guard *benchGuard) 
 	return timeout
 }
 
-func waitForTreeDBQueueDrainInstance(inst *DBInstance, timeout time.Duration) (time.Duration, bool, error) {
+func guardNowFn(guard *benchGuard) func() time.Time {
+	if guard != nil && guard.nowFn != nil {
+		return guard.nowFn
+	}
+	return time.Now
+}
+
+type treeDBQueuePendingSampler interface {
+	TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error)
+}
+
+type boundedStatsSampler interface {
+	StatsWithTimeout(timeout time.Duration) (map[string]string, error)
+}
+
+func treeDBQueuePendingFromStats(stats map[string]string) bool {
+	if len(stats) == 0 {
+		return false
+	}
+	if queueLen, ok := parseStatInt64(stats, "treedb.cache.queue_len"); ok && queueLen > 0 {
+		return true
+	}
+	if backlogBytes, ok := parseStatInt64(stats, "treedb.cache.queue_backlog_bytes"); ok && backlogBytes > 0 {
+		return true
+	}
+	if active, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active"); ok && active > 0 {
+		return true
+	}
+	if activeWorkers, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active_workers"); ok && activeWorkers > 0 {
+		return true
+	}
+	if inFlightBytes, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.in_flight_bytes"); ok && inFlightBytes > 0 {
+		return true
+	}
+	return false
+}
+
+func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, totalTimeout time.Duration) (pending bool, supported bool, err error) {
 	if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
-		return 0, false, nil
+		return false, false, nil
+	}
+	if qp, ok := inst.Wrapper.(treeDBQueuePendingSampler); ok {
+		if budget <= 0 {
+			return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
+		}
+		p, qErr := qp.TreeDBQueuePendingWithTimeout(budget)
+		if qErr != nil {
+			return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s: %w", totalTimeout, qErr)
+		}
+		return p, true, nil
 	}
 	sp, ok := inst.Wrapper.(kvstore.StatsProvider)
 	if !ok {
+		return false, false, nil
+	}
+	if budget <= 0 {
+		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
+	}
+	if bsp, ok := inst.Wrapper.(boundedStatsSampler); ok {
+		stats, sErr := bsp.StatsWithTimeout(budget)
+		if sErr != nil {
+			return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s: %w", totalTimeout, sErr)
+		}
+		return treeDBQueuePendingFromStats(stats), true, nil
+	}
+
+	if err := inst.beginFallbackWorker(); err != nil {
+		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s: %w", totalTimeout, err)
+	}
+	deadline := time.Now().Add(budget)
+	timer := time.NewTimer(budget)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	type queueStatsSample struct {
+		stats      map[string]string
+		finishedAt time.Time
+	}
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
+	statsCh := make(chan queueStatsSample, 1)
+	go func() {
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
+		if !time.Now().Before(deadline) {
+			runState = 2
+			claimMu.Unlock()
+			inst.endFallbackWorker()
+			return
+		}
+		runState = 1
+		claimMu.Unlock()
+		released := false
+		defer func() {
+			if !released {
+				inst.endFallbackWorker()
+			}
+		}()
+		stats := sp.Stats()
+		finishedAt := time.Now()
+		released = true
+		inst.endFallbackWorker()
+		statsCh <- queueStatsSample{stats: stats, finishedAt: finishedAt}
+	}()
+	timeoutErr := fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
+	select {
+	case res := <-statsCh:
+		if !res.finishedAt.Before(deadline) {
+			return false, true, timeoutErr
+		}
+		return treeDBQueuePendingFromStats(res.stats), true, nil
+	case <-timer.C:
+		claimMu.Lock()
+		canceledHere := runState == 0
+		if canceledHere {
+			runState = 2
+		}
+		claimMu.Unlock()
+		if canceledHere {
+			inst.endFallbackWorker()
+			return false, true, timeoutErr
+		}
+		select {
+		case res := <-statsCh:
+			if res.finishedAt.Before(deadline) {
+				return treeDBQueuePendingFromStats(res.stats), true, nil
+			}
+		default:
+		}
+		return false, true, timeoutErr
+	}
+}
+
+func waitForTreeDBQueueDrainInstance(inst *DBInstance, timeout time.Duration) (time.Duration, bool, error) {
+	return waitForTreeDBQueueDrainInstanceWithClock(inst, timeout, time.Now)
+}
+
+func waitForTreeDBQueueDrainInstanceWithClock(inst *DBInstance, timeout time.Duration, nowFn func() time.Time) (time.Duration, bool, error) {
+	return waitForTreeDBQueueDrainInstanceWithHooks(inst, timeout, nowFn, time.Sleep)
+}
+
+func waitForTreeDBQueueDrainInstanceWithHooks(
+	inst *DBInstance,
+	timeout time.Duration,
+	nowFn func() time.Time,
+	sleepFn func(time.Duration),
+) (time.Duration, bool, error) {
+	if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
 		return 0, false, nil
 	}
+	_, hasQueueSampler := inst.Wrapper.(treeDBQueuePendingSampler)
+	_, hasStats := inst.Wrapper.(kvstore.StatsProvider)
+	if !hasQueueSampler && !hasStats {
+		return 0, false, nil
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
 	timeout = checkpointSettleTimeoutOrDefault(timeout)
-	start := time.Now()
+	start := nowFn()
 	deadline := start.Add(timeout)
 	for {
-		stats := sp.Stats()
-		pending := false
-		if queueLen, ok := parseStatInt64(stats, "treedb.cache.queue_len"); ok && queueLen > 0 {
-			pending = true
+		beforeSample := nowFn()
+		remaining := deadline.Sub(beforeSample)
+		if remaining <= 0 {
+			return beforeSample.Sub(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
 		}
-		if backlogBytes, ok := parseStatInt64(stats, "treedb.cache.queue_backlog_bytes"); ok && backlogBytes > 0 {
-			pending = true
+		pending, supported, err := sampleTreeDBInstanceQueuePending(inst, remaining, timeout)
+		if !supported {
+			return 0, false, nil
 		}
-		if active, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active"); ok && active > 0 {
-			pending = true
+		afterSample := nowFn()
+		if err != nil {
+			return afterSample.Sub(start), true, err
 		}
-		if activeWorkers, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active_workers"); ok && activeWorkers > 0 {
-			pending = true
-		}
-		if inFlightBytes, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.in_flight_bytes"); ok && inFlightBytes > 0 {
-			pending = true
+		if !afterSample.Before(deadline) {
+			return afterSample.Sub(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
 		}
 		if !pending {
-			return time.Since(start), true, nil
+			return afterSample.Sub(start), true, nil
 		}
-		if time.Now().After(deadline) {
-			return time.Since(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+		sleepFor := 10 * time.Millisecond
+		if rem := deadline.Sub(afterSample); rem < sleepFor {
+			sleepFor = rem
 		}
-		time.Sleep(10 * time.Millisecond)
+		if sleepFor > 0 {
+			sleepFn(sleepFor)
+		}
 	}
 }
 
 func waitForTreeDBQueueDrain(instances []*DBInstance, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+	return waitForTreeDBQueueDrainWithGuard(instances, timeout, nil)
+}
+
+func waitForTreeDBQueueDrainWithGuard(instances []*DBInstance, timeout time.Duration, guard *benchGuard) error {
+	return waitForTreeDBQueueDrainWithHooks(
+		instances,
+		checkpointSettleTimeoutWithGuard(timeout, guard),
+		guardNowFn(guard),
+		time.Sleep,
+	)
+}
+
+func waitForTreeDBQueueDrainWithHooks(
+	instances []*DBInstance,
+	timeout time.Duration,
+	nowFn func() time.Time,
+	sleepFn func(time.Duration),
+) error {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	timeout = checkpointSettleTimeoutOrDefault(timeout)
+	deadline := nowFn().Add(timeout)
 	for {
 		pending := false
 		for _, inst := range instances {
 			if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
 				continue
 			}
-			sp, ok := inst.Wrapper.(kvstore.StatsProvider)
-			if !ok {
+			rem := deadline.Sub(nowFn())
+			if rem <= 0 {
+				return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+			}
+			instPending, supported, err := sampleTreeDBInstanceQueuePending(inst, rem, timeout)
+			if !supported {
 				continue
 			}
-			stats := sp.Stats()
-			if len(stats) == 0 {
-				continue
+			if err != nil {
+				return err
 			}
-			if queueLen, ok := parseStatInt64(stats, "treedb.cache.queue_len"); ok && queueLen > 0 {
+			if !nowFn().Before(deadline) {
+				return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+			}
+			if instPending {
 				pending = true
 				break
 			}
-			if backlogBytes, ok := parseStatInt64(stats, "treedb.cache.queue_backlog_bytes"); ok && backlogBytes > 0 {
-				pending = true
-				break
-			}
-			if active, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active"); ok && active > 0 {
-				pending = true
-				break
-			}
-			if activeWorkers, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active_workers"); ok && activeWorkers > 0 {
-				pending = true
-				break
-			}
-			if inFlightBytes, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.in_flight_bytes"); ok && inFlightBytes > 0 {
-				pending = true
-				break
-			}
+		}
+		afterPass := nowFn()
+		if !afterPass.Before(deadline) {
+			return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
 		}
 		if !pending {
 			return nil
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+		sleepFor := 10 * time.Millisecond
+		if rem := deadline.Sub(afterPass); rem < sleepFor {
+			sleepFor = rem
 		}
-		time.Sleep(10 * time.Millisecond)
+		if sleepFor > 0 {
+			sleepFn(sleepFor)
+		}
 	}
 }
 

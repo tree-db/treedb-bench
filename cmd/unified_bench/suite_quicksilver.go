@@ -273,10 +273,14 @@ func quicksilverUpdateStride(n int) int {
 	return stride
 }
 func quicksilverStats(db kvstore.DB) map[string]string {
-	if s, ok := db.(kvstore.StatsProvider); ok {
-		return s.Stats()
-	}
-	return nil
+	stats, _ := quicksilverStatsWithGuard(db, nil)
+	return stats
+}
+func quicksilverStatsWithGuard(db kvstore.DB, guard *benchGuard) (map[string]string, error) {
+	return quicksilverStatsWithInstGuard(nil, db, guard)
+}
+func quicksilverStatsWithInstGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard) (map[string]string, error) {
+	return sampleDBStatsWithGuard(inst, db, guard, inst != nil)
 }
 func quicksilverFiles(dir string) (map[string]int64, error) {
 	out := map[string]int64{}
@@ -421,7 +425,20 @@ func newQuicksilverFixture(c quicksilverConfig) *quicksilverFixture {
 // Every worker and the paced writer use the same barrier; errors cancel waits,
 // then all goroutines join before this returns and the owner can close the DB.
 func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixture, mode int, guard *benchGuard, writer func(context.Context) error, stopProfile func()) (quicksilverPhase, error) {
+	return quicksilverReadPhaseWithInst(nil, db, c, f, mode, guard, writer, stopProfile)
+}
+
+func quicksilverReadPhaseWithInst(inst *DBInstance, db kvstore.DB, c quicksilverConfig, f *quicksilverFixture, mode int, guard *benchGuard, writer func(context.Context) error, stopProfile func()) (quicksilverPhase, error) {
 	c = c.resolved()
+	p := quicksilverPhase{Name: quicksilverPhaseNames[mode]}
+	statsBefore, statsErr := quicksilverStatsWithInstGuard(inst, db, guard)
+	if statsErr != nil {
+		if stopProfile != nil {
+			stopProfile()
+		}
+		return p, statsErr
+	}
+	p.StatsBefore = statsBefore
 	readStride := quicksilverUpdateStride(c.Keys)
 	readOffset := int(quicksilverMix(uint64(c.Seed)) % uint64(c.Keys))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -444,7 +461,7 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 		wg.Add(1)
 		go func(w int, s *quicksilverReader) {
 			defer wg.Done()
-			wdb, release, err := workerDB(db)
+			wdb, release, err := workerDBWithGuard(db, guard)
 			if err != nil {
 				s.err = err
 				cancel()
@@ -603,7 +620,6 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 	} else {
 		close(writerDone)
 	}
-	p := quicksilverPhase{Name: quicksilverPhaseNames[mode], StatsBefore: quicksilverStats(db)}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	clock := time.Now()
@@ -615,8 +631,8 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 		stopProfile()
 	}
 	<-writerDone
-	p.StatsAfter = quicksilverStats(db)
-	p.CompositionSeconds = time.Since(clock).Seconds()
+	compSeconds := time.Since(clock).Seconds()
+	p.CompositionSeconds = compSeconds
 	p.Seconds = elapsed.Seconds()
 	p.AllocatedBytes = after.TotalAlloc - before.TotalAlloc
 	p.Mallocs = after.Mallocs - before.Mallocs
@@ -645,6 +661,10 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 		all = all[:n+len(s.samples)]
 		copy(all[n:], s.samples)
 	}
+	if err != nil {
+		return p, err
+	}
+	p.StatsAfter, err = quicksilverStatsWithInstGuard(inst, db, guard)
 	if err != nil {
 		return p, err
 	}
@@ -729,7 +749,7 @@ func quicksilverProfilePhase(cfg BenchConfig, name, engine string, fn func(func(
 	}
 	return p, err
 }
-func quicksilverCheckpoint(db kvstore.DB, cfg BenchConfig, engine, label string) (elapsed time.Duration, err error) {
+func quicksilverCheckpoint(db kvstore.DB, cfg BenchConfig, guard *benchGuard, engine, label string) (elapsed time.Duration, err error) {
 	hooks := profileHooksFromConfig(cfg)
 	// Concurrent readers and a writer may have their own CPU capture; checkpoint
 	// capture is a separate final boundary, never nested with a read CPU profile.
@@ -741,7 +761,7 @@ func quicksilverCheckpoint(db kvstore.DB, cfg BenchConfig, engine, label string)
 		return 0, err
 	}
 	t := time.Now()
-	err = db.(checkpointer).Checkpoint()
+	err = runDBCheckpointWithGuard(db.(checkpointer), guard)
 	elapsed = time.Since(t)
 	if f != nil {
 		hooks.stopCPUProfile()
@@ -818,17 +838,23 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	if err = guard.Checkpoint(); err != nil {
 		return
 	}
+	qsInst := &DBInstance{Name: engine, Dir: dir}
+	qsOwner := &processUsageDBOwner{instance: qsInst, guard: guard}
+	qsOwner.beginPendingOpen()
 	var db kvstore.DB
-	db, err = open(dir)
+	db, _, err = runDBOpenWithGuard(engine, dir, open, qsInst, guard)
 	if err != nil {
 		return
 	}
+	qsOwner.adoptReopened(db)
 	res.DBName = db.Name()
 	res.wrapper = db
 	defer func() {
-		if db != nil {
-			err = errors.Join(err, db.Close())
+		if err != nil {
+			err = errors.Join(err, qsOwner.closeBoundedForCleanupWithGuard(guard))
+			return
 		}
+		err = errors.Join(err, qsOwner.closeWithGuard(guard))
 	}()
 	if _, ok := db.(kvstore.Batcher); !ok {
 		return res, fmt.Errorf("quicksilver: %s lacks ordinary/sync batches", engine)
@@ -851,7 +877,10 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		if err != nil {
 			return
 		}
-		res.InitialStats = quicksilverStats(db)
+		res.InitialStats, err = quicksilverStatsWithInstGuard(qsInst, db, guard)
+		if err != nil {
+			return
+		}
 		res.InitialVerifiedKeys, res.InitialVerifiedMisses, err = quicksilverVerifyFinalFixture(db, c, res.UpdateStride, guard)
 		if err != nil {
 			return
@@ -880,13 +909,16 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			}
 			res.FixtureAnalysisSeconds = time.Since(t).Seconds()
 		}
-		elapsed, e = quicksilverCheckpoint(db, cfg, engine, "quicksilver_initial")
+		elapsed, e = quicksilverCheckpoint(db, cfg, guard, engine, "quicksilver_initial")
 		if e != nil {
 			return res, e
 		}
 		res.InitialCheckpointMS = float64(elapsed) / float64(time.Millisecond)
-		res.InitialStats = quicksilverStats(db)
-		if err = db.Close(); err != nil {
+		res.InitialStats, err = quicksilverStatsWithInstGuard(qsInst, db, guard)
+		if err != nil {
+			return
+		}
+		if err = qsOwner.closeForReopenWithGuard(guard); err != nil {
 			db = nil
 			return
 		}
@@ -895,11 +927,14 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			return
 		}
 		t = time.Now()
-		db, err = open(dir)
+		qsOwner.beginSecondaryHandle()
+		db, _, err = runDBOpenWithGuard(engine, dir, open, qsInst, guard)
 		res.ReopenMS = float64(time.Since(t)) / float64(time.Millisecond)
 		if err != nil {
 			return
 		}
+		qsOwner.adoptReopened(db)
+		res.wrapper = db
 		if c.Case == "realistic" {
 			res.InitialVerifiedKeys, res.InitialVerifiedMisses, err = quicksilverRealisticVerify(db, c, res.UpdateStride, guard, false)
 			if err != nil {
@@ -963,7 +998,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	defer installAllocsProfileRateForEnabled(cfg.AllocsProfile != "", cfg.AllocsProfileRate)()
 	for mode := 0; mode < 3; mode++ {
 		p, e := quicksilverProfilePhase(cfg, quicksilverPhaseNames[mode], engine, func(stop func()) (quicksilverPhase, error) {
-			return quicksilverReadPhase(db, c, fixture, mode, guard, nil, stop)
+			return quicksilverReadPhaseWithInst(qsInst, db, c, fixture, mode, guard, nil, stop)
 		})
 		if e != nil {
 			return res, e
@@ -971,7 +1006,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		res.Phases = append(res.Phases, p)
 	}
 	writer := func(ctx context.Context) (err error) {
-		wdb, release, err := workerDB(db)
+		wdb, release, err := workerDBWithGuard(db, guard)
 		if err != nil {
 			return err
 		}
@@ -1006,7 +1041,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			// Four checkpoints at approximately quarter intervals (all four at defaults).
 			if (i+1)*4/batches > i*4/batches {
 				start = time.Now()
-				if e := wdb.(checkpointer).Checkpoint(); e != nil {
+				if e := runDBCheckpointWithGuard(wdb.(checkpointer), guard); e != nil {
 					return e
 				}
 				res.Checkpoints = append(res.Checkpoints, float64(time.Since(start))/float64(time.Millisecond))
@@ -1015,7 +1050,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		return nil
 	}
 	p, e := quicksilverProfilePhase(cfg, quicksilverPhaseNames[3], engine, func(stop func()) (quicksilverPhase, error) {
-		return quicksilverReadPhase(db, c, fixture, 3, guard, writer, stop)
+		return quicksilverReadPhaseWithInst(qsInst, db, c, fixture, 3, guard, writer, stop)
 	})
 	if e != nil {
 		return res, e
@@ -1024,13 +1059,16 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	if res.UpdatedKeys != c.Updates {
 		return res, fmt.Errorf("quicksilver: incomplete updates %d/%d", res.UpdatedKeys, c.Updates)
 	}
-	elapsed, e = quicksilverCheckpoint(db, cfg, engine, "quicksilver_final")
+	elapsed, e = quicksilverCheckpoint(db, cfg, guard, engine, "quicksilver_final")
 	if e != nil {
 		return res, e
 	}
 	res.FinalCheckpointMS = float64(elapsed) / float64(time.Millisecond)
-	res.FinalStats = quicksilverStats(db)
-	if err = db.Close(); err != nil {
+	res.FinalStats, err = quicksilverStatsWithInstGuard(qsInst, db, guard)
+	if err != nil {
+		return
+	}
+	if err = qsOwner.closeForReopenWithGuard(guard); err != nil {
 		db = nil
 		return
 	}
@@ -1039,11 +1077,14 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		return
 	}
 	t = time.Now()
-	db, err = open(dir)
+	qsOwner.beginSecondaryHandle()
+	db, _, err = runDBOpenWithGuard(engine, dir, open, qsInst, guard)
 	res.FinalReopenMS = float64(time.Since(t)) / float64(time.Millisecond)
 	if err != nil {
 		return
 	}
+	qsOwner.adoptReopened(db)
+	res.wrapper = db
 	if c.FinalFixture {
 		res.VerifiedKeys, res.VerifiedMisses, err = quicksilverVerifyFinalFixture(db, c, res.UpdateStride, guard)
 	} else {
@@ -1054,10 +1095,10 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	}
 	// FinalFiles describe the ordinary workload before its verified final reopen.
 	// Keep that cached owner through every characterization round.
-	if err = quicksilverChurn(db, c, &res, guard); err != nil {
+	if err = quicksilverChurnWithInst(qsInst, db, c, &res, guard); err != nil {
 		return
 	}
-	err = db.Close()
+	err = qsOwner.closeForReopenWithGuard(guard)
 	db = nil
 	if err != nil {
 		return
@@ -1110,13 +1151,14 @@ func verifyQuicksilverRetained(cfg BenchConfig, c quicksilverConfig, names []str
 	if err != nil {
 		return "", err
 	}
-	db, err := open(cfg.QuicksilverVerifyDir)
+	guard := newBenchGuard(cfg)
+	db, _, err := runDBOpenWithGuard(names[0], cfg.QuicksilverVerifyDir, open, nil, guard)
 	if err != nil {
 		return "", err
 	}
-	defer func() { err = errors.Join(err, db.Close()) }()
+	defer func() { err = errors.Join(err, runDBCloseWithGuard(db, guard)) }()
 	report := quicksilverVerificationResult{VerificationOnly: true, Engine: names[0], DataDir: cfg.QuicksilverVerifyDir, Config: c}
-	report.VerifiedKeys, report.VerifiedMisses, err = quicksilverVerify(db, c, quicksilverUpdateStride(c.Keys), newBenchGuard(cfg))
+	report.VerifiedKeys, report.VerifiedMisses, err = quicksilverVerify(db, c, quicksilverUpdateStride(c.Keys), guard)
 	if err != nil {
 		return "", err
 	}
