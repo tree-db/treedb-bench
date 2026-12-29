@@ -615,8 +615,8 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 		stopProfile()
 	}
 	<-writerDone
-	p.StatsAfter = quicksilverStats(db)
-	p.CompositionSeconds = time.Since(clock).Seconds()
+	compSeconds := time.Since(clock).Seconds()
+	p.CompositionSeconds = compSeconds
 	p.Seconds = elapsed.Seconds()
 	p.AllocatedBytes = after.TotalAlloc - before.TotalAlloc
 	p.Mallocs = after.Mallocs - before.Mallocs
@@ -648,6 +648,7 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 	if err != nil {
 		return p, err
 	}
+	p.StatsAfter = quicksilverStats(db)
 	// Slots 0/4 of each five-key group are present-class identities. The
 	// pattern repeats every five words; count both classes without visiting bits.
 	presentMasks := [5]uint64{0x18c6318c6318c631, 0x318c6318c6318c63, 0x6318c6318c6318c6, 0xc6318c6318c6318c, 0x8c6318c6318c6318}

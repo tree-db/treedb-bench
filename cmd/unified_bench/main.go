@@ -2771,15 +2771,15 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	}
 	var err error
 	if !guard.deadline.IsZero() {
-		if bcp, ok := cp.(boundedCheckpointer); ok {
-			remaining := guard.deadline.Sub(guard.now())
-			if remaining <= 0 {
-				remaining = time.Nanosecond
-			}
-			err = bcp.CheckpointWithTimeout(remaining)
-		} else {
-			err = cp.Checkpoint()
+		bcp, ok := cp.(boundedCheckpointer)
+		if !ok {
+			return fmt.Errorf("checkpoint adapter %T does not implement CheckpointWithTimeout required to enforce -max-wall", cp)
 		}
+		remaining := guard.deadline.Sub(guard.now())
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		err = bcp.CheckpointWithTimeout(remaining)
 	} else {
 		err = cp.Checkpoint()
 	}

@@ -5688,6 +5688,18 @@ func TestRunDBCheckpointWithGuardPreservesJoinedErrorsAndHonorsRSSOnlyGuard(t *t
 			t.Fatalf("pre-checkpoint RSS guard failed to block Checkpoint(): calls=%d, want 1", cp.checkpointCalls)
 		}
 	})
+
+	t.Run("rejects_unbounded_checkpointer_when_max_wall_active", func(t *testing.T) {
+		unbounded := &steadyCheckpointBatchDB{}
+		guard := newBenchGuard(BenchConfig{MaxWall: 100 * time.Millisecond})
+		err := runDBCheckpointWithGuard(unbounded, guard)
+		if err == nil || !strings.Contains(err.Error(), "does not implement CheckpointWithTimeout") {
+			t.Fatalf("runDBCheckpointWithGuard err=%v, want unbounded adapter rejection", err)
+		}
+		if unbounded.checkpointCalls != 0 {
+			t.Fatalf("unbounded Checkpoint() ran %d times under -max-wall, want 0", unbounded.checkpointCalls)
+		}
+	})
 }
 
 type quicksilverBoundedTimeoutMockDB struct {

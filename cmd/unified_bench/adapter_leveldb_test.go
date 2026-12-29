@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -497,5 +499,182 @@ func TestLevelDBHeldIteratorBoundsGuardedCheckpointAndCleanupWithoutClosingHandl
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatalf("RemoveAll after clean Close failed: %v", err)
+	}
+}
+
+func TestLevelDBStalledReopenOpenFnUnblocksWaitingAndNewOpsAndTracksUntilExit(t *testing.T) {
+	dir, err := os.MkdirTemp("", "leveldb-stalled-reopen-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	rawDB, err := NewLevelDB(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+	wrapper.closeWaitTimeout = 20 * time.Millisecond
+
+	openEntered := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseOpen) })
+		_ = wrapper.Close()
+		_ = os.RemoveAll(dir)
+	})
+
+	wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+		close(openEntered)
+		<-releaseOpen
+		return leveldb.OpenFile(path, opts)
+	}
+
+	if err := wrapper.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set k1: %v", err)
+	}
+
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- wrapper.CheckpointWithTimeout(30 * time.Millisecond)
+	}()
+	<-openEntered
+
+	// Start a concurrent Set while reopen is still in progress (before timeout).
+	waitingSetDone := make(chan error, 1)
+	go func() {
+		waitingSetDone <- wrapper.Set([]byte("k2"), []byte("v2"))
+	}()
+
+	var ckptErr error
+	select {
+	case ckptErr = <-ckptDone:
+		if ckptErr == nil || !strings.Contains(ckptErr.Error(), "leveldb checkpoint timed out") {
+			t.Fatalf("expected CheckpointWithTimeout timeout error, got %v", ckptErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("CheckpointWithTimeout hung on blocked openFn")
+	}
+
+	// Waiting Set must unblock immediately on checkpoint timeout even though
+	// openFn is still blocked.
+	select {
+	case setErr := <-waitingSetDone:
+		if setErr == nil || !strings.Contains(setErr.Error(), "leveldb checkpoint timed out") {
+			t.Fatalf("waiting Set err=%v, want checkpoint timeout", setErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("waiting Set stayed blocked in enterOp after CheckpointWithTimeout timed out")
+	}
+
+	// Newly arriving operations, handles, and batches must also fail promptly
+	// while openFn remains blocked and reopenSem remains held.
+	if _, getErr := wrapper.Get([]byte("k1")); getErr == nil || !strings.Contains(getErr.Error(), "leveldb checkpoint timed out") {
+		t.Fatalf("Get after reopen timeout: got %v, want checkpoint timeout", getErr)
+	}
+	if _, itErr := wrapper.Iterator(nil, nil); itErr == nil || !strings.Contains(itErr.Error(), "leveldb checkpoint timed out") {
+		t.Fatalf("Iterator after reopen timeout: got %v, want checkpoint timeout", itErr)
+	}
+	if _, batchErr := wrapper.NewBatch(); batchErr == nil || !strings.Contains(batchErr.Error(), "leveldb checkpoint timed out") {
+		t.Fatalf("NewBatch after reopen timeout: got %v, want checkpoint timeout", batchErr)
+	}
+
+	// Bounded cleanup must wait on reopenSem, time out while openFn is still
+	// active, and retain the directory.
+	owner := &processUsageDBOwner{instance: &DBInstance{Name: "leveldb", Wrapper: wrapper, Dir: dir}}
+	cleanupErr := owner.cleanup(false)
+	if cleanupErr == nil || !strings.Contains(cleanupErr.Error(), "leveldb close timed out") {
+		t.Fatalf("cleanup while openFn still blocked: got %v, want leveldb close timed out", cleanupErr)
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatalf("expected directory retained while background openFn remained active, statErr=%v", statErr)
+	}
+
+	// Unblocking openFn must discard/close the late handle cleanly and allow Close().
+	releaseOnce.Do(func() { close(releaseOpen) })
+	if closeErr := wrapper.Close(); closeErr != nil {
+		t.Fatalf("synchronous Close after releasing openFn failed: %v", closeErr)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("RemoveAll after clean Close failed: %v", err)
+	}
+}
+
+func TestLevelDBCloseDuringActiveOpDrainAbortsPendingCheckpointWithoutReopen(t *testing.T) {
+	rawDB, err := NewLevelDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+
+	var openCalls atomic.Int32
+	wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+		openCalls.Add(1)
+		return leveldb.OpenFile(path, opts)
+	}
+
+	// Simulate an active point operation holding enterOp while Checkpoint enters
+	// the activeOps drain wait.
+	if _, err := wrapper.enterOp(); err != nil {
+		t.Fatalf("enterOp: %v", err)
+	}
+	opReleased := false
+	defer func() {
+		if !opReleased {
+			wrapper.leaveOp()
+		}
+		_ = wrapper.Close()
+	}()
+
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- wrapper.Checkpoint()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		wrapper.stateMu.Lock()
+		reopening := wrapper.reopening
+		wrapper.stateMu.Unlock()
+		if reopening {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for Checkpoint to enter reopening activeOps drain")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Start Close() while the point operation is still active: Checkpoint must
+	// wake immediately and abort with leveldb.ErrClosed without waiting for
+	// activeOps or calling OpenFile.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- wrapper.Close()
+	}()
+
+	select {
+	case ckptErr := <-ckptDone:
+		if !errors.Is(ckptErr, leveldb.ErrClosed) {
+			t.Fatalf("Checkpoint err=%v, want %v", ckptErr, leveldb.ErrClosed)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("Checkpoint failed to abort promptly when Close started during activeOps drain")
+	}
+
+	opReleased = true
+	wrapper.leaveOp()
+
+	select {
+	case closeErr := <-closeDone:
+		if closeErr != nil {
+			t.Fatalf("Close err=%v, want nil", closeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Close to finish after activeOp release")
+	}
+
+	if got := openCalls.Load(); got != 0 {
+		t.Fatalf("openFn called %d times after Close started, want 0", got)
 	}
 }

@@ -193,6 +193,8 @@ type LevelDBWrapper struct {
 	closeWaitTimeout time.Duration
 	closeFailed      bool
 	closeErr         error
+	reopenTimedOut   bool
+	reopenTimeoutErr error
 	reopenErr        error
 	closeFn          func(*leveldb.DB) error
 	openFn           func(string, *opt.Options) (*leveldb.DB, error)
@@ -302,7 +304,7 @@ func (l *LevelDBWrapper) enterOp() (*leveldb.DB, error) {
 		return nil, leveldb.ErrClosed
 	}
 	l.stateMu.Lock()
-	for l.reopening && !l.closing {
+	for l.reopening && !l.closing && !l.reopenTimedOut {
 		l.condLocked().Wait()
 	}
 	if l.closeFailed {
@@ -310,8 +312,18 @@ func (l *LevelDBWrapper) enterOp() (*leveldb.DB, error) {
 		l.stateMu.Unlock()
 		return nil, err
 	}
-	if l.closing || l.db == nil {
+	if l.reopenTimedOut {
+		err := l.reopenTimeoutErr
 		l.stateMu.Unlock()
+		return nil, err
+	}
+	if l.closing || l.db == nil {
+		reopenErr := l.reopenErr
+		closed := l.closing
+		l.stateMu.Unlock()
+		if !closed && reopenErr != nil {
+			return nil, reopenErr
+		}
 		return nil, leveldb.ErrClosed
 	}
 	l.activeOps++
@@ -343,8 +355,18 @@ func (l *LevelDBWrapper) enterHandle() (*leveldb.DB, error) {
 		l.stateMu.Unlock()
 		return nil, err
 	}
-	if l.closing || l.db == nil {
+	if l.reopenTimedOut {
+		err := l.reopenTimeoutErr
 		l.stateMu.Unlock()
+		return nil, err
+	}
+	if l.closing || l.db == nil {
+		reopenErr := l.reopenErr
+		closed := l.closing
+		l.stateMu.Unlock()
+		if !closed && reopenErr != nil {
+			return nil, reopenErr
+		}
 		return nil, leveldb.ErrClosed
 	}
 	if l.drainingHandles || l.reopening {
@@ -679,6 +701,12 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		<-sem
 		return err
 	}
+	if l.reopenTimedOut {
+		err := l.reopenTimeoutErr
+		l.stateMu.Unlock()
+		<-sem
+		return err
+	}
 	if l.closing || l.db == nil {
 		reopenErr := l.reopenErr
 		closed := l.closing
@@ -715,7 +743,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 	// Pause short-lived point operations while closing and reopening the handle.
 	l.reopening = true
 	if !l.waitCondUntilDeadlineLocked(deadline, hasDeadline, func() bool {
-		return l.activeOps == 0
+		return l.activeOps == 0 || l.closing
 	}) {
 		ops := l.activeOps
 		l.reopening = false
@@ -726,6 +754,16 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		l.stateMu.Unlock()
 		<-sem
 		return fmt.Errorf("leveldb checkpoint timed out after %s waiting for %d active operation(s)", timeout, ops)
+	}
+	if l.closing {
+		l.reopening = false
+		l.drainingHandles = false
+		if l.stateCond != nil {
+			l.stateCond.Broadcast()
+		}
+		l.stateMu.Unlock()
+		<-sem
+		return leveldb.ErrClosed
 	}
 	if hasDeadline && !time.Now().Before(deadline) {
 		l.reopening = false
@@ -738,7 +776,14 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
 	}
 	oldDB := l.db
+	// Clear l.db before dropping stateMu so the handle remains inaccessible
+	// until reopen succeeds within the deadline.
+	l.db = nil
 	l.stateMu.Unlock()
+
+	timeoutErrForReopen := func() error {
+		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
+	}
 
 	runReopen := func() error {
 		defer func() { <-sem }()
@@ -746,22 +791,58 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		var newDB *leveldb.DB
 		var openErr error
 		if closeErr == nil {
-			openFn := l.openFn
-			if openFn == nil {
-				openFn = leveldb.OpenFile
+			l.stateMu.Lock()
+			skipOpen := l.closing || l.reopenTimedOut || (hasDeadline && !time.Now().Before(deadline))
+			if hasDeadline && !skipOpen {
+				// Re-verified under stateMu right before starting OpenFile.
+			} else if hasDeadline && !l.closing && !l.reopenTimedOut {
+				l.reopenTimedOut = true
+				l.reopenTimeoutErr = timeoutErrForReopen()
 			}
-			newDB, openErr = openFn(l.dir, leveldbBenchOptions(l.compression))
+			l.stateMu.Unlock()
+			if !skipOpen {
+				openFn := l.openFn
+				if openFn == nil {
+					openFn = leveldb.OpenFile
+				}
+				newDB, openErr = openFn(l.dir, leveldbBenchOptions(l.compression))
+			}
+		}
+
+		// If shutdown or a checkpoint timeout occurred while OpenFile was in
+		// flight, close any late-opened handle immediately so it cannot leak or
+		// silently re-publish after the checkpoint already timed out.
+		var lateCloseErr error
+		if newDB != nil {
+			l.stateMu.Lock()
+			if hasDeadline && !l.closing && !l.reopenTimedOut && !time.Now().Before(deadline) {
+				l.reopenTimedOut = true
+				l.reopenTimeoutErr = timeoutErrForReopen()
+			}
+			discardNewDB := l.closing || l.reopenTimedOut
+			l.stateMu.Unlock()
+			if discardNewDB {
+				lateCloseErr = l.closeDBHandle(newDB)
+				newDB = nil
+			}
 		}
 
 		l.stateMu.Lock()
 		if closeErr != nil {
 			l.closeFailed = true
 			l.closeErr = closeErr
+		} else if lateCloseErr != nil {
+			l.closeFailed = true
+			l.closeErr = lateCloseErr
+		} else if l.closing || l.reopenTimedOut {
+			l.db = nil
 		} else {
-			// Clear old handle on clean close; publish newDB only if reopen succeeded.
 			l.db = newDB
 			l.reopenErr = openErr
 		}
+		timedOut := l.reopenTimedOut
+		timedOutErr := l.reopenTimeoutErr
+		closingNow := l.closing
 		l.reopening = false
 		l.drainingHandles = false
 		if l.stateCond != nil {
@@ -772,6 +853,15 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		if closeErr != nil {
 			return closeErr
 		}
+		if lateCloseErr != nil {
+			return lateCloseErr
+		}
+		if timedOut {
+			return timedOutErr
+		}
+		if closingNow {
+			return leveldb.ErrClosed
+		}
 		return openErr
 	}
 
@@ -781,6 +871,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 	rem := time.Until(deadline)
 	if rem <= 0 {
 		l.stateMu.Lock()
+		l.db = oldDB
 		l.reopening = false
 		l.drainingHandles = false
 		if l.stateCond != nil {
@@ -788,7 +879,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		}
 		l.stateMu.Unlock()
 		<-sem
-		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
+		return timeoutErrForReopen()
 	}
 	timer := time.NewTimer(rem)
 	defer func() {
@@ -805,15 +896,21 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 	}()
 	select {
 	case err := <-resCh:
-		if err != nil {
-			return err
-		}
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
-		}
-		return nil
+		return err
 	case <-timer.C:
-		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
+		timeoutErr := timeoutErrForReopen()
+		l.stateMu.Lock()
+		if !l.reopenTimedOut {
+			l.reopenTimedOut = true
+			l.reopenTimeoutErr = timeoutErr
+		} else {
+			timeoutErr = l.reopenTimeoutErr
+		}
+		if l.stateCond != nil {
+			l.stateCond.Broadcast()
+		}
+		l.stateMu.Unlock()
+		return timeoutErr
 	}
 }
 
@@ -883,9 +980,19 @@ func (l *LevelDBWrapper) NewBatch() (kvstore.Batch, error) {
 		l.stateMu.Unlock()
 		return nil, err
 	}
+	if l.reopenTimedOut {
+		err := l.reopenTimeoutErr
+		l.stateMu.Unlock()
+		return nil, err
+	}
+	reopenErr := l.reopenErr
 	closed := l.closing || (l.db == nil && !l.reopening)
+	closing := l.closing
 	l.stateMu.Unlock()
 	if closed {
+		if !closing && reopenErr != nil {
+			return nil, reopenErr
+		}
 		return nil, leveldb.ErrClosed
 	}
 	return &LevelDBBatch{wrapper: l, writeOpts: l.writeOpts}, nil
