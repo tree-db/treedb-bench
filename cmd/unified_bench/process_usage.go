@@ -369,12 +369,26 @@ type boundedCloser interface {
 	CloseWithTimeout(timeout time.Duration) error
 }
 
-const defaultOwnerBoundedCloseTimeout = 5 * time.Second
+const (
+	defaultOwnerBoundedCloseTimeout = 5 * time.Second
+	defaultExpiredOwnerCloseGrace   = 750 * time.Millisecond
+)
 
 var ownerBoundedCloseTimeoutNs atomic.Int64
 
 func init() {
 	ownerBoundedCloseTimeoutNs.Store(int64(defaultOwnerBoundedCloseTimeout))
+}
+
+func expiredOwnerCloseBudget() time.Duration {
+	maxCleanup := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+	if maxCleanup <= 0 {
+		maxCleanup = defaultOwnerBoundedCloseTimeout
+	}
+	if maxCleanup < defaultExpiredOwnerCloseGrace {
+		return maxCleanup
+	}
+	return defaultExpiredOwnerCloseGrace
 }
 
 func closeDBWrapperBounded(label string, wrapper kvstore.DB, timeout time.Duration) error {
@@ -461,7 +475,7 @@ func (o *processUsageDBOwner) closeBoundedForCleanupWithGuard(guard *benchGuard)
 		nowFn = guardNowFn(guard)
 		rem := guard.deadline.Sub(nowFn())
 		if rem <= 0 {
-			budget = defaultTimedOutWorkerCloseWait
+			budget = expiredOwnerCloseBudget()
 		} else {
 			maxCleanup := time.Duration(ownerBoundedCloseTimeoutNs.Load())
 			if maxCleanup <= 0 {

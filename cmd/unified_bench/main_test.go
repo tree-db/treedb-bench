@@ -7036,6 +7036,61 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			if _, statErr := os.Stat(rwDir); statErr != nil {
 				t.Fatalf("expected rwDir retained when guarded rewrite close timed out, statErr=%v", statErr)
 			}
+
+			// 4. runPostCloseTreeDBCompactStorageWithGuard cancels unstarted CompactStorage
+			// when the deadline expires before the compaction goroutine starts, closing the
+			// reopened handle cleanly without invoking CompactStorage.
+			preCancelInst := &DBInstance{Name: "treedb", Dir: t.TempDir()}
+			preCancelGuard := &benchGuard{deadline: time.Now().Add(20 * time.Millisecond)}
+			preCancelOwner := &processUsageDBOwner{instance: preCancelInst, guard: preCancelGuard}
+			if err := preCancelOwner.closeWithGuard(preCancelGuard); err != nil {
+				t.Fatalf("preCancelOwner.closeWithGuard: %v", err)
+			}
+			cmpHookEntered := make(chan struct{})
+			cmpReleaseHook := make(chan struct{})
+			var cmpReleaseOnce sync.Once
+			defer func() {
+				testBeforePostCloseCompactStartHook.Store(nil)
+				cmpReleaseOnce.Do(func() { close(cmpReleaseHook) })
+			}()
+			cmpHookFn := func() {
+				close(cmpHookEntered)
+				<-cmpReleaseHook
+			}
+			testBeforePostCloseCompactStartHook.Store(&cmpHookFn)
+			var preCancelCompactCalls atomic.Int32
+			var preCancelCloseCalls atomic.Int32
+			_, preCancelErr := runPostCloseTreeDBCompactStorageWithGuard(preCancelOwner, preCancelGuard, func() (postCloseTreeDBRewriteHandle, error) {
+				return &ctxCheckingRewriteHandle{
+					onCompact: func(context.Context) error {
+						preCancelCompactCalls.Add(1)
+						return nil
+					},
+					onClose: func() error {
+						preCancelCloseCalls.Add(1)
+						return nil
+					},
+				}, nil
+			})
+			if preCancelErr == nil {
+				t.Fatal("expected preCancelErr when CompactStorage did not start before deadline")
+			}
+			<-cmpHookEntered
+			cmpReleaseOnce.Do(func() { close(cmpReleaseHook) })
+			testBeforePostCloseCompactStartHook.Store(nil)
+			time.Sleep(15 * time.Millisecond)
+			if got := preCancelCompactCalls.Load(); got != 0 {
+				t.Fatalf("expired unstarted CompactStorage ran %d times, want 0", got)
+			}
+			if got := preCancelCloseCalls.Load(); got != 1 {
+				t.Fatalf("expected reopened rewrite handle closed once on pre-start cancel, got %d", got)
+			}
+			preCancelInst.fallbackWorkMu.Lock()
+			preCancelActive := preCancelInst.fallbackWorkersActive
+			preCancelInst.fallbackWorkMu.Unlock()
+			if preCancelActive != 0 {
+				t.Fatalf("fallbackWorkersActive=%d after pre-start compact cancel, want 0", preCancelActive)
+			}
 		})
 	})
 }

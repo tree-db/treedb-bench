@@ -527,3 +527,81 @@ func TestAdapterQueuePendingAndStatsWithTimeoutTrackInFlightOpAgainstClose(t *te
 		t.Fatalf("CloseHook overlapped with in-flight StatsHook")
 	}
 }
+
+func TestAdapterBoundedWorkersCancelWhenUnstartedBeforeTimeout(t *testing.T) {
+	var ckptCalls atomic.Int32
+	var statsCalls atomic.Int32
+	var queueCalls atomic.Int32
+	var closeCalls atomic.Int32
+
+	adapter := &DB{
+		CloseWaitTimeout: 50 * time.Millisecond,
+		CheckpointHook: func(*treedb.DB) error {
+			ckptCalls.Add(1)
+			return nil
+		},
+		StatsHook: func(*treedb.DB) map[string]string {
+			statsCalls.Add(1)
+			return map[string]string{"treedb.cache.queue_len": "1"}
+		},
+		QueuePendingHook: func(*treedb.DB) (bool, error) {
+			queueCalls.Add(1)
+			return true, nil
+		},
+		CloseHook: func(*treedb.DB) error {
+			closeCalls.Add(1)
+			return nil
+		},
+	}
+
+	// Hold closeMu across all three timeout expirations to simulate workers
+	// delayed by scheduling or blocked on closeMu until their deadlines pass.
+	adapter.closeMu.Lock()
+	var unlocked atomic.Bool
+	t.Cleanup(func() {
+		if unlocked.CompareAndSwap(false, true) {
+			adapter.closeMu.Unlock()
+		}
+	})
+
+	if err := adapter.CheckpointWithTimeout(15 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected CheckpointWithTimeout timeout while closeMu held, got %v", err)
+	}
+	if _, err := adapter.StatsWithTimeout(15 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected StatsWithTimeout timeout while closeMu held, got %v", err)
+	}
+	if _, err := adapter.TreeDBQueuePendingWithTimeout(15 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected TreeDBQueuePendingWithTimeout timeout while closeMu held, got %v", err)
+	}
+
+	unlocked.Store(true)
+	adapter.closeMu.Unlock()
+
+	// Give any unstarted goroutines that were waiting on closeMu time to wake
+	// and observe their pre-start cancellation without running storage hooks.
+	time.Sleep(30 * time.Millisecond)
+
+	if got := ckptCalls.Load(); got != 0 {
+		t.Fatalf("CheckpointHook ran %d time(s) after pre-start timeout cancellation, want 0", got)
+	}
+	if got := statsCalls.Load(); got != 0 {
+		t.Fatalf("StatsHook ran %d time(s) after pre-start timeout cancellation, want 0", got)
+	}
+	if got := queueCalls.Load(); got != 0 {
+		t.Fatalf("QueuePendingHook ran %d time(s) after pre-start timeout cancellation, want 0", got)
+	}
+
+	adapter.closeMu.Lock()
+	inFlight := adapter.inFlightCheckpoints
+	adapter.closeMu.Unlock()
+	if inFlight != 0 {
+		t.Fatalf("inFlightCheckpoints=%d after canceled unstarted workers, want 0", inFlight)
+	}
+
+	if err := adapter.CloseWithTimeout(50 * time.Millisecond); err != nil {
+		t.Fatalf("CloseWithTimeout after canceled unstarted workers failed: %v", err)
+	}
+	if got := closeCalls.Load(); got != 1 {
+		t.Fatalf("CloseHook calls=%d, want 1", got)
+	}
+}

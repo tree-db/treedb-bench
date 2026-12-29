@@ -829,10 +829,13 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	defer func() {
 		if db != nil {
 			if err != nil {
-				budget := defaultOwnerBoundedCloseTimeout
+				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+				if budget <= 0 {
+					budget = defaultOwnerBoundedCloseTimeout
+				}
 				if guard != nil && !guard.deadline.IsZero() {
 					if rem := guard.deadline.Sub(guard.now()); rem <= 0 {
-						budget = defaultTimedOutWorkerCloseWait
+						budget = expiredOwnerCloseBudget()
 					} else if rem < budget {
 						budget = rem
 					}
@@ -913,6 +916,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		if err != nil {
 			return
 		}
+		res.wrapper = db
 		if c.Case == "realistic" {
 			res.InitialVerifiedKeys, res.InitialVerifiedMisses, err = quicksilverRealisticVerify(db, c, res.UpdateStride, guard, false)
 			if err != nil {
@@ -1057,6 +1061,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	if err != nil {
 		return
 	}
+	res.wrapper = db
 	if c.FinalFixture {
 		res.VerifiedKeys, res.VerifiedMisses, err = quicksilverVerifyFinalFixture(db, c, res.UpdateStride, guard)
 	} else {
