@@ -359,17 +359,22 @@ func validateProcessUsageOutputPath(path string, cfg BenchConfig, dbName string)
 // Selected-mode ownership only. A failed original Close is never retried and
 // its directory is retained because release of the DB's resources is unproved.
 type processUsageDBOwner struct {
-	mu              sync.Mutex
-	instance        *DBInstance
-	guard           *benchGuard
-	closeAttempted  bool
-	closeOK         bool
-	removeAttempted bool
-	pendingDropDir  bool
+	mu                sync.Mutex
+	instance          *DBInstance
+	guard             *benchGuard
+	closeAttempted    bool
+	closeOK           bool
+	removeAttempted   bool
+	pendingDropDir    bool
+	afterAsyncDropDir func()
 }
 
 type boundedCloser interface {
 	CloseWithTimeout(timeout time.Duration) error
+}
+
+type eventualCloseObserver interface {
+	WaitCloseOutcome() error
 }
 
 const (
@@ -394,19 +399,36 @@ func expiredOwnerCloseBudget() time.Duration {
 	return defaultExpiredOwnerCloseGrace
 }
 
-func closeDBWrapperBounded(label string, wrapper kvstore.DB, timeout time.Duration) error {
-	if wrapper == nil {
+func closeCloserBoundedAndObserve(label string, closer io.Closer, timeout time.Duration, onEventuallyClosedOK func()) error {
+	if closer == nil {
+		if onEventuallyClosedOK != nil {
+			onEventuallyClosedOK()
+		}
 		return nil
 	}
 	if timeout <= 0 {
 		timeout = time.Nanosecond
 	}
-	if bc, ok := wrapper.(boundedCloser); ok {
-		return bc.CloseWithTimeout(timeout)
+	if bc, ok := closer.(boundedCloser); ok {
+		err := bc.CloseWithTimeout(timeout)
+		if err == nil {
+			if onEventuallyClosedOK != nil {
+				onEventuallyClosedOK()
+			}
+			return nil
+		}
+		if obs, ok := closer.(eventualCloseObserver); ok && onEventuallyClosedOK != nil {
+			go func() {
+				if obs.WaitCloseOutcome() == nil {
+					onEventuallyClosedOK()
+				}
+			}()
+		}
+		return err
 	}
 	doneCh := make(chan error, 1)
 	go func() {
-		doneCh <- wrapper.Close()
+		doneCh <- closer.Close()
 	}()
 	timer := time.NewTimer(timeout)
 	defer func() {
@@ -419,10 +441,34 @@ func closeDBWrapperBounded(label string, wrapper kvstore.DB, timeout time.Durati
 	}()
 	select {
 	case err := <-doneCh:
+		if err == nil && onEventuallyClosedOK != nil {
+			onEventuallyClosedOK()
+		}
 		return err
 	case <-timer.C:
+		if onEventuallyClosedOK != nil {
+			go func() {
+				if <-doneCh == nil {
+					onEventuallyClosedOK()
+				}
+			}()
+		}
 		return fmt.Errorf("%s close timed out after %s", label, timeout)
 	}
+}
+
+func closeDBWrapperBoundedAndObserve(label string, wrapper kvstore.DB, timeout time.Duration, onEventuallyClosedOK func()) error {
+	if wrapper == nil {
+		if onEventuallyClosedOK != nil {
+			onEventuallyClosedOK()
+		}
+		return nil
+	}
+	return closeCloserBoundedAndObserve(label, wrapper, timeout, onEventuallyClosedOK)
+}
+
+func closeDBWrapperBounded(label string, wrapper kvstore.DB, timeout time.Duration) error {
+	return closeDBWrapperBoundedAndObserve(label, wrapper, timeout, nil)
 }
 
 func (o *processUsageDBOwner) close() error {
@@ -553,7 +599,9 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool, explicitBudget time.Du
 		if waitErr != nil {
 			go func() {
 				_, _ = inst.waitFallbackWorkersForClose(0, false)
-				_ = wrapper.Close()
+				if wrapper.Close() == nil {
+					o.endSecondaryHandleClosedOK()
+				}
 			}()
 			return fmt.Errorf("close %s: %w", instName, waitErr)
 		}
@@ -569,7 +617,11 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool, explicitBudget time.Du
 				rem = time.Nanosecond
 			}
 		}
-		err = closeDBWrapperBounded(instName, wrapper, rem)
+		err = closeDBWrapperBoundedAndObserve(instName, wrapper, rem, o.endSecondaryHandleClosedOK)
+		if err != nil {
+			return fmt.Errorf("close %s: %w", instName, err)
+		}
+		return nil
 	} else {
 		_, _ = inst.waitFallbackWorkersForClose(0, false)
 		err = wrapper.Close()
@@ -642,13 +694,18 @@ func (o *processUsageDBOwner) endSecondaryHandleClosedOK() {
 	o.mu.Lock()
 	o.closeOK = true
 	var dir string
+	var afterDrop func()
 	if o.pendingDropDir && !o.removeAttempted && o.instance != nil && o.instance.Dir != "" {
 		o.removeAttempted = true
 		dir = o.instance.Dir
+		afterDrop = o.afterAsyncDropDir
 	}
 	o.mu.Unlock()
 	if dir != "" {
 		_ = os.RemoveAll(dir)
+		if afterDrop != nil {
+			afterDrop()
+		}
 	}
 }
 

@@ -17,7 +17,7 @@ import (
 var errLMDBClosed = errors.New("lmdb: database is closed")
 
 func init() {
-	RegisterDB("lmdb", NewLMDB)
+	RegisterPreparedDB("lmdb", prepareLMDBOpen)
 }
 
 type LMDBWrapper struct {
@@ -27,25 +27,39 @@ type LMDBWrapper struct {
 	gate adapterCloseGate
 }
 
+func prepareLMDBOpen(dir string) (DBPreparedOpen, error) {
+	mapSize := *lmdbMapSize
+	noSync := *lmdbNoSync
+	noMetaSync := *lmdbNoMetaSync
+	writeMap := *lmdbWriteMap
+	return func() (kvstore.DB, error) {
+		return openLMDBWithOptions(dir, mapSize, noSync, noMetaSync, writeMap)
+	}, nil
+}
+
 func NewLMDB(dir string) (kvstore.DB, error) {
+	return openLMDBWithOptions(dir, *lmdbMapSize, *lmdbNoSync, *lmdbNoMetaSync, *lmdbWriteMap)
+}
+
+func openLMDBWithOptions(dir string, mapSize int64, noSync, noMetaSync, writeMap bool) (kvstore.DB, error) {
 	env, err := lmdb.NewEnv()
 	if err != nil {
 		return nil, err
 	}
-	if err := env.SetMapSize(*lmdbMapSize); err != nil {
+	if err := env.SetMapSize(mapSize); err != nil {
 		return nil, err
 	}
 	if err := env.SetMaxDBs(10); err != nil {
 		return nil, err
 	}
 	var flags uint = lmdb.NoTLS
-	if *lmdbNoSync {
+	if noSync {
 		flags |= lmdb.NoSync
 	}
-	if *lmdbNoMetaSync {
+	if noMetaSync {
 		flags |= lmdb.NoMetaSync
 	}
-	if *lmdbWriteMap {
+	if writeMap {
 		flags |= lmdb.WriteMap
 	}
 
@@ -109,6 +123,13 @@ func (l *LMDBWrapper) CloseWithTimeout(timeout time.Duration) error {
 		return nil
 	}
 	return l.gate.closeWithTimeout("lmdb", timeout, l.closeUnderlying)
+}
+
+func (l *LMDBWrapper) WaitCloseOutcome() error {
+	if l == nil {
+		return nil
+	}
+	return l.gate.waitCloseOutcome()
 }
 
 func (l *LMDBWrapper) Get(key []byte) ([]byte, error) {

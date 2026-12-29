@@ -138,6 +138,23 @@ func (g *adapterCloseGate) closeSync(closeUnderlying func() error) error {
 	return err
 }
 
+func (g *adapterCloseGate) waitCloseOutcome() error {
+	if g == nil {
+		return nil
+	}
+	g.closeMu.Lock()
+	doneCh := g.closeDoneCh
+	g.closeMu.Unlock()
+	if doneCh == nil {
+		return errors.New("adapter close gate: close not started")
+	}
+	<-doneCh
+	g.closeMu.Lock()
+	err := g.finalCloseErr
+	g.closeMu.Unlock()
+	return err
+}
+
 var closedAdapterGateCh = func() chan struct{} {
 	ch := make(chan struct{})
 	close(ch)

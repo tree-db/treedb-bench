@@ -126,6 +126,13 @@ func (r *RocksDBWrapper) CloseWithTimeout(timeout time.Duration) error {
 	return r.gate.closeWithTimeout("rocksdb", timeout, r.closeUnderlying)
 }
 
+func (r *RocksDBWrapper) WaitCloseOutcome() error {
+	if r == nil {
+		return nil
+	}
+	return r.gate.waitCloseOutcome()
+}
+
 func (r *RocksDBWrapper) getAppendUnchecked(ro *C.rocksdb_readoptions_t, key, dst []byte) ([]byte, error) {
 	if r.db == nil || ro == nil {
 		return nil, kvstore.ErrUnsupported

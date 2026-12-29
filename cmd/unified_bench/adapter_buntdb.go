@@ -3,8 +3,8 @@ package main
 import (
 	"flag"
 
-	"github.com/tree-db/treedb-bench/kvstore"
 	"github.com/tidwall/buntdb"
+	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 var (
@@ -12,21 +12,32 @@ var (
 )
 
 func init() {
-	RegisterDB("buntdb", NewBuntDB)
+	RegisterPreparedDB("buntdb", prepareBuntDBOpen)
 }
 
 type BuntWrapper struct {
 	db *buntdb.DB
 }
 
+func prepareBuntDBOpen(dir string) (DBPreparedOpen, error) {
+	syncPolicy := *buntdbSyncPolicy
+	return func() (kvstore.DB, error) {
+		return openBuntDBWithOptions(dir, syncPolicy)
+	}, nil
+}
+
 func NewBuntDB(dir string) (kvstore.DB, error) {
+	return openBuntDBWithOptions(dir, *buntdbSyncPolicy)
+}
+
+func openBuntDBWithOptions(dir string, syncPolicy int) (kvstore.DB, error) {
 	// BuntDB is a single file
 	db, err := buntdb.Open(dir + "/data.db")
 	if err != nil {
 		return nil, err
 	}
 	var policy buntdb.SyncPolicy
-	switch *buntdbSyncPolicy {
+	switch syncPolicy {
 	case 1:
 		policy = buntdb.EverySecond
 	case 2:

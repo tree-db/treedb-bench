@@ -3179,8 +3179,12 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 	if err := guard.Checkpoint(); err != nil {
 		return nil, false, err
 	}
+	openFn, prepErr := prepareDBOpen(label, dir, factory)
+	if prepErr != nil {
+		return nil, false, errors.Join(prepErr, guard.Checkpoint())
+	}
 	if guard.deadline.IsZero() {
-		db, err := factory(dir)
+		db, err := openFn()
 		if err != nil {
 			return nil, false, errors.Join(err, guard.Checkpoint())
 		}
@@ -3189,7 +3193,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 			if budget <= 0 {
 				budget = defaultOwnerBoundedCloseTimeout
 			}
-			closeErr := closeDBWrapperBounded(label, db, budget)
+			closeErr := closeDBWrapperBoundedAndObserve(label, db, budget, onAbandonedSafeClose)
 			return nil, closeErr != nil, errors.Join(gErr, closeErr)
 		}
 		return db, false, nil
@@ -3269,7 +3273,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 		openState = openStarted
 		mu.Unlock()
 
-		opened, openErr := factory(dir)
+		opened, openErr := openFn()
 		mu.Lock()
 		late := abandoned
 		if !late {
@@ -3281,16 +3285,16 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 		}
 		mu.Unlock()
 		if late {
-			safeClosed := opened == nil
-			if !safeClosed {
+			if opened == nil {
+				if onAbandonedSafeClose != nil {
+					onAbandonedSafeClose()
+				}
+			} else {
 				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
 				if budget <= 0 {
 					budget = defaultOwnerBoundedCloseTimeout
 				}
-				safeClosed = closeDBWrapperBounded(label, opened, budget) == nil
-			}
-			if safeClosed && onAbandonedSafeClose != nil {
-				onAbandonedSafeClose()
+				_ = closeDBWrapperBoundedAndObserve(label, opened, budget, onAbandonedSafeClose)
 			}
 		}
 	}()
@@ -3301,7 +3305,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 			return nil, false, errors.Join(res.err, guard.Checkpoint())
 		}
 		if gErr := guard.Checkpoint(); gErr != nil {
-			closeErr := closeDBWrapperBounded(label, res.db, expiredOwnerCloseBudget())
+			closeErr := closeDBWrapperBoundedAndObserve(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose)
 			return nil, closeErr != nil, errors.Join(gErr, closeErr)
 		}
 		return res.db, false, nil
@@ -3326,7 +3330,7 @@ func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DB
 			if res.err != nil {
 				return nil, false, errors.Join(res.err, guard.Checkpoint())
 			}
-			closeErr := closeDBWrapperBounded(label, res.db, expiredOwnerCloseBudget())
+			closeErr := closeDBWrapperBoundedAndObserve(label, res.db, expiredOwnerCloseBudget(), onAbandonedSafeClose)
 			gErr := guard.Checkpoint()
 			if gErr == nil {
 				gErr = fmt.Errorf("%s open timed out after %s", label, rem)
@@ -10212,43 +10216,32 @@ type postCloseTreeDBRewriteHandle interface {
 	Close() error
 }
 
-func closePostCloseRewriteHandleBounded(db postCloseTreeDBRewriteHandle, timeout time.Duration) error {
+func closePostCloseRewriteHandleBounded(db postCloseTreeDBRewriteHandle, timeout time.Duration, onEventuallyClosedOK func()) error {
 	if db == nil {
+		if onEventuallyClosedOK != nil {
+			onEventuallyClosedOK()
+		}
 		return nil
 	}
-	if timeout <= 0 {
-		timeout = time.Nanosecond
-	}
-	if bc, ok := db.(boundedCloser); ok {
-		return bc.CloseWithTimeout(timeout)
-	}
-	doneCh := make(chan error, 1)
-	go func() {
-		doneCh <- db.Close()
-	}()
-	timer := time.NewTimer(timeout)
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}()
-	select {
-	case err := <-doneCh:
-		return err
-	case <-timer.C:
-		return fmt.Errorf("treedb rewrite handle close timed out after %s", timeout)
-	}
+	return closeCloserBoundedAndObserve("treedb rewrite handle", db, timeout, onEventuallyClosedOK)
 }
 
-func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard *benchGuard) (rawCloseOK bool, err error) {
+func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard *benchGuard, owner *processUsageDBOwner) (rawCloseOK bool, err error) {
+	var onClosedOK func()
+	if owner != nil {
+		onClosedOK = owner.endSecondaryHandleClosedOK
+	}
 	if db == nil {
+		if onClosedOK != nil {
+			onClosedOK()
+		}
 		return true, nil
 	}
 	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
 		cErr := db.Close()
+		if cErr == nil && onClosedOK != nil {
+			onClosedOK()
+		}
 		return cErr == nil, cErr
 	}
 	if gErr := guard.Checkpoint(); gErr != nil {
@@ -10264,7 +10257,7 @@ func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard
 				budget = rem
 			}
 		}
-		cErr := closePostCloseRewriteHandleBounded(db, budget)
+		cErr := closePostCloseRewriteHandleBounded(db, budget, onClosedOK)
 		return cErr == nil, errors.Join(gErr, cErr)
 	}
 	if !guard.deadline.IsZero() {
@@ -10272,10 +10265,13 @@ func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard
 		if rem <= 0 {
 			rem = time.Nanosecond
 		}
-		cErr := closePostCloseRewriteHandleBounded(db, rem)
+		cErr := closePostCloseRewriteHandleBounded(db, rem, onClosedOK)
 		return cErr == nil, errors.Join(cErr, guard.Checkpoint())
 	}
 	cErr := db.Close()
+	if cErr == nil && onClosedOK != nil {
+		onClosedOK()
+	}
 	return cErr == nil, errors.Join(cErr, guard.Checkpoint())
 }
 
@@ -10314,10 +10310,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 			)
 		}
 		if gErr := guard.Checkpoint(); gErr != nil {
-			rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(opened, guard)
-			if rawCloseOK {
-				owner.endSecondaryHandleClosedOK()
-			}
+			_, cErr := closePostCloseRewriteHandleWithGuard(opened, guard, owner)
 			return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
 		}
 		db = opened
@@ -10399,16 +10392,20 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 			}
 			mu.Unlock()
 			if late {
-				safeClosed := opened == nil
-				if !safeClosed {
+				var onClosedOK func()
+				if owner != nil {
+					onClosedOK = owner.endSecondaryHandleClosedOK
+				}
+				if opened == nil {
+					if onClosedOK != nil {
+						onClosedOK()
+					}
+				} else {
 					budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
 					if budget <= 0 {
 						budget = defaultOwnerBoundedCloseTimeout
 					}
-					safeClosed = closePostCloseRewriteHandleBounded(opened, budget) == nil
-				}
-				if safeClosed {
-					owner.endSecondaryHandleClosedOK()
+					_ = closePostCloseRewriteHandleBounded(opened, budget, onClosedOK)
 				}
 			}
 		}()
@@ -10422,10 +10419,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 				)
 			}
 			if gErr := guard.Checkpoint(); gErr != nil {
-				rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard)
-				if rawCloseOK {
-					owner.endSecondaryHandleClosedOK()
-				}
+				_, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard, owner)
 				return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
 			}
 			db = res.db
@@ -10455,10 +10449,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 						guard.Checkpoint(),
 					)
 				}
-				rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard)
-				if rawCloseOK {
-					owner.endSecondaryHandleClosedOK()
-				}
+				_, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard, owner)
 				gErr := guard.Checkpoint()
 				if gErr == nil {
 					gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
@@ -10491,10 +10482,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 		deadline := guard.deadline
 		rem := deadline.Sub(nowFn())
 		if rem <= 0 {
-			rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(db, guard)
-			if rawCloseOK {
-				owner.endSecondaryHandleClosedOK()
-			}
+			_, cErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
 			gErr := guard.Checkpoint()
 			if gErr == nil {
 				gErr = fmt.Errorf("treedb compact storage timed out after %s", rem)
@@ -10517,10 +10505,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 		if inst != nil {
 			inst.resetFallbackWorkersAfterReopen()
 			if err := inst.beginFallbackWorker(); err != nil {
-				rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(db, guard)
-				if rawCloseOK {
-					owner.endSecondaryHandleClosedOK()
-				}
+				_, cErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
 				return treedb.CompactStorageStats{}, errors.Join(err, cErr)
 			}
 			acquired = true
@@ -10572,13 +10557,15 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 			}
 			mu.Unlock()
 			if late {
+				var onClosedOK func()
+				if owner != nil {
+					onClosedOK = owner.endSecondaryHandleClosedOK
+				}
 				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
 				if budget <= 0 {
 					budget = defaultOwnerBoundedCloseTimeout
 				}
-				if closePostCloseRewriteHandleBounded(db, budget) == nil {
-					owner.endSecondaryHandleClosedOK()
-				}
+				_ = closePostCloseRewriteHandleBounded(db, budget, onClosedOK)
 			}
 		}()
 		timer := time.NewTimer(rem)
@@ -10604,10 +10591,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 					inst.endFallbackWorker()
 				}
 				mu.Unlock()
-				rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(db, guard)
-				if rawCloseOK {
-					owner.endSecondaryHandleClosedOK()
-				}
+				_, cErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
 				gErr := guard.Checkpoint()
 				if gErr == nil {
 					gErr = fmt.Errorf("treedb compact storage timed out after %s", rem)
@@ -10631,10 +10615,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 		}
 	}
 
-	rawCloseOK, closeErr := closePostCloseRewriteHandleWithGuard(db, guard)
-	if rawCloseOK {
-		owner.endSecondaryHandleClosedOK()
-	}
+	_, closeErr := closePostCloseRewriteHandleWithGuard(db, guard, owner)
 	if compactErr != nil && closeErr != nil {
 		return treedb.CompactStorageStats{}, errors.Join(
 			fmt.Errorf("treedb compact storage: %w", compactErr),

@@ -18,9 +18,15 @@ import (
 )
 
 func init() {
-	RegisterDB("leveldb", NewLevelDB)
-	RegisterHiddenDB("leveldb_block_comp_on", NewLevelDBBlockCompressionOn)
-	RegisterHiddenDB("leveldb_block_comp_off", NewLevelDBBlockCompressionOff)
+	RegisterPreparedDB("leveldb", func(dir string) (DBPreparedOpen, error) {
+		return prepareLevelDBOpen(dir, "LevelDB", opt.SnappyCompression), nil
+	})
+	RegisterPreparedHiddenDB("leveldb_block_comp_on", func(dir string) (DBPreparedOpen, error) {
+		return prepareLevelDBOpen(dir, "LevelDB (block=on)", opt.SnappyCompression), nil
+	})
+	RegisterPreparedHiddenDB("leveldb_block_comp_off", func(dir string) (DBPreparedOpen, error) {
+		return prepareLevelDBOpen(dir, "LevelDB (block=off)", opt.NoCompression), nil
+	})
 }
 
 const (
@@ -279,13 +285,25 @@ func leveldbBenchOptions(compression opt.Compression) *opt.Options {
 	}
 }
 
+func prepareLevelDBOpen(dir, name string, compression opt.Compression) DBPreparedOpen {
+	opts := leveldbBenchOptions(compression)
+	noSync := *leveldbNoSync
+	return func() (kvstore.DB, error) {
+		return openLevelDBWithOptions(dir, name, compression, opts, noSync)
+	}
+}
+
 func openLevelDB(dir, name string, compression opt.Compression) (kvstore.DB, error) {
-	db, err := leveldb.OpenFile(dir, leveldbBenchOptions(compression))
+	return openLevelDBWithOptions(dir, name, compression, leveldbBenchOptions(compression), *leveldbNoSync)
+}
+
+func openLevelDBWithOptions(dir, name string, compression opt.Compression, opts *opt.Options, noSync bool) (kvstore.DB, error) {
+	db, err := leveldb.OpenFile(dir, opts)
 	if err != nil {
 		return nil, err
 	}
 	wrapper := &LevelDBWrapper{db: db, dir: dir, name: name, compression: compression}
-	if !*leveldbNoSync {
+	if !noSync {
 		wrapper.writeOpts = leveldbSyncWriteOpts
 	}
 	return wrapper, nil
@@ -707,6 +725,23 @@ func (l *LevelDBWrapper) Close() error {
 		return nil
 	}
 	doneCh := l.startCloseOnce()
+	<-doneCh
+	l.stateMu.Lock()
+	err := l.finalCloseErr
+	l.stateMu.Unlock()
+	return err
+}
+
+func (l *LevelDBWrapper) WaitCloseOutcome() error {
+	if l == nil {
+		return nil
+	}
+	l.stateMu.Lock()
+	doneCh := l.closeDoneCh
+	l.stateMu.Unlock()
+	if doneCh == nil {
+		return errors.New("leveldb: close not started")
+	}
 	<-doneCh
 	l.stateMu.Lock()
 	err := l.finalCloseErr

@@ -180,6 +180,25 @@ func (d *DB) Close() error {
 	return err
 }
 
+// WaitCloseOutcome waits for an already-initiated Close or CloseWithTimeout to
+// finish and returns the underlying close result without starting a new close.
+func (d *DB) WaitCloseOutcome() error {
+	if d == nil {
+		return nil
+	}
+	d.closeMu.Lock()
+	doneCh := d.closeDoneCh
+	d.closeMu.Unlock()
+	if doneCh == nil {
+		return errors.New("treedb adapter: close not started")
+	}
+	<-doneCh
+	d.closeMu.Lock()
+	err := d.finalCloseErr
+	d.closeMu.Unlock()
+	return err
+}
+
 // CloseWithTimeout initiates shutdown and waits up to timeout (or
 // CloseWaitTimeout when configured) for in-flight Checkpoint calls and the
 // underlying Close to complete. When the deadline expires first, it returns a

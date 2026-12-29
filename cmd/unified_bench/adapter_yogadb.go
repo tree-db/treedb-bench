@@ -19,7 +19,7 @@ import (
 var errYogaDBClosed = errors.New("yogadb: database is closed")
 
 func init() {
-	RegisterHiddenDB("yogadb", NewYogaDB)
+	RegisterPreparedHiddenDB("yogadb", prepareYogaDBOpen)
 }
 
 var (
@@ -293,8 +293,20 @@ func yogaDBConfig() *yogadb.Config {
 	return cfg
 }
 
-func NewYogaDB(dir string) (kvstore.DB, error) {
+func prepareYogaDBOpen(dir string) (DBPreparedOpen, error) {
 	cfg := yogaDBConfig()
+	noSync := *yogaDBNoSync
+	deferAllowReads := *yogaDBDeferAllowReads
+	return func() (kvstore.DB, error) {
+		return openYogaDBWithOptions(dir, cfg, noSync, deferAllowReads)
+	}, nil
+}
+
+func NewYogaDB(dir string) (kvstore.DB, error) {
+	return openYogaDBWithOptions(dir, yogaDBConfig(), *yogaDBNoSync, *yogaDBDeferAllowReads)
+}
+
+func openYogaDBWithOptions(dir string, cfg *yogadb.Config, noSync, deferAllowReads bool) (kvstore.DB, error) {
 	db, err := yogadb.OpenFlexDB(dir, cfg)
 	if err != nil {
 		return nil, err
@@ -302,7 +314,7 @@ func NewYogaDB(dir string) (kvstore.DB, error) {
 	debugMode := yogadb.SessionDebug
 	w := &YogaDBWrapper{
 		db:           db,
-		noSync:       *yogaDBNoSync,
+		noSync:       noSync,
 		sessDebug:    debugMode,
 		sessGateHeld: true,
 	}
@@ -310,7 +322,7 @@ func NewYogaDB(dir string) (kvstore.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	if !*yogaDBDeferAllowReads {
+	if !deferAllowReads {
 		w.allowReads()
 	}
 	return w, nil
@@ -340,6 +352,20 @@ func (w *YogaDBWrapper) CloseWithTimeout(timeout time.Duration) error {
 	gateErr := w.gate.closeWithTimeout("yogadb", timeout, w.closeUnderlying)
 	if callerSessErr != nil && !errors.Is(gateErr, callerSessErr) {
 		return errors.Join(callerSessErr, gateErr)
+	}
+	return gateErr
+}
+
+func (w *YogaDBWrapper) WaitCloseOutcome() error {
+	if w == nil {
+		return nil
+	}
+	gateErr := w.gate.waitCloseOutcome()
+	w.sessMu.Lock()
+	sessErr := w.sessCloseErr
+	w.sessMu.Unlock()
+	if sessErr != nil && !errors.Is(gateErr, sessErr) {
+		return errors.Join(sessErr, gateErr)
 	}
 	return gateErr
 }

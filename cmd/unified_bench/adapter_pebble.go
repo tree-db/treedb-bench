@@ -22,7 +22,7 @@ var (
 )
 
 func init() {
-	RegisterDB("pebble", NewPebble)
+	RegisterPreparedDB("pebble", preparePebbleOpen)
 }
 
 const pebbleClosingBit int64 = 1 << 62
@@ -50,7 +50,20 @@ type PebbleWrapper struct {
 	checkpointDeadlineHook func(deadline time.Time, budget time.Duration)
 }
 
+func preparePebbleOpen(dir string) (DBPreparedOpen, error) {
+	cacheMB := *pebbleCacheMB
+	noSync := *pebbleNoSync
+	syncBatches := pebbleSyncBatches
+	return func() (kvstore.DB, error) {
+		return openPebbleWithOptions(dir, cacheMB, noSync, syncBatches)
+	}, nil
+}
+
 func NewPebble(dir string) (kvstore.DB, error) {
+	return openPebbleWithOptions(dir, *pebbleCacheMB, *pebbleNoSync, pebbleSyncBatches)
+}
+
+func openPebbleWithOptions(dir string, cacheMB int, noSync, syncBatches bool) (kvstore.DB, error) {
 	idleNotifyCh := make(chan struct{}, 1)
 	notifyIdle := func() {
 		select {
@@ -59,7 +72,7 @@ func NewPebble(dir string) (kvstore.DB, error) {
 		}
 	}
 	opts := &pebble.Options{
-		Cache: pebble.NewCache(int64(*pebbleCacheMB) * 1024 * 1024),
+		Cache: pebble.NewCache(int64(cacheMB) * 1024 * 1024),
 		EventListener: &pebble.EventListener{
 			FlushBegin:      func(pebble.FlushInfo) { notifyIdle() },
 			FlushEnd:        func(pebble.FlushInfo) { notifyIdle() },
@@ -77,10 +90,10 @@ func NewPebble(dir string) (kvstore.DB, error) {
 		batchWriteOpts: pebble.NoSync,
 		idleNotifyCh:   idleNotifyCh,
 	}
-	if !*pebbleNoSync {
+	if !noSync {
 		wrapper.pointWriteOpts = pebble.Sync
 	}
-	if pebbleSyncBatches {
+	if syncBatches {
 		wrapper.batchWriteOpts = pebble.Sync
 	}
 	return wrapper, nil
@@ -177,6 +190,23 @@ func (p *PebbleWrapper) Close() error {
 		return nil
 	}
 	doneCh := p.startCloseOnce()
+	<-doneCh
+	p.closeMu.Lock()
+	err := p.finalCloseErr
+	p.closeMu.Unlock()
+	return err
+}
+
+func (p *PebbleWrapper) WaitCloseOutcome() error {
+	if p == nil {
+		return nil
+	}
+	p.closeMu.Lock()
+	doneCh := p.closeDoneCh
+	p.closeMu.Unlock()
+	if doneCh == nil {
+		return errors.New("pebble: close not started")
+	}
 	<-doneCh
 	p.closeMu.Lock()
 	err := p.finalCloseErr

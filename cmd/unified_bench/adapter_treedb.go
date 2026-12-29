@@ -141,42 +141,46 @@ var (
 )
 
 func init() {
-	RegisterDB("treedb", NewTreeDB)
+	RegisterPreparedDB("treedb", prepareTreeDBOpen)
 	RegisterAlias("treedbcached", "treedb")
-	RegisterHiddenDB("treedb_public_command_wal", NewTreeDBPublicCommandWAL)
+	RegisterPreparedHiddenDB("treedb_public_command_wal", prepareTreeDBPublicCommandWALOpen)
 	RegisterAlias("treedb_cached_command_wal", "treedb_public_command_wal")
-	RegisterHiddenDB("treedb_bench_unsafe", NewTreeDBBenchUnsafe)
-	RegisterHiddenDB("treedb_backend", NewTreeDBBackend)
-	RegisterHiddenDB("treedb_backend_command_wal", NewTreeDBBackendCommandWAL)
+	RegisterPreparedHiddenDB("treedb_bench_unsafe", prepareTreeDBBenchUnsafeOpen)
+	RegisterPreparedHiddenDB("treedb_backend", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBBackend(dir, false, "TreeDB (backend)")
+	})
+	RegisterPreparedHiddenDB("treedb_backend_command_wal", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBBackend(dir, true, "TreeDB (backend command_wal_v1)")
+	})
 	RegisterAlias("treedb_command_wal", "treedb_backend_command_wal")
-	RegisterHiddenDB("treedb_vlog_off", NewTreeDBVlogOff)
-	RegisterHiddenDB("treedb_vlog_dict", NewTreeDBVlogDict)
-	RegisterHiddenDB("treedb_vlog_block_snappy", NewTreeDBVlogBlockSnappy)
-	RegisterHiddenDB("treedb_vlog_block_lz4", NewTreeDBVlogBlockLZ4)
-	RegisterHiddenDB("treedb_vlog_block_zstd", NewTreeDBVlogBlockZSTD)
-	RegisterHiddenDB("treedb_vlog_auto", NewTreeDBVlogAuto)
-	RegisterHiddenDB("treedb_vlog_dict_off", NewTreeDBVlogDictOff)
-	RegisterHiddenDB("treedb_vlog_dict_on", NewTreeDBVlogDictOn)
-	RegisterHiddenDB("treedb_vlog_dict_on_entropy", func(dir string) (kvstore.DB, error) {
-		return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelFastest, true, "TreeDB (vlog_dict=on, level=fastest, entropy=on)")
+	RegisterPreparedHiddenDB("treedb_vlog_off", prepareTreeDBVlogOffOpen)
+	RegisterPreparedHiddenDB("treedb_vlog_dict", prepareTreeDBVlogDictOpen)
+	RegisterPreparedHiddenDB("treedb_vlog_block_snappy", prepareTreeDBVlogBlockSnappyOpen)
+	RegisterPreparedHiddenDB("treedb_vlog_block_lz4", prepareTreeDBVlogBlockLZ4Open)
+	RegisterPreparedHiddenDB("treedb_vlog_block_zstd", prepareTreeDBVlogBlockZSTDOpen)
+	RegisterPreparedHiddenDB("treedb_vlog_auto", prepareTreeDBVlogAutoOpen)
+	RegisterPreparedHiddenDB("treedb_vlog_dict_off", prepareTreeDBVlogDictOffOpen)
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on", prepareTreeDBVlogDictOnOpen)
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on_entropy", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelFastest, true, "TreeDB (vlog_dict=on, level=fastest, entropy=on)")
 	})
-	RegisterHiddenDB("treedb_vlog_dict_on_level_default", func(dir string) (kvstore.DB, error) {
-		return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelDefault, false, "TreeDB (vlog_dict=on, level=default, entropy=off)")
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on_level_default", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelDefault, false, "TreeDB (vlog_dict=on, level=default, entropy=off)")
 	})
-	RegisterHiddenDB("treedb_vlog_dict_on_level_default_entropy", func(dir string) (kvstore.DB, error) {
-		return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelDefault, true, "TreeDB (vlog_dict=on, level=default, entropy=on)")
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on_level_default_entropy", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelDefault, true, "TreeDB (vlog_dict=on, level=default, entropy=on)")
 	})
-	RegisterHiddenDB("treedb_vlog_dict_on_level_better", func(dir string) (kvstore.DB, error) {
-		return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBetter, false, "TreeDB (vlog_dict=on, level=better, entropy=off)")
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on_level_better", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBetter, false, "TreeDB (vlog_dict=on, level=better, entropy=off)")
 	})
-	RegisterHiddenDB("treedb_vlog_dict_on_level_better_entropy", func(dir string) (kvstore.DB, error) {
-		return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBetter, true, "TreeDB (vlog_dict=on, level=better, entropy=on)")
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on_level_better_entropy", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBetter, true, "TreeDB (vlog_dict=on, level=better, entropy=on)")
 	})
-	RegisterHiddenDB("treedb_vlog_dict_on_level_best", func(dir string) (kvstore.DB, error) {
-		return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBest, false, "TreeDB (vlog_dict=on, level=best, entropy=off)")
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on_level_best", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBest, false, "TreeDB (vlog_dict=on, level=best, entropy=off)")
 	})
-	RegisterHiddenDB("treedb_vlog_dict_on_level_best_entropy", func(dir string) (kvstore.DB, error) {
-		return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBest, true, "TreeDB (vlog_dict=on, level=best, entropy=on)")
+	RegisterPreparedHiddenDB("treedb_vlog_dict_on_level_best_entropy", func(dir string) (DBPreparedOpen, error) {
+		return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelBest, true, "TreeDB (vlog_dict=on, level=best, entropy=on)")
 	})
 }
 
@@ -1196,53 +1200,77 @@ func treeDBSelectedOptionsText(indent string, canonicalSelected bool) (string, e
 var _ kvstore.Compactor = (*treedbadapter.DB)(nil)
 
 func wrapTreeDBAdapter(db *treedb.DB, name string) kvstore.DB {
+	return wrapTreeDBAdapterWithWorkers(db, name, resolveReadWorkers(*readWorkers))
+}
+
+func wrapTreeDBAdapterWithWorkers(db *treedb.DB, name string, workers int) kvstore.DB {
 	// Keep adapter ReadBatch worker policy aligned with -read-workers so any
 	// BatchReader consumers use the same explicit concurrency budget as the
 	// parallel read benchmarks. random_read_batch itself uses GetMany/Get.
 	out := treedbadapter.WrapNamed(db, name)
-	out.SetReadWorkers(resolveReadWorkers(*readWorkers))
+	out.SetReadWorkers(workers)
 	return out
 }
 
-func NewTreeDB(dir string) (kvstore.DB, error) {
+func preparedTreeDBOpen(opts treedb.Options, name string) DBPreparedOpen {
+	workers := resolveReadWorkers(*readWorkers)
+	return func() (kvstore.DB, error) {
+		db, err := treedb.Open(opts)
+		if err != nil {
+			return nil, err
+		}
+		return wrapTreeDBAdapterWithWorkers(db, name, workers), nil
+	}
+}
+
+func prepareTreeDBOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
 	}
+	return preparedTreeDBOpen(opts, "TreeDB"), nil
+}
 
-	db, err := treedb.Open(opts)
+func NewTreeDB(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	// Adapter/registry name: "treedb". Wrapper name: "TreeDB" (pretty display).
-	return wrapTreeDBAdapter(db, "TreeDB"), nil
+	return openFn()
 }
 
-func NewTreeDBPublicCommandWAL(dir string) (kvstore.DB, error) {
+func prepareTreeDBPublicCommandWALOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptionsWithConfig(dir, treeDBOptionsBuildConfig{forceWALOn: true})
 	if err != nil {
 		return nil, err
 	}
 	opts.CommandWAL = true
 	opts.CommandWALStatsScan = *treedbCommandWALStatsScan
+	return preparedTreeDBOpen(opts, "TreeDB (public cached command_wal_v1)"), nil
+}
 
-	db, err := treedb.Open(opts)
+func NewTreeDBPublicCommandWAL(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBPublicCommandWALOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (public cached command_wal_v1)"), nil
+	return openFn()
 }
 
-func NewTreeDBBenchUnsafe(dir string) (kvstore.DB, error) {
+func prepareTreeDBBenchUnsafeOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptionsWithConfig(dir, treeDBOptionsBuildConfig{forceBenchmarkUnsafe: true})
 	if err != nil {
 		return nil, err
 	}
-	db, err := treedb.Open(opts)
+	return preparedTreeDBOpen(opts, "TreeDB (bench_unsafe)"), nil
+}
+
+func NewTreeDBBenchUnsafe(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBBenchUnsafeOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (bench_unsafe)"), nil
+	return openFn()
 }
 
 func resolvedTreeDBVlogCompressionModeForDictVariants() (uint64, error) {
@@ -1274,7 +1302,7 @@ func resolvedTreeDBVlogTrainDefaults(trainBytes, dictBytes int) (int, int) {
 	return trainBytes, dictBytes
 }
 
-func NewTreeDBVlogDictOff(dir string) (kvstore.DB, error) {
+func prepareTreeDBVlogDictOffOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
@@ -1286,15 +1314,18 @@ func NewTreeDBVlogDictOff(dir string) (kvstore.DB, error) {
 	}
 	setOptionalVlogAutotuneMode(&opts, mode)
 	setOptionalVlogTrainConfig(&opts, -1, 0, 0, 0, 0, 0)
+	return preparedTreeDBOpen(opts, "TreeDB (vlog_dict=off)"), nil
+}
 
-	db, err := treedb.Open(opts)
+func NewTreeDBVlogDictOff(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBVlogDictOffOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (vlog_dict=off)"), nil
+	return openFn()
 }
 
-func NewTreeDBVlogOff(dir string) (kvstore.DB, error) {
+func prepareTreeDBVlogOffOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
@@ -1302,18 +1333,26 @@ func NewTreeDBVlogOff(dir string) (kvstore.DB, error) {
 	opts.ValueLog.Compression = treedb.ValueLogCompressionOff
 	setOptionalVlogAutotuneMode(&opts, 1)
 	setOptionalVlogTrainConfig(&opts, -1, 0, 0, 0, 0, 0)
-	db, err := treedb.Open(opts)
+	return preparedTreeDBOpen(opts, "TreeDB (vlog=off)"), nil
+}
+
+func NewTreeDBVlogOff(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBVlogOffOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (vlog=off)"), nil
+	return openFn()
+}
+
+func prepareTreeDBVlogDictOpen(dir string) (DBPreparedOpen, error) {
+	return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelFastest, false, "TreeDB (vlog=dict)")
 }
 
 func NewTreeDBVlogDict(dir string) (kvstore.DB, error) {
 	return newTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelFastest, false, "TreeDB (vlog=dict)")
 }
 
-func NewTreeDBVlogBlockSnappy(dir string) (kvstore.DB, error) {
+func prepareTreeDBVlogBlockSnappyOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
@@ -1322,14 +1361,18 @@ func NewTreeDBVlogBlockSnappy(dir string) (kvstore.DB, error) {
 	opts.ValueLog.BlockCodec = treedb.ValueLogBlockSnappy
 	setOptionalVlogAutotuneMode(&opts, 1)
 	setOptionalVlogTrainConfig(&opts, -1, 0, 0, 0, 0, 0)
-	db, err := treedb.Open(opts)
+	return preparedTreeDBOpen(opts, "TreeDB (vlog=block/snappy)"), nil
+}
+
+func NewTreeDBVlogBlockSnappy(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBVlogBlockSnappyOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (vlog=block/snappy)"), nil
+	return openFn()
 }
 
-func NewTreeDBVlogBlockLZ4(dir string) (kvstore.DB, error) {
+func prepareTreeDBVlogBlockLZ4Open(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
@@ -1338,14 +1381,18 @@ func NewTreeDBVlogBlockLZ4(dir string) (kvstore.DB, error) {
 	opts.ValueLog.BlockCodec = treedb.ValueLogBlockLZ4
 	setOptionalVlogAutotuneMode(&opts, 1)
 	setOptionalVlogTrainConfig(&opts, -1, 0, 0, 0, 0, 0)
-	db, err := treedb.Open(opts)
+	return preparedTreeDBOpen(opts, "TreeDB (vlog=block/lz4)"), nil
+}
+
+func NewTreeDBVlogBlockLZ4(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBVlogBlockLZ4Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (vlog=block/lz4)"), nil
+	return openFn()
 }
 
-func NewTreeDBVlogBlockZSTD(dir string) (kvstore.DB, error) {
+func prepareTreeDBVlogBlockZSTDOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
@@ -1354,14 +1401,18 @@ func NewTreeDBVlogBlockZSTD(dir string) (kvstore.DB, error) {
 	opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
 	setOptionalVlogAutotuneMode(&opts, 1)
 	setOptionalVlogTrainConfig(&opts, -1, 0, 0, 0, 0, 0)
-	db, err := treedb.Open(opts)
+	return preparedTreeDBOpen(opts, "TreeDB (vlog=block/zstd)"), nil
+}
+
+func NewTreeDBVlogBlockZSTD(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBVlogBlockZSTDOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (vlog=block/zstd)"), nil
+	return openFn()
 }
 
-func NewTreeDBVlogAuto(dir string) (kvstore.DB, error) {
+func prepareTreeDBVlogAutoOpen(dir string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
@@ -1388,15 +1439,18 @@ func NewTreeDBVlogAuto(dir string) (kvstore.DB, error) {
 			*treedbVlogDictDedupWindow,
 		)
 	}
+	return preparedTreeDBOpen(opts, "TreeDB (vlog=auto)"), nil
+}
 
-	db, err := treedb.Open(opts)
+func NewTreeDBVlogAuto(dir string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBVlogAutoOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, "TreeDB (vlog=auto)"), nil
+	return openFn()
 }
 
-func newTreeDBVlogDictOnVariant(dir string, level treedb.ZSTDEncoderLevel, enableEntropy bool, wrapperName string) (kvstore.DB, error) {
+func prepareTreeDBVlogDictOnVariant(dir string, level treedb.ZSTDEncoderLevel, enableEntropy bool, wrapperName string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptions(dir)
 	if err != nil {
 		return nil, err
@@ -1424,11 +1478,19 @@ func newTreeDBVlogDictOnVariant(dir string, level treedb.ZSTDEncoderLevel, enabl
 	opts.ValueLog.DictFrameEncodeLevel = level
 	opts.ValueLog.DictFrameEnableEntropy = enableEntropy
 
-	db, err := treedb.Open(opts)
+	return preparedTreeDBOpen(opts, wrapperName), nil
+}
+
+func newTreeDBVlogDictOnVariant(dir string, level treedb.ZSTDEncoderLevel, enableEntropy bool, wrapperName string) (kvstore.DB, error) {
+	openFn, err := prepareTreeDBVlogDictOnVariant(dir, level, enableEntropy, wrapperName)
 	if err != nil {
 		return nil, err
 	}
-	return wrapTreeDBAdapter(db, wrapperName), nil
+	return openFn()
+}
+
+func prepareTreeDBVlogDictOnOpen(dir string) (DBPreparedOpen, error) {
+	return prepareTreeDBVlogDictOnVariant(dir, treedb.ZSTDLevelFastest, false, "TreeDB (vlog_dict=on)")
 }
 
 func NewTreeDBVlogDictOn(dir string) (kvstore.DB, error) {

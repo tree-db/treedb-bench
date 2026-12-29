@@ -29,11 +29,19 @@ type treeDBBackendAdapter struct {
 }
 
 func NewTreeDBBackend(dir string) (kvstore.DB, error) {
-	return newTreeDBBackend(dir, false, "TreeDB (backend)")
+	openFn, err := prepareTreeDBBackend(dir, false, "TreeDB (backend)")
+	if err != nil {
+		return nil, err
+	}
+	return openFn()
 }
 
 func NewTreeDBBackendCommandWAL(dir string) (kvstore.DB, error) {
-	return newTreeDBBackend(dir, true, "TreeDB (backend command_wal_v1)")
+	openFn, err := prepareTreeDBBackend(dir, true, "TreeDB (backend command_wal_v1)")
+	if err != nil {
+		return nil, err
+	}
+	return openFn()
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
@@ -47,7 +55,7 @@ func cloneStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-func newTreeDBBackend(dir string, commandWAL bool, name string) (kvstore.DB, error) {
+func prepareTreeDBBackend(dir string, commandWAL bool, name string) (DBPreparedOpen, error) {
 	opts, _, err := buildTreeDBOptionsWithConfig(dir, treeDBOptionsBuildConfig{forceWALOn: commandWAL})
 	if err != nil {
 		return nil, err
@@ -65,31 +73,34 @@ func newTreeDBBackend(dir string, commandWAL bool, name string) (kvstore.DB, err
 	if opts.ValueLog.PointerThreshold <= 0 {
 		opts.ValueLog.PointerThreshold = page.DefaultInlineThreshold
 	}
-	if cfg, ok, err := treedbdb.LoadFormatConfig(dir); err != nil {
-		return nil, err
-	} else if ok {
-		cfg.ApplyIndexFormatToOptions(&opts)
-	}
-	effectiveOuterLeaves := opts.IndexOuterLeavesInValueLog
-	d, err := treedbdb.Open(opts)
-	if err != nil {
-		return nil, err
-	}
-	adapter := &treeDBBackendAdapter{db: d, name: name}
-	if effectiveOuterLeaves {
-		leafLog, err := treedbdb.NewStandaloneLeafPageLog(dir, treedbdb.StandaloneLeafPageLogOptions{
-			Compression: opts.ValueLog.Compression,
-			AutoPolicy:  opts.ValueLog.AutoPolicy,
-			BlockCodec:  opts.ValueLog.BlockCodec,
-		})
+	return func() (kvstore.DB, error) {
+		runOpts := opts
+		if cfg, ok, err := treedbdb.LoadFormatConfig(dir); err != nil {
+			return nil, err
+		} else if ok {
+			cfg.ApplyIndexFormatToOptions(&runOpts)
+		}
+		effectiveOuterLeaves := runOpts.IndexOuterLeavesInValueLog
+		d, err := treedbdb.Open(runOpts)
 		if err != nil {
-			_ = d.Close()
 			return nil, err
 		}
-		d.SetLeafPageLog(leafLog)
-		adapter.leafLog = leafLog
-	}
-	return adapter, nil
+		adapter := &treeDBBackendAdapter{db: d, name: name}
+		if effectiveOuterLeaves {
+			leafLog, err := treedbdb.NewStandaloneLeafPageLog(dir, treedbdb.StandaloneLeafPageLogOptions{
+				Compression: runOpts.ValueLog.Compression,
+				AutoPolicy:  runOpts.ValueLog.AutoPolicy,
+				BlockCodec:  runOpts.ValueLog.BlockCodec,
+			})
+			if err != nil {
+				_ = d.Close()
+				return nil, err
+			}
+			d.SetLeafPageLog(leafLog)
+			adapter.leafLog = leafLog
+		}
+		return adapter, nil
+	}, nil
 }
 
 func (d *treeDBBackendAdapter) Name() string { return d.name }
@@ -184,6 +195,13 @@ func (d *treeDBBackendAdapter) CloseWithTimeout(timeout time.Duration) error {
 		timeout = d.closeWaitTimeout
 	}
 	return d.gate.closeWithTimeout("treedb backend", timeout, d.closeUnderlying)
+}
+
+func (d *treeDBBackendAdapter) WaitCloseOutcome() error {
+	if d == nil {
+		return nil
+	}
+	return d.gate.waitCloseOutcome()
 }
 
 func (d *treeDBBackendAdapter) withDB(fn func(*treedbdb.DB) error) error {

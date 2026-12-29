@@ -19,7 +19,7 @@ var (
 var errBadgerClosed = errors.New("badger: database is closed")
 
 func init() {
-	RegisterDB("badger", NewBadger)
+	RegisterPreparedDB("badger", prepareBadgerOpen)
 }
 
 type BadgerBatch struct {
@@ -138,13 +138,23 @@ type BadgerWrapper struct {
 	onBeforeClose  func()
 }
 
-func NewBadger(dir string) (kvstore.DB, error) {
+func prepareBadgerOpen(dir string) (DBPreparedOpen, error) {
 	opts := badger.DefaultOptions(dir).WithLogger(nil).WithSyncWrites(!*badgerNoSync)
-	db, err := badger.Open(opts)
+	return func() (kvstore.DB, error) {
+		db, err := badger.Open(opts)
+		if err != nil {
+			return nil, err
+		}
+		return &BadgerWrapper{db: db}, nil
+	}, nil
+}
+
+func NewBadger(dir string) (kvstore.DB, error) {
+	openFn, err := prepareBadgerOpen(dir)
 	if err != nil {
 		return nil, err
 	}
-	return &BadgerWrapper{db: db}, nil
+	return openFn()
 }
 
 func (b *BadgerWrapper) closeUnderlying() error {
@@ -264,6 +274,13 @@ func (b *BadgerWrapper) CloseWithTimeout(timeout time.Duration) error {
 		return nil
 	}
 	return b.gate.closeWithTimeout("badger", timeout, b.closeUnderlying)
+}
+
+func (b *BadgerWrapper) WaitCloseOutcome() error {
+	if b == nil {
+		return nil
+	}
+	return b.gate.waitCloseOutcome()
 }
 
 func (b *BadgerWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/tree-db/treedb-bench/kvstore"
 	treedbadapter "github.com/tree-db/treedb-bench/kvstore/adapters/treedb"
 	treedb "treedb.dev"
@@ -7806,6 +7807,289 @@ func TestPebbleFlushOnlyCheckpointHasNoFlushDeadline(t *testing.T) {
 	}
 	if got := deadlineCalls.Load(); got != 1 {
 		t.Fatalf("CheckpointWithTimeout deadlineCalls=%d, want 1", got)
+	}
+}
+
+func TestTimedOutOpenSnapshotsTreeDBOptionsBeforeCallerRestoresFlags(t *testing.T) {
+	origFlush := *treedbFlushThreshold
+	t.Cleanup(func() { *treedbFlushThreshold = origFlush })
+	const wantFlushBytes = int64(7_340_032) // 7 MiB
+	*treedbFlushThreshold = wantFlushBytes
+
+	factory, err := GetDBFactory("treedb")
+	if err != nil {
+		t.Fatalf("GetDBFactory(treedb): %v", err)
+	}
+	dir := filepath.Join(t.TempDir(), "treedb_opt_snap")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Unix(1_700_000_400, 0)
+	var nowUnixNs atomic.Int64
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	workerExited := make(chan struct{})
+	var releaseOnce sync.Once
+	defer func() {
+		testBeforeOpenStartHook.Store(nil)
+		testAfterOpenWorkerExitHook.Store(nil)
+		releaseOnce.Do(func() { close(releaseHook) })
+	}()
+	beforeFn := func() {
+		close(hookEntered)
+		<-releaseHook
+	}
+	afterFn := func() {
+		close(workerExited)
+	}
+	testBeforeOpenStartHook.Store(&beforeFn)
+	testAfterOpenWorkerExitHook.Store(&afterFn)
+
+	// Verify prepareDBOpen captures *treedbFlushThreshold synchronously on the
+	// caller goroutine before the timed open worker executes, so mutating
+	// *treedbFlushThreshold after timeout neither races nor alters opened options.
+	openFn, err := prepareDBOpen("treedb", dir, factory)
+	if err != nil {
+		t.Fatalf("prepareDBOpen: %v", err)
+	}
+	*treedbFlushThreshold = 64 * 1024 * 1024
+	opened, err := openFn()
+	if err != nil {
+		t.Fatalf("prepared openFn: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	stats := opened.(kvstore.StatsProvider).Stats()
+	if got := stats["treedb.cache.flush_threshold_bytes"]; got != fmt.Sprintf("%d", wantFlushBytes) {
+		t.Fatalf("flush_threshold_bytes=%q after caller mutated flag, want %d", got, wantFlushBytes)
+	}
+	if err := opened.Close(); err != nil {
+		t.Fatalf("opened.Close: %v", err)
+	}
+
+	// Also exercise runDBOpenWithGuard under -race while mutating *treedbFlushThreshold
+	// immediately after open timeout.
+	dir2 := filepath.Join(t.TempDir(), "treedb_opt_race")
+	if err := os.MkdirAll(dir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	*treedbFlushThreshold = wantFlushBytes
+	inst := &DBInstance{Name: "treedb", Dir: dir2}
+	owner := &processUsageDBOwner{instance: inst}
+	owner.beginPendingOpen()
+	guard := &benchGuard{deadline: baseTime.Add(20 * time.Millisecond), maxWall: 20 * time.Millisecond, nowFn: fakeNow}
+	openErrCh := make(chan error, 1)
+	go func() {
+		_, inFlight, oErr := runDBOpenWithGuardAndCleanup("treedb", dir2, factory, inst, guard, owner.endSecondaryHandleClosedOK)
+		if !inFlight {
+			owner.endSecondaryHandleClosedOK()
+		}
+		openErrCh <- oErr
+	}()
+	select {
+	case <-hookEntered:
+	case oErr := <-openErrCh:
+		t.Fatalf("runDBOpenWithGuardAndCleanup returned before pre-start hook: %v", oErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pre-start hook")
+	}
+	select {
+	case oErr := <-openErrCh:
+		if oErr == nil {
+			t.Fatal("expected timeout from runDBOpenWithGuardAndCleanup")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runDBOpenWithGuardAndCleanup timeout")
+	}
+	// Mutate flag concurrently with worker resumption under -race.
+	*treedbFlushThreshold = origFlush
+	releaseOnce.Do(func() { close(releaseHook) })
+	select {
+	case <-workerExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for open worker exit")
+	}
+	testBeforeOpenStartHook.Store(nil)
+	testAfterOpenWorkerExitHook.Store(nil)
+	if err := owner.cleanup(false); err != nil {
+		t.Fatalf("owner.cleanup: %v", err)
+	}
+}
+
+func TestEventualAsyncCloseCompletesDeferredDirCleanupAcrossOpenOwnerAndRewrite(t *testing.T) {
+	origBudget := ownerBoundedCloseTimeoutNs.Swap(int64(20 * time.Millisecond))
+	defer ownerBoundedCloseTimeoutNs.Store(origBudget)
+
+	// 1. Rejected open under RSS-only guard where Pebble's CloseWithTimeout times
+	// out first and finishes closing asynchronously: dir stays retained while
+	// closeDBHook is blocked and is removed once closeDBHook returns nil.
+	rssOpenDir := filepath.Join(t.TempDir(), "rss_rejected_pebble")
+	if err := os.MkdirAll(rssOpenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var releaseCloseOnce sync.Once
+	defer func() { releaseCloseOnce.Do(func() { close(releaseClose) }) }()
+	rssRemoved := make(chan struct{})
+	rssInst := &DBInstance{Name: "pebble", Dir: rssOpenDir}
+	rssOwner := &processUsageDBOwner{instance: rssInst}
+	rssOwner.beginPendingOpen()
+	var rssCalls atomic.Int32
+	rssGuard := &benchGuard{
+		maxRSSMB:    1,
+		maxRSSBytes: 1024 * 1024,
+		rssFn: func() (uint64, bool, error) {
+			if rssCalls.Add(1) == 1 {
+				return 512 * 1024, true, nil
+			}
+			return 8 * 1024 * 1024, true, nil
+		},
+	}
+	_, inFlight, openErr := runDBOpenWithGuardAndCleanup("pebble", rssOpenDir, func(d string) (kvstore.DB, error) {
+		raw, pErr := NewPebble(d)
+		if pErr != nil {
+			return nil, pErr
+		}
+		pw := raw.(*PebbleWrapper)
+		pw.closeWaitTimeout = 15 * time.Millisecond
+		pw.closeDBHook = func(inner *pebble.DB) error {
+			close(closeEntered)
+			<-releaseClose
+			if inner != nil {
+				return inner.Close()
+			}
+			return nil
+		}
+		return pw, nil
+	}, rssInst, rssGuard, func() {
+		rssOwner.endSecondaryHandleClosedOK()
+		close(rssRemoved)
+	})
+	if openErr == nil || !inFlight {
+		t.Fatalf("RSS-rejected open=(inFlight=%v, err=%v), want true / error", inFlight, openErr)
+	}
+	<-closeEntered
+	if err := rssOwner.cleanup(false); err != nil {
+		t.Fatalf("rssOwner.cleanup: %v", err)
+	}
+	if _, statErr := os.Stat(rssOpenDir); statErr != nil {
+		t.Fatalf("expected rssOpenDir retained while async Pebble close blocked, statErr=%v", statErr)
+	}
+	releaseCloseOnce.Do(func() { close(releaseClose) })
+	select {
+	case <-rssRemoved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for eventual close notification on RSS-rejected open")
+	}
+	if _, statErr := os.Stat(rssOpenDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected rssOpenDir removed after eventual Pebble close succeeded, statErr=%v", statErr)
+	}
+
+	// 2. Post-run rewrite close timeout notifies owner once db.Close() eventually succeeds.
+	rwDir := filepath.Join(t.TempDir(), "rw_eventual_close")
+	if err := os.MkdirAll(rwDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rwInst := &DBInstance{Name: "treedb", Dir: rwDir}
+	rwBase := time.Unix(1_700_000_500, 0)
+	var rwNowNs atomic.Int64
+	rwNowNs.Store(rwBase.UnixNano())
+	rwGuard := &benchGuard{
+		deadline: rwBase.Add(25 * time.Millisecond),
+		maxWall:  25 * time.Millisecond,
+		nowFn:    func() time.Time { return time.Unix(0, rwNowNs.Load()) },
+	}
+	rwRemoved := make(chan struct{})
+	rwOwner := &processUsageDBOwner{
+		instance:          rwInst,
+		guard:             rwGuard,
+		afterAsyncDropDir: func() { close(rwRemoved) },
+	}
+	if err := rwOwner.closeWithGuard(rwGuard); err != nil {
+		t.Fatalf("rwOwner.closeWithGuard: %v", err)
+	}
+	rwCloseEntered := make(chan struct{})
+	rwCloseRelease := make(chan struct{})
+	var rwCloseReleaseOnce sync.Once
+	defer func() { rwCloseReleaseOnce.Do(func() { close(rwCloseRelease) }) }()
+	_, rwErr := runPostCloseTreeDBCompactStorageWithGuard(rwOwner, rwGuard, func() (postCloseTreeDBRewriteHandle, error) {
+		return &ctxCheckingRewriteHandle{
+			onCompact: func(context.Context) error {
+				rwNowNs.Store(rwBase.Add(40 * time.Millisecond).UnixNano())
+				return nil
+			},
+			onClose: func() error {
+				close(rwCloseEntered)
+				<-rwCloseRelease
+				return nil
+			},
+		}, nil
+	})
+	if rwErr == nil {
+		t.Fatal("expected error from expired post-close rewrite")
+	}
+	<-rwCloseEntered
+	if err := rwOwner.cleanup(false); err != nil {
+		t.Fatalf("rwOwner.cleanup: %v", err)
+	}
+	if _, statErr := os.Stat(rwDir); statErr != nil {
+		t.Fatalf("expected rwDir retained while rewrite Close remained blocked, statErr=%v", statErr)
+	}
+	rwCloseReleaseOnce.Do(func() { close(rwCloseRelease) })
+	select {
+	case <-rwRemoved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async directory removal after rewrite Close succeeded")
+	}
+	if _, statErr := os.Stat(rwDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected rwDir removed once rewrite Close eventually succeeded, statErr=%v", statErr)
+	}
+
+	// 3. Deferred owner close after fallback-worker wait timeout removes dir once
+	// the fallback worker exits and wrapper.Close() succeeds.
+	fbDir := filepath.Join(t.TempDir(), "fb_eventual_close")
+	if err := os.MkdirAll(fbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fbRemoved := make(chan struct{})
+	fbWrapperClosed := make(chan struct{})
+	fbInst := &DBInstance{
+		Name:                    "mock_fb",
+		Dir:                     fbDir,
+		Wrapper:                 &stallingCloseBenchMock{onClose: func() { close(fbWrapperClosed) }},
+		fallbackCloseWaitBudget: 15 * time.Millisecond,
+	}
+	if err := fbInst.beginFallbackWorker(); err != nil {
+		t.Fatalf("beginFallbackWorker: %v", err)
+	}
+	fbOwner := &processUsageDBOwner{
+		instance:          fbInst,
+		afterAsyncDropDir: func() { close(fbRemoved) },
+	}
+	if cErr := fbOwner.cleanup(false); cErr == nil {
+		t.Fatal("expected cleanup error while fallback worker remained active")
+	}
+	if _, statErr := os.Stat(fbDir); statErr != nil {
+		t.Fatalf("expected fbDir retained while fallback worker remained active, statErr=%v", statErr)
+	}
+	fbInst.endFallbackWorker()
+	select {
+	case <-fbWrapperClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for deferred wrapper.Close after fallback worker exited")
+	}
+	select {
+	case <-fbRemoved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for deferred fbDir removal after wrapper.Close succeeded")
+	}
+	if _, statErr := os.Stat(fbDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected fbDir removed after deferred close succeeded, statErr=%v", statErr)
 	}
 }
 

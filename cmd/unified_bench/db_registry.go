@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -9,12 +10,25 @@ import (
 )
 
 type DBFactory func(dir string) (kvstore.DB, error)
+type DBPreparedOpen func() (kvstore.DB, error)
+type DBOpenPreparer func(dir string) (DBPreparedOpen, error)
 
 var (
-	dbFactories = make(map[string]DBFactory)
-	dbOrder     = []string{}
-	dbAliases   = make(map[string]string)
+	dbFactories     = make(map[string]DBFactory)
+	dbOpenPreparers = make(map[string]DBOpenPreparer)
+	dbOrder         = []string{}
+	dbAliases       = make(map[string]string)
 )
+
+func factoryFromPreparer(preparer DBOpenPreparer) DBFactory {
+	return func(dir string) (kvstore.DB, error) {
+		openFn, err := preparer(dir)
+		if err != nil {
+			return nil, err
+		}
+		return openFn()
+	}
+}
 
 func RegisterDB(name string, factory DBFactory) {
 	name = normalizeDBNameForLookup(name)
@@ -22,12 +36,42 @@ func RegisterDB(name string, factory DBFactory) {
 		dbOrder = append(dbOrder, name)
 	}
 	dbFactories[name] = factory
+	delete(dbOpenPreparers, name)
+}
+
+func RegisterPreparedDB(name string, preparer DBOpenPreparer) {
+	norm := normalizeDBNameForLookup(name)
+	RegisterDB(norm, factoryFromPreparer(preparer))
+	dbOpenPreparers[norm] = preparer
 }
 
 // RegisterHiddenDB registers an explicit -dbs variant outside the default "all" set.
 func RegisterHiddenDB(name string, factory DBFactory) {
 	name = normalizeDBNameForLookup(name)
 	dbFactories[name] = factory
+	delete(dbOpenPreparers, name)
+}
+
+func RegisterPreparedHiddenDB(name string, preparer DBOpenPreparer) {
+	norm := normalizeDBNameForLookup(name)
+	RegisterHiddenDB(norm, factoryFromPreparer(preparer))
+	dbOpenPreparers[norm] = preparer
+}
+
+func prepareDBOpen(name, dir string, factory DBFactory) (DBPreparedOpen, error) {
+	if factory == nil {
+		return nil, fmt.Errorf("nil DB factory for %s", name)
+	}
+	canonical := canonicalDBName(name)
+	if regFactory, hasReg := dbFactories[canonical]; hasReg && regFactory != nil &&
+		reflect.ValueOf(factory).Pointer() == reflect.ValueOf(regFactory).Pointer() {
+		if prep, ok := dbOpenPreparers[canonical]; ok && prep != nil {
+			return prep(dir)
+		}
+	}
+	return func() (kvstore.DB, error) {
+		return factory(dir)
+	}, nil
 }
 
 func RegisterAlias(alias, target string) {

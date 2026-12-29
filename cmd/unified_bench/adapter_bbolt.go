@@ -14,7 +14,7 @@ var (
 )
 
 func init() {
-	RegisterDB("bbolt", NewBbolt)
+	RegisterPreparedDB("bbolt", prepareBboltOpen)
 }
 
 type BboltWrapper struct {
@@ -22,9 +22,20 @@ type BboltWrapper struct {
 	bucket []byte
 }
 
+func prepareBboltOpen(dir string) (DBPreparedOpen, error) {
+	noSync := *bboltNoSync
+	return func() (kvstore.DB, error) {
+		return openBboltWithOptions(dir, noSync)
+	}, nil
+}
+
 func NewBbolt(dir string) (kvstore.DB, error) {
+	return openBboltWithOptions(dir, *bboltNoSync)
+}
+
+func openBboltWithOptions(dir string, noSync bool) (kvstore.DB, error) {
 	opts := &bbolt.Options{Timeout: 1 * time.Second}
-	if *bboltNoSync {
+	if noSync {
 		opts.NoSync = true
 	}
 	db, err := bbolt.Open(dir+"/data.db", 0600, opts)
