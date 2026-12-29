@@ -42,8 +42,11 @@ type YogaDBWrapper struct {
 	worker         bool
 	root           *YogaDBWrapper
 	gate           adapterCloseGate
-	sessOps        atomic.Int64
-	sessCloseOnce  sync.Once
+	sessMu         sync.Mutex
+	sessActive     int
+	sessClosing    bool
+	sessClosed     bool
+	sessCloseErr   error
 	readsAllowed   atomic.Bool
 	checkpointHook func()
 	onBeforeClose  func()
@@ -71,13 +74,24 @@ func (w *YogaDBWrapper) ReadsAllowed() bool {
 }
 
 func (w *YogaDBWrapper) closeCallerSessionIfIdle() error {
-	if w == nil || w.sess == nil || w.sessOps.Load() != 0 {
+	if w == nil {
 		return nil
 	}
-	var err error
-	w.sessCloseOnce.Do(func() {
+	var closeNow bool
+	w.sessMu.Lock()
+	w.sessClosing = true
+	if !w.sessClosed && w.sessActive == 0 && w.sess != nil {
+		w.sessClosed = true
+		closeNow = true
+	}
+	err := w.sessCloseErr
+	w.sessMu.Unlock()
+	if closeNow {
 		err = w.sess.Close()
-	})
+		w.sessMu.Lock()
+		w.sessCloseErr = err
+		w.sessMu.Unlock()
+	}
 	return err
 }
 
@@ -121,15 +135,38 @@ func (w *YogaDBWrapper) enterOp() error {
 	if err := w.enterGateOnly(); err != nil {
 		return err
 	}
-	w.sessOps.Add(1)
+	w.sessMu.Lock()
+	if w.sessClosing || w.sessClosed || w.sess == nil {
+		w.sessMu.Unlock()
+		w.leaveGateOnly()
+		return errYogaDBClosed
+	}
+	w.sessActive++
+	w.sessMu.Unlock()
 	return nil
 }
 
 func (w *YogaDBWrapper) leaveOp() {
-	if w != nil {
-		w.sessOps.Add(-1)
-		w.gate.leave(w.closeUnderlying)
+	if w == nil {
+		return
 	}
+	var closeNow bool
+	w.sessMu.Lock()
+	if w.sessActive > 0 {
+		w.sessActive--
+	}
+	if w.sessClosing && !w.sessClosed && w.sessActive == 0 && w.sess != nil {
+		w.sessClosed = true
+		closeNow = true
+	}
+	w.sessMu.Unlock()
+	if closeNow {
+		err := w.sess.Close()
+		w.sessMu.Lock()
+		w.sessCloseErr = err
+		w.sessMu.Unlock()
+	}
+	w.gate.leave(w.closeUnderlying)
 }
 
 // ForWorker creates a session on the shared database for the calling goroutine.

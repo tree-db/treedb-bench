@@ -45,6 +45,7 @@ type PebbleWrapper struct {
 	asyncFlushHook         func() (<-chan struct{}, error)
 	closeDBHook            func(*pebble.DB) error
 	metricsSampleHook      func(*pebble.DB) (flushesInProgress, compactionsInProgress int64)
+	checkpointDeadlineHook func(deadline time.Time, budget time.Duration)
 }
 
 func NewPebble(dir string) (kvstore.DB, error) {
@@ -368,10 +369,13 @@ func (p *PebbleWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 		return err
 	}
 	defer p.leaveOp()
-	if timeout <= 0 || timeout > defaultPebbleCheckpointTimeout {
+	if timeout <= 0 {
 		timeout = defaultPebbleCheckpointTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	if p.checkpointDeadlineHook != nil {
+		p.checkpointDeadlineHook(deadline, timeout)
+	}
 	if err := flushPebbleUntilDeadline(deadline, timeout, "checkpoint", p.startTrackedAsyncFlush); err != nil {
 		return err
 	}
@@ -415,6 +419,9 @@ func (p *PebbleWrapper) SettleBackgroundWork(timeout time.Duration) error {
 		timeout = defaultPebbleCheckpointTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	if p.checkpointDeadlineHook != nil {
+		p.checkpointDeadlineHook(deadline, timeout)
+	}
 	if err := flushPebbleUntilDeadline(deadline, timeout, "pre-settle", p.startTrackedAsyncFlush); err != nil {
 		return err
 	}
@@ -533,6 +540,9 @@ func (p *PebbleWrapper) waitCompactions(timeout time.Duration) error {
 		timeout = defaultPebbleCheckpointTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	if p.checkpointDeadlineHook != nil {
+		p.checkpointDeadlineHook(deadline, timeout)
+	}
 	return waitForPebbleIdleUntilDeadlineErrWithClock(
 		deadline,
 		timeout,

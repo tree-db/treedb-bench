@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tree-db/treedb-bench/kvstore"
@@ -88,5 +89,43 @@ func TestQuicksilverRealisticLMDB(t *testing.T) {
 	}
 	if r.VerifiedKeys != c.Keys-r.Mutations.Deletes+r.Mutations.Inserts || r.Config.CommitMode != "ordinary" {
 		t.Fatalf("incomplete native proof: %+v", r)
+	}
+}
+
+func TestLMDBBatchConcurrentCloseDuringCommitAndDoubleClose(t *testing.T) {
+	for iter := 0; iter < 16; iter++ {
+		raw, err := NewLMDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewLMDB: %v", err)
+		}
+		w := raw.(*LMDBWrapper)
+		b, err := w.NewBatch()
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewBatch: %v", err)
+		}
+		if err := b.Set([]byte("k1"), []byte("v1")); err != nil {
+			_ = b.Close()
+			_ = w.Close()
+			t.Fatalf("batch Set: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = b.Commit()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = b.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = b.Close()
+		}()
+		wg.Wait()
+		if err := w.Close(); err != nil {
+			t.Fatalf("LMDB Close: %v", err)
+		}
 	}
 }

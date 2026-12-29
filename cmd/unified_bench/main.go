@@ -2876,6 +2876,32 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	return errors.Join(err, guard.Checkpoint())
 }
 
+func runDBCloseWithGuard(db kvstore.DB, guard *benchGuard) error {
+	if db == nil {
+		return nil
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return db.Close()
+	}
+	if err := guard.Checkpoint(); err != nil {
+		if !guard.deadline.IsZero() {
+			return errors.Join(err, closeDBWrapperBounded(db.Name(), db, defaultTimedOutWorkerCloseWait))
+		}
+		return err
+	}
+	var err error
+	if !guard.deadline.IsZero() {
+		remaining := guard.deadline.Sub(guard.now())
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		err = closeDBWrapperBounded(db.Name(), db, remaining)
+	} else {
+		err = db.Close()
+	}
+	return errors.Join(err, guard.Checkpoint())
+}
+
 const defaultTimedOutWorkerCloseWait = 50 * time.Millisecond
 
 func closeWorkerDB(worker kvstore.DB, guard *benchGuard) error {
@@ -3019,6 +3045,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	type TestFunc func(db kvstore.DB, rng *rand.Rand) (float64, error)
 
 	guard := newBenchGuard(cfg)
+	for _, owner := range usageOwners {
+		owner.guard = guard
+	}
 	checkpointDurations := make(map[string]map[string]time.Duration)
 	checkpointSettleDurations := make(map[string]map[string]time.Duration)
 	checkpointTreeDBStats := make(map[string]map[string]map[string]string)
@@ -5808,22 +5837,26 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	liveTbl := newLiveTable(os.Stderr, instances, finalTestOrder, displayNames)
 
 	dirtySinceCheckpoint := make([]bool, len(instances))
-	for i := range dirtySinceCheckpoint {
-		dirtySinceCheckpoint[i] = true
-	}
 	unsettledBackgroundSinceTest := make([]bool, len(instances))
+	if needsEncodedPreload {
+		for i := range instances {
+			dirtySinceCheckpoint[i] = true
+			unsettledBackgroundSinceTest[i] = true
+		}
+	}
 
-	for testIdx, testName := range finalTestOrder {
+	for _, testName := range finalTestOrder {
 		fn := testFuncs[testName]
 		seed := testSeed(cfg.SeedUsed, testName)
 
 		if cfg.SettleBeforeScans && !settledBeforeScans && isSettleBeforeScanTest(testName) {
 			fmt.Fprintf(os.Stderr, "Settling DBs (Close/Open) before %s...\n", testName)
-			if err := settleBenchInstances(instances, usageOwners); err != nil {
+			if err := settleBenchInstancesWithGuard(instances, usageOwners, guard); err != nil {
 				return BenchRun{}, err
 			}
 			for i := range unsettledBackgroundSinceTest {
 				unsettledBackgroundSinceTest[i] = false
+				dirtySinceCheckpoint[i] = false
 			}
 			settledBeforeScans = true
 		}
@@ -5946,10 +5979,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 
-		if testName == "batch_write_steady" && testIdx > 0 {
+		if testName == "batch_write_steady" {
 			// batch_write_steady includes cp.Checkpoint() inside its timed window and
-			// divides cfg.Keys by elapsed. When prior tests ran without
-			// -checkpoint-between-tests, or when a between-test checkpoint was
+			// divides cfg.Keys by elapsed. When prior tests or preload writes ran
+			// without -checkpoint-between-tests, or when a between-test checkpoint was
 			// flush-only (-pebble-checkpoint-wait-compactions=false), settle prior
 			// background work in place before starting batch_write_steady's timer.
 			for instIdx, inst := range instances {
@@ -5991,8 +6024,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err := guard.Checkpoint(); err != nil {
 				return BenchRun{}, err
 			}
-			dirtySinceCheckpoint[instIdx] = true
-			unsettledBackgroundSinceTest[instIdx] = true
+			if !isReadOnlyBenchTest(testName) {
+				dirtySinceCheckpoint[instIdx] = true
+				unsettledBackgroundSinceTest[instIdx] = true
+			}
 			if testName == "batch_delete_range" {
 				if err := prepareBatchDeleteRange(inst.Wrapper); err != nil {
 					return BenchRun{}, fmt.Errorf("prepare %s on %s: %w", testName, inst.Name, err)
@@ -6401,7 +6436,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 		}
-		if err := usageOwners[i].close(); err != nil {
+		if err := usageOwners[i].closeWithGuard(guard); err != nil {
 			return BenchRun{}, err
 		}
 		if hasStatsProvider && isTreeDBInstance(inst) {
@@ -9529,6 +9564,20 @@ func isSettleBeforeScanTest(testName string) bool {
 	}
 }
 
+func isReadOnlyBenchTest(testName string) bool {
+	switch testName {
+	case "fragmentation_report_pre", "fragmentation_report_post",
+		"full_scan", "full_scan2",
+		"prefix_scan", "prefix_scan_keys_only", "prefix_scan2",
+		"random_read", "random_read_mixed", "random_read_low_hit", "random_read_miss",
+		"random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch",
+		"dataset_read_random":
+		return true
+	default:
+		return false
+	}
+}
+
 type postCloseTreeDBRewriteHandle interface {
 	CompactStorage(ctx context.Context, opts treedb.CompactStorageOptions) (treedb.CompactStorageStats, error)
 	Close() error
@@ -9567,6 +9616,10 @@ func runPostCloseTreeDBCompactStorage(
 }
 
 func settleBenchInstances(instances []*DBInstance, owners []*processUsageDBOwner) error {
+	return settleBenchInstancesWithGuard(instances, owners, nil)
+}
+
+func settleBenchInstancesWithGuard(instances []*DBInstance, owners []*processUsageDBOwner, guard *benchGuard) error {
 	for i, inst := range instances {
 		if inst == nil || inst.Wrapper == nil {
 			continue
@@ -9576,14 +9629,17 @@ func settleBenchInstances(instances []*DBInstance, owners []*processUsageDBOwner
 			owner = owners[i]
 		}
 		if owner != nil {
-			if err := owner.closeForReopen(); err != nil {
+			if err := owner.closeForReopenWithGuard(guard); err != nil {
 				return fmt.Errorf("settle/close %s: %w", inst.Name, err)
 			}
 		} else {
-			if err := inst.Wrapper.Close(); err != nil {
+			if err := runDBCloseWithGuard(inst.Wrapper, guard); err != nil {
 				return fmt.Errorf("settle/close %s: %w", inst.Name, err)
 			}
 			inst.Wrapper = nil
+		}
+		if err := guard.Checkpoint(); err != nil {
+			return err
 		}
 		factory, err := GetDBFactory(inst.Name)
 		if err != nil {

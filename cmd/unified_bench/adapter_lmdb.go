@@ -471,17 +471,16 @@ func (b *LMDBBatch) CommitSync() error {
 }
 func (b *LMDBBatch) Close() error {
 	b.mu.Lock()
-	if !b.finished && b.txn != nil {
-		b.finished = true
-		txn := b.txn
-		b.txn = nil
+	if b.finished || b.txn == nil {
 		b.mu.Unlock()
-		txn.Abort()
-		b.releaseSlot()
 		return nil
 	}
+	b.finished = true
+	txn := b.txn
+	b.txn = nil
 	b.mu.Unlock()
-	b.releaseSlot()
+	defer b.releaseSlot()
+	txn.Abort()
 	return nil
 }
 

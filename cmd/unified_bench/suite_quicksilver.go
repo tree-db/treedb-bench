@@ -829,16 +829,18 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	defer func() {
 		if db != nil {
 			if err != nil {
-				if bc, ok := db.(boundedCloser); ok {
-					budget := defaultOwnerBoundedCloseTimeout
-					if guard != nil && guard.Checkpoint() != nil {
+				budget := defaultOwnerBoundedCloseTimeout
+				if guard != nil && !guard.deadline.IsZero() {
+					if rem := guard.deadline.Sub(guard.now()); rem <= 0 {
 						budget = defaultTimedOutWorkerCloseWait
+					} else if rem < budget {
+						budget = rem
 					}
-					err = errors.Join(err, bc.CloseWithTimeout(budget))
-					return
 				}
+				err = errors.Join(err, closeDBWrapperBounded(engine, db, budget))
+				return
 			}
-			err = errors.Join(err, db.Close())
+			err = errors.Join(err, runDBCloseWithGuard(db, guard))
 		}
 	}()
 	if _, ok := db.(kvstore.Batcher); !ok {
@@ -897,7 +899,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		}
 		res.InitialCheckpointMS = float64(elapsed) / float64(time.Millisecond)
 		res.InitialStats = quicksilverStats(db)
-		if err = db.Close(); err != nil {
+		if err = runDBCloseWithGuard(db, guard); err != nil {
 			db = nil
 			return
 		}
@@ -1041,7 +1043,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	}
 	res.FinalCheckpointMS = float64(elapsed) / float64(time.Millisecond)
 	res.FinalStats = quicksilverStats(db)
-	if err = db.Close(); err != nil {
+	if err = runDBCloseWithGuard(db, guard); err != nil {
 		db = nil
 		return
 	}
@@ -1068,7 +1070,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	if err = quicksilverChurn(db, c, &res, guard); err != nil {
 		return
 	}
-	err = db.Close()
+	err = runDBCloseWithGuard(db, guard)
 	db = nil
 	if err != nil {
 		return
@@ -1121,13 +1123,14 @@ func verifyQuicksilverRetained(cfg BenchConfig, c quicksilverConfig, names []str
 	if err != nil {
 		return "", err
 	}
+	guard := newBenchGuard(cfg)
 	db, err := open(cfg.QuicksilverVerifyDir)
 	if err != nil {
 		return "", err
 	}
-	defer func() { err = errors.Join(err, db.Close()) }()
+	defer func() { err = errors.Join(err, runDBCloseWithGuard(db, guard)) }()
 	report := quicksilverVerificationResult{VerificationOnly: true, Engine: names[0], DataDir: cfg.QuicksilverVerifyDir, Config: c}
-	report.VerifiedKeys, report.VerifiedMisses, err = quicksilverVerify(db, c, quicksilverUpdateStride(c.Keys), newBenchGuard(cfg))
+	report.VerifiedKeys, report.VerifiedMisses, err = quicksilverVerify(db, c, quicksilverUpdateStride(c.Keys), guard)
 	if err != nil {
 		return "", err
 	}

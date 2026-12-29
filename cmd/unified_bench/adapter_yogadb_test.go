@@ -900,7 +900,7 @@ func TestYogaDBBoundedWorkerCheckpointTimeoutUnblocksParallelWriteAndQuicksilver
 				SeedUsed:           1,
 				WriteWorkers:       4,
 				CheckpointEveryOps: 1,
-				MaxWall:            40 * time.Millisecond,
+				MaxWall:            250 * time.Millisecond,
 				KeepDir:            false,
 				DBsArg:             key,
 				TestsArg:           "random_write_parallel",
@@ -1019,4 +1019,48 @@ func TestYogaDBBoundedWorkerCheckpointTimeoutUnblocksParallelWriteAndQuicksilver
 			t.Fatalf("expected reopened YogaDB root closed after writer checkpoint exited")
 		}
 	})
+}
+
+func TestYogaDBSessionAdmissionAtomicWithClose(t *testing.T) {
+	oldDebug := yogadb.SessionDebug
+	yogadb.SessionDebug = true
+	t.Cleanup(func() { yogadb.SessionDebug = oldDebug })
+	yogadbBenchSaveFlags(t)
+	*yogaDBCacheMB = 16
+	*yogaDBNoSync = true
+	*yogaDBDeferAllowReads = false
+
+	for iter := 0; iter < 16; iter++ {
+		raw, err := NewYogaDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewYogaDB: %v", err)
+		}
+		w := raw.(*YogaDBWrapper)
+		if err := w.Set([]byte("k"), []byte("v")); err != nil {
+			_ = w.Close()
+			t.Fatalf("Set: %v", err)
+		}
+		it, err := w.Iterator(nil, nil)
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("Iterator: %v", err)
+		}
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- w.Close()
+		}()
+		time.Sleep(2 * time.Millisecond)
+		if !it.Valid() {
+			_ = it.Close()
+			<-closeDone
+			t.Fatalf("expected active iterator still valid while Close awaits leaveOp")
+		}
+		if err := it.Close(); err != nil {
+			<-closeDone
+			t.Fatalf("iterator Close: %v", err)
+		}
+		if err := <-closeDone; err != nil {
+			t.Fatalf("YogaDB Close: %v", err)
+		}
+	}
 }

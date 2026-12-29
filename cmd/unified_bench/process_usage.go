@@ -359,6 +359,7 @@ func validateProcessUsageOutputPath(path string, cfg BenchConfig, dbName string)
 // its directory is retained because release of the DB's resources is unproved.
 type processUsageDBOwner struct {
 	instance        *DBInstance
+	guard           *benchGuard
 	closeAttempted  bool
 	closeOK         bool
 	removeAttempted bool
@@ -376,15 +377,87 @@ func init() {
 	ownerBoundedCloseTimeoutNs.Store(int64(defaultOwnerBoundedCloseTimeout))
 }
 
+func closeDBWrapperBounded(label string, wrapper kvstore.DB, timeout time.Duration) error {
+	if wrapper == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = time.Nanosecond
+	}
+	if bc, ok := wrapper.(boundedCloser); ok {
+		return bc.CloseWithTimeout(timeout)
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- wrapper.Close()
+	}()
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case err := <-doneCh:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("%s close timed out after %s", label, timeout)
+	}
+}
+
 func (o *processUsageDBOwner) close() error {
-	return o.closeWithMode(false)
+	return o.closeWithGuard(nil)
+}
+
+func (o *processUsageDBOwner) closeWithGuard(guard *benchGuard) error {
+	if o == nil || o.closeAttempted {
+		return nil
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return o.closeWithMode(false, 0, time.Time{}, nil)
+	}
+	if guard.deadline.IsZero() {
+		if err := guard.Checkpoint(); err != nil {
+			return err
+		}
+		err := o.closeWithMode(false, 0, time.Time{}, nil)
+		return errors.Join(err, guard.Checkpoint())
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return err
+	}
+	rem := guard.deadline.Sub(guard.now())
+	if rem <= 0 {
+		return guard.Checkpoint()
+	}
+	err := o.closeWithMode(true, rem, guard.deadline, guardNowFn(guard))
+	if err != nil {
+		return errors.Join(err, guard.Checkpoint())
+	}
+	return guard.Checkpoint()
 }
 
 func (o *processUsageDBOwner) closeBoundedForCleanup() error {
-	return o.closeWithMode(true)
+	var budget time.Duration
+	var deadline time.Time
+	var nowFn func() time.Time
+	if o != nil && o.guard != nil && !o.guard.deadline.IsZero() {
+		nowFn = guardNowFn(o.guard)
+		rem := o.guard.deadline.Sub(nowFn())
+		if rem <= 0 {
+			budget = defaultTimedOutWorkerCloseWait
+		} else {
+			budget = rem
+			deadline = o.guard.deadline
+		}
+	}
+	return o.closeWithMode(true, budget, deadline, nowFn)
 }
 
-func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
+func (o *processUsageDBOwner) closeWithMode(bounded bool, explicitBudget time.Duration, deadline time.Time, nowFn func() time.Time) error {
 	if o == nil || o.closeAttempted {
 		return nil
 	}
@@ -401,14 +474,20 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
 	}
 	var err error
 	if bounded {
+		if nowFn == nil {
+			nowFn = time.Now
+		}
 		waitBudget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
 		if waitBudget <= 0 {
 			waitBudget = defaultOwnerBoundedCloseTimeout
 		}
+		if explicitBudget > 0 && (explicitBudget < waitBudget || !deadline.IsZero()) {
+			waitBudget = explicitBudget
+		}
 		if o.instance.fallbackCloseWaitBudget > 0 {
 			waitBudget = o.instance.fallbackCloseWaitBudget
 		}
-		waitStart := time.Now()
+		waitStart := nowFn()
 		waited, waitErr := o.instance.waitFallbackWorkersForClose(waitBudget, true)
 		if waitErr != nil {
 			inst := o.instance
@@ -419,17 +498,18 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
 			return fmt.Errorf("close %s: %w", o.instance.Name, waitErr)
 		}
 		rem := waitBudget
-		if waited {
-			rem = waitBudget - time.Since(waitStart)
+		if !deadline.IsZero() {
+			rem = deadline.Sub(nowFn())
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
+		} else if waited {
+			rem = waitBudget - nowFn().Sub(waitStart)
 			if rem <= 0 {
 				rem = time.Nanosecond
 			}
 		}
-		if bc, ok := wrapper.(boundedCloser); ok {
-			err = bc.CloseWithTimeout(rem)
-		} else {
-			err = wrapper.Close()
-		}
+		err = closeDBWrapperBounded(o.instance.Name, wrapper, rem)
 	} else {
 		_, _ = o.instance.waitFallbackWorkersForClose(0, false)
 		err = wrapper.Close()
@@ -442,7 +522,11 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
 }
 
 func (o *processUsageDBOwner) closeForReopen() error {
-	if err := o.close(); err != nil {
+	return o.closeForReopenWithGuard(nil)
+}
+
+func (o *processUsageDBOwner) closeForReopenWithGuard(guard *benchGuard) error {
+	if err := o.closeWithGuard(guard); err != nil {
 		return err
 	}
 	if o != nil && o.instance != nil {

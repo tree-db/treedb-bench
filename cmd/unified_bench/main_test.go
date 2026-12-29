@@ -6140,18 +6140,22 @@ func TestMaxWallGuardedCheckpointsSupportBadgerPeriodicSteadyAndQuicksilver(t *t
 			t.Fatalf("NewBadger for quicksilverCheckpoint: %v", err)
 		}
 		defer func() { _ = badgerQS.Close() }()
-		yogaQS, err := NewYogaDB(t.TempDir())
-		if err != nil {
-			t.Fatalf("NewYogaDB for quicksilverCheckpoint: %v", err)
-		}
-		defer func() { _ = yogaQS.Close() }()
 		benchCfg := BenchConfig{MaxWall: 30 * time.Second}
 		qsGuard := newBenchGuard(benchCfg)
 		if _, err := quicksilverCheckpoint(badgerQS, benchCfg, qsGuard, "badger", "quicksilver_initial"); err != nil {
 			t.Fatalf("quicksilverCheckpoint(badger, -max-wall): %v", err)
 		}
-		if _, err := quicksilverCheckpoint(yogaQS, benchCfg, qsGuard, "yogadb", "quicksilver_initial"); err != nil {
-			t.Fatalf("quicksilverCheckpoint(yogadb, -max-wall): %v", err)
+		if yogaFactory, yogaErr := GetDBFactory("yogadb"); yogaErr == nil {
+			yogaQS, err := yogaFactory(t.TempDir())
+			if err != nil {
+				t.Fatalf("yogaFactory for quicksilverCheckpoint: %v", err)
+			}
+			defer func() { _ = yogaQS.Close() }()
+			if _, err := quicksilverCheckpoint(yogaQS, benchCfg, qsGuard, "yogadb", "quicksilver_initial"); err != nil {
+				t.Fatalf("quicksilverCheckpoint(yogadb, -max-wall): %v", err)
+			}
+		} else if runtime.GOOS != "windows" {
+			t.Fatalf("GetDBFactory(yogadb): %v", yogaErr)
 		}
 		qsCfg := quicksilverRealisticSmokeConfig()
 		qsCfg.Keys = 16
@@ -6372,6 +6376,179 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 		)
 		if err == nil || !strings.Contains(err.Error(), "rocksdb settle timed out") {
 			t.Fatalf("expected rocksdb settle timeout when compaction stays pending, got %v", err)
+		}
+	})
+}
+
+type stallingCloseBenchMock struct {
+	steadyBackgroundSettlerDB
+	blockClose   bool
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+	enterOnce    sync.Once
+}
+
+func (s *stallingCloseBenchMock) Close() error {
+	if s.blockClose {
+		s.enterOnce.Do(func() { close(s.closeEntered) })
+		<-s.releaseClose
+	}
+	return nil
+}
+
+func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
+	t.Run("pebble_checkpoint_with_timeout_honors_budgets_above_two_minutes", func(t *testing.T) {
+		origWait := *pebbleCheckpointWaitCompactions
+		*pebbleCheckpointWaitCompactions = true
+		t.Cleanup(func() { *pebbleCheckpointWaitCompactions = origWait })
+
+		raw, err := NewPebble(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewPebble: %v", err)
+		}
+		p := raw.(*PebbleWrapper)
+		defer func() { _ = p.Close() }()
+
+		var observedBudget, observedRemaining time.Duration
+		p.checkpointDeadlineHook = func(deadline time.Time, budget time.Duration) {
+			observedBudget = budget
+			observedRemaining = time.Until(deadline)
+		}
+		if err := p.CheckpointWithTimeout(5 * time.Minute); err != nil {
+			t.Fatalf("CheckpointWithTimeout(5m): %v", err)
+		}
+		if observedBudget != 5*time.Minute || observedRemaining < 4*time.Minute {
+			t.Fatalf("CheckpointWithTimeout(5m) budget=%s remaining=%s, want 5m / >4m", observedBudget, observedRemaining)
+		}
+		if err := p.CheckpointWithTimeout(0); err != nil {
+			t.Fatalf("CheckpointWithTimeout(0): %v", err)
+		}
+		if observedBudget != defaultPebbleCheckpointTimeout {
+			t.Fatalf("CheckpointWithTimeout(0) budget=%s, want default %s", observedBudget, defaultPebbleCheckpointTimeout)
+		}
+	})
+
+	t.Run("read_only_workloads_do_not_create_fake_write_backlog_and_preserve_prior_debt", func(t *testing.T) {
+		// 1. SettleBeforeScans closes/reopens before full_scan; full_scan is
+		// read-only, so batch_write_steady must NOT run a redundant pre-settle.
+		var reopened *steadyBackgroundSettlerDB
+		keySettled := fmt.Sprintf("mock_ro_settled_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, keySettled, func(_ string) (kvstore.DB, error) {
+			db := &steadyBackgroundSettlerDB{}
+			reopened = db
+			return db, nil
+		})
+		if _, err := runBenchmark(BenchConfig{
+			Keys:              16,
+			ValueSize:         16,
+			BatchSize:         8,
+			SettleBeforeScans: true,
+			DBsArg:            keySettled,
+			TestsArg:          "sequential_write,full_scan,batch_write_steady",
+			SeedUsed:          1,
+		}); err != nil {
+			t.Fatalf("runBenchmark(SettleBeforeScans=true): %v", err)
+		}
+		if reopened == nil || reopened.settleCalls != 0 {
+			t.Fatalf("SettleBeforeScans=true: reopened settleCalls=%v, want 0 after read-only full_scan", reopened.settleCalls)
+		}
+
+		// 2. Without SettleBeforeScans, full_scan must preserve sequential_write's
+		// unsettled write debt so batch_write_steady runs pre-settlement once.
+		unsettledDB := &steadyBackgroundSettlerDB{}
+		keyUnsettled := fmt.Sprintf("mock_ro_unsettled_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, keyUnsettled, func(_ string) (kvstore.DB, error) {
+			return unsettledDB, nil
+		})
+		if _, err := runBenchmark(BenchConfig{
+			Keys:              16,
+			ValueSize:         16,
+			BatchSize:         8,
+			SettleBeforeScans: false,
+			DBsArg:            keyUnsettled,
+			TestsArg:          "sequential_write,full_scan,batch_write_steady",
+			SeedUsed:          1,
+		}); err != nil {
+			t.Fatalf("runBenchmark(SettleBeforeScans=false): %v", err)
+		}
+		if unsettledDB.settleCalls != 1 {
+			t.Fatalf("SettleBeforeScans=false: settleCalls=%d, want 1 preserved across read-only full_scan", unsettledDB.settleCalls)
+		}
+	})
+
+	t.Run("max_wall_bounds_pre_reopen_and_final_close_without_reopen_or_dir_delete", func(t *testing.T) {
+		for _, preReopen := range []bool{true, false} {
+			mode := "final_close"
+			testsArg := "sequential_write"
+			if preReopen {
+				mode = "pre_reopen_close"
+				testsArg = "sequential_write,full_scan"
+			}
+			t.Run(mode, func(t *testing.T) {
+				closeEntered := make(chan struct{})
+				releaseClose := make(chan struct{})
+				var releaseOnce sync.Once
+				var openCount atomic.Int32
+				var openedDir string
+
+				key := fmt.Sprintf("mock_stalled_%s_%d", mode, time.Now().UnixNano())
+				registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+					openCount.Add(1)
+					openedDir = dir
+					return &stallingCloseBenchMock{
+						blockClose:   true,
+						closeEntered: closeEntered,
+						releaseClose: releaseClose,
+					}, nil
+				})
+				t.Cleanup(func() {
+					releaseOnce.Do(func() { close(releaseClose) })
+					if openedDir != "" {
+						_ = os.RemoveAll(openedDir)
+					}
+				})
+
+				done := make(chan error, 1)
+				go func() {
+					_, err := runBenchmark(BenchConfig{
+						Keys:              16,
+						ValueSize:         16,
+						BatchSize:         8,
+						SettleBeforeScans: preReopen,
+						MaxWall:           250 * time.Millisecond,
+						KeepDir:           false,
+						DBsArg:            key,
+						TestsArg:          testsArg,
+						SeedUsed:          1,
+					})
+					done <- err
+				}()
+
+				select {
+				case <-closeEntered:
+				case err := <-done:
+					t.Fatalf("runBenchmark exited before stalled Close entered: %v", err)
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for Close")
+				}
+
+				select {
+				case err := <-done:
+					if err == nil || (!strings.Contains(err.Error(), "close timed out") && !strings.Contains(err.Error(), "max-wall")) {
+						t.Fatalf("expected close timeout / max-wall error, got %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s hung past MaxWall on stalled Close", mode)
+				}
+
+				if got := openCount.Load(); got != 1 {
+					t.Fatalf("openCount=%d, want 1 (must not reopen after failed close)", got)
+				}
+				if _, statErr := os.Stat(openedDir); statErr != nil {
+					t.Fatalf("expected dir retained when Close timed out, statErr=%v", statErr)
+				}
+				releaseOnce.Do(func() { close(releaseClose) })
+			})
 		}
 	})
 }
