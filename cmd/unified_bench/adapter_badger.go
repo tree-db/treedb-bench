@@ -182,7 +182,7 @@ func (b *BadgerWrapper) enterOp() (*badger.DB, error) {
 
 func (b *BadgerWrapper) leaveOp() {
 	if b != nil {
-		b.gate.leave(b.closeUnderlying)
+		b.gate.leave()
 	}
 }
 
@@ -214,7 +214,7 @@ func (b *BadgerWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if b == nil || (b.db == nil && b.checkpointHook == nil) {
 		return nil
 	}
-	return b.gate.runBounded("badger", "checkpoint", timeout, errBadgerClosed, b.closeUnderlying, func() error {
+	return b.gate.runBounded("badger", "checkpoint", timeout, errBadgerClosed, func() error {
 		return b.runCheckpointUnchecked(b.db)
 	})
 }

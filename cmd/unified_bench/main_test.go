@@ -6328,7 +6328,7 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 			t.Fatalf("closeUnderlying ran %d times before reader left gate", got)
 		}
 
-		g.leave(closeFn)
+		g.leave()
 		for i := 0; i < 2; i++ {
 			select {
 			case err := <-closeDone:
@@ -6341,6 +6341,25 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 		}
 		if got := closeCalls.Load(); got != 1 {
 			t.Fatalf("closeUnderlying ran %d times, want 1", got)
+		}
+	})
+
+	t.Run("enter_and_deferred_leave_zero_allocs", func(t *testing.T) {
+		b := &BadgerWrapper{checkpointHook: func() error { return nil }}
+		runOp := func() error {
+			if _, err := b.enterOp(); err != nil {
+				return err
+			}
+			defer b.leaveOp()
+			return nil
+		}
+		allocs := testing.AllocsPerRun(1000, func() {
+			if err := runOp(); err != nil {
+				t.Fatalf("runOp: %v", err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("wrapper enterOp+defer leaveOp allocs=%v, want 0", allocs)
 		}
 	})
 

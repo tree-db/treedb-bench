@@ -113,7 +113,7 @@ func (w *YogaDBWrapper) runSessionTeardown(sess *yogadb.SessionPerGoro, ownerErr
 	w.sessGateHeld = false
 	w.sessMu.Unlock()
 	if releaseGate {
-		w.gate.leave(w.closeUnderlying)
+		w.gate.leave()
 	}
 	return err
 }
@@ -154,7 +154,7 @@ func (w *YogaDBWrapper) startSessionClose(async bool) error {
 	}
 	w.sessMu.Unlock()
 	if releaseNilSessGate {
-		w.gate.leave(w.closeUnderlying)
+		w.gate.leave()
 		return nil
 	}
 	if !claim {
@@ -210,7 +210,7 @@ func (w *YogaDBWrapper) enterGateOnly() error {
 
 func (w *YogaDBWrapper) leaveGateOnly() {
 	if w != nil {
-		w.gate.leave(w.closeUnderlying)
+		w.gate.leave()
 	}
 }
 
@@ -245,7 +245,7 @@ func (w *YogaDBWrapper) leaveOp() {
 	if shouldCloseSess {
 		_ = w.startSessionClose(false)
 	}
-	w.gate.leave(w.closeUnderlying)
+	w.gate.leave()
 }
 
 // ForWorker creates a session on the shared database for the calling goroutine.
@@ -439,7 +439,7 @@ func (w *YogaDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if hook == nil && w.root != nil {
 		hook = w.root.checkpointHook
 	}
-	return w.gate.runBounded("yogadb", "checkpoint", timeout, errYogaDBClosed, w.closeUnderlying, func() error {
+	return w.gate.runBounded("yogadb", "checkpoint", timeout, errYogaDBClosed, func() error {
 		if hook != nil {
 			hook()
 		}

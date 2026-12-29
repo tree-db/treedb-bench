@@ -91,7 +91,7 @@ func (l *LMDBWrapper) enterOp() (*lmdb.Env, error) {
 
 func (l *LMDBWrapper) leaveOp() {
 	if l != nil {
-		l.gate.leave(l.closeUnderlying)
+		l.gate.leave()
 	}
 }
 
@@ -176,7 +176,7 @@ func (l *LMDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if l == nil || l.env == nil {
 		return errLMDBClosed
 	}
-	return l.gate.runBounded("lmdb", "checkpoint", timeout, errLMDBClosed, l.closeUnderlying, func() error {
+	return l.gate.runBounded("lmdb", "checkpoint", timeout, errLMDBClosed, func() error {
 		return l.env.Sync(true)
 	})
 }

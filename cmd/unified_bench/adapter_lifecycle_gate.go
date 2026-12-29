@@ -20,6 +20,7 @@ const (
 type adapterCloseGate struct {
 	opState          atomic.Uint64
 	closeMu          sync.Mutex
+	closeFn          func() error
 	closeDoneCh      chan struct{}
 	inlineWaitCh     chan struct{}
 	underlyingRan    bool
@@ -40,13 +41,13 @@ func (g *adapterCloseGate) enter(closedErr error) error {
 	}
 }
 
-func (g *adapterCloseGate) leave(closeUnderlying func() error) {
+func (g *adapterCloseGate) leave() {
 	if g.opState.Add(^uint64(0)) == adapterGateClosingBit {
-		g.tryStartUnderlyingClose(closeUnderlying)
+		g.tryStartUnderlyingClose()
 	}
 }
 
-func (g *adapterCloseGate) tryStartUnderlyingClose(closeUnderlying func() error) {
+func (g *adapterCloseGate) tryStartUnderlyingClose() {
 	var run func()
 	g.closeMu.Lock()
 	if g.inlineWaitCh != nil {
@@ -59,10 +60,11 @@ func (g *adapterCloseGate) tryStartUnderlyingClose(closeUnderlying func() error)
 	if !g.underlyingRan && g.closeDoneCh != nil {
 		g.underlyingRan = true
 		doneCh := g.closeDoneCh
+		closeFn := g.closeFn
 		run = func() {
 			var err error
-			if closeUnderlying != nil {
-				err = closeUnderlying()
+			if closeFn != nil {
+				err = closeFn()
 			}
 			g.closeMu.Lock()
 			g.finalCloseErr = err
@@ -96,6 +98,7 @@ func (g *adapterCloseGate) startCloseOnce(closeUnderlying func() error) chan str
 		return doneCh
 	}
 	doneCh := make(chan struct{})
+	g.closeFn = closeUnderlying
 	g.closeDoneCh = doneCh
 	g.closeMu.Unlock()
 
@@ -103,13 +106,13 @@ func (g *adapterCloseGate) startCloseOnce(closeUnderlying func() error) chan str
 		cur := g.opState.Load()
 		if cur&adapterGateClosingBit != 0 {
 			if cur == adapterGateClosingBit {
-				g.tryStartUnderlyingClose(closeUnderlying)
+				g.tryStartUnderlyingClose()
 			}
 			break
 		}
 		if g.opState.CompareAndSwap(cur, cur|adapterGateClosingBit) {
 			if cur == 0 {
-				g.tryStartUnderlyingClose(closeUnderlying)
+				g.tryStartUnderlyingClose()
 			}
 			break
 		}
@@ -251,7 +254,6 @@ func (g *adapterCloseGate) runBounded(
 	label, opName string,
 	timeout time.Duration,
 	closedErr error,
-	closeUnderlying func() error,
 	fn func() error,
 ) error {
 	if timeout <= 0 {
@@ -274,12 +276,12 @@ func (g *adapterCloseGate) runBounded(
 		released := false
 		defer func() {
 			if !released {
-				g.leave(closeUnderlying)
+				g.leave()
 			}
 		}()
 		err := fn()
 		released = true
-		g.leave(closeUnderlying)
+		g.leave()
 		resCh <- err
 	}()
 	select {

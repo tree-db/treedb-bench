@@ -154,7 +154,7 @@ func (d *treeDBBackendAdapter) enterOp() (*treedbdb.DB, error) {
 
 func (d *treeDBBackendAdapter) leaveOp() {
 	if d != nil {
-		d.gate.leave(d.closeUnderlying)
+		d.gate.leave()
 	}
 }
 
@@ -212,7 +212,7 @@ func (s *treeDBBackendSnapshot) Get(key []byte) ([]byte, error) {
 	if err := s.gate.enter(treedbdb.ErrClosed); err != nil {
 		return nil, err
 	}
-	defer s.gate.leave(s.closeUnderlying)
+	defer s.gate.leave()
 	if s.snap == nil {
 		return nil, treedbdb.ErrClosed
 	}
@@ -226,7 +226,7 @@ func (s *treeDBBackendSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
 	if err := s.gate.enter(treedbdb.ErrClosed); err != nil {
 		return dst, err
 	}
-	defer s.gate.leave(s.closeUnderlying)
+	defer s.gate.leave()
 	if s.snap == nil {
 		return dst, treedbdb.ErrClosed
 	}
@@ -335,7 +335,7 @@ func (d *treeDBBackendAdapter) CheckpointWithTimeout(timeout time.Duration) erro
 	if d == nil {
 		return nil
 	}
-	return d.gate.runBounded("treedb backend", "checkpoint", timeout, treedbdb.ErrClosed, d.closeUnderlying, func() error {
+	return d.gate.runBounded("treedb backend", "checkpoint", timeout, treedbdb.ErrClosed, func() error {
 		d.mu.RLock()
 		db := d.db
 		closed := d.closed

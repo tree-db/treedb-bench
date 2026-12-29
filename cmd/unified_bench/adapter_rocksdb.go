@@ -104,7 +104,7 @@ func (r *RocksDBWrapper) enterOp() error {
 
 func (r *RocksDBWrapper) leaveOp() {
 	if r != nil {
-		r.gate.leave(r.closeUnderlying)
+		r.gate.leave()
 	}
 }
 
@@ -203,7 +203,7 @@ func (r *RocksDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if r == nil || r.db == nil {
 		return kvstore.ErrUnsupported
 	}
-	return r.gate.runBounded("rocksdb", "checkpoint", timeout, kvstore.ErrUnsupported, r.closeUnderlying, r.runCheckpointUnchecked)
+	return r.gate.runBounded("rocksdb", "checkpoint", timeout, kvstore.ErrUnsupported, r.runCheckpointUnchecked)
 }
 
 // CheckpointSettlesBackgroundWork reports false because RocksDB's Checkpoint()
@@ -236,7 +236,7 @@ func (r *RocksDBWrapper) SettleBackgroundWork(timeout time.Duration) error {
 	timeout = checkpointSettleTimeoutOrDefault(timeout)
 	cancelCh := make(chan struct{})
 	defer close(cancelCh)
-	return r.gate.runBounded("rocksdb", "settle", timeout, kvstore.ErrUnsupported, r.closeUnderlying, func() error {
+	return r.gate.runBounded("rocksdb", "settle", timeout, kvstore.ErrUnsupported, func() error {
 		deadline := time.Now().Add(timeout)
 		if err := r.runCheckpointUnchecked(); err != nil {
 			return err
@@ -309,7 +309,7 @@ func (s *rocksDBSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
 	if err := s.gate.enter(kvstore.ErrUnsupported); err != nil {
 		return nil, err
 	}
-	defer s.gate.leave(s.closeUnderlying)
+	defer s.gate.leave()
 	if s.owner == nil || s.ro == nil {
 		return nil, kvstore.ErrUnsupported
 	}
