@@ -109,8 +109,8 @@ func (p *PebbleWrapper) Checkpoint() error {
 }
 
 // SettleBackgroundWork flushes Pebble memtables and waits for all in-progress
-// flushes and compactions to drain regardless of -pebble-checkpoint-wait-compactions,
-// isolating subsequent steady-state benchmarks from prior uncheckpointed work.
+// flushes and compactions to drain within a single shared timeout budget,
+// regardless of -pebble-checkpoint-wait-compactions.
 func (p *PebbleWrapper) SettleBackgroundWork(timeout time.Duration) error {
 	if p == nil || p.db == nil {
 		return nil
@@ -118,10 +118,69 @@ func (p *PebbleWrapper) SettleBackgroundWork(timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	if err := p.db.Flush(); err != nil {
+	return settlePebbleBackgroundWorkWithHooks(
+		timeout,
+		pebbleIdleBusyFallbackPoll,
+		pebbleIdleConfirmRecheckDelay,
+		p.idleNotifyCh,
+		func() (<-chan struct{}, error) {
+			return p.db.AsyncFlush()
+		},
+		func() (int64, int64) {
+			m := p.db.Metrics()
+			return m.Flush.NumInProgress, m.Compact.NumInProgress
+		},
+		nil,
+		nil,
+	)
+}
+
+func settlePebbleBackgroundWorkWithHooks(
+	timeout, busyPollInterval, idleConfirmDelay time.Duration,
+	notify <-chan struct{},
+	startAsyncFlush func() (<-chan struct{}, error),
+	sample func() (flushesInProgress, compactionsInProgress int64),
+	sleepFn func(time.Duration),
+	onWaitNotify func(),
+) error {
+	deadline := time.Now().Add(timeout)
+	flushDone, err := startAsyncFlush()
+	if err != nil {
 		return err
 	}
-	return p.waitCompactions(timeout)
+	if flushDone != nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			select {
+			case <-flushDone:
+			default:
+				return fmt.Errorf("pebble pre-settle flush timed out after %s", timeout)
+			}
+		} else {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-flushDone:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-timer.C:
+				return fmt.Errorf("pebble pre-settle flush timed out after %s", timeout)
+			}
+		}
+	}
+	return waitForPebbleIdleUntilDeadline(
+		deadline,
+		timeout,
+		busyPollInterval,
+		idleConfirmDelay,
+		notify,
+		sample,
+		sleepFn,
+		onWaitNotify,
+	)
 }
 
 const (
@@ -164,10 +223,29 @@ func waitForPebbleIdleWithHooks(
 	sleepFn func(time.Duration),
 	onWaitNotify func(),
 ) error {
+	return waitForPebbleIdleUntilDeadline(
+		time.Now().Add(timeout),
+		timeout,
+		busyPollInterval,
+		idleConfirmDelay,
+		notify,
+		sample,
+		sleepFn,
+		onWaitNotify,
+	)
+}
+
+func waitForPebbleIdleUntilDeadline(
+	deadline time.Time,
+	timeout, busyPollInterval, idleConfirmDelay time.Duration,
+	notify <-chan struct{},
+	sample func() (flushesInProgress, compactionsInProgress int64),
+	sleepFn func(time.Duration),
+	onWaitNotify func(),
+) error {
 	if sleepFn == nil {
 		sleepFn = time.Sleep
 	}
-	deadline := time.Now().Add(timeout)
 	idleStreak := 0
 	var lastFlushes, lastCompactions int64
 	for {

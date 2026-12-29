@@ -152,3 +152,29 @@ func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
 		t.Fatalf("slept = %v, want single idle confirm delay [%s]", slept, pebbleIdleConfirmRecheckDelay)
 	}
 }
+
+func TestSettlePebbleBackgroundWorkAppliesDeadlineToAsyncFlush(t *testing.T) {
+	neverFlush := make(chan struct{})
+	sampled := false
+	err := settlePebbleBackgroundWorkWithHooks(
+		5*time.Millisecond,
+		time.Millisecond,
+		pebbleIdleConfirmRecheckDelay,
+		nil,
+		func() (<-chan struct{}, error) {
+			return neverFlush, nil
+		},
+		func() (int64, int64) {
+			sampled = true
+			return 0, 0
+		},
+		nil,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "flush timed out") {
+		t.Fatalf("expected flush timeout error, got %v", err)
+	}
+	if sampled {
+		t.Fatalf("idle sampling should not run after flush deadline expires")
+	}
+}

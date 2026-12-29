@@ -205,6 +205,7 @@ type BenchConfig struct {
 
 	MaxWall  time.Duration
 	MaxRSSMB int
+	guardNow func() time.Time
 
 	CheckpointBetweenTests          bool
 	CheckpointSettleBeforeTests     map[string]struct{}
@@ -2508,18 +2509,31 @@ func runSweep(baseCfg BenchConfig, keyCounts []int) ([]BenchRun, error) {
 type benchGuard struct {
 	maxWall  time.Duration
 	deadline time.Time
+	nowFn    func() time.Time
 
 	maxRSSMB    int
 	maxRSSBytes uint64
 }
 
+func (g *benchGuard) now() time.Time {
+	if g != nil && g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
+}
+
 func newBenchGuard(cfg BenchConfig) *benchGuard {
+	nowFn := cfg.guardNow
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	g := &benchGuard{
 		maxWall:  cfg.MaxWall,
+		nowFn:    nowFn,
 		maxRSSMB: cfg.MaxRSSMB,
 	}
 	if cfg.MaxWall > 0 {
-		g.deadline = time.Now().Add(cfg.MaxWall)
+		g.deadline = g.now().Add(cfg.MaxWall)
 	}
 	if cfg.MaxRSSMB > 0 {
 		g.maxRSSBytes = uint64(cfg.MaxRSSMB) * 1024 * 1024
@@ -2531,7 +2545,7 @@ func (g *benchGuard) Checkpoint() error {
 	if g == nil {
 		return nil
 	}
-	if !g.deadline.IsZero() && time.Now().After(g.deadline) {
+	if !g.deadline.IsZero() && g.now().After(g.deadline) {
 		return fmt.Errorf("guard: max-wall exceeded (%s)", g.maxWall)
 	}
 	if g.maxRSSBytes > 0 {
@@ -2793,16 +2807,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 	// Initialize DBs
 	instances := make([]*DBInstance, 0)
-	// Only the selected diagnostic adds cleanup to original early-return paths.
-	// Owners track the actual instance, not an interface value or a global key.
+	// Track ownership for every opened DB so early error returns close still-open
+	// adapters once and remove temporary directories (unless KeepDir or Close failed)
+	// without masking the primary error or double-closing after normal shutdown.
 	var usageOwners []*processUsageDBOwner
-	if usage != nil {
-		defer func() {
-			for _, owner := range usageOwners {
-				resultErr = errors.Join(resultErr, owner.cleanup(cfg.KeepDir))
-			}
-		}()
-	}
+	defer func() {
+		for _, owner := range usageOwners {
+			resultErr = errors.Join(resultErr, owner.cleanup(cfg.KeepDir))
+		}
+	}()
 
 	for _, name := range dbNames {
 		factory, err := GetDBFactory(name)
@@ -2817,18 +2830,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 		db, err := factory(dir)
 		if err != nil {
-			if usage != nil {
-				return BenchRun{}, errors.Join(fmt.Errorf("init %s: %w", name, err), os.RemoveAll(dir))
-			}
-			_ = os.RemoveAll(dir)
-			return BenchRun{}, fmt.Errorf("init %s: %w", name, err)
+			return BenchRun{}, errors.Join(fmt.Errorf("init %s: %w", name, err), os.RemoveAll(dir))
 		}
 		vlogCompressionMode, vlogCompressionModeSet := selectedTreeDBVlogCompressionMode(name)
 		instances = append(instances, &DBInstance{Name: name, Wrapper: db, Dir: dir, TreeDBVlogCompressionMode: vlogCompressionMode, TreeDBVlogCompressionModeSet: vlogCompressionModeSet})
-		if usage != nil {
-			usageOwners = append(usageOwners, &processUsageDBOwner{instance: instances[len(instances)-1]})
-		}
+		usageOwners = append(usageOwners, &processUsageDBOwner{instance: instances[len(instances)-1]})
 	}
+	_ = usage
 	if len(instances) == 0 {
 		return BenchRun{}, fmt.Errorf("no DBs selected")
 	}
@@ -5746,8 +5754,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// batch_write_steady includes cp.Checkpoint() inside its timed window and
 			// divides cfg.Keys by elapsed. When prior tests ran without
 			// -checkpoint-between-tests, settle their accumulated debt across all
-			// capable DBs before starting batch_write_steady's timer so the timed
-			// checkpoint measures only batch_write_steady's own writes.
+			// adapters that expose in-place background-work settlement before starting
+			// batch_write_steady's timer so the timed checkpoint measures only
+			// batch_write_steady's own writes without closing/reopening non-settling DBs.
 			for instIdx, inst := range instances {
 				if !dirtySinceCheckpoint[instIdx] {
 					continue
@@ -5755,17 +5764,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := guard.Checkpoint(); err != nil {
 					return BenchRun{}, err
 				}
-				settled, durabilityOnly, err := preSettleBeforeBatchWriteSteady(inst, cfg.CheckpointSettleTimeout, guard)
+				settled, err := preSettleBeforeBatchWriteSteady(inst, cfg.CheckpointSettleTimeout, guard)
 				if err != nil {
 					return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
 				}
-				if durabilityOnly {
-					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s ran durability Checkpoint() only (adapter does not expose explicit background-work drain; prior background compactions may still overlap)\n", inst.Name, testName)
-				} else if !settled {
-					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter exposes neither background-work drain nor Checkpoint(); prior background work may still overlap)\n", inst.Name, testName)
-				}
-				if settled || durabilityOnly {
+				if settled {
 					dirtySinceCheckpoint[instIdx] = false
+				} else {
+					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
 				}
 			}
 		}
@@ -6198,12 +6204,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 		}
-		if usage != nil {
-			if err := usageOwners[i].close(); err != nil {
-				return BenchRun{}, err
-			}
-		} else if err := inst.Wrapper.Close(); err != nil {
-			return BenchRun{}, fmt.Errorf("close %s: %w", inst.Name, err)
+		if err := usageOwners[i].close(); err != nil {
+			return BenchRun{}, err
 		}
 		if hasStatsProvider && isTreeDBInstance(inst) {
 			if postCloseStats := sp.Stats(); len(postCloseStats) > 0 {
@@ -6300,12 +6302,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 		if !cfg.KeepDir {
-			if usage != nil {
-				if err := usageOwners[i].removeDir(); err != nil {
-					return BenchRun{}, err
-				}
-			} else {
-				_ = os.RemoveAll(inst.Dir)
+			if err := usageOwners[i].removeDir(); err != nil {
+				return BenchRun{}, err
 			}
 		}
 	}
@@ -9405,47 +9403,42 @@ type backgroundWorkSettler interface {
 }
 
 // preSettleBeforeBatchWriteSteady drains prior uncheckpointed background work
-// before batch_write_steady starts its timed window, distinguishing full
-// background-work settlement (Pebble SettleBackgroundWork, TreeDB queue drain +
-// Checkpoint) from adapters whose Checkpoint() only performs a durability sync.
-func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, guard *benchGuard) (settled bool, durabilityOnly bool, err error) {
+// in place before batch_write_steady starts its timed window. Adapters without
+// an explicit in-place background-work settlement capability (such as LevelDB,
+// whose Checkpoint() closes and reopens the DB, discarding in-process caches)
+// are left untouched and reported as unsettled.
+func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, guard *benchGuard) (settled bool, err error) {
 	if inst == nil || inst.Wrapper == nil {
-		return false, false, nil
+		return false, nil
 	}
 	settleTimeout := checkpointSettleTimeoutWithGuard(timeout, guard)
 	if settler, ok := inst.Wrapper.(backgroundWorkSettler); ok {
 		if err := settler.SettleBackgroundWork(settleTimeout); err != nil {
-			return false, false, err
+			return false, err
 		}
-		return true, false, nil
+		return true, nil
 	}
 	if isTreeDBInstance(inst) {
 		if _, _, err := waitForTreeDBQueueDrainInstance(inst, settleTimeout); err != nil {
-			return false, false, err
+			return false, err
 		}
 		if err := guard.Checkpoint(); err != nil {
-			return false, false, err
+			return false, err
 		}
 		cp, ok := inst.Wrapper.(checkpointer)
 		if !ok {
-			return true, false, nil
+			return true, nil
 		}
 		if err := cp.Checkpoint(); err != nil {
-			return false, false, err
+			return false, err
 		}
 		settleTimeout = checkpointSettleTimeoutWithGuard(timeout, guard)
 		if _, _, err := waitForTreeDBQueueDrainInstance(inst, settleTimeout); err != nil {
-			return false, false, err
+			return false, err
 		}
-		return true, false, nil
+		return true, nil
 	}
-	if cp, ok := inst.Wrapper.(checkpointer); ok {
-		if err := cp.Checkpoint(); err != nil {
-			return false, false, err
-		}
-		return false, true, nil
-	}
-	return false, false, nil
+	return false, nil
 }
 
 func checkpointSettleTimeoutOrDefault(timeout time.Duration) time.Duration {
@@ -9460,7 +9453,7 @@ func checkpointSettleTimeoutWithGuard(timeout time.Duration, guard *benchGuard) 
 	if guard == nil || guard.deadline.IsZero() {
 		return timeout
 	}
-	remaining := time.Until(guard.deadline)
+	remaining := guard.deadline.Sub(guard.now())
 	if remaining <= 0 {
 		return time.Nanosecond
 	}

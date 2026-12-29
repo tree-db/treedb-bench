@@ -362,10 +362,14 @@ type processUsageDBOwner struct {
 }
 
 func (o *processUsageDBOwner) close() error {
-	if o.closeAttempted {
+	if o == nil || o.closeAttempted {
 		return nil
 	}
 	o.closeAttempted = true
+	if o.instance == nil || o.instance.Wrapper == nil {
+		o.closeOK = true
+		return nil
+	}
 	if err := o.instance.Wrapper.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", o.instance.Name, err)
 	}

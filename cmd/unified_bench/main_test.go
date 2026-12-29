@@ -4912,8 +4912,9 @@ func (b *steadyCheckpointMockBatch) CommitSync() error {
 func (b *steadyCheckpointMockBatch) Close() error { return nil }
 
 func TestBatchWriteSteadyPreSettlesPriorUncheckpointedTests(t *testing.T) {
-	// Standalone batch_write_steady should perform only its own final checkpoint.
-	standaloneDB := &steadyCheckpointBatchDB{}
+	// Standalone batch_write_steady should perform only its own final checkpoint
+	// and zero pre-settlement calls.
+	standaloneDB := &steadyBackgroundSettlerDB{}
 	standaloneKey := fmt.Sprintf("mock_steady_standalone_%d", time.Now().UnixNano())
 	registerTempHiddenDB(t, standaloneKey, func(_ string) (kvstore.DB, error) {
 		return standaloneDB, nil
@@ -4928,13 +4929,15 @@ func TestBatchWriteSteadyPreSettlesPriorUncheckpointedTests(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("standalone batch_write_steady failed: %v", err)
 	}
-	if standaloneDB.checkpointCalls != 1 {
-		t.Fatalf("standalone checkpointCalls = %d, want 1 (commitsAtCheckpoints=%v)", standaloneDB.checkpointCalls, standaloneDB.commitsAtCheckpoints)
+	if standaloneDB.settleCalls != 0 || standaloneDB.checkpointCalls != 1 {
+		t.Fatalf("standalone settleCalls=%d checkpointCalls=%d, want 0 and 1",
+			standaloneDB.settleCalls, standaloneDB.checkpointCalls)
 	}
 
 	// Preceded by an uncheckpointed write test, batch_write_steady must pre-settle
-	// the prior test's dirty writes before starting its own timed window.
-	chainedDB := &steadyCheckpointBatchDB{}
+	// the prior test's dirty writes in place via SettleBackgroundWork before
+	// starting its own timed window.
+	chainedDB := &steadyBackgroundSettlerDB{}
 	chainedKey := fmt.Sprintf("mock_steady_chained_%d", time.Now().UnixNano())
 	registerTempHiddenDB(t, chainedKey, func(_ string) (kvstore.DB, error) {
 		return chainedDB, nil
@@ -4950,11 +4953,14 @@ func TestBatchWriteSteadyPreSettlesPriorUncheckpointedTests(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("chained batch_write,batch_write_steady failed: %v", err)
 	}
-	if chainedDB.checkpointCalls != 2 {
-		t.Fatalf("chained checkpointCalls = %d, want 2 (pre-settle + steady final)", chainedDB.checkpointCalls)
+	if chainedDB.settleCalls != 1 || chainedDB.checkpointCalls != 1 {
+		t.Fatalf("chained settleCalls=%d checkpointCalls=%d, want 1 pre-settle and 1 steady final checkpoint",
+			chainedDB.settleCalls, chainedDB.checkpointCalls)
 	}
-	if len(chainedDB.commitsAtCheckpoints) != 2 || chainedDB.commitsAtCheckpoints[0] != 2 || chainedDB.commitsAtCheckpoints[1] != 2 {
-		t.Fatalf("commitsAtCheckpoints = %v, want [2 2] (2 batches settled per phase)", chainedDB.commitsAtCheckpoints)
+	if len(chainedDB.commitsSettled) != 1 || chainedDB.commitsSettled[0] != 2 ||
+		len(chainedDB.commitsAtCheckpoints) != 1 || chainedDB.commitsAtCheckpoints[0] != 2 {
+		t.Fatalf("commitsSettled=%v commitsAtCheckpoints=%v, want [2] and [2]",
+			chainedDB.commitsSettled, chainedDB.commitsAtCheckpoints)
 	}
 }
 
@@ -4963,7 +4969,13 @@ type steadyBackgroundSettlerDB struct {
 	settleCalls    int
 	lastTimeout    time.Duration
 	commitsSettled []int
-	onSettle       func()
+	onSettle       func() error
+	closedCount    int
+}
+
+func (d *steadyBackgroundSettlerDB) Close() error {
+	d.closedCount++
+	return nil
 }
 
 func (d *steadyBackgroundSettlerDB) SettleBackgroundWork(timeout time.Duration) error {
@@ -4972,47 +4984,65 @@ func (d *steadyBackgroundSettlerDB) SettleBackgroundWork(timeout time.Duration) 
 	d.commitsSettled = append(d.commitsSettled, d.commitsSinceCheckpoint)
 	d.commitsSinceCheckpoint = 0
 	if d.onSettle != nil {
-		d.onSettle()
+		return d.onSettle()
 	}
 	return nil
 }
 
-func TestPreSettleBeforeBatchWriteSteadyDistinguishesDrainFromDurabilityOnly(t *testing.T) {
+func TestPreSettleBeforeBatchWriteSteadySkipsGenericCheckpointOnlyAdapters(t *testing.T) {
 	settlerDB := &steadyBackgroundSettlerDB{}
-	settled, durabilityOnly, err := preSettleBeforeBatchWriteSteady(&DBInstance{Name: "SettlerMock", Wrapper: settlerDB}, 5*time.Second, &benchGuard{})
+	settled, err := preSettleBeforeBatchWriteSteady(&DBInstance{Name: "SettlerMock", Wrapper: settlerDB}, 5*time.Second, &benchGuard{})
 	if err != nil {
 		t.Fatalf("preSettleBeforeBatchWriteSteady(settler): %v", err)
 	}
-	if !settled || durabilityOnly || settlerDB.settleCalls != 1 || settlerDB.checkpointCalls != 0 {
-		t.Fatalf("settler outcome: settled=%t durabilityOnly=%t settleCalls=%d checkpointCalls=%d",
-			settled, durabilityOnly, settlerDB.settleCalls, settlerDB.checkpointCalls)
+	if !settled || settlerDB.settleCalls != 1 || settlerDB.checkpointCalls != 0 {
+		t.Fatalf("settler outcome: settled=%t settleCalls=%d checkpointCalls=%d",
+			settled, settlerDB.settleCalls, settlerDB.checkpointCalls)
 	}
 
-	durabilityDB := &steadyCheckpointBatchDB{}
-	settled, durabilityOnly, err = preSettleBeforeBatchWriteSteady(&DBInstance{Name: "DurabilityMock", Wrapper: durabilityDB}, 5*time.Second, &benchGuard{})
+	// Generic Checkpoint()-only adapters (e.g. LevelDB, whose Checkpoint() closes
+	// and reopens the DB) must NOT have Checkpoint() invoked during automatic
+	// pre-settlement when -checkpoint-between-tests=false.
+	checkpointOnlyDB := &steadyCheckpointBatchDB{}
+	settled, err = preSettleBeforeBatchWriteSteady(&DBInstance{Name: "LevelDBLikeMock", Wrapper: checkpointOnlyDB}, 5*time.Second, &benchGuard{})
 	if err != nil {
-		t.Fatalf("preSettleBeforeBatchWriteSteady(durability): %v", err)
+		t.Fatalf("preSettleBeforeBatchWriteSteady(checkpoint-only): %v", err)
 	}
-	if settled || !durabilityOnly || durabilityDB.checkpointCalls != 1 {
-		t.Fatalf("durability-only outcome: settled=%t durabilityOnly=%t checkpointCalls=%d",
-			settled, durabilityOnly, durabilityDB.checkpointCalls)
+	if settled || checkpointOnlyDB.checkpointCalls != 0 {
+		t.Fatalf("checkpoint-only outcome: settled=%t checkpointCalls=%d, want settled=false and 0 Checkpoint() calls",
+			settled, checkpointOnlyDB.checkpointCalls)
 	}
 }
 
-func TestBatchWriteSteadyPreSettleHonorsBenchGuardBeforeEachDB(t *testing.T) {
+func TestBatchWriteSteadyPreSettleHonorsBenchGuardAndCleansUpOpenDBs(t *testing.T) {
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	var dir1, dir2 string
 	db1 := &steadyBackgroundSettlerDB{
-		onSettle: func() {
-			time.Sleep(15 * time.Millisecond)
+		onSettle: func() error {
+			// Deterministically expire MaxWall inside db1's pre-settlement without
+			// relying on wall-clock sleeps.
+			nowUnixNs.Add(int64(2 * time.Hour))
+			return nil
 		},
 	}
 	db2 := &steadyBackgroundSettlerDB{}
 	key1 := fmt.Sprintf("mock_steady_guard1_%d", time.Now().UnixNano())
 	key2 := fmt.Sprintf("mock_steady_guard2_%d", time.Now().UnixNano())
-	registerTempHiddenDB(t, key1, func(_ string) (kvstore.DB, error) { return db1, nil })
-	registerTempHiddenDB(t, key2, func(_ string) (kvstore.DB, error) { return db2, nil })
+	registerTempHiddenDB(t, key1, func(dir string) (kvstore.DB, error) {
+		dir1 = dir
+		return db1, nil
+	})
+	registerTempHiddenDB(t, key2, func(dir string) (kvstore.DB, error) {
+		dir2 = dir
+		return db2, nil
+	})
 
-	// db1's pre-settle crosses MaxWall so the per-DB guard.Checkpoint() inside
-	// the pre-settle loop must abort before starting db2's pre-settle.
 	_, err := runBenchmark(BenchConfig{
 		Keys:                   16,
 		ValueSize:              8,
@@ -5020,14 +5050,25 @@ func TestBatchWriteSteadyPreSettleHonorsBenchGuardBeforeEachDB(t *testing.T) {
 		DBsArg:                 key1 + "," + key2,
 		TestsArg:               "batch_write,batch_write_steady",
 		CheckpointBetweenTests: false,
-		MaxWall:                10 * time.Millisecond,
+		KeepDir:                false,
+		MaxWall:                time.Hour,
+		guardNow:               fakeNow,
 		SeedUsed:               1,
 	})
-	if err == nil {
-		t.Fatalf("expected MaxWall guard error")
+	if err == nil || !strings.Contains(err.Error(), "max-wall exceeded") {
+		t.Fatalf("expected MaxWall guard error, got %v", err)
 	}
 	if db1.settleCalls != 1 || db2.settleCalls != 0 {
 		t.Fatalf("expected guard.Checkpoint() between DBs to stop before db2 pre-settle, got settleCalls=(%d, %d)",
 			db1.settleCalls, db2.settleCalls)
+	}
+	if db1.closedCount != 1 || db2.closedCount != 1 {
+		t.Fatalf("expected early guard abort to close both open DBs once, got closedCount=(%d, %d)",
+			db1.closedCount, db2.closedCount)
+	}
+	for _, dir := range []string{dir1, dir2} {
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected temp dir %s removed on early abort with KeepDir=false, got statErr=%v", dir, statErr)
+		}
 	}
 }
