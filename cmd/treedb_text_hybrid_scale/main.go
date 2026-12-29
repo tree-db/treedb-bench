@@ -856,6 +856,14 @@ func run(cfg config) (report, error) {
 		}
 	}
 
+	if fixture.db != nil {
+		closeErr := fixture.db.Close()
+		fixture.db = nil
+		if closeErr != nil {
+			_ = persistIncompleteReport(&rep)
+			return rep, fmt.Errorf("close primary fixture db: %w", closeErr)
+		}
+	}
 	rep.Complete = len(rep.CompletedPhases) == len(rep.SelectedPhases)
 	rep.Bottlenecks = rankBottlenecks(rep)
 	if err := writeReports(rep); err != nil {
@@ -1797,7 +1805,7 @@ func runConcurrentProbe(col *collections.Collection, cfg config) (concurrentRepo
 	return concurrentReport{Readers: cfg.readers, Queries: totalQueries, Writes: cfg.concurrentWrites, SearchLatency: lat, ThroughputOpsPerSec: float64(totalQueries) / nonZero(elapsed), WriterSeconds: writerSeconds, TotalSeconds: elapsed, Errors: errs, LastTextStats: lastStats, GuardrailOK: guard.OK, GuardrailFailure: guard.Failure}, guard, nil
 }
 
-func runMaintenanceProbe(cfg config) (maintenanceReport, error) {
+func runMaintenanceProbe(cfg config) (res maintenanceReport, retErr error) {
 	dir := filepath.Join(cfg.outDir, "maintenance_db")
 	if err := prepareEmptyDir(dir); err != nil {
 		return maintenanceReport{}, err
@@ -1809,7 +1817,11 @@ func runMaintenanceProbe(cfg config) (maintenanceReport, error) {
 	if err != nil {
 		return maintenanceReport{}, fmt.Errorf("open maintenance db: %w", err)
 	}
-	defer db.Close()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close maintenance db: %w", closeErr))
+		}
+	}()
 	mgr := db.mgr
 	meta := primaryCollectionMeta(config{dims: cfg.dims, includeVector: false})
 	if _, err := mgr.CreateCollection(meta); err != nil {
@@ -1912,7 +1924,7 @@ func runMaintenanceProbe(cfg config) (maintenanceReport, error) {
 	return maintenance, nil
 }
 
-func runBackfillProbe(cfg config) (backfillReport, error) {
+func runBackfillProbe(cfg config) (res backfillReport, retErr error) {
 	dir := filepath.Join(cfg.outDir, "backfill_db")
 	if err := prepareEmptyDir(dir); err != nil {
 		return backfillReport{}, err
@@ -1925,7 +1937,11 @@ func runBackfillProbe(cfg config) (backfillReport, error) {
 	if err != nil {
 		return backfillReport{}, fmt.Errorf("open backfill db: %w", err)
 	}
-	defer db.Close()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close backfill db: %w", closeErr))
+		}
+	}()
 	mgr := db.mgr
 	meta := &collections.CollectionMeta{Name: collectionName, Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}, Indexes: []collections.IndexDefinition{{Name: tenantIndexName, Field: "tenant", ValueType: collections.IndexValueString}}}
 	if _, err := mgr.CreateCollection(meta); err != nil {

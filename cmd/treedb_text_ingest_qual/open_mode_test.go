@@ -58,3 +58,17 @@ func TestOpenIngestQualDBUsesSemanticCOWProfile(t *testing.T) {
 		t.Fatalf("reopen Get(q1): doc=%q err=%v", doc, err)
 	}
 }
+
+func TestProduceModeSourceChunkUsesSemanticCOWProfile(t *testing.T) {
+	dir := t.TempDir()
+	r, err := produceMode(dir, "source_chunk", 8, 1)
+	if err != nil {
+		t.Fatalf("produceMode(source_chunk): %v", err)
+	}
+	if !r.ParentsTextIndexed || r.GeneratedChunks <= 0 {
+		t.Fatalf("unexpected source_chunk result: parents=%t chunks=%d", r.ParentsTextIndexed, r.GeneratedChunks)
+	}
+	if !r.ReopenOK {
+		t.Fatalf("source_chunk reopen validation failed: probe=%+v reopen=%+v", r.Probe, r.Reopen)
+	}
+}
