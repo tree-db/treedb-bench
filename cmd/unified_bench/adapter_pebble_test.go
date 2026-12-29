@@ -247,6 +247,21 @@ func TestSettlePebbleBackgroundWorkAppliesDeadlineToBlockingAsyncFlushStartupAnd
 	}
 }
 
+func TestPebbleEnterLeaveOpZeroAllocs(t *testing.T) {
+	wrapper := &PebbleWrapper{
+		asyncFlushHook: func() (<-chan struct{}, error) { return nil, nil },
+	}
+	allocs := testing.AllocsPerRun(1000, func() {
+		if _, err := wrapper.enterOp(); err != nil {
+			t.Fatalf("enterOp: %v", err)
+		}
+		wrapper.leaveOp()
+	})
+	if allocs != 0 {
+		t.Fatalf("enterOp/leaveOp allocs = %v, want 0", allocs)
+	}
+}
+
 func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T) {
 	startupEntered := make(chan struct{})
 	releaseStartup := make(chan struct{})

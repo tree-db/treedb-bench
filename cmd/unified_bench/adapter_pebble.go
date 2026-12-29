@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -24,20 +25,22 @@ func init() {
 	RegisterDB("pebble", NewPebble)
 }
 
+const pebbleClosingBit int64 = 1 << 62
+
 type PebbleWrapper struct {
 	db             *pebble.DB
 	pointWriteOpts *pebble.WriteOptions
 	batchWriteOpts *pebble.WriteOptions
 	idleNotifyCh   chan struct{}
 
+	// opState packs pebbleClosingBit with the count of admitted operations so
+	// Get/Set/Delete/Batch.Commit admit and release with zero heap allocations.
+	opState                atomic.Int64
 	closeMu                sync.Mutex
-	closing                bool
 	underlyingCloseStarted bool
 	closeDoneCh            chan struct{}
 	finalCloseErr          error
 	timedOutCloseErr       error
-	inFlightOps            int
-	opsDrainedCh           chan struct{}
 	closeWaitTimeout       time.Duration
 	asyncFlushHook         func() (<-chan struct{}, error)
 	closeDBHook            func(*pebble.DB) error
@@ -101,66 +104,63 @@ func (p *PebbleWrapper) buildUnderlyingCloseRunnerLocked() func() {
 	}
 }
 
-func (p *PebbleWrapper) acquireOp() (*pebble.DB, func(), error) {
-	if p == nil {
-		return nil, nil, errors.New("pebble: database is closed")
-	}
-	p.closeMu.Lock()
-	if p.closing || (p.db == nil && p.asyncFlushHook == nil && p.closeDBHook == nil) {
-		p.closeMu.Unlock()
-		return nil, nil, errors.New("pebble: database is closed")
-	}
-	if p.inFlightOps == 0 {
-		p.opsDrainedCh = make(chan struct{})
-	}
-	p.inFlightOps++
-	db := p.db
-	p.closeMu.Unlock()
-
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
-			var lateCloseFn func()
-			p.closeMu.Lock()
-			p.inFlightOps--
-			if p.inFlightOps == 0 {
-				if p.opsDrainedCh != nil {
-					close(p.opsDrainedCh)
-					p.opsDrainedCh = nil
-				}
-				if p.closing && !p.underlyingCloseStarted {
-					p.underlyingCloseStarted = true
-					lateCloseFn = p.buildUnderlyingCloseRunnerLocked()
-				}
-			}
-			p.closeMu.Unlock()
-			if lateCloseFn != nil {
-				go lateCloseFn()
-			}
-		})
-	}
-	return db, release, nil
-}
-
-func (p *PebbleWrapper) startCloseOnce() chan struct{} {
+func (p *PebbleWrapper) tryStartUnderlyingClose() {
 	var runClose func()
 	p.closeMu.Lock()
-	if p.closing {
-		doneCh := p.closeDoneCh
-		p.closeMu.Unlock()
-		return doneCh
-	}
-	p.closing = true
-	doneCh := make(chan struct{})
-	p.closeDoneCh = doneCh
-	if p.inFlightOps == 0 && !p.underlyingCloseStarted {
+	if !p.underlyingCloseStarted {
 		p.underlyingCloseStarted = true
 		runClose = p.buildUnderlyingCloseRunnerLocked()
 	}
 	p.closeMu.Unlock()
-
 	if runClose != nil {
 		go runClose()
+	}
+}
+
+func (p *PebbleWrapper) enterOp() (*pebble.DB, error) {
+	if p == nil {
+		return nil, errors.New("pebble: database is closed")
+	}
+	for {
+		cur := p.opState.Load()
+		if cur&pebbleClosingBit != 0 {
+			return nil, errors.New("pebble: database is closed")
+		}
+		if p.opState.CompareAndSwap(cur, cur+1) {
+			if p.db == nil && p.asyncFlushHook == nil && p.closeDBHook == nil {
+				p.leaveOp()
+				return nil, errors.New("pebble: database is closed")
+			}
+			return p.db, nil
+		}
+	}
+}
+
+func (p *PebbleWrapper) leaveOp() {
+	if p.opState.Add(-1) == pebbleClosingBit {
+		p.tryStartUnderlyingClose()
+	}
+}
+
+func (p *PebbleWrapper) startCloseOnce() chan struct{} {
+	p.closeMu.Lock()
+	if p.closeDoneCh != nil {
+		doneCh := p.closeDoneCh
+		p.closeMu.Unlock()
+		return doneCh
+	}
+	doneCh := make(chan struct{})
+	p.closeDoneCh = doneCh
+	p.closeMu.Unlock()
+
+	for {
+		cur := p.opState.Load()
+		if p.opState.CompareAndSwap(cur, cur|pebbleClosingBit) {
+			if cur == 0 {
+				p.tryStartUnderlyingClose()
+			}
+			break
+		}
 	}
 	return doneCh
 }
@@ -240,11 +240,11 @@ func (p *PebbleWrapper) CloseWithTimeout(timeout time.Duration) error {
 }
 
 func (p *PebbleWrapper) startTrackedAsyncFlush() (<-chan struct{}, error) {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer p.leaveOp()
 	if p.asyncFlushHook != nil {
 		return p.asyncFlushHook()
 	}
@@ -252,11 +252,11 @@ func (p *PebbleWrapper) startTrackedAsyncFlush() (<-chan struct{}, error) {
 }
 
 func (p *PebbleWrapper) Get(key []byte) ([]byte, error) {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer p.leaveOp()
 	val, closer, err := db.Get(key)
 	if err == pebble.ErrNotFound {
 		return nil, nil
@@ -275,20 +275,20 @@ func (p *PebbleWrapper) Get(key []byte) ([]byte, error) {
 }
 
 func (p *PebbleWrapper) Set(key, value []byte) error {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer p.leaveOp()
 	return db.Set(key, value, p.pointWriteOpts)
 }
 
 func (p *PebbleWrapper) Delete(key []byte) error {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer p.leaveOp()
 	return db.Delete(key, p.pointWriteOpts)
 }
 
@@ -306,11 +306,11 @@ func (p *PebbleWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if p == nil {
 		return nil
 	}
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer p.leaveOp()
 	if timeout <= 0 || timeout > defaultPebbleCheckpointTimeout {
 		timeout = defaultPebbleCheckpointTimeout
 	}
@@ -343,11 +343,11 @@ func (p *PebbleWrapper) SettleBackgroundWork(timeout time.Duration) error {
 	if p == nil {
 		return nil
 	}
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer p.leaveOp()
 	if timeout <= 0 {
 		timeout = defaultPebbleCheckpointTimeout
 	}
@@ -451,11 +451,11 @@ const (
 )
 
 func (p *PebbleWrapper) waitCompactions(timeout time.Duration) error {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer p.leaveOp()
 	if db == nil {
 		return nil
 	}
@@ -565,11 +565,11 @@ func waitForPebbleIdleUntilDeadline(
 }
 
 func (p *PebbleWrapper) CompactStorage(ctx context.Context) error {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return kvstore.ErrUnsupported
 	}
-	defer release()
+	defer p.leaveOp()
 	if db == nil {
 		return kvstore.ErrUnsupported
 	}
@@ -588,12 +588,12 @@ var _ kvstore.Compactor = (*PebbleWrapper)(nil)
 
 // Pebble Iterator
 type PebbleIterator struct {
-	iter      *pebble.Iterator
-	reverse   bool
-	end       []byte
-	releaseOp func()
-	closeOnce sync.Once
-	closeErr  error
+	wrapper  *PebbleWrapper
+	iter     *pebble.Iterator
+	reverse  bool
+	end      []byte
+	closed   atomic.Bool
+	closeErr error
 }
 
 func (i *PebbleIterator) Valid() bool {
@@ -627,18 +627,18 @@ func (i *PebbleIterator) ValueCopy(dst []byte) []byte {
 	return append(dst, i.Value()...)
 }
 func (i *PebbleIterator) Close() error {
-	i.closeOnce.Do(func() {
+	if i.closed.CompareAndSwap(false, true) {
 		i.closeErr = i.iter.Close()
-		if i.releaseOp != nil {
-			i.releaseOp()
+		if i.wrapper != nil {
+			i.wrapper.leaveOp()
 		}
-	})
+	}
 	return i.closeErr
 }
 func (i *PebbleIterator) Error() error { return i.iter.Error() }
 
 func (p *PebbleWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return nil, err
 	}
@@ -648,15 +648,15 @@ func (p *PebbleWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	}
 	it, err := db.NewIter(opts)
 	if err != nil {
-		release()
+		p.leaveOp()
 		return nil, err
 	}
 	it.First()
-	return &PebbleIterator{iter: it, end: end, releaseOp: release}, nil
+	return &PebbleIterator{wrapper: p, iter: it, end: end}, nil
 }
 
 func (p *PebbleWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return nil, err
 	}
@@ -666,11 +666,11 @@ func (p *PebbleWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, er
 	}
 	it, err := db.NewIter(opts)
 	if err != nil {
-		release()
+		p.leaveOp()
 		return nil, err
 	}
 	it.Last()
-	return &PebbleIterator{iter: it, reverse: true, end: start, releaseOp: release}, nil
+	return &PebbleIterator{wrapper: p, iter: it, reverse: true, end: start}, nil
 }
 
 // Pebble Batch
@@ -686,28 +686,26 @@ func (b *PebbleBatch) DeleteRange(start, end []byte) error {
 	return b.batch.DeleteRange(start, end, nil)
 }
 func (b *PebbleBatch) Commit() error {
-	_, release, err := b.wrapper.acquireOp()
-	if err != nil {
+	if _, err := b.wrapper.enterOp(); err != nil {
 		return err
 	}
-	defer release()
+	defer b.wrapper.leaveOp()
 	return b.batch.Commit(b.writeOpts)
 }
 func (b *PebbleBatch) CommitSync() error {
-	_, release, err := b.wrapper.acquireOp()
-	if err != nil {
+	if _, err := b.wrapper.enterOp(); err != nil {
 		return err
 	}
-	defer release()
+	defer b.wrapper.leaveOp()
 	return b.batch.Commit(pebble.Sync)
 }
 func (b *PebbleBatch) Close() error { return b.batch.Close() }
 
 func (p *PebbleWrapper) NewBatch() (kvstore.Batch, error) {
-	db, release, err := p.acquireOp()
+	db, err := p.enterOp()
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer p.leaveOp()
 	return &PebbleBatch{wrapper: p, batch: db.NewBatch(), writeOpts: p.batchWriteOpts}, nil
 }
