@@ -366,9 +366,11 @@ type processUsageDBOwner struct {
 	closeOK           bool
 	closeTerminalFail bool
 	removeAttempted   bool
+	removeCompleted   bool
 	pendingDropDir    bool
 	asyncRemoveErr    error
 	dropResolvedCh    chan struct{}
+	removeDirFn       func(string) error
 	afterAsyncDropDir func()
 }
 
@@ -472,11 +474,14 @@ func drainPendingDeferredDirCleanups(grace time.Duration, report io.Writer) {
 			continue
 		}
 		o.mu.Lock()
-		waitCh := (*chan struct{})(nil)
-		var ch chan struct{}
-		if o.pendingDropDir && !o.removeAttempted && !o.closeOK && !o.closeTerminalFail && grace > 0 {
-			ch = o.ensureDropResolvedChLocked()
-			waitCh = &ch
+		var waitCh chan struct{}
+		// Wait whenever deferred deletion was requested and has neither
+		// completed nor hit a terminal close failure—including when an async
+		// callback has already claimed removeAttempted and is mid-deletion.
+		if o.pendingDropDir && !o.removeCompleted && !o.closeTerminalFail && grace > 0 {
+			if !o.closeOK || o.removeAttempted {
+				waitCh = o.ensureDropResolvedChLocked()
+			}
 		}
 		o.mu.Unlock()
 
@@ -484,7 +489,7 @@ func drainPendingDeferredDirCleanups(grace time.Duration, report io.Writer) {
 			if rem := time.Until(deadline); rem > 0 {
 				timer := time.NewTimer(rem)
 				select {
-				case <-*waitCh:
+				case <-waitCh:
 				case <-timer.C:
 				}
 				if !timer.Stop() {
@@ -496,8 +501,8 @@ func drainPendingDeferredDirCleanups(grace time.Duration, report io.Writer) {
 			}
 		}
 
-		// If safe close was confirmed before/during grace without yet running
-		// RemoveAll, complete the removal synchronously before reporting.
+		// If safe close was confirmed before/during grace without an async
+		// callback claiming removeAttempted yet, complete removal synchronously.
 		o.mu.Lock()
 		var syncRemoveDir string
 		var afterDrop func()
@@ -508,12 +513,13 @@ func drainPendingDeferredDirCleanups(grace time.Duration, report io.Writer) {
 		}
 		o.mu.Unlock()
 		if syncRemoveDir != "" {
-			rmErr := os.RemoveAll(syncRemoveDir)
+			rmErr := o.removeDirFilesystem(syncRemoveDir)
 			if afterDrop != nil {
 				afterDrop()
 			}
 			o.mu.Lock()
 			o.asyncRemoveErr = rmErr
+			o.removeCompleted = true
 			o.notifyDropResolvedLocked()
 			o.mu.Unlock()
 		}
@@ -528,7 +534,8 @@ func drainPendingDeferredDirCleanups(grace time.Duration, report io.Writer) {
 			dir = o.instance.Dir
 		}
 		pending := o.pendingDropDir
-		removed := o.removeAttempted
+		claimed := o.removeAttempted
+		completed := o.removeCompleted
 		rmErr := o.asyncRemoveErr
 		terminalFail := o.closeTerminalFail
 		closedOK := o.closeOK
@@ -538,15 +545,19 @@ func drainPendingDeferredDirCleanups(grace time.Duration, report io.Writer) {
 		if !pending || dir == "" || report == nil {
 			continue
 		}
-		if removed && rmErr == nil {
+		if completed && rmErr == nil {
 			continue
 		}
-		if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
-			continue
+		if completed || (!claimed && (terminalFail || !closedOK)) {
+			if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
 		}
 		switch {
-		case removed && rmErr != nil:
+		case completed && rmErr != nil:
 			fmt.Fprintf(report, "Note: retaining %s directory %s (remove after close failed: %v)\n", name, dir, rmErr)
+		case claimed && !completed:
+			fmt.Fprintf(report, "Note: retaining %s directory %s (directory deletion still in progress at exit)\n", name, dir)
 		case terminalFail:
 			fmt.Fprintf(report, "Note: retaining %s directory %s (safe close not confirmed before exit)\n", name, dir)
 		case !closedOK:
@@ -890,6 +901,13 @@ func (o *processUsageDBOwner) beginPendingOpen() {
 	o.mu.Unlock()
 }
 
+func (o *processUsageDBOwner) removeDirFilesystem(dir string) error {
+	if o != nil && o.removeDirFn != nil {
+		return o.removeDirFn(dir)
+	}
+	return os.RemoveAll(dir)
+}
+
 func (o *processUsageDBOwner) adoptReopened(wrapper kvstore.DB) {
 	if o == nil {
 		return
@@ -902,6 +920,8 @@ func (o *processUsageDBOwner) adoptReopened(wrapper kvstore.DB) {
 	o.closeAttempted = false
 	o.closeOK = false
 	o.closeTerminalFail = false
+	o.removeAttempted = false
+	o.removeCompleted = false
 	o.pendingDropDir = false
 	o.asyncRemoveErr = nil
 	o.dropResolvedCh = nil
@@ -937,12 +957,13 @@ func (o *processUsageDBOwner) endSecondaryHandleClosedOK() {
 	}
 	o.mu.Unlock()
 	if shouldDrop {
-		rmErr := os.RemoveAll(dir)
+		rmErr := o.removeDirFilesystem(dir)
 		if afterDrop != nil {
 			afterDrop()
 		}
 		o.mu.Lock()
 		o.asyncRemoveErr = rmErr
+		o.removeCompleted = true
 		o.notifyDropResolvedLocked()
 		o.mu.Unlock()
 		if rmErr == nil {
@@ -951,7 +972,9 @@ func (o *processUsageDBOwner) endSecondaryHandleClosedOK() {
 		return
 	}
 	o.mu.Lock()
-	o.notifyDropResolvedLocked()
+	if !o.removeAttempted {
+		o.notifyDropResolvedLocked()
+	}
 	o.mu.Unlock()
 }
 
@@ -990,7 +1013,13 @@ func (o *processUsageDBOwner) removeDir() error {
 	name := o.instance.Name
 	dir := o.instance.Dir
 	o.mu.Unlock()
-	if err := os.RemoveAll(dir); err != nil {
+	err := o.removeDirFilesystem(dir)
+	o.mu.Lock()
+	o.asyncRemoveErr = err
+	o.removeCompleted = true
+	o.notifyDropResolvedLocked()
+	o.mu.Unlock()
+	if err != nil {
 		return fmt.Errorf("remove %s directory: %w", name, err)
 	}
 	return nil

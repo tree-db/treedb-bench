@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
@@ -14,17 +16,40 @@ import (
 	"github.com/tree-db/treedb-bench/kvstore"
 )
 
-var errLMDBClosed = errors.New("lmdb: database is closed")
+var (
+	errLMDBClosed              = errors.New("lmdb: database is closed")
+	errLMDBBatchThreadMismatch = errors.New("lmdb: write batch used from non-creating goroutine")
+)
+
+func lmdbGoroutineID() int64 {
+	var buf [48]byte
+	nw := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if nw <= len(prefix) {
+		return 0
+	}
+	i := len(prefix)
+	for i < nw && buf[i] != ' ' {
+		i++
+	}
+	id, err := strconv.ParseInt(string(buf[len(prefix):i]), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
 
 func init() {
 	RegisterPreparedDB("lmdb", prepareLMDBOpen)
 }
 
 type LMDBWrapper struct {
-	env  *lmdb.Env
-	dbi  lmdb.DBI
-	dir  string
-	gate adapterCloseGate
+	env        *lmdb.Env
+	dbi        lmdb.DBI
+	dir        string
+	noSync     bool
+	noMetaSync bool
+	gate       adapterCloseGate
 }
 
 func prepareLMDBOpen(dir string) (DBPreparedOpen, error) {
@@ -82,7 +107,13 @@ func openLMDBWithOptions(dir string, mapSize int64, noSync, noMetaSync, writeMap
 		return nil, err
 	}
 
-	return &LMDBWrapper{env: env, dbi: dbi, dir: dir}, nil
+	return &LMDBWrapper{
+		env:        env,
+		dbi:        dbi,
+		dir:        dir,
+		noSync:     noSync,
+		noMetaSync: noMetaSync,
+	}, nil
 }
 
 func (l *LMDBWrapper) closeUnderlying() error {
@@ -211,6 +242,14 @@ func (l *LMDBWrapper) CheckpointSettlesBackgroundWork() bool {
 }
 
 func (l *LMDBWrapper) ReopenSettlesBackgroundWork() bool {
+	return true
+}
+
+func (l *LMDBWrapper) ReopenSettlesDurability() bool {
+	return l != nil && !l.noSync && !l.noMetaSync
+}
+
+func (l *LMDBWrapper) RequiresPinnedBatchOSThread() bool {
 	return true
 }
 
@@ -452,12 +491,14 @@ func (l *LMDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, erro
 
 // LMDB Batch
 type LMDBBatch struct {
-	wrapper     *LMDBWrapper
-	txn         *lmdb.Txn
-	dbi         lmdb.DBI
-	mu          sync.Mutex
-	finished    bool
-	releaseOnce sync.Once
+	wrapper      *LMDBWrapper
+	txn          *lmdb.Txn
+	dbi          lmdb.DBI
+	ownerGoid    int64
+	threadLocked bool
+	mu           sync.Mutex
+	finished     bool
+	releaseOnce  sync.Once
 }
 
 func (b *LMDBBatch) releaseSlot() {
@@ -492,11 +533,22 @@ func (b *LMDBBatch) Commit() error {
 		b.mu.Unlock()
 		return errLMDBClosed
 	}
+	if b.ownerGoid != 0 && lmdbGoroutineID() != b.ownerGoid {
+		b.mu.Unlock()
+		return errLMDBBatchThreadMismatch
+	}
 	b.finished = true
 	txn := b.txn
 	b.txn = nil
+	shouldUnlock := b.threadLocked
+	b.threadLocked = false
 	b.mu.Unlock()
-	defer b.releaseSlot()
+	defer func() {
+		if shouldUnlock {
+			runtime.UnlockOSThread()
+		}
+		b.releaseSlot()
+	}()
 	return txn.Commit()
 }
 func (b *LMDBBatch) CommitSync() error {
@@ -508,11 +560,22 @@ func (b *LMDBBatch) Close() error {
 		b.mu.Unlock()
 		return nil
 	}
+	if b.ownerGoid != 0 && lmdbGoroutineID() != b.ownerGoid {
+		b.mu.Unlock()
+		return errLMDBBatchThreadMismatch
+	}
 	b.finished = true
 	txn := b.txn
 	b.txn = nil
+	shouldUnlock := b.threadLocked
+	b.threadLocked = false
 	b.mu.Unlock()
-	defer b.releaseSlot()
+	defer func() {
+		if shouldUnlock {
+			runtime.UnlockOSThread()
+		}
+		b.releaseSlot()
+	}()
 	txn.Abort()
 	return nil
 }
@@ -522,10 +585,19 @@ func (l *LMDBWrapper) NewBatch() (kvstore.Batch, error) {
 	if err != nil {
 		return nil, err
 	}
+	ownerGoid := lmdbGoroutineID()
+	runtime.LockOSThread()
 	txn, err := env.BeginTxn(nil, 0)
 	if err != nil {
+		runtime.UnlockOSThread()
 		l.leaveOp()
 		return nil, err
 	}
-	return &LMDBBatch{wrapper: l, txn: txn, dbi: l.dbi}, nil
+	return &LMDBBatch{
+		wrapper:      l,
+		txn:          txn,
+		dbi:          l.dbi,
+		ownerGoid:    ownerGoid,
+		threadLocked: true,
+	}, nil
 }

@@ -133,19 +133,21 @@ func (i *BadgerIterator) Error() error { return i.lastErr }
 
 type BadgerWrapper struct {
 	db             *badger.DB
+	noSync         bool
 	gate           adapterCloseGate
 	checkpointHook func() error
 	onBeforeClose  func()
 }
 
 func prepareBadgerOpen(dir string) (DBPreparedOpen, error) {
-	opts := badger.DefaultOptions(dir).WithLogger(nil).WithSyncWrites(!*badgerNoSync)
+	noSync := *badgerNoSync
+	opts := badger.DefaultOptions(dir).WithLogger(nil).WithSyncWrites(!noSync)
 	return func() (kvstore.DB, error) {
 		db, err := badger.Open(opts)
 		if err != nil {
 			return nil, err
 		}
-		return &BadgerWrapper{db: db}, nil
+		return &BadgerWrapper{db: db, noSync: noSync}, nil
 	}, nil
 }
 
@@ -225,6 +227,10 @@ func (b *BadgerWrapper) PreSyncInPlaceWithTimeout(timeout time.Duration) error {
 
 func (b *BadgerWrapper) CheckpointSettlesBackgroundWork() bool {
 	return false
+}
+
+func (b *BadgerWrapper) ReopenSettlesDurability() bool {
+	return b != nil && !b.noSync
 }
 
 func (b *BadgerWrapper) Set(k, v []byte) error {

@@ -471,6 +471,8 @@ func fillSparseNoise(rng *rand.Rand, dst []byte, stride, noise int, pattern []by
 }
 
 func writeBatches(batcher kvstore.Batcher, keyBase, count, batchSize int, values [][]byte, valPos int) (int, error) {
+	unpin := pinBatchTargetOSThreadIfRequired(batcher)
+	defer unpin()
 	total := count
 	var k [8]byte
 	for i := 0; i < total; i += batchSize {

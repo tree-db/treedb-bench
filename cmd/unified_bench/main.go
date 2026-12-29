@@ -3771,6 +3771,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 		if steady {
 			testLabel = "batch_write_steady"
 		}
+		unpinThread := pinBatchTargetOSThreadIfRequired(db)
+		defer unpinThread()
 		valSrc, err := getWriteValueSource()
 		if err != nil {
 			return 0, fmt.Errorf("%s values: %w", testLabel, err)
@@ -4195,6 +4197,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 		if valSrc == nil {
 			return errors.New("batch_delete_range: empty value source")
 		}
+		unpinThread := pinBatchTargetOSThreadIfRequired(batcher)
+		defer unpinThread()
 		var k [maxBenchKeyBytes]byte
 		var batchValSlab []byte
 		if valSrc.unique && cfg.ValueSize > 0 && cfg.BatchSize > 0 {
@@ -4273,6 +4277,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 	}
 	batchDeleteRangePreps := make(map[string]batchDeleteRangePrep)
 	probeBatchDeleteRange := func(batcher kvstore.Batcher) (bool, error) {
+		unpinThread := pinBatchTargetOSThreadIfRequired(batcher)
+		defer unpinThread()
 		probeBatch, err := batcher.NewBatch()
 		if err != nil {
 			return false, fmt.Errorf("batch_delete_range: new batch probe: %w", err)
@@ -4345,6 +4351,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			return math.NaN(), nil
 		}
 		mode := batchDeleteRangeMode(db)
+		unpinThread := pinBatchTargetOSThreadIfRequired(batcher)
+		defer unpinThread()
 		pc := newPeriodicCheckpoint(cfg, guard)
 		var startBuf, endBuf [maxBenchKeyBytes]byte
 		start := time.Now()
@@ -4876,6 +4884,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			type resettableBatch interface {
 				Reset()
 			}
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			var (
 				batch      kvstore.Batch
 				setView    func(key, value []byte) error
@@ -4998,6 +5008,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			if !ok {
 				return math.NaN(), nil
 			}
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
 
@@ -5062,6 +5074,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			if !ok {
 				return math.NaN(), nil
 			}
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("batch_small_seq values: %w", err)
@@ -5122,6 +5136,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			return float64(total) / time.Since(start).Seconds(), nil
 		},
 		"update_fork_choice": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			start := time.Now()
 			valSrc, err := getWriteValueSource()
 			if err != nil {
@@ -5220,6 +5236,8 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 		"dataset_update_fork_choice": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			// Like update_fork_choice but uses a 32-byte random key dataset to more
 			// closely match geth key distributions.
+			unpinThread := pinBatchTargetOSThreadIfRequired(db)
+			defer unpinThread()
 			start := time.Now()
 			valSrc, err := getWriteValueSource()
 			if err != nil {
@@ -6438,12 +6456,20 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 
 		if cfg.SettleBeforeScans && !settledBeforeScans && isSettleBeforeScanTest(testName) {
 			fmt.Fprintf(os.Stderr, "Settling DBs (Close/Open) before %s...\n", testName)
+			durabilitySettledBeforeReopen := make([]bool, len(instances))
+			bgSettledBeforeReopen := make([]bool, len(instances))
+			for i, inst := range instances {
+				durabilitySettledBeforeReopen[i] = reopenSettlesDurabilityInstance(inst)
+				bgSettledBeforeReopen[i] = reopenFullySettlesInstance(inst)
+			}
 			if err := settleBenchInstancesWithGuard(instances, usageOwners, guard); err != nil {
 				return BenchRun{}, err
 			}
 			for i, inst := range instances {
-				dirtySinceCheckpoint[i] = false
-				if reopenFullySettlesInstance(inst) {
+				if durabilitySettledBeforeReopen[i] && reopenSettlesDurabilityInstance(inst) {
+					dirtySinceCheckpoint[i] = false
+				}
+				if bgSettledBeforeReopen[i] && reopenFullySettlesInstance(inst) {
 					unsettledBackgroundSinceTest[i] = false
 				}
 			}
@@ -10926,6 +10952,51 @@ type checkpointSettlementReporter interface {
 
 type reopenSettlementReporter interface {
 	ReopenSettlesBackgroundWork() bool
+}
+
+type reopenDurabilityReporter interface {
+	ReopenSettlesDurability() bool
+}
+
+type batchOSThreadPinner interface {
+	RequiresPinnedBatchOSThread() bool
+}
+
+var testBatchOSThreadPinHooks atomic.Pointer[struct {
+	onPin   func()
+	onUnpin func()
+}]
+
+func pinBatchTargetOSThreadIfRequired(target any) func() {
+	if target == nil {
+		return func() {}
+	}
+	if p, ok := target.(batchOSThreadPinner); ok && p.RequiresPinnedBatchOSThread() {
+		runtime.LockOSThread()
+		if hooks := testBatchOSThreadPinHooks.Load(); hooks != nil && hooks.onPin != nil {
+			hooks.onPin()
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				if hooks := testBatchOSThreadPinHooks.Load(); hooks != nil && hooks.onUnpin != nil {
+					hooks.onUnpin()
+				}
+				runtime.UnlockOSThread()
+			})
+		}
+	}
+	return func() {}
+}
+
+func reopenSettlesDurabilityInstance(inst *DBInstance) bool {
+	if inst == nil || inst.Wrapper == nil {
+		return true
+	}
+	if r, ok := inst.Wrapper.(reopenDurabilityReporter); ok {
+		return r.ReopenSettlesDurability()
+	}
+	return true
 }
 
 func reopenFullySettlesInstance(inst *DBInstance) bool {

@@ -8357,8 +8357,11 @@ func (h *ctxCheckingRewriteHandle) Close() error {
 
 type inPlacePreSyncMockDB struct {
 	steadyCheckpointBatchDB
-	settlesCompactions bool
-	preSyncCalls       atomic.Int32
+	settlesCompactions      bool
+	reopenSettlesDurability bool
+	hasReopenDurabilityCfg  bool
+	requiresPinnedThread    bool
+	preSyncCalls            atomic.Int32
 }
 
 func (m *inPlacePreSyncMockDB) PreSyncInPlaceWithTimeout(timeout time.Duration) error {
@@ -8372,6 +8375,21 @@ func (m *inPlacePreSyncMockDB) PreSyncInPlaceWithTimeout(timeout time.Duration) 
 
 func (m *inPlacePreSyncMockDB) CheckpointSettlesBackgroundWork() bool {
 	return m.settlesCompactions
+}
+
+func (m *inPlacePreSyncMockDB) ReopenSettlesBackgroundWork() bool {
+	return m.settlesCompactions
+}
+
+func (m *inPlacePreSyncMockDB) ReopenSettlesDurability() bool {
+	if m.hasReopenDurabilityCfg {
+		return m.reopenSettlesDurability
+	}
+	return true
+}
+
+func (m *inPlacePreSyncMockDB) RequiresPinnedBatchOSThread() bool {
+	return m.requiresPinnedThread
 }
 
 func TestPreSettleBeforeBatchWriteSteadyPreSyncsBadgerAndLMDBAndSkipsRedundantSyncAfterCheckpoint(t *testing.T) {
@@ -8481,7 +8499,139 @@ func TestPreSettleBeforeBatchWriteSteadyPreSyncsBadgerAndLMDBAndSkipsRedundantSy
 			t.Fatalf("LMDB-like checkpointCalls with CheckpointBetweenTests=%d, want 4", lmdbLike.checkpointCalls)
 		}
 	})
+
+	t.Run("scan_reopen_preserves_lmdb_nosync_durability_debt_and_pins_batch_os_thread", func(t *testing.T) {
+		var preSyncTotal atomic.Int32
+		var checkpointTotal atomic.Int32
+		var pinCount atomic.Int32
+		var unpinCount atomic.Int32
+		var activePinned atomic.Int32
+		var batchCommitsWhilePinned atomic.Int32
+
+		hooks := struct {
+			onPin   func()
+			onUnpin func()
+		}{
+			onPin: func() {
+				pinCount.Add(1)
+				activePinned.Add(1)
+			},
+			onUnpin: func() {
+				activePinned.Add(-1)
+				unpinCount.Add(1)
+			},
+		}
+		testBatchOSThreadPinHooks.Store(&hooks)
+		t.Cleanup(func() { testBatchOSThreadPinHooks.Store(nil) })
+
+		lmdbNoSyncName := fmt.Sprintf("mock_lmdb_nosync_reopen_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, lmdbNoSyncName, func(string) (kvstore.DB, error) {
+			inst := &lmdbReopenDebtProbeDB{
+				inPlacePreSyncMockDB: inPlacePreSyncMockDB{
+					settlesCompactions:      true,
+					reopenSettlesDurability: false,
+					hasReopenDurabilityCfg:  true,
+					requiresPinnedThread:    true,
+				},
+				onPreSync: func() { preSyncTotal.Add(1) },
+				onCheckpoint: func() {
+					checkpointTotal.Add(1)
+				},
+				onBatchCommit: func() {
+					if activePinned.Load() > 0 {
+						batchCommitsWhilePinned.Add(1)
+					}
+				},
+			}
+			return inst, nil
+		})
+
+		if _, err := runBenchmark(BenchConfig{
+			Keys:                   32,
+			ValueSize:              16,
+			BatchSize:              16,
+			CheckpointBetweenTests: false,
+			SettleBeforeScans:      true,
+			DBsArg:                 lmdbNoSyncName,
+			TestsArg:               "sequential_write,full_scan,batch_write_steady",
+			SeedUsed:               1,
+		}); err != nil {
+			t.Fatalf("runBenchmark(write -> SettleBeforeScans full_scan -> batch_write_steady): %v", err)
+		}
+		if got := preSyncTotal.Load(); got != 1 {
+			t.Fatalf("LMDB nosync preSyncCalls across SettleBeforeScans reopen=%d, want 1", got)
+		}
+		if got := checkpointTotal.Load(); got != 1 {
+			t.Fatalf("LMDB nosync checkpointCalls=%d, want 1 (inside batch_write_steady)", got)
+		}
+		if pinCount.Load() != 1 || unpinCount.Load() != 1 || activePinned.Load() != 0 {
+			t.Fatalf("OS thread pin lifecycle=(pin=%d, unpin=%d, active=%d), want (1, 1, 0)",
+				pinCount.Load(), unpinCount.Load(), activePinned.Load())
+		}
+		if batchCommitsWhilePinned.Load() != 2 {
+			t.Fatalf("batchCommitsWhilePinned=%d, want 2 (32 keys / batch 16)", batchCommitsWhilePinned.Load())
+		}
+	})
 }
+
+type lmdbReopenDebtProbeDB struct {
+	inPlacePreSyncMockDB
+	onPreSync     func()
+	onCheckpoint  func()
+	onBatchCommit func()
+}
+
+func (d *lmdbReopenDebtProbeDB) PreSyncInPlaceWithTimeout(timeout time.Duration) error {
+	if err := d.inPlacePreSyncMockDB.PreSyncInPlaceWithTimeout(timeout); err != nil {
+		return err
+	}
+	if d.onPreSync != nil {
+		d.onPreSync()
+	}
+	return nil
+}
+
+func (d *lmdbReopenDebtProbeDB) Checkpoint() error {
+	if d.onCheckpoint != nil {
+		d.onCheckpoint()
+	}
+	return d.inPlacePreSyncMockDB.Checkpoint()
+}
+
+func (d *lmdbReopenDebtProbeDB) NewBatch() (kvstore.Batch, error) {
+	inner, err := d.inPlacePreSyncMockDB.NewBatch()
+	if err != nil {
+		return nil, err
+	}
+	return &pinCheckingBatch{Batch: inner, onCommit: d.onBatchCommit}, nil
+}
+
+func (d *lmdbReopenDebtProbeDB) Iterator(start, end []byte) (kvstore.Iterator, error) {
+	return &emptyMockIterator{}, nil
+}
+
+type pinCheckingBatch struct {
+	kvstore.Batch
+	onCommit func()
+}
+
+func (b *pinCheckingBatch) Commit() error {
+	if b.onCommit != nil {
+		b.onCommit()
+	}
+	return b.Batch.Commit()
+}
+
+type emptyMockIterator struct{}
+
+func (*emptyMockIterator) Valid() bool             { return false }
+func (*emptyMockIterator) Next()                   {}
+func (*emptyMockIterator) Key() []byte             { return nil }
+func (*emptyMockIterator) Value() []byte           { return nil }
+func (*emptyMockIterator) KeyCopy([]byte) []byte   { return nil }
+func (*emptyMockIterator) ValueCopy([]byte) []byte { return nil }
+func (*emptyMockIterator) Error() error            { return nil }
+func (*emptyMockIterator) Close() error            { return nil }
 
 func TestCLIDeferredDirCleanupDrainsWithinGraceAndReportsRetainedPathOnTimeout(t *testing.T) {
 	resetPendingDeferredDirCleanupsForTest()
@@ -8606,6 +8756,124 @@ func TestCLIDeferredDirCleanupDrainsWithinGraceAndReportsRetainedPathOnTimeout(t
 	}
 	if !strings.Contains(report3.String(), dir3) || !strings.Contains(report3.String(), "safe close not confirmed") {
 		t.Fatalf("report3=%q, want retained path %q and unconfirmed-close message", report3.String(), dir3)
+	}
+
+	// 4. Async close already claimed removeAttempted and is mid-RemoveAll when CLI
+	// drain starts, finishing within grace -> drain waits until deletion completes!
+	dir4, err := os.MkdirTemp("", "cli-deferred-midrm-ok-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp dir4: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir4) })
+	rmEntered4 := make(chan struct{})
+	releaseRm4 := make(chan struct{})
+	var releaseRmOnce4 sync.Once
+	t.Cleanup(func() { releaseRmOnce4.Do(func() { close(releaseRm4) }) })
+	releaseClose4 := make(chan struct{})
+	owner4 := &processUsageDBOwner{
+		instance: &DBInstance{
+			Name: "mid_remove_ok",
+			Dir:  dir4,
+			Wrapper: &blockingPlainCloseMockDB{
+				onClose: func() error {
+					<-releaseClose4
+					return nil
+				},
+			},
+			fallbackCloseWaitBudget: 10 * time.Millisecond,
+		},
+		removeDirFn: func(p string) error {
+			close(rmEntered4)
+			<-releaseRm4
+			return os.RemoveAll(p)
+		},
+	}
+	if cleanupErr := owner4.cleanup(false); cleanupErr == nil {
+		t.Fatal("expected owner4 bounded cleanup timeout")
+	}
+	close(releaseClose4)
+	select {
+	case <-rmEntered4:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async RemoveAll entry")
+	}
+	drainDone4 := make(chan string, 1)
+	go func() {
+		var rep bytes.Buffer
+		drainPendingDeferredDirCleanups(time.Second, &rep)
+		drainDone4 <- rep.String()
+	}()
+	// drainPendingDeferredDirCleanups MUST stay blocked while RemoveAll is in progress!
+	select {
+	case rep := <-drainDone4:
+		t.Fatalf("drainPendingDeferredDirCleanups returned early while RemoveAll was still running (report=%q)", rep)
+	case <-time.After(25 * time.Millisecond):
+	}
+	releaseRmOnce4.Do(func() { close(releaseRm4) })
+	select {
+	case rep := <-drainDone4:
+		if rep != "" {
+			t.Fatalf("unexpected report after in-flight RemoveAll completed within grace: %q", rep)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for drainPendingDeferredDirCleanups after RemoveAll finished")
+	}
+	if _, statErr := os.Stat(dir4); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected dir4 deleted before drainPendingDeferredDirCleanups returned, statErr=%v", statErr)
+	}
+
+	// 5. Async RemoveAll is still in progress when CLI grace expires -> reports path!
+	dir5, err := os.MkdirTemp("", "cli-deferred-midrm-timeout-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp dir5: %v", err)
+	}
+	rmEntered5 := make(chan struct{})
+	releaseRm5 := make(chan struct{})
+	var releaseRmOnce5 sync.Once
+	afterDrop5 := make(chan struct{})
+	t.Cleanup(func() {
+		releaseRmOnce5.Do(func() { close(releaseRm5) })
+		select {
+		case <-afterDrop5:
+		case <-time.After(2 * time.Second):
+		}
+		_ = os.RemoveAll(dir5)
+	})
+	releaseClose5 := make(chan struct{})
+	owner5 := &processUsageDBOwner{
+		instance: &DBInstance{
+			Name: "mid_remove_timeout",
+			Dir:  dir5,
+			Wrapper: &blockingPlainCloseMockDB{
+				onClose: func() error {
+					<-releaseClose5
+					return nil
+				},
+			},
+			fallbackCloseWaitBudget: 10 * time.Millisecond,
+		},
+		removeDirFn: func(p string) error {
+			close(rmEntered5)
+			<-releaseRm5
+			return os.RemoveAll(p)
+		},
+		afterAsyncDropDir: func() {
+			close(afterDrop5)
+		},
+	}
+	if cleanupErr := owner5.cleanup(false); cleanupErr == nil {
+		t.Fatal("expected owner5 bounded cleanup timeout")
+	}
+	close(releaseClose5)
+	select {
+	case <-rmEntered5:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for owner5 async RemoveAll entry")
+	}
+	var report5 bytes.Buffer
+	drainPendingDeferredDirCleanups(25*time.Millisecond, &report5)
+	if !strings.Contains(report5.String(), dir5) || !strings.Contains(report5.String(), "deletion still in progress at exit") {
+		t.Fatalf("report5=%q, want retained path %q and deletion-in-progress message", report5.String(), dir5)
 	}
 }
 

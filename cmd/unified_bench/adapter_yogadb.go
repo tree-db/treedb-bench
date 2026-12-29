@@ -476,6 +476,10 @@ func (w *YogaDBWrapper) CheckpointSettlesBackgroundWork() bool {
 	return false
 }
 
+func (w *YogaDBWrapper) ReopenSettlesDurability() bool {
+	return w != nil && !w.noSync
+}
+
 func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
 	if w == nil || w.db == nil {
 		return kvstore.ErrUnsupported
