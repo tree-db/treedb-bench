@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -1063,4 +1064,138 @@ func TestYogaDBSessionAdmissionAtomicWithClose(t *testing.T) {
 			t.Fatalf("YogaDB Close: %v", err)
 		}
 	}
+}
+
+func TestYogaDBShutdownWaitsForSessionTeardownAndPreservesWorkerRootPin(t *testing.T) {
+	oldDebug := yogadb.SessionDebug
+	yogadb.SessionDebug = true
+	t.Cleanup(func() { yogadb.SessionDebug = oldDebug })
+	yogadbBenchSaveFlags(t)
+	*yogaDBCacheMB = 16
+	*yogaDBNoSync = true
+	*yogaDBDeferAllowReads = false
+
+	t.Run("root_concurrent_closers_wait_for_session_teardown_and_error", func(t *testing.T) {
+		raw, err := NewYogaDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewYogaDB: %v", err)
+		}
+		w := raw.(*YogaDBWrapper)
+
+		sessCloseEntered := make(chan struct{})
+		releaseSessClose := make(chan struct{})
+		wantSessErr := errors.New("synthetic session close failure")
+		var underlyingClosed atomic.Bool
+		w.onBeforeClose = func() {
+			underlyingClosed.Store(true)
+		}
+		w.sessCloseFn = func() error {
+			close(sessCloseEntered)
+			<-releaseSessClose
+			_ = w.sess.Close()
+			return wantSessErr
+		}
+
+		// Close w on the owning goroutine asynchronously? Wait: w.sess was created
+		// on this test goroutine! So spawn the concurrent bounded/sync waiters on
+		// child goroutines while this owning goroutine runs w.Close().
+		boundedErrCh := make(chan error, 1)
+		syncErrCh := make(chan error, 1)
+		go func() {
+			<-sessCloseEntered
+			if underlyingClosed.Load() {
+				boundedErrCh <- errors.New("underlying FlexDB closed before session teardown finished")
+				return
+			}
+			boundedErrCh <- w.CloseWithTimeout(25 * time.Millisecond)
+			go func() {
+				syncErrCh <- w.Close()
+			}()
+			time.Sleep(15 * time.Millisecond)
+			close(releaseSessClose)
+		}()
+
+		ownerCloseErr := w.Close()
+		boundedErr := <-boundedErrCh
+		if boundedErr == nil || !strings.Contains(boundedErr.Error(), "yogadb close timed out") {
+			t.Fatalf("concurrent CloseWithTimeout during session teardown: got %v, want timeout error", boundedErr)
+		}
+		if !errors.Is(ownerCloseErr, wantSessErr) {
+			t.Fatalf("owner Close() err=%v, want %v", ownerCloseErr, wantSessErr)
+		}
+		syncErr := <-syncErrCh
+		if !errors.Is(syncErr, wantSessErr) {
+			t.Fatalf("concurrent Close() err=%v, want %v", syncErr, wantSessErr)
+		}
+		if !underlyingClosed.Load() {
+			t.Fatalf("expected underlying FlexDB closed after session teardown finished")
+		}
+	})
+
+	t.Run("worker_holds_root_pin_until_session_teardown_completes", func(t *testing.T) {
+		raw, err := NewYogaDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewYogaDB: %v", err)
+		}
+		root := raw.(*YogaDBWrapper)
+		var rootUnderlyingClosed atomic.Bool
+		root.onBeforeClose = func() {
+			rootUnderlyingClosed.Store(true)
+		}
+
+		workerSessEntered := make(chan struct{})
+		releaseWorkerSess := make(chan struct{})
+		workerCh := make(chan *YogaDBWrapper, 1)
+		workerCloseDone := make(chan error, 1)
+
+		go func() {
+			wDB, wErr := root.ForWorker()
+			if wErr != nil {
+				workerCloseDone <- wErr
+				return
+			}
+			worker := wDB.(*YogaDBWrapper)
+			worker.sessCloseFn = func() error {
+				close(workerSessEntered)
+				<-releaseWorkerSess
+				return worker.sess.Close()
+			}
+			workerCh <- worker
+			workerCloseDone <- worker.Close()
+		}()
+
+		worker := <-workerCh
+		<-workerSessEntered
+		// While the worker's session teardown is still in flight, a concurrent
+		// bounded close on the worker and a bounded close on root must both time
+		// out rather than prematurely releasing the root pin or closing FlexDB.
+		workerBoundedErr := worker.CloseWithTimeout(25 * time.Millisecond)
+		if workerBoundedErr == nil || !strings.Contains(workerBoundedErr.Error(), "yogadb close timed out") {
+			close(releaseWorkerSess)
+			<-workerCloseDone
+			t.Fatalf("worker CloseWithTimeout while session closing: got %v, want timeout", workerBoundedErr)
+		}
+		rootBoundedErr := root.CloseWithTimeout(25 * time.Millisecond)
+		if rootBoundedErr == nil || !strings.Contains(rootBoundedErr.Error(), "yogadb close timed out") {
+			close(releaseWorkerSess)
+			<-workerCloseDone
+			t.Fatalf("root CloseWithTimeout while worker session closing: got %v, want timeout", rootBoundedErr)
+		}
+		if rootUnderlyingClosed.Load() {
+			close(releaseWorkerSess)
+			<-workerCloseDone
+			t.Fatalf("root FlexDB closed while worker session teardown was still running")
+		}
+
+		close(releaseWorkerSess)
+		if wErr := <-workerCloseDone; wErr != nil {
+			t.Fatalf("worker Close: %v", wErr)
+		}
+		if rErr := root.Close(); rErr != nil {
+			t.Fatalf("root Close after worker session teardown finished: %v", rErr)
+		}
+		if !rootUnderlyingClosed.Load() {
+			t.Fatalf("expected root FlexDB closed after worker session teardown finished")
+		}
+	})
 }

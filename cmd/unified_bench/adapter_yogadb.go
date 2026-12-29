@@ -36,20 +36,23 @@ var (
 
 // YogaDBWrapper owns one session for its goroutine. Only the opener closes the database.
 type YogaDBWrapper struct {
-	db             *yogadb.FlexDB
-	sess           *yogadb.SessionPerGoro
-	noSync         bool
-	worker         bool
-	root           *YogaDBWrapper
-	gate           adapterCloseGate
-	sessMu         sync.Mutex
-	sessActive     int
-	sessClosing    bool
-	sessClosed     bool
-	sessCloseErr   error
-	readsAllowed   atomic.Bool
-	checkpointHook func()
-	onBeforeClose  func()
+	db               *yogadb.FlexDB
+	sess             *yogadb.SessionPerGoro
+	noSync           bool
+	worker           bool
+	root             *YogaDBWrapper
+	gate             adapterCloseGate
+	sessMu           sync.Mutex
+	sessActive       int
+	sessGateHeld     bool
+	sessClosing      bool
+	sessCloseClaimed bool
+	sessClosed       bool
+	sessCloseErr     error
+	sessCloseFn      func() error
+	readsAllowed     atomic.Bool
+	checkpointHook   func()
+	onBeforeClose    func()
 }
 
 func (w *YogaDBWrapper) rootWrapper() *YogaDBWrapper {
@@ -73,36 +76,61 @@ func (w *YogaDBWrapper) ReadsAllowed() bool {
 	return root != nil && root.readsAllowed.Load()
 }
 
-func (w *YogaDBWrapper) closeCallerSessionIfIdle() error {
+func (w *YogaDBWrapper) finishSessionClose() error {
+	var err error
+	if w.sessCloseFn != nil {
+		err = w.sessCloseFn()
+	} else if w.sess != nil {
+		err = w.sess.Close()
+	}
+	w.sessMu.Lock()
+	w.sessCloseErr = err
+	w.sessClosed = true
+	releaseGate := w.sessGateHeld
+	w.sessGateHeld = false
+	w.sessMu.Unlock()
+	if releaseGate {
+		w.gate.leave(w.closeUnderlying)
+	}
+	return err
+}
+
+func (w *YogaDBWrapper) tryCloseSessionOnCaller() error {
 	if w == nil {
 		return nil
 	}
-	var closeNow bool
+	var claim bool
+	var releaseNilSessGate bool
 	w.sessMu.Lock()
 	w.sessClosing = true
-	if !w.sessClosed && w.sessActive == 0 && w.sess != nil {
-		w.sessClosed = true
-		closeNow = true
+	if !w.sessCloseClaimed && w.sessActive == 0 {
+		if w.sess != nil || w.sessCloseFn != nil {
+			w.sessCloseClaimed = true
+			claim = true
+		} else if w.sessGateHeld {
+			w.sessCloseClaimed = true
+			w.sessClosed = true
+			w.sessGateHeld = false
+			releaseNilSessGate = true
+		}
 	}
-	err := w.sessCloseErr
 	w.sessMu.Unlock()
-	if closeNow {
-		err = w.sess.Close()
-		w.sessMu.Lock()
-		w.sessCloseErr = err
-		w.sessMu.Unlock()
+	if claim {
+		return w.finishSessionClose()
 	}
-	return err
+	if releaseNilSessGate {
+		w.gate.leave(w.closeUnderlying)
+	}
+	return nil
 }
 
 func (w *YogaDBWrapper) closeUnderlying() error {
 	if w == nil {
 		return nil
 	}
-	var err error
-	if !yogadb.SessionDebug {
-		err = w.closeCallerSessionIfIdle()
-	}
+	w.sessMu.Lock()
+	err := w.sessCloseErr
+	w.sessMu.Unlock()
 	if w.worker {
 		if w.root != nil {
 			w.root.leaveGateOnly()
@@ -136,7 +164,7 @@ func (w *YogaDBWrapper) enterOp() error {
 		return err
 	}
 	w.sessMu.Lock()
-	if w.sessClosing || w.sessClosed || w.sess == nil {
+	if w.sessClosing || w.sessCloseClaimed || w.sessClosed || w.sess == nil {
 		w.sessMu.Unlock()
 		w.leaveGateOnly()
 		return errYogaDBClosed
@@ -150,21 +178,28 @@ func (w *YogaDBWrapper) leaveOp() {
 	if w == nil {
 		return
 	}
-	var closeNow bool
+	var claim bool
+	var releaseNilSessGate bool
 	w.sessMu.Lock()
 	if w.sessActive > 0 {
 		w.sessActive--
 	}
-	if w.sessClosing && !w.sessClosed && w.sessActive == 0 && w.sess != nil {
-		w.sessClosed = true
-		closeNow = true
+	if w.sessClosing && !w.sessCloseClaimed && w.sessActive == 0 {
+		if w.sess != nil || w.sessCloseFn != nil {
+			w.sessCloseClaimed = true
+			claim = true
+		} else if w.sessGateHeld {
+			w.sessCloseClaimed = true
+			w.sessClosed = true
+			w.sessGateHeld = false
+			releaseNilSessGate = true
+		}
 	}
 	w.sessMu.Unlock()
-	if closeNow {
-		err := w.sess.Close()
-		w.sessMu.Lock()
-		w.sessCloseErr = err
-		w.sessMu.Unlock()
+	if claim {
+		_ = w.finishSessionClose()
+	} else if releaseNilSessGate {
+		w.gate.leave(w.closeUnderlying)
 	}
 	w.gate.leave(w.closeUnderlying)
 }
@@ -181,13 +216,20 @@ func (w *YogaDBWrapper) ForWorker() (kvstore.DB, error) {
 	if err := root.enterGateOnly(); err != nil {
 		return nil, err
 	}
-	return &YogaDBWrapper{
-		db:     root.db,
-		sess:   root.db.NewSessionPerGoro(),
-		noSync: w.noSync,
-		worker: true,
-		root:   root,
-	}, nil
+	worker := &YogaDBWrapper{
+		db:           root.db,
+		sess:         root.db.NewSessionPerGoro(),
+		noSync:       w.noSync,
+		worker:       true,
+		root:         root,
+		sessGateHeld: true,
+	}
+	if err := worker.gate.enter(errYogaDBClosed); err != nil {
+		_ = worker.sess.Close()
+		root.leaveGateOnly()
+		return nil, err
+	}
+	return worker, nil
 }
 
 func yogaDBConfig() *yogadb.Config {
@@ -208,9 +250,15 @@ func NewYogaDB(dir string) (kvstore.DB, error) {
 		return nil, err
 	}
 	w := &YogaDBWrapper{
-		db:     db,
-		sess:   db.NewSessionPerGoro(),
-		noSync: *yogaDBNoSync,
+		db:           db,
+		sess:         db.NewSessionPerGoro(),
+		noSync:       *yogaDBNoSync,
+		sessGateHeld: true,
+	}
+	if err := w.gate.enter(errYogaDBClosed); err != nil {
+		_ = w.sess.Close()
+		db.Close()
+		return nil, err
 	}
 	if !*yogaDBDeferAllowReads {
 		w.allowReads()
@@ -225,11 +273,15 @@ func (w *YogaDBWrapper) Close() error {
 		return nil
 	}
 	// Seal admission first so w.sess can be closed synchronously on its owning
-	// goroutine (satisfying yogadb.SessionDebug owner checks) before waiting on
-	// any background workers or bounded checkpoints.
+	// goroutine (satisfying yogadb.SessionDebug owner checks) while holding the
+	// session's gate reference until teardown completes and sessCloseErr is recorded.
 	w.gate.seal()
-	sessErr := w.closeCallerSessionIfIdle()
-	return errors.Join(sessErr, w.gate.closeSync(w.closeUnderlying))
+	callerSessErr := w.tryCloseSessionOnCaller()
+	gateErr := w.gate.closeSync(w.closeUnderlying)
+	if callerSessErr != nil && !errors.Is(gateErr, callerSessErr) {
+		return errors.Join(callerSessErr, gateErr)
+	}
+	return gateErr
 }
 
 func (w *YogaDBWrapper) CloseWithTimeout(timeout time.Duration) error {
@@ -237,8 +289,12 @@ func (w *YogaDBWrapper) CloseWithTimeout(timeout time.Duration) error {
 		return nil
 	}
 	w.gate.seal()
-	sessErr := w.closeCallerSessionIfIdle()
-	return errors.Join(sessErr, w.gate.closeWithTimeout("yogadb", timeout, w.closeUnderlying))
+	callerSessErr := w.tryCloseSessionOnCaller()
+	gateErr := w.gate.closeWithTimeout("yogadb", timeout, w.closeUnderlying)
+	if callerSessErr != nil && !errors.Is(gateErr, callerSessErr) {
+		return errors.Join(callerSessErr, gateErr)
+	}
+	return gateErr
 }
 
 func (w *YogaDBWrapper) Get(key []byte) ([]byte, error) {

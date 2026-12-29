@@ -686,18 +686,22 @@ func TestLevelDBCloseDuringActiveOpDrainAbortsPendingCheckpointWithoutReopen(t *
 }
 
 func TestLevelDBConcurrentCloseRacingWithReopenPublicationNeverLeaksHandle(t *testing.T) {
-	for iter := 0; iter < 16; iter++ {
+	t.Run("discard_unpublished_handle_when_close_starts_during_open", func(t *testing.T) {
 		dir := t.TempDir()
 		rawDB, err := NewLevelDB(dir)
 		if err != nil {
-			t.Fatalf("iter %d NewLevelDB: %v", iter, err)
+			t.Fatalf("NewLevelDB: %v", err)
 		}
 		wrapper := rawDB.(*LevelDBWrapper)
 
 		var openHandles atomic.Int32
 		openHandles.Store(1) // initial handle from NewLevelDB
 
-		openReturning := make(chan struct{})
+		openEntered := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		var releaseOnce sync.Once
+		defer func() { releaseOnce.Do(func() { close(releaseOpen) }) }()
+
 		wrapper.closeFn = func(db *leveldb.DB) error {
 			err := db.Close()
 			if err == nil {
@@ -710,35 +714,116 @@ func TestLevelDBConcurrentCloseRacingWithReopenPublicationNeverLeaksHandle(t *te
 			if openErr == nil {
 				openHandles.Add(1)
 			}
-			close(openReturning)
+			close(openEntered)
+			<-releaseOpen
 			return db, openErr
 		}
 
 		ckptDone := make(chan error, 1)
 		go func() {
-			ckptDone <- wrapper.CheckpointWithTimeout(3 * time.Second)
+			ckptDone <- wrapper.CheckpointWithTimeout(5 * time.Second)
 		}()
 		select {
-		case <-openReturning:
+		case <-openEntered:
 		case ckptErr := <-ckptDone:
-			t.Fatalf("iter %d CheckpointWithTimeout returned before openReturning hook: %v", iter, ckptErr)
+			t.Fatalf("CheckpointWithTimeout returned before openFn entered: %v", ckptErr)
 		case <-time.After(5 * time.Second):
-			t.Fatalf("iter %d timed out waiting for openReturning hook", iter)
+			t.Fatalf("timed out waiting for openFn")
 		}
 
-		// Race Close() right as openFn returns newDB toward publication.
-		closeErr := wrapper.Close()
-		ckptErr := <-ckptDone
-		if closeErr != nil {
-			t.Fatalf("iter %d Close() failed: %v", iter, closeErr)
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- wrapper.Close()
+		}()
+
+		waitDeadline := time.Now().Add(3 * time.Second)
+		for {
+			wrapper.stateMu.Lock()
+			closing := wrapper.closing
+			wrapper.stateMu.Unlock()
+			if closing {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatalf("timed out waiting for Close() to set closing under stateMu")
+			}
+			time.Sleep(time.Millisecond)
 		}
-		if ckptErr != nil && !errors.Is(ckptErr, leveldb.ErrClosed) {
-			t.Fatalf("iter %d CheckpointWithTimeout err=%v, want nil or ErrClosed", iter, ckptErr)
+
+		releaseOnce.Do(func() { close(releaseOpen) })
+
+		if closeErr := <-closeDone; closeErr != nil {
+			t.Fatalf("Close() failed: %v", closeErr)
+		}
+		if ckptErr := <-ckptDone; !errors.Is(ckptErr, leveldb.ErrClosed) {
+			t.Fatalf("CheckpointWithTimeout err=%v, want leveldb.ErrClosed", ckptErr)
 		}
 		if rem := openHandles.Load(); rem != 0 {
-			t.Fatalf("iter %d leaked %d open LevelDB handle(s) across Close/reopen publication race", iter, rem)
+			t.Fatalf("leaked %d open LevelDB handle(s) on unpublished-handle discard path", rem)
 		}
-	}
+	})
+
+	t.Run("close_after_reopen_publishes_new_handle", func(t *testing.T) {
+		dir := t.TempDir()
+		rawDB, err := NewLevelDB(dir)
+		if err != nil {
+			t.Fatalf("NewLevelDB: %v", err)
+		}
+		wrapper := rawDB.(*LevelDBWrapper)
+
+		var openHandles atomic.Int32
+		openHandles.Store(1)
+
+		published := make(chan struct{})
+		releaseHook := make(chan struct{})
+		var releaseOnce sync.Once
+		defer func() { releaseOnce.Do(func() { close(releaseHook) }) }()
+
+		wrapper.closeFn = func(db *leveldb.DB) error {
+			err := db.Close()
+			if err == nil {
+				openHandles.Add(-1)
+			}
+			return err
+		}
+		wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+			db, openErr := leveldb.OpenFile(path, opts)
+			if openErr == nil {
+				openHandles.Add(1)
+			}
+			return db, openErr
+		}
+		var hookOnce sync.Once
+		wrapper.afterReopenReleaseHook = func() {
+			hookOnce.Do(func() {
+				close(published)
+				<-releaseHook
+			})
+		}
+
+		ckptDone := make(chan error, 1)
+		go func() {
+			ckptDone <- wrapper.CheckpointWithTimeout(5 * time.Second)
+		}()
+		select {
+		case <-published:
+		case ckptErr := <-ckptDone:
+			t.Fatalf("CheckpointWithTimeout returned before afterReopenReleaseHook: %v", ckptErr)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for afterReopenReleaseHook")
+		}
+
+		if closeErr := wrapper.Close(); closeErr != nil {
+			t.Fatalf("Close() after reopen publication failed: %v", closeErr)
+		}
+		releaseOnce.Do(func() { close(releaseHook) })
+		if ckptErr := <-ckptDone; ckptErr != nil {
+			t.Fatalf("CheckpointWithTimeout after publication err=%v, want nil", ckptErr)
+		}
+		if rem := openHandles.Load(); rem != 0 {
+			t.Fatalf("leaked %d open LevelDB handle(s) on publish-first Close path", rem)
+		}
+	})
 }
 
 func TestLevelDBCloseWakesCheckpointsQueuedBehindReopenSem(t *testing.T) {
