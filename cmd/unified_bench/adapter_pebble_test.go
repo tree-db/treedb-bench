@@ -88,14 +88,36 @@ func TestPebbleCheckpointWaitCompactionsIntegration(t *testing.T) {
 	if err := cp.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint with -pebble-checkpoint-wait-compactions=true: %v", err)
 	}
-
-	// An already-idle Pebble Checkpoint() must not pay a 50ms polling sleep tax.
-	idleStart := time.Now()
-	if err := cp.Checkpoint(); err != nil {
-		t.Fatalf("idle Checkpoint: %v", err)
+	if err := cp.SettleBackgroundWork(5 * time.Second); err != nil {
+		t.Fatalf("SettleBackgroundWork: %v", err)
 	}
-	if elapsed := time.Since(idleStart); elapsed >= 20*time.Millisecond {
-		t.Fatalf("idle Pebble Checkpoint took %s, expected < 20ms without fixed 50ms polling floor", elapsed)
+}
+
+func TestWaitForPebbleIdleUsesIdleConfirmDelayWithoutBusyPollSleep(t *testing.T) {
+	var sleeps []time.Duration
+	samples := 0
+	err := waitForPebbleIdleWithHooks(
+		10*time.Second,
+		50*time.Millisecond,
+		pebbleIdleConfirmRecheckDelay,
+		make(chan struct{}, 1),
+		func() (int64, int64) {
+			samples++
+			return 0, 0
+		},
+		func(d time.Duration) {
+			sleeps = append(sleeps, d)
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("waitForPebbleIdleWithHooks: %v", err)
+	}
+	if samples != 2 {
+		t.Fatalf("samples = %d, want 2 consecutive idle samples", samples)
+	}
+	if len(sleeps) != 1 || sleeps[0] != pebbleIdleConfirmRecheckDelay {
+		t.Fatalf("sleeps = %v, want single idle confirm delay [%s] without 50ms busy poll", sleeps, pebbleIdleConfirmRecheckDelay)
 	}
 }
 
@@ -103,16 +125,11 @@ func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
 	notify := make(chan struct{}, 1)
 	var busy atomic.Bool
 	busy.Store(true)
-	go func() {
-		time.Sleep(2 * time.Millisecond)
-		busy.Store(false)
-		notify <- struct{}{}
-	}()
-	start := time.Now()
-	err := waitForPebbleIdleWithNotify(
-		time.Second,
-		200*time.Millisecond, // large fallback poll to prove notify wakes early
-		100*time.Microsecond,
+	var slept []time.Duration
+	err := waitForPebbleIdleWithHooks(
+		5*time.Second,
+		time.Hour, // fallback poll never fires if notify wakes select
+		pebbleIdleConfirmRecheckDelay,
 		notify,
 		func() (int64, int64) {
 			if busy.Load() {
@@ -120,11 +137,18 @@ func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
 			}
 			return 0, 0
 		},
+		func(d time.Duration) {
+			slept = append(slept, d)
+		},
+		func() {
+			busy.Store(false)
+			notify <- struct{}{}
+		},
 	)
 	if err != nil {
-		t.Fatalf("waitForPebbleIdleWithNotify: %v", err)
+		t.Fatalf("waitForPebbleIdleWithHooks: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
-		t.Fatalf("waitForPebbleIdleWithNotify took %s, expected event wakeup well below 200ms fallback poll", elapsed)
+	if len(slept) != 1 || slept[0] != pebbleIdleConfirmRecheckDelay {
+		t.Fatalf("slept = %v, want single idle confirm delay [%s]", slept, pebbleIdleConfirmRecheckDelay)
 	}
 }

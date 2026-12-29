@@ -5752,14 +5752,21 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if !dirtySinceCheckpoint[instIdx] {
 					continue
 				}
-				cp, ok := inst.Wrapper.(checkpointer)
-				if !ok {
-					continue
+				if err := guard.Checkpoint(); err != nil {
+					return BenchRun{}, err
 				}
-				if err := cp.Checkpoint(); err != nil {
+				settled, durabilityOnly, err := preSettleBeforeBatchWriteSteady(inst, cfg.CheckpointSettleTimeout, guard)
+				if err != nil {
 					return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
 				}
-				dirtySinceCheckpoint[instIdx] = false
+				if durabilityOnly {
+					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s ran durability Checkpoint() only (adapter does not expose explicit background-work drain; prior background compactions may still overlap)\n", inst.Name, testName)
+				} else if !settled {
+					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter exposes neither background-work drain nor Checkpoint(); prior background work may still overlap)\n", inst.Name, testName)
+				}
+				if settled || durabilityOnly {
+					dirtySinceCheckpoint[instIdx] = false
+				}
 			}
 		}
 
@@ -9391,6 +9398,54 @@ func validateCheckpointSettleBeforeTests(cfg BenchConfig, finalTestOrder []strin
 	}
 	sort.Strings(unknown)
 	return fmt.Errorf("unknown checkpoint settle label(s): %s", strings.Join(unknown, ","))
+}
+
+type backgroundWorkSettler interface {
+	SettleBackgroundWork(timeout time.Duration) error
+}
+
+// preSettleBeforeBatchWriteSteady drains prior uncheckpointed background work
+// before batch_write_steady starts its timed window, distinguishing full
+// background-work settlement (Pebble SettleBackgroundWork, TreeDB queue drain +
+// Checkpoint) from adapters whose Checkpoint() only performs a durability sync.
+func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, guard *benchGuard) (settled bool, durabilityOnly bool, err error) {
+	if inst == nil || inst.Wrapper == nil {
+		return false, false, nil
+	}
+	settleTimeout := checkpointSettleTimeoutWithGuard(timeout, guard)
+	if settler, ok := inst.Wrapper.(backgroundWorkSettler); ok {
+		if err := settler.SettleBackgroundWork(settleTimeout); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	}
+	if isTreeDBInstance(inst) {
+		if _, _, err := waitForTreeDBQueueDrainInstance(inst, settleTimeout); err != nil {
+			return false, false, err
+		}
+		if err := guard.Checkpoint(); err != nil {
+			return false, false, err
+		}
+		cp, ok := inst.Wrapper.(checkpointer)
+		if !ok {
+			return true, false, nil
+		}
+		if err := cp.Checkpoint(); err != nil {
+			return false, false, err
+		}
+		settleTimeout = checkpointSettleTimeoutWithGuard(timeout, guard)
+		if _, _, err := waitForTreeDBQueueDrainInstance(inst, settleTimeout); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	}
+	if cp, ok := inst.Wrapper.(checkpointer); ok {
+		if err := cp.Checkpoint(); err != nil {
+			return false, false, err
+		}
+		return false, true, nil
+	}
+	return false, false, nil
 }
 
 func checkpointSettleTimeoutOrDefault(timeout time.Duration) time.Duration {

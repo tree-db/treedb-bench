@@ -108,6 +108,22 @@ func (p *PebbleWrapper) Checkpoint() error {
 	return nil
 }
 
+// SettleBackgroundWork flushes Pebble memtables and waits for all in-progress
+// flushes and compactions to drain regardless of -pebble-checkpoint-wait-compactions,
+// isolating subsequent steady-state benchmarks from prior uncheckpointed work.
+func (p *PebbleWrapper) SettleBackgroundWork(timeout time.Duration) error {
+	if p == nil || p.db == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	if err := p.db.Flush(); err != nil {
+		return err
+	}
+	return p.waitCompactions(timeout)
+}
+
 const (
 	pebbleIdleConfirmRecheckDelay = 100 * time.Microsecond
 	pebbleIdleBusyFallbackPoll    = 5 * time.Millisecond
@@ -138,6 +154,19 @@ func waitForPebbleIdleWithNotify(
 	notify <-chan struct{},
 	sample func() (flushesInProgress, compactionsInProgress int64),
 ) error {
+	return waitForPebbleIdleWithHooks(timeout, busyPollInterval, idleConfirmDelay, notify, sample, nil, nil)
+}
+
+func waitForPebbleIdleWithHooks(
+	timeout, busyPollInterval, idleConfirmDelay time.Duration,
+	notify <-chan struct{},
+	sample func() (flushesInProgress, compactionsInProgress int64),
+	sleepFn func(time.Duration),
+	onWaitNotify func(),
+) error {
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
 	deadline := time.Now().Add(timeout)
 	idleStreak := 0
 	var lastFlushes, lastCompactions int64
@@ -170,10 +199,13 @@ func waitForPebbleIdleWithNotify(
 			continue
 		}
 		if notify == nil || idleStreak > 0 {
-			time.Sleep(waitFor)
+			sleepFn(waitFor)
 			continue
 		}
 		timer := time.NewTimer(waitFor)
+		if onWaitNotify != nil {
+			onWaitNotify()
+		}
 		select {
 		case <-notify:
 			if !timer.Stop() {
