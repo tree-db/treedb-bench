@@ -385,8 +385,13 @@ func TestAdapterSetReadWorkers_ClampsAndNormalizes(t *testing.T) {
 func TestAdapterCheckpointWithTimeoutDoesNotRaceClose(t *testing.T) {
 	ckptEntered := make(chan struct{})
 	releaseCkpt := make(chan struct{})
-	var releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseCkpt) }) })
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var releaseCkptOnce, releaseCloseOnce sync.Once
+	t.Cleanup(func() {
+		releaseCkptOnce.Do(func() { close(releaseCkpt) })
+		releaseCloseOnce.Do(func() { close(releaseClose) })
+	})
 
 	var ckptActive atomic.Bool
 	var racedWithCkpt atomic.Bool
@@ -405,32 +410,62 @@ func TestAdapterCheckpointWithTimeoutDoesNotRaceClose(t *testing.T) {
 			if ckptActive.Load() {
 				racedWithCkpt.Store(true)
 			}
+			close(closeEntered)
+			<-releaseClose
 			lateClosed.Store(true)
 			return nil
 		},
 	}
 
-	err := adapter.CheckpointWithTimeout(10 * time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "checkpoint timed out") {
-		t.Fatalf("expected checkpoint timeout, got %v", err)
-	}
+	// Launch a plain Checkpoint in a goroutine to verify finishing Checkpoint
+	// returns promptly without blocking on the deferred underlying CloseHook.
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- adapter.Checkpoint()
+	}()
 	<-ckptEntered
 
-	closeErr := adapter.Close()
+	// Bounded CloseWithTimeout must time out while Checkpoint is active without
+	// invoking CloseHook.
+	closeErr := adapter.CloseWithTimeout(15 * time.Millisecond)
 	if closeErr == nil || !strings.Contains(closeErr.Error(), "close timed out") {
-		t.Fatalf("expected bounded Close timeout while Checkpoint still running, got %v", closeErr)
+		t.Fatalf("expected bounded CloseWithTimeout timeout while Checkpoint still running, got %v", closeErr)
 	}
 	if lateClosed.Load() {
 		t.Fatalf("CloseHook ran while Checkpoint was still in flight")
 	}
 
-	releaseOnce.Do(func() { close(releaseCkpt) })
-	deadline := time.Now().Add(time.Second)
-	for !lateClosed.Load() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	// Concurrent synchronous Close() must wait until underlying shutdown finishes
+	// rather than returning nil while shutdown is still pending.
+	syncCloseDone := make(chan error, 1)
+	go func() {
+		syncCloseDone <- adapter.Close()
+	}()
+	select {
+	case earlyErr := <-syncCloseDone:
+		t.Fatalf("synchronous Close returned early while Checkpoint was still in flight: %v", earlyErr)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	// Unblock Checkpoint: Checkpoint() must return promptly even while CloseHook
+	// is still blocked on releaseClose (go lateCloseFn() runs asynchronously).
+	releaseCkptOnce.Do(func() { close(releaseCkpt) })
+	<-closeEntered
+	select {
+	case ckptErr := <-ckptDone:
+		if ckptErr != nil {
+			t.Fatalf("Checkpoint err=%v, want nil", ckptErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("finishing Checkpoint blocked waiting for deferred CloseHook")
+	}
+
+	releaseCloseOnce.Do(func() { close(releaseClose) })
+	if syncErr := <-syncCloseDone; syncErr != nil {
+		t.Fatalf("synchronous Close err=%v, want nil", syncErr)
 	}
 	if !lateClosed.Load() {
-		t.Fatalf("expected deferred CloseHook to run after in-flight Checkpoint finished")
+		t.Fatalf("expected deferred CloseHook to finish")
 	}
 	if racedWithCkpt.Load() {
 		t.Fatalf("CloseHook overlapped with in-flight CheckpointHook")

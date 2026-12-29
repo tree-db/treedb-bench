@@ -13,15 +13,18 @@ import (
 )
 
 type treeDBBackendAdapter struct {
-	mu               sync.RWMutex
-	db               *treedbdb.DB
-	leafLog          treedbdb.LeafPageLogCloser
-	name             string
-	finalStats       map[string]string
-	closed           bool
+	mu         sync.RWMutex
+	db         *treedbdb.DB
+	leafLog    treedbdb.LeafPageLogCloser
+	name       string
+	finalStats map[string]string
+	closed     bool
+
 	closeMu          sync.Mutex
-	closeStarted     bool
-	closeErr         error
+	closing          bool
+	closeDoneCh      chan struct{}
+	finalCloseErr    error
+	timedOutCloseErr error
 	closeWaitTimeout time.Duration
 	closeHook        func(*treedbdb.DB, treedbdb.LeafPageLogCloser) error
 }
@@ -91,34 +94,21 @@ func newTreeDBBackend(dir string, commandWAL bool, name string) (kvstore.DB, err
 }
 
 func (d *treeDBBackendAdapter) Name() string { return d.name }
-func (d *treeDBBackendAdapter) Close() error {
-	if d == nil {
-		return nil
-	}
+
+func (d *treeDBBackendAdapter) startCloseOnce() chan struct{} {
 	d.closeMu.Lock()
-	if d.closeStarted {
-		err := d.closeErr
+	if d.closing {
+		doneCh := d.closeDoneCh
 		d.closeMu.Unlock()
-		return err
+		return doneCh
 	}
-	d.closeStarted = true
-	waitBudget := d.closeWaitTimeout
-	if waitBudget <= 0 {
-		waitBudget = 5 * time.Second
-	}
+	d.closing = true
+	doneCh := make(chan struct{})
+	d.closeDoneCh = doneCh
 	d.closeMu.Unlock()
 
-	resCh := make(chan error, 1)
 	go func() {
 		d.mu.Lock()
-		defer d.mu.Unlock()
-		if d.closed {
-			d.closeMu.Lock()
-			prevErr := d.closeErr
-			d.closeMu.Unlock()
-			resCh <- prevErr
-			return
-		}
 		db := d.db
 		leafLog := d.leafLog
 		closeHook := d.closeHook
@@ -141,9 +131,49 @@ func (d *treeDBBackendAdapter) Close() error {
 		d.db = nil
 		d.leafLog = nil
 		d.closed = true
-		resCh <- err
+		d.mu.Unlock()
+
+		d.closeMu.Lock()
+		d.finalCloseErr = err
+		close(doneCh)
+		d.closeMu.Unlock()
 	}()
 
+	return doneCh
+}
+
+func (d *treeDBBackendAdapter) Close() error {
+	if d == nil {
+		return nil
+	}
+	doneCh := d.startCloseOnce()
+	<-doneCh
+	d.closeMu.Lock()
+	err := d.finalCloseErr
+	d.closeMu.Unlock()
+	return err
+}
+
+func (d *treeDBBackendAdapter) CloseWithTimeout(timeout time.Duration) error {
+	if d == nil {
+		return nil
+	}
+	d.closeMu.Lock()
+	if d.timedOutCloseErr != nil {
+		err := d.timedOutCloseErr
+		d.closeMu.Unlock()
+		return err
+	}
+	waitBudget := timeout
+	if d.closeWaitTimeout > 0 {
+		waitBudget = d.closeWaitTimeout
+	}
+	if waitBudget <= 0 {
+		waitBudget = 5 * time.Second
+	}
+	d.closeMu.Unlock()
+
+	doneCh := d.startCloseOnce()
 	timer := time.NewTimer(waitBudget)
 	defer func() {
 		if !timer.Stop() {
@@ -155,15 +185,24 @@ func (d *treeDBBackendAdapter) Close() error {
 	}()
 
 	select {
-	case err := <-resCh:
+	case <-doneCh:
 		d.closeMu.Lock()
-		d.closeErr = err
+		if d.timedOutCloseErr != nil {
+			err := d.timedOutCloseErr
+			d.closeMu.Unlock()
+			return err
+		}
+		err := d.finalCloseErr
 		d.closeMu.Unlock()
 		return err
 	case <-timer.C:
 		timeoutErr := fmt.Errorf("treedb backend close timed out after %s", waitBudget)
 		d.closeMu.Lock()
-		d.closeErr = timeoutErr
+		if d.timedOutCloseErr == nil {
+			d.timedOutCloseErr = timeoutErr
+		} else {
+			timeoutErr = d.timedOutCloseErr
+		}
 		d.closeMu.Unlock()
 		return timeoutErr
 	}

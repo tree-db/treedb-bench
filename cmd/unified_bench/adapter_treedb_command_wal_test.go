@@ -380,19 +380,35 @@ func TestTreeDBBackendCloseTimeoutSynchronizesAndPreservesTimeoutResult(t *testi
 		},
 	}
 
-	err := adapter.Close()
+	err := adapter.CloseWithTimeout(10 * time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "close timed out") {
-		t.Fatalf("first Close err=%v, want timeout error", err)
+		t.Fatalf("first CloseWithTimeout err=%v, want timeout error", err)
 	}
 	<-closeEntered
 
-	// Complete the background close with nil error and verify no -race hazard
-	// and that subsequent Close() calls preserve the returned timeout error.
+	// Concurrent synchronous Close() must wait for actual completion rather than
+	// returning nil while shutdown is still in progress.
+	syncCloseDone := make(chan error, 1)
+	go func() {
+		syncCloseDone <- adapter.Close()
+	}()
+	select {
+	case earlyErr := <-syncCloseDone:
+		t.Fatalf("synchronous Close returned early while backend close was still running: %v", earlyErr)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	// Complete the background close with nil error and verify no -race hazard,
+	// synchronous Close resolves cleanly, and subsequent CloseWithTimeout calls
+	// preserve the returned timeout error.
 	close(releaseClose)
 	<-closeFinished
+	if syncErr := <-syncCloseDone; syncErr != nil {
+		t.Fatalf("synchronous Close err=%v, want nil", syncErr)
+	}
 
-	secondErr := adapter.Close()
+	secondErr := adapter.CloseWithTimeout(10 * time.Millisecond)
 	if secondErr == nil || secondErr.Error() != err.Error() {
-		t.Fatalf("second Close err=%v, want preserved %v", secondErr, err)
+		t.Fatalf("second CloseWithTimeout err=%v, want preserved %v", secondErr, err)
 	}
 }

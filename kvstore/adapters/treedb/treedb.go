@@ -24,16 +24,17 @@ type DB struct {
 	readWorkers      atomic.Int32
 	readBatchGetMany func(db *treedb.DB, keys [][]byte) ([][]byte, error)
 
-	closeMu             sync.Mutex
-	closed              bool
-	underlyingClosed    bool
-	abandonedClose      bool
-	closeErr            error
-	inFlightCheckpoints int
-	checkpointsDoneCh   chan struct{}
-	CloseWaitTimeout    time.Duration
-	CheckpointHook      func(*treedb.DB) error
-	CloseHook           func(*treedb.DB) error
+	closeMu                sync.Mutex
+	closing                bool
+	underlyingCloseStarted bool
+	closeDoneCh            chan struct{}
+	finalCloseErr          error
+	timedOutCloseErr       error
+	inFlightCheckpoints    int
+	checkpointsDoneCh      chan struct{}
+	CloseWaitTimeout       time.Duration
+	CheckpointHook         func(*treedb.DB) error
+	CloseHook              func(*treedb.DB) error
 }
 
 const (
@@ -121,89 +122,88 @@ func (d *DB) Name() string {
 	return "TreeDB"
 }
 
+func (d *DB) buildUnderlyingCloseRunnerLocked() func() {
+	inner := d.DB
+	closeHook := d.CloseHook
+	doneCh := d.closeDoneCh
+	return func() {
+		var err error
+		if closeHook != nil {
+			err = closeHook(inner)
+		} else if inner != nil {
+			err = inner.Close()
+		}
+		d.closeMu.Lock()
+		d.finalCloseErr = err
+		close(doneCh)
+		d.closeMu.Unlock()
+	}
+}
+
+func (d *DB) startCloseOnce() chan struct{} {
+	var runClose func()
+	d.closeMu.Lock()
+	if d.closing {
+		doneCh := d.closeDoneCh
+		d.closeMu.Unlock()
+		return doneCh
+	}
+	d.closing = true
+	doneCh := make(chan struct{})
+	d.closeDoneCh = doneCh
+	if d.inFlightCheckpoints == 0 && !d.underlyingCloseStarted {
+		d.underlyingCloseStarted = true
+		runClose = d.buildUnderlyingCloseRunnerLocked()
+	}
+	d.closeMu.Unlock()
+
+	if runClose != nil {
+		go runClose()
+	}
+	return doneCh
+}
+
+// Close synchronously waits for any in-flight Checkpoint calls to finish and
+// closes the underlying TreeDB handle once. Concurrent callers wait for the
+// shared shutdown outcome rather than returning nil while shutdown is pending.
 func (d *DB) Close() error {
 	if d == nil {
 		return nil
 	}
+	doneCh := d.startCloseOnce()
+	<-doneCh
 	d.closeMu.Lock()
-	if d.closed {
-		err := d.closeErr
+	err := d.finalCloseErr
+	d.closeMu.Unlock()
+	return err
+}
+
+// CloseWithTimeout initiates shutdown and waits up to timeout (or
+// CloseWaitTimeout when configured) for in-flight Checkpoint calls and the
+// underlying Close to complete. When the deadline expires first, it returns a
+// timeout error without racing an active Checkpoint; the underlying handle
+// closes asynchronously once in-flight checkpoints drain.
+func (d *DB) CloseWithTimeout(timeout time.Duration) error {
+	if d == nil {
+		return nil
+	}
+	d.closeMu.Lock()
+	if d.timedOutCloseErr != nil {
+		err := d.timedOutCloseErr
 		d.closeMu.Unlock()
 		return err
 	}
-	d.closed = true
-	inFlight := d.inFlightCheckpoints
-	waitCh := d.checkpointsDoneCh
-	waitBudget := d.CloseWaitTimeout
+	waitBudget := timeout
+	if d.CloseWaitTimeout > 0 {
+		waitBudget = d.CloseWaitTimeout
+	}
 	if waitBudget <= 0 {
 		waitBudget = defaultTreeDBAdapterCloseWait
 	}
 	d.closeMu.Unlock()
 
-	closeDeadline := time.Now().Add(waitBudget)
-	if inFlight > 0 && waitCh != nil {
-		rem := time.Until(closeDeadline)
-		if rem <= 0 {
-			rem = time.Nanosecond
-		}
-		timer := time.NewTimer(rem)
-		select {
-		case <-waitCh:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		case <-timer.C:
-			timeoutErr := fmt.Errorf("treedb close timed out after %s waiting for in-flight Checkpoint", waitBudget)
-			d.closeMu.Lock()
-			if d.inFlightCheckpoints > 0 {
-				d.abandonedClose = true
-				d.closeErr = timeoutErr
-				d.closeMu.Unlock()
-				return timeoutErr
-			}
-			d.closeMu.Unlock()
-		}
-	}
-
-	d.closeMu.Lock()
-	if d.underlyingClosed {
-		err := d.closeErr
-		d.closeMu.Unlock()
-		return err
-	}
-	d.underlyingClosed = true
-	inner := d.DB
-	closeHook := d.CloseHook
-	d.closeMu.Unlock()
-
-	if inner == nil && closeHook == nil {
-		return nil
-	}
-	closeFn := func() error {
-		if closeHook != nil {
-			return closeHook(inner)
-		}
-		return inner.Close()
-	}
-
-	rem := time.Until(closeDeadline)
-	if rem <= 0 {
-		timeoutErr := fmt.Errorf("treedb close timed out after %s", waitBudget)
-		d.closeMu.Lock()
-		d.closeErr = timeoutErr
-		d.closeMu.Unlock()
-		go func() { _ = closeFn() }()
-		return timeoutErr
-	}
-
-	closeResCh := make(chan error, 1)
-	go func() {
-		closeResCh <- closeFn()
-	}()
-	timer := time.NewTimer(rem)
+	doneCh := d.startCloseOnce()
+	timer := time.NewTimer(waitBudget)
 	defer func() {
 		if !timer.Stop() {
 			select {
@@ -214,17 +214,24 @@ func (d *DB) Close() error {
 	}()
 
 	select {
-	case err := <-closeResCh:
-		if err != nil {
-			d.closeMu.Lock()
-			d.closeErr = err
+	case <-doneCh:
+		d.closeMu.Lock()
+		if d.timedOutCloseErr != nil {
+			err := d.timedOutCloseErr
 			d.closeMu.Unlock()
+			return err
 		}
+		err := d.finalCloseErr
+		d.closeMu.Unlock()
 		return err
 	case <-timer.C:
 		timeoutErr := fmt.Errorf("treedb close timed out after %s", waitBudget)
 		d.closeMu.Lock()
-		d.closeErr = timeoutErr
+		if d.timedOutCloseErr == nil {
+			d.timedOutCloseErr = timeoutErr
+		} else {
+			timeoutErr = d.timedOutCloseErr
+		}
 		d.closeMu.Unlock()
 		return timeoutErr
 	}
@@ -232,7 +239,7 @@ func (d *DB) Close() error {
 
 func (d *DB) runTrackedCheckpoint() error {
 	d.closeMu.Lock()
-	if d.closed || (d.DB == nil && d.CheckpointHook == nil) {
+	if d.closing || (d.DB == nil && d.CheckpointHook == nil) {
 		d.closeMu.Unlock()
 		return treedb.ErrClosed
 	}
@@ -253,22 +260,16 @@ func (d *DB) runTrackedCheckpoint() error {
 				close(d.checkpointsDoneCh)
 				d.checkpointsDoneCh = nil
 			}
-			if d.abandonedClose && !d.underlyingClosed {
-				d.underlyingClosed = true
-				closeInner := d.DB
-				closeHook := d.CloseHook
-				lateCloseFn = func() {
-					if closeHook != nil {
-						_ = closeHook(closeInner)
-					} else if closeInner != nil {
-						_ = closeInner.Close()
-					}
-				}
+			if d.closing && !d.underlyingCloseStarted {
+				d.underlyingCloseStarted = true
+				lateCloseFn = d.buildUnderlyingCloseRunnerLocked()
 			}
 		}
 		d.closeMu.Unlock()
 		if lateCloseFn != nil {
-			lateCloseFn()
+			// Run deferred shutdown asynchronously so the finishing Checkpoint
+			// call can return its own result without waiting for inner.Close().
+			go lateCloseFn()
 		}
 	}()
 

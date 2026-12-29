@@ -216,16 +216,34 @@ func TestSettlePebbleBackgroundWorkAppliesDeadlineToBlockingAsyncFlushStartupAnd
 	case <-time.After(10 * time.Millisecond):
 	}
 
+	// Concurrent Close callers must also wait while shutdown is pending rather
+	// than returning an early nil before startup finishes.
+	secondCloseDone := make(chan error, 1)
+	go func() {
+		secondCloseDone <- wrapper.Close()
+	}()
+	select {
+	case secondErr := <-secondCloseDone:
+		t.Fatalf("concurrent Close returned early while shutdown was still pending: %v", secondErr)
+	case <-time.After(10 * time.Millisecond):
+	}
+
 	close(releaseStartup)
 	if closeErr := <-closeDone; closeErr != nil {
 		t.Fatalf("Close after startup release failed: %v", closeErr)
 	}
+	if secondErr := <-secondCloseDone; secondErr != nil {
+		t.Fatalf("concurrent Close after startup release failed: %v", secondErr)
+	}
 	if !startupFinished.Load() {
 		t.Fatalf("Close returned before startup hook completed")
 	}
-	// Once closed, any late startTrackedAsyncFlush call refuses cleanly.
+	// Once closed, any late operation or startTrackedAsyncFlush call refuses cleanly.
 	if _, lateErr := wrapper.startTrackedAsyncFlush(); lateErr == nil {
 		t.Fatalf("expected startTrackedAsyncFlush after Close to fail")
+	}
+	if lateSetErr := wrapper.Set([]byte("k"), []byte("v")); lateSetErr == nil {
+		t.Fatalf("expected Set after Close to fail")
 	}
 }
 

@@ -363,6 +363,12 @@ type processUsageDBOwner struct {
 	removeAttempted bool
 }
 
+type boundedCloser interface {
+	CloseWithTimeout(timeout time.Duration) error
+}
+
+const defaultOwnerBoundedCloseTimeout = 5 * time.Second
+
 func (o *processUsageDBOwner) close() error {
 	if o == nil || o.closeAttempted {
 		return nil
@@ -372,7 +378,13 @@ func (o *processUsageDBOwner) close() error {
 		o.closeOK = true
 		return nil
 	}
-	if err := o.instance.Wrapper.Close(); err != nil {
+	var err error
+	if bc, ok := o.instance.Wrapper.(boundedCloser); ok {
+		err = bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout)
+	} else {
+		err = o.instance.Wrapper.Close()
+	}
+	if err != nil {
 		return fmt.Errorf("close %s: %w", o.instance.Name, err)
 	}
 	o.closeOK = true
