@@ -340,6 +340,13 @@ func validate(m manifest, r report, manifestSHA string) error {
 		if _, ok := groups[key][x.Repetition]; ok {
 			return fmt.Errorf("duplicate repetition %s/%d", key, x.Repetition)
 		}
+		for _, prev := range groups[key] {
+			if prev.Profile != x.Profile || prev.MemtableMode != x.MemtableMode {
+				return fmt.Errorf("mixed storage paths in %s: repetition %d has (%q,%q) vs repetition %d (%q,%q)",
+					key, prev.Repetition, prev.Profile, prev.MemtableMode, x.Repetition, x.Profile, x.MemtableMode)
+			}
+			break
+		}
 		groups[key][x.Repetition] = x
 	}
 	for _, mode := range requiredModes {

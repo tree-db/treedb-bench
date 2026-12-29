@@ -389,9 +389,10 @@ func storageBytes(root string) (durable, wal, transient int64) {
 			return err
 		}
 		name := strings.ToLower(entry.Name())
-		topLevel := strings.Split(filepath.ToSlash(relative), "/")[0]
+		parts := strings.Split(filepath.ToSlash(relative), "/")
+		isWAL := strings.EqualFold(parts[0], "wal") || (len(parts) >= 2 && strings.EqualFold(parts[0], "maindb") && strings.EqualFold(parts[1], "wal"))
 		switch {
-		case strings.EqualFold(topLevel, "wal"):
+		case isWAL:
 			wal += info.Size()
 		case strings.Contains(name, "tmp"), strings.HasSuffix(name, ".lock"):
 			transient += info.Size()
