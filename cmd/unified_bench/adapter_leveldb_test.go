@@ -678,3 +678,53 @@ func TestLevelDBCloseDuringActiveOpDrainAbortsPendingCheckpointWithoutReopen(t *
 		t.Fatalf("openFn called %d times after Close started, want 0", got)
 	}
 }
+
+func TestLevelDBConcurrentCloseRacingWithReopenPublicationNeverLeaksHandle(t *testing.T) {
+	for iter := 0; iter < 16; iter++ {
+		dir := t.TempDir()
+		rawDB, err := NewLevelDB(dir)
+		if err != nil {
+			t.Fatalf("iter %d NewLevelDB: %v", iter, err)
+		}
+		wrapper := rawDB.(*LevelDBWrapper)
+
+		var openHandles atomic.Int32
+		openHandles.Store(1) // initial handle from NewLevelDB
+
+		openReturning := make(chan struct{})
+		wrapper.closeFn = func(db *leveldb.DB) error {
+			err := db.Close()
+			if err == nil {
+				openHandles.Add(-1)
+			}
+			return err
+		}
+		wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+			db, openErr := leveldb.OpenFile(path, opts)
+			if openErr == nil {
+				openHandles.Add(1)
+			}
+			close(openReturning)
+			return db, openErr
+		}
+
+		ckptDone := make(chan error, 1)
+		go func() {
+			ckptDone <- wrapper.CheckpointWithTimeout(time.Second)
+		}()
+		<-openReturning
+
+		// Race Close() right as openFn returns newDB toward publication.
+		closeErr := wrapper.Close()
+		ckptErr := <-ckptDone
+		if closeErr != nil {
+			t.Fatalf("iter %d Close() failed: %v", iter, closeErr)
+		}
+		if ckptErr != nil && !errors.Is(ckptErr, leveldb.ErrClosed) {
+			t.Fatalf("iter %d CheckpointWithTimeout err=%v, want nil or ErrClosed", iter, ckptErr)
+		}
+		if rem := openHandles.Load(); rem != 0 {
+			t.Fatalf("iter %d leaked %d open LevelDB handle(s) across Close/reopen publication race", iter, rem)
+		}
+	}
+}

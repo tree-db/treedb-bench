@@ -809,36 +809,38 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 			}
 		}
 
-		// If shutdown or a checkpoint timeout occurred while OpenFile was in
-		// flight, close any late-opened handle immediately so it cannot leak or
-		// silently re-publish after the checkpoint already timed out.
 		var lateCloseErr error
-		if newDB != nil {
-			l.stateMu.Lock()
-			if hasDeadline && !l.closing && !l.reopenTimedOut && !time.Now().Before(deadline) {
-				l.reopenTimedOut = true
-				l.reopenTimeoutErr = timeoutErrForReopen()
-			}
-			discardNewDB := l.closing || l.reopenTimedOut
-			l.stateMu.Unlock()
-			if discardNewDB {
-				lateCloseErr = l.closeDBHandle(newDB)
-				newDB = nil
-			}
-		}
-
 		l.stateMu.Lock()
 		if closeErr != nil {
 			l.closeFailed = true
 			l.closeErr = closeErr
-		} else if lateCloseErr != nil {
-			l.closeFailed = true
-			l.closeErr = lateCloseErr
-		} else if l.closing || l.reopenTimedOut {
-			l.db = nil
 		} else {
-			l.db = newDB
-			l.reopenErr = openErr
+			if hasDeadline && !l.closing && !l.reopenTimedOut && !time.Now().Before(deadline) {
+				l.reopenTimedOut = true
+				l.reopenTimeoutErr = timeoutErrForReopen()
+			}
+			if l.closing || l.reopenTimedOut {
+				// Keep l.reopening=true and reopenSem held while closing the
+				// unpublished handle outside stateMu so shutdown/cleanup cannot
+				// complete or remove the directory until newDB is closed.
+				toDiscard := newDB
+				newDB = nil
+				l.db = nil
+				if toDiscard != nil {
+					l.stateMu.Unlock()
+					lateCloseErr = l.closeDBHandle(toDiscard)
+					l.stateMu.Lock()
+					if lateCloseErr != nil {
+						l.closeFailed = true
+						l.closeErr = lateCloseErr
+					}
+				}
+			} else {
+				// Publish newDB atomically under stateMu; any Close() starting after
+				// this unlock waits on reopenSem and then closes l.db == newDB.
+				l.db = newDB
+				l.reopenErr = openErr
+			}
 		}
 		timedOut := l.reopenTimedOut
 		timedOutErr := l.reopenTimeoutErr
@@ -900,6 +902,13 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 	case <-timer.C:
 		timeoutErr := timeoutErrForReopen()
 		l.stateMu.Lock()
+		if !l.reopening {
+			// runReopen already completed its atomic publication/discard under
+			// stateMu before the timer handler acquired stateMu; return its exact
+			// outcome rather than latching reopenTimedOut after publication.
+			l.stateMu.Unlock()
+			return <-resCh
+		}
 		if !l.reopenTimedOut {
 			l.reopenTimedOut = true
 			l.reopenTimeoutErr = timeoutErr
