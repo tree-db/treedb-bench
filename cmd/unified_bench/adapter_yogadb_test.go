@@ -1050,7 +1050,21 @@ func TestYogaDBSessionAdmissionAtomicWithClose(t *testing.T) {
 		go func() {
 			closeDone <- w.Close()
 		}()
-		time.Sleep(2 * time.Millisecond)
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for {
+			w.sessMu.Lock()
+			closing := w.sessClosing
+			w.sessMu.Unlock()
+			if closing {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				_ = it.Close()
+				<-closeDone
+				t.Fatalf("timed out waiting for Close() to set sessClosing under sessMu")
+			}
+			time.Sleep(time.Millisecond)
+		}
 		if !it.Valid() {
 			_ = it.Close()
 			<-closeDone
@@ -1063,6 +1077,25 @@ func TestYogaDBSessionAdmissionAtomicWithClose(t *testing.T) {
 		if err := <-closeDone; err != nil {
 			t.Fatalf("YogaDB Close: %v", err)
 		}
+	}
+
+	// Closing an idle YogaDBWrapper from a non-owner goroutine with SessionDebug
+	// enabled must also complete cleanly without panicking checkOwner.
+	rawIdle, err := NewYogaDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewYogaDB idle: %v", err)
+	}
+	wIdle := rawIdle.(*YogaDBWrapper)
+	if err := wIdle.Set([]byte("k"), []byte("v")); err != nil {
+		_ = wIdle.Close()
+		t.Fatalf("Set idle: %v", err)
+	}
+	idleCloseDone := make(chan error, 1)
+	go func() {
+		idleCloseDone <- wIdle.Close()
+	}()
+	if err := <-idleCloseDone; err != nil {
+		t.Fatalf("non-owner idle Close: %v", err)
 	}
 }
 
@@ -1196,6 +1229,54 @@ func TestYogaDBShutdownWaitsForSessionTeardownAndPreservesWorkerRootPin(t *testi
 		}
 		if !rootUnderlyingClosed.Load() {
 			t.Fatalf("expected root FlexDB closed after worker session teardown finished")
+		}
+	})
+
+	t.Run("first_bounded_close_times_out_when_session_teardown_blocks", func(t *testing.T) {
+		raw, err := NewYogaDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewYogaDB: %v", err)
+		}
+		w := raw.(*YogaDBWrapper)
+
+		sessCloseEntered := make(chan struct{})
+		releaseSessClose := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(releaseSessClose) })
+			_ = w.Close()
+		})
+
+		var underlyingClosed atomic.Bool
+		w.onBeforeClose = func() {
+			underlyingClosed.Store(true)
+		}
+		w.sessCloseFn = func() error {
+			close(sessCloseEntered)
+			<-releaseSessClose
+			return nil
+		}
+
+		start := time.Now()
+		boundedErr := w.CloseWithTimeout(25 * time.Millisecond)
+		elapsed := time.Since(start)
+		if boundedErr == nil || !strings.Contains(boundedErr.Error(), "yogadb close timed out") {
+			t.Fatalf("first CloseWithTimeout with blocked session teardown: got %v, want timeout error", boundedErr)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("first CloseWithTimeout blocked for %s, expected prompt timeout", elapsed)
+		}
+		<-sessCloseEntered
+		if underlyingClosed.Load() {
+			t.Fatalf("underlying FlexDB closed while session teardown remained blocked")
+		}
+
+		releaseOnce.Do(func() { close(releaseSessClose) })
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close after releasing blocked session teardown: %v", err)
+		}
+		if !underlyingClosed.Load() {
+			t.Fatalf("expected underlying FlexDB closed after session teardown finished")
 		}
 	})
 }

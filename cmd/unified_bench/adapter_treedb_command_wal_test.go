@@ -365,26 +365,68 @@ func TestTreeDBCommandWALAliasResolvesToBackendVariant(t *testing.T) {
 }
 
 func TestTreeDBBackendCloseTimeoutSynchronizesAndPreservesTimeoutResult(t *testing.T) {
+	saved := saveTreeDBFlagState()
+	defer restoreTreeDBFlagState(saved)
+	resetTreeDBIndexFlagsForTest()
+
+	rawDB, err := NewTreeDBBackendCommandWAL(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTreeDBBackendCommandWAL: %v", err)
+	}
+	adapter := rawDB.(*treeDBBackendAdapter)
+	if err := adapter.Set([]byte("seed"), []byte("value")); err != nil {
+		_ = adapter.Close()
+		t.Fatalf("Set seed: %v", err)
+	}
+
 	closeEntered := make(chan struct{})
 	releaseClose := make(chan struct{})
 	closeFinished := make(chan struct{})
-
-	adapter := &treeDBBackendAdapter{
-		name:             "TreeDB (backend test)",
-		closeWaitTimeout: 10 * time.Millisecond,
-		closeHook: func(*treedbdb.DB, treedbdb.LeafPageLogCloser) error {
-			close(closeEntered)
-			<-releaseClose
-			close(closeFinished)
-			return nil
-		},
+	adapter.closeWaitTimeout = 10 * time.Millisecond
+	adapter.closeHook = func(db *treedbdb.DB, leafLog treedbdb.LeafPageLogCloser) error {
+		close(closeEntered)
+		<-releaseClose
+		var hookErr error
+		if db != nil {
+			hookErr = db.Close()
+		}
+		if leafLog != nil {
+			hookErr = errors.Join(hookErr, leafLog.Close())
+		}
+		close(closeFinished)
+		return hookErr
 	}
 
-	err := adapter.CloseWithTimeout(10 * time.Millisecond)
+	err = adapter.CloseWithTimeout(10 * time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "close timed out") {
 		t.Fatalf("first CloseWithTimeout err=%v, want timeout error", err)
 	}
 	<-closeEntered
+
+	// While closeHook is still blocked, new operations must return ErrClosed
+	// promptly without slipping in or blocking behind the stalled close.
+	opDone := make(chan struct{})
+	var getErr, snapErr error
+	go func() {
+		_, getErr = adapter.Get([]byte("seed"))
+		_, snapErr = adapter.AcquireReadSnapshot()
+		_ = adapter.Stats()
+		close(opDone)
+	}()
+	select {
+	case <-opDone:
+	case <-time.After(2 * time.Second):
+		close(releaseClose)
+		t.Fatal("Get/AcquireReadSnapshot/Stats blocked behind stalled backend close instead of returning ErrClosed")
+	}
+	if !errors.Is(getErr, treedbdb.ErrClosed) {
+		close(releaseClose)
+		t.Fatalf("Get during stalled close err=%v, want ErrClosed", getErr)
+	}
+	if !errors.Is(snapErr, treedbdb.ErrClosed) {
+		close(releaseClose)
+		t.Fatalf("AcquireReadSnapshot during stalled close err=%v, want ErrClosed", snapErr)
+	}
 
 	// Concurrent synchronous Close() must wait for actual completion rather than
 	// returning nil while shutdown is still in progress.
@@ -394,6 +436,7 @@ func TestTreeDBBackendCloseTimeoutSynchronizesAndPreservesTimeoutResult(t *testi
 	}()
 	select {
 	case earlyErr := <-syncCloseDone:
+		close(releaseClose)
 		t.Fatalf("synchronous Close returned early while backend close was still running: %v", earlyErr)
 	case <-time.After(10 * time.Millisecond):
 	}

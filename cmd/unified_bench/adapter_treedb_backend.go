@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tree-db/treedb-bench/kvstore"
@@ -20,11 +21,7 @@ type treeDBBackendAdapter struct {
 	finalStats map[string]string
 	closed     bool
 
-	closeMu          sync.Mutex
-	closing          bool
-	closeDoneCh      chan struct{}
-	finalCloseErr    error
-	timedOutCloseErr error
+	gate             adapterCloseGate
 	closeWaitTimeout time.Duration
 	closeHook        func(*treedbdb.DB, treedbdb.LeafPageLogCloser) error
 }
@@ -104,129 +101,149 @@ func (d *treeDBBackendAdapter) TreeDBQueuePendingWithTimeout(timeout time.Durati
 	return false, nil
 }
 
-func (d *treeDBBackendAdapter) startCloseOnce() chan struct{} {
-	d.closeMu.Lock()
-	if d.closing {
-		doneCh := d.closeDoneCh
-		d.closeMu.Unlock()
-		return doneCh
+func (d *treeDBBackendAdapter) closeUnderlying() error {
+	if d == nil {
+		return nil
 	}
-	d.closing = true
-	doneCh := make(chan struct{})
-	d.closeDoneCh = doneCh
-	d.closeMu.Unlock()
+	d.mu.Lock()
+	db := d.db
+	leafLog := d.leafLog
+	closeHook := d.closeHook
+	if db != nil {
+		d.finalStats = cloneStringMap(db.Stats())
+	}
+	d.mu.Unlock()
 
-	go func() {
-		d.mu.Lock()
-		db := d.db
-		leafLog := d.leafLog
-		closeHook := d.closeHook
+	var err error
+	if closeHook != nil {
+		err = closeHook(db, leafLog)
+	} else {
 		if db != nil {
-			d.finalStats = cloneStringMap(db.Stats())
+			err = db.Close()
 		}
-
-		var err error
-		if closeHook != nil {
-			err = closeHook(db, leafLog)
-		} else {
-			if db != nil {
-				err = db.Close()
-			}
-			if leafLog != nil {
-				err = errors.Join(err, leafLog.Close())
-			}
+		if leafLog != nil {
+			err = errors.Join(err, leafLog.Close())
 		}
+	}
 
-		d.db = nil
-		d.leafLog = nil
-		d.closed = true
-		d.mu.Unlock()
+	d.mu.Lock()
+	d.db = nil
+	d.leafLog = nil
+	d.closed = true
+	d.mu.Unlock()
+	return err
+}
 
-		d.closeMu.Lock()
-		d.finalCloseErr = err
-		close(doneCh)
-		d.closeMu.Unlock()
-	}()
+func (d *treeDBBackendAdapter) enterOp() (*treedbdb.DB, error) {
+	if d == nil {
+		return nil, treedbdb.ErrClosed
+	}
+	if err := d.gate.enter(treedbdb.ErrClosed); err != nil {
+		return nil, err
+	}
+	d.mu.RLock()
+	db := d.db
+	closed := d.closed
+	d.mu.RUnlock()
+	if db == nil || closed {
+		d.leaveOp()
+		return nil, treedbdb.ErrClosed
+	}
+	return db, nil
+}
 
-	return doneCh
+func (d *treeDBBackendAdapter) leaveOp() {
+	if d != nil {
+		d.gate.leave(d.closeUnderlying)
+	}
 }
 
 func (d *treeDBBackendAdapter) Close() error {
 	if d == nil {
 		return nil
 	}
-	doneCh := d.startCloseOnce()
-	<-doneCh
-	d.closeMu.Lock()
-	err := d.finalCloseErr
-	d.closeMu.Unlock()
-	return err
+	return d.gate.closeSync(d.closeUnderlying)
 }
 
 func (d *treeDBBackendAdapter) CloseWithTimeout(timeout time.Duration) error {
 	if d == nil {
 		return nil
 	}
-	d.closeMu.Lock()
-	if d.timedOutCloseErr != nil {
-		err := d.timedOutCloseErr
-		d.closeMu.Unlock()
-		return err
-	}
-	waitBudget := timeout
 	if d.closeWaitTimeout > 0 {
-		waitBudget = d.closeWaitTimeout
+		timeout = d.closeWaitTimeout
 	}
-	if waitBudget <= 0 {
-		waitBudget = 5 * time.Second
-	}
-	d.closeMu.Unlock()
-
-	doneCh := d.startCloseOnce()
-	timer := time.NewTimer(waitBudget)
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}()
-
-	select {
-	case <-doneCh:
-		d.closeMu.Lock()
-		if d.timedOutCloseErr != nil {
-			err := d.timedOutCloseErr
-			d.closeMu.Unlock()
-			return err
-		}
-		err := d.finalCloseErr
-		d.closeMu.Unlock()
-		return err
-	case <-timer.C:
-		timeoutErr := fmt.Errorf("treedb backend close timed out after %s", waitBudget)
-		d.closeMu.Lock()
-		if d.timedOutCloseErr == nil {
-			d.timedOutCloseErr = timeoutErr
-		} else {
-			timeoutErr = d.timedOutCloseErr
-		}
-		d.closeMu.Unlock()
-		return timeoutErr
-	}
+	return d.gate.closeWithTimeout("treedb backend", timeout, d.closeUnderlying)
 }
 
 func (d *treeDBBackendAdapter) withDB(fn func(*treedbdb.DB) error) error {
-	if d == nil {
-		return treedbdb.ErrClosed
+	db, err := d.enterOp()
+	if err != nil {
+		return err
 	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.db == nil || d.closed {
-		return treedbdb.ErrClosed
+	defer d.leaveOp()
+	return fn(db)
+}
+
+type treeDBBackendSnapshot struct {
+	owner *treeDBBackendAdapter
+	snap  kvstore.ReadSnapshot
+	gate  adapterCloseGate
+}
+
+func (s *treeDBBackendSnapshot) closeUnderlying() error {
+	var err error
+	if s.snap != nil {
+		snap := s.snap
+		s.snap = nil
+		err = snap.Close()
 	}
-	return fn(d.db)
+	if s.owner != nil {
+		owner := s.owner
+		s.owner = nil
+		owner.leaveOp()
+	}
+	return err
+}
+
+func (s *treeDBBackendSnapshot) Get(key []byte) ([]byte, error) {
+	if s == nil {
+		return nil, treedbdb.ErrClosed
+	}
+	if err := s.gate.enter(treedbdb.ErrClosed); err != nil {
+		return nil, err
+	}
+	defer s.gate.leave(s.closeUnderlying)
+	if s.snap == nil {
+		return nil, treedbdb.ErrClosed
+	}
+	return s.snap.Get(key)
+}
+
+func (s *treeDBBackendSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
+	if s == nil {
+		return dst, treedbdb.ErrClosed
+	}
+	if err := s.gate.enter(treedbdb.ErrClosed); err != nil {
+		return dst, err
+	}
+	defer s.gate.leave(s.closeUnderlying)
+	if s.snap == nil {
+		return dst, treedbdb.ErrClosed
+	}
+	return s.snap.GetAppend(key, dst)
+}
+
+func (s *treeDBBackendSnapshot) Close() error {
+	if s == nil {
+		return nil
+	}
+	runNow, fastLocked, prevErr := s.gate.beginCloseSyncInline()
+	if !runNow {
+		return prevErr
+	}
+	err := s.closeUnderlying()
+	s.gate.finishCloseSyncInline(err, fastLocked)
+	return err
 }
 
 func (d *treeDBBackendAdapter) Get(key []byte) ([]byte, error) {
@@ -240,15 +257,16 @@ func (d *treeDBBackendAdapter) Get(key []byte) ([]byte, error) {
 }
 
 func (d *treeDBBackendAdapter) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
-	var snap kvstore.ReadSnapshot
-	err := d.withDB(func(db *treedbdb.DB) error {
-		snap = db.AcquireSnapshot()
-		if snap == nil {
-			return kvstore.ErrUnsupported
-		}
-		return nil
-	})
-	return snap, err
+	db, err := d.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		d.leaveOp()
+		return nil, kvstore.ErrUnsupported
+	}
+	return &treeDBBackendSnapshot{owner: d, snap: snap}, nil
 }
 
 func (d *treeDBBackendAdapter) Set(key, value []byte) error {
@@ -279,16 +297,15 @@ func (d *treeDBBackendAdapter) Stats() map[string]string {
 	if d == nil {
 		return map[string]string{}
 	}
+	db, err := d.enterOp()
+	if err == nil {
+		defer d.leaveOp()
+		return db.Stats()
+	}
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.closed {
-		stats := cloneStringMap(d.finalStats)
-		return stats
-	}
-	if d.db == nil {
-		return map[string]string{}
-	}
-	return d.db.Stats()
+	stats := cloneStringMap(d.finalStats)
+	d.mu.RUnlock()
+	return stats
 }
 func (d *treeDBBackendAdapter) Print() error {
 	return d.withDB(func(db *treedbdb.DB) error {
@@ -318,46 +335,114 @@ func (d *treeDBBackendAdapter) CheckpointWithTimeout(timeout time.Duration) erro
 	if d == nil {
 		return nil
 	}
-	if timeout <= 0 {
-		return fmt.Errorf("treedb backend checkpoint timed out after %s", timeout)
-	}
-	timer := time.NewTimer(timeout)
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
+	return d.gate.runBounded("treedb backend", "checkpoint", timeout, treedbdb.ErrClosed, d.closeUnderlying, func() error {
+		d.mu.RLock()
+		db := d.db
+		closed := d.closed
+		d.mu.RUnlock()
+		if db == nil || closed {
+			return treedbdb.ErrClosed
 		}
-	}()
-	resCh := make(chan error, 1)
-	go func() {
-		resCh <- d.Checkpoint()
-	}()
-	select {
-	case err := <-resCh:
-		return err
-	case <-timer.C:
-		return fmt.Errorf("treedb backend checkpoint timed out after %s", timeout)
+		b := db.NewBatch()
+		if b == nil {
+			return nil
+		}
+		defer b.Close()
+		return b.WriteSync()
+	})
+}
+
+type treeDBBackendIterator struct {
+	owner  *treeDBBackendAdapter
+	it     kvstore.Iterator
+	closed atomic.Bool
+}
+
+func (i *treeDBBackendIterator) Valid() bool {
+	return i != nil && !i.closed.Load() && i.it != nil && i.it.Valid()
+}
+
+func (i *treeDBBackendIterator) Next() {
+	if i != nil && !i.closed.Load() && i.it != nil {
+		i.it.Next()
 	}
 }
+
+func (i *treeDBBackendIterator) Key() []byte {
+	if !i.Valid() {
+		return nil
+	}
+	return i.it.Key()
+}
+
+func (i *treeDBBackendIterator) Value() []byte {
+	if !i.Valid() {
+		return nil
+	}
+	return i.it.Value()
+}
+
+func (i *treeDBBackendIterator) KeyCopy(dst []byte) []byte {
+	if !i.Valid() {
+		return dst
+	}
+	return i.it.KeyCopy(dst)
+}
+
+func (i *treeDBBackendIterator) ValueCopy(dst []byte) []byte {
+	if !i.Valid() {
+		return dst
+	}
+	return i.it.ValueCopy(dst)
+}
+
+func (i *treeDBBackendIterator) Error() error {
+	if i == nil || i.it == nil {
+		return nil
+	}
+	return i.it.Error()
+}
+
+func (i *treeDBBackendIterator) Close() error {
+	if i == nil {
+		return nil
+	}
+	if !i.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	var err error
+	if i.it != nil {
+		err = i.it.Close()
+	}
+	if i.owner != nil {
+		i.owner.leaveOp()
+	}
+	return err
+}
+
 func (d *treeDBBackendAdapter) Iterator(start, end []byte) (kvstore.Iterator, error) {
-	var iter kvstore.Iterator
-	err := d.withDB(func(db *treedbdb.DB) error {
-		var err error
-		iter, err = db.Iterator(start, end)
-		return err
-	})
-	return iter, err
+	db, err := d.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	iter, err := db.Iterator(start, end)
+	if err != nil {
+		d.leaveOp()
+		return nil, err
+	}
+	return &treeDBBackendIterator{owner: d, it: iter}, nil
 }
 func (d *treeDBBackendAdapter) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
-	var iter kvstore.Iterator
-	err := d.withDB(func(db *treedbdb.DB) error {
-		var err error
-		iter, err = db.ReverseIterator(start, end)
-		return err
-	})
-	return iter, err
+	db, err := d.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	iter, err := db.ReverseIterator(start, end)
+	if err != nil {
+		d.leaveOp()
+		return nil, err
+	}
+	return &treeDBBackendIterator{owner: d, it: iter}, nil
 }
 
 func (d *treeDBBackendAdapter) NewBatch() (kvstore.Batch, error) {
@@ -372,7 +457,7 @@ func (d *treeDBBackendAdapter) NewBatch() (kvstore.Batch, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &treeDBBackendBatch{b: b}, nil
+	return &treeDBBackendBatch{owner: d, b: b}, nil
 }
 
 func (d *treeDBBackendAdapter) NewBatchWithSize(size int) (kvstore.Batch, error) {
@@ -387,41 +472,92 @@ func (d *treeDBBackendAdapter) NewBatchWithSize(size int) (kvstore.Batch, error)
 	if err != nil {
 		return nil, err
 	}
-	return &treeDBBackendBatch{b: b}, nil
+	return &treeDBBackendBatch{owner: d, b: b}, nil
 }
 
 type treeDBBackendBatch struct {
-	b batch.Interface
+	owner *treeDBBackendAdapter
+	b     batch.Interface
+}
+
+func (b *treeDBBackendBatch) withBatch(fn func(batch.Interface) error) error {
+	if b == nil || b.b == nil {
+		return treedbdb.ErrClosed
+	}
+	if b.owner == nil {
+		return fn(b.b)
+	}
+	return b.owner.withDB(func(*treedbdb.DB) error {
+		if b.b == nil {
+			return treedbdb.ErrClosed
+		}
+		return fn(b.b)
+	})
 }
 
 func (b *treeDBBackendBatch) Set(key, value []byte) error {
-	return b.b.Set(key, value)
+	return b.withBatch(func(inner batch.Interface) error {
+		return inner.Set(key, value)
+	})
 }
 
 func (b *treeDBBackendBatch) SetView(key, value []byte) error {
-	if sv, ok := b.b.(interface{ SetView(key, value []byte) error }); ok {
-		return sv.SetView(key, value)
-	}
-	return b.b.Set(key, value)
+	return b.withBatch(func(inner batch.Interface) error {
+		if sv, ok := inner.(interface{ SetView(key, value []byte) error }); ok {
+			return sv.SetView(key, value)
+		}
+		return inner.Set(key, value)
+	})
 }
 
 func (b *treeDBBackendBatch) Delete(key []byte) error {
-	return b.b.Delete(key)
+	return b.withBatch(func(inner batch.Interface) error {
+		return inner.Delete(key)
+	})
 }
 
 func (b *treeDBBackendBatch) Commit() error {
-	return b.b.Write()
+	return b.withBatch(func(inner batch.Interface) error {
+		return inner.Write()
+	})
 }
 
 func (b *treeDBBackendBatch) CommitSync() error {
-	return b.b.WriteSync()
+	return b.withBatch(func(inner batch.Interface) error {
+		return inner.WriteSync()
+	})
 }
 
 func (b *treeDBBackendBatch) Close() error {
-	return b.b.Close()
+	if b == nil || b.b == nil {
+		return nil
+	}
+	if b.owner != nil {
+		if _, err := b.owner.enterOp(); err == nil {
+			inner := b.b
+			b.b = nil
+			err := inner.Close()
+			b.owner.leaveOp()
+			return err
+		}
+		b.b = nil
+		return nil
+	}
+	inner := b.b
+	b.b = nil
+	return inner.Close()
 }
 
 func (b *treeDBBackendBatch) Reset() {
+	if b == nil || b.b == nil {
+		return
+	}
+	if b.owner != nil {
+		if _, err := b.owner.enterOp(); err != nil {
+			return
+		}
+		defer b.owner.leaveOp()
+	}
 	if r, ok := b.b.(interface{ Reset() }); ok {
 		r.Reset()
 	}

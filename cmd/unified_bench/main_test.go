@@ -6433,13 +6433,13 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 	})
 
 	t.Run("read_only_workloads_do_not_create_fake_write_backlog_and_preserve_prior_debt", func(t *testing.T) {
-		// 1. SettleBeforeScans closes/reopens before full_scan; full_scan is
-		// read-only, so batch_write_steady must NOT run a redundant pre-settle.
-		var reopened *steadyBackgroundSettlerDB
-		keySettled := fmt.Sprintf("mock_ro_settled_%d", time.Now().UnixNano())
-		registerTempHiddenDB(t, keySettled, func(_ string) (kvstore.DB, error) {
+		// 1. Pure read-only workload before batch_write_steady (no prior writes)
+		// must not trigger a fake pre-settle even with SettleBeforeScans=true.
+		var roReopened *steadyBackgroundSettlerDB
+		keyRO := fmt.Sprintf("mock_ro_only_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, keyRO, func(_ string) (kvstore.DB, error) {
 			db := &steadyBackgroundSettlerDB{}
-			reopened = db
+			roReopened = db
 			return db, nil
 		})
 		if _, err := runBenchmark(BenchConfig{
@@ -6447,17 +6447,43 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			ValueSize:         16,
 			BatchSize:         8,
 			SettleBeforeScans: true,
-			DBsArg:            keySettled,
-			TestsArg:          "sequential_write,full_scan,batch_write_steady",
+			DBsArg:            keyRO,
+			TestsArg:          "full_scan,batch_write_steady",
 			SeedUsed:          1,
+		}); err != nil {
+			t.Fatalf("runBenchmark(read-only SettleBeforeScans=true): %v", err)
+		}
+		if roReopened == nil || roReopened.settleCalls != 0 {
+			t.Fatalf("read-only SettleBeforeScans=true: reopened settleCalls=%v, want 0", roReopened)
+		}
+
+		// 2. Write -> scan (with SettleBeforeScans close/reopen, and even a
+		// flush-only between-test checkpoint) -> batch_write_steady must preserve
+		// background-work debt across reopen unless the adapter confirms settlement.
+		var reopened *flushOnlyCheckpointSettlerDB
+		keySettled := fmt.Sprintf("mock_ro_settled_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, keySettled, func(_ string) (kvstore.DB, error) {
+			db := &flushOnlyCheckpointSettlerDB{settlesOnCheckpoint: false}
+			reopened = db
+			return db, nil
+		})
+		if _, err := runBenchmark(BenchConfig{
+			Keys:                   16,
+			ValueSize:              16,
+			BatchSize:              8,
+			SettleBeforeScans:      true,
+			CheckpointBetweenTests: true,
+			DBsArg:                 keySettled,
+			TestsArg:               "sequential_write,full_scan,batch_write_steady",
+			SeedUsed:               1,
 		}); err != nil {
 			t.Fatalf("runBenchmark(SettleBeforeScans=true): %v", err)
 		}
-		if reopened == nil || reopened.settleCalls != 0 {
-			t.Fatalf("SettleBeforeScans=true: reopened settleCalls=%v, want 0 after read-only full_scan", reopened.settleCalls)
+		if reopened == nil || reopened.settleCalls != 1 {
+			t.Fatalf("SettleBeforeScans=true after write: reopened settleCalls=%v, want 1", reopened)
 		}
 
-		// 2. Without SettleBeforeScans, full_scan must preserve sequential_write's
+		// 3. Without SettleBeforeScans, full_scan must preserve sequential_write's
 		// unsettled write debt so batch_write_steady runs pre-settlement once.
 		unsettledDB := &steadyBackgroundSettlerDB{}
 		keyUnsettled := fmt.Sprintf("mock_ro_unsettled_%d", time.Now().UnixNano())

@@ -5863,9 +5863,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err := settleBenchInstancesWithGuard(instances, usageOwners, guard); err != nil {
 				return BenchRun{}, err
 			}
-			for i := range unsettledBackgroundSinceTest {
-				unsettledBackgroundSinceTest[i] = false
+			for i, inst := range instances {
 				dirtySinceCheckpoint[i] = false
+				if reopenFullySettlesInstance(inst) {
+					unsettledBackgroundSinceTest[i] = false
+				}
 			}
 			settledBeforeScans = true
 		}
@@ -6007,7 +6009,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 				if settled {
 					unsettledBackgroundSinceTest[instIdx] = false
-					dirtySinceCheckpoint[instIdx] = false
+					if isTreeDBInstance(inst) {
+						dirtySinceCheckpoint[instIdx] = false
+					}
 				} else {
 					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
 				}
@@ -9709,6 +9713,20 @@ type backgroundWorkSettler interface {
 
 type checkpointSettlementReporter interface {
 	CheckpointSettlesBackgroundWork() bool
+}
+
+type reopenSettlementReporter interface {
+	ReopenSettlesBackgroundWork() bool
+}
+
+func reopenFullySettlesInstance(inst *DBInstance) bool {
+	if inst == nil || inst.Wrapper == nil {
+		return true
+	}
+	if r, ok := inst.Wrapper.(reopenSettlementReporter); ok {
+		return r.ReopenSettlesBackgroundWork()
+	}
+	return false
 }
 
 func checkpointFullySettlesInstance(inst *DBInstance) bool {
