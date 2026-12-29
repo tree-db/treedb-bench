@@ -6,12 +6,12 @@ import (
 	"errors"
 	"flag"
 
-	"github.com/tree-db/treedb-bench/kvstore"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/iterator"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
+	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 func init() {
@@ -154,6 +154,11 @@ type LevelDBWrapper struct {
 	name        string
 	compression opt.Compression
 	writeOpts   *opt.WriteOptions
+
+	closeFailed bool
+	closeErr    error
+	closeFn     func(*leveldb.DB) error
+	openFn      func(string, *opt.Options) (*leveldb.DB, error)
 }
 
 type levelDBReadSnapshot struct {
@@ -245,9 +250,22 @@ func (l *LevelDBWrapper) Name() string {
 	}
 	return "LevelDB"
 }
-func (l *LevelDBWrapper) Set(k, v []byte) error        { return l.db.Put(k, v, l.writeOpts) }
-func (l *LevelDBWrapper) Get(k []byte) ([]byte, error) { return l.db.Get(k, nil) }
+func (l *LevelDBWrapper) Set(k, v []byte) error {
+	if l == nil || l.db == nil {
+		return leveldb.ErrClosed
+	}
+	return l.db.Put(k, v, l.writeOpts)
+}
+func (l *LevelDBWrapper) Get(k []byte) ([]byte, error) {
+	if l == nil || l.db == nil {
+		return nil, leveldb.ErrClosed
+	}
+	return l.db.Get(k, nil)
+}
 func (l *LevelDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
+	if l == nil || l.db == nil {
+		return nil, leveldb.ErrClosed
+	}
 	snap, err := l.db.GetSnapshot()
 	if err != nil {
 		return nil, err
@@ -258,6 +276,9 @@ func (l *LevelDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
 	return &levelDBReadSnapshot{snap: snap}, nil
 }
 func (l *LevelDBWrapper) GetMany(keys [][]byte) ([][]byte, error) {
+	if l == nil || l.db == nil {
+		return nil, leveldb.ErrClosed
+	}
 	out := make([][]byte, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -280,19 +301,56 @@ func (l *LevelDBWrapper) GetMany(keys [][]byte) ([][]byte, error) {
 	}
 	return out, nil
 }
-func (l *LevelDBWrapper) Delete(k []byte) error { return l.db.Delete(k, l.writeOpts) }
+func (l *LevelDBWrapper) Delete(k []byte) error {
+	if l == nil || l.db == nil {
+		return leveldb.ErrClosed
+	}
+	return l.db.Delete(k, l.writeOpts)
+}
 func (l *LevelDBWrapper) RangeDeleteMode() string {
 	return kvstore.RangeDeleteModeFallbackIteratorDelete
 }
-func (l *LevelDBWrapper) Close() error { return l.db.Close() }
-func (l *LevelDBWrapper) Checkpoint() error {
-	if l == nil || l.db == nil {
+func (l *LevelDBWrapper) closeDB() error {
+	if l == nil {
 		return nil
 	}
-	if err := l.db.Close(); err != nil {
+	if l.closeFailed {
+		return l.closeErr
+	}
+	if l.db == nil {
+		return nil
+	}
+	closeFn := l.closeFn
+	if closeFn == nil {
+		closeFn = func(db *leveldb.DB) error { return db.Close() }
+	}
+	if err := closeFn(l.db); err != nil {
+		l.closeFailed = true
+		l.closeErr = err
 		return err
 	}
-	db, err := leveldb.OpenFile(l.dir, leveldbBenchOptions(l.compression))
+	l.db = nil
+	return nil
+}
+func (l *LevelDBWrapper) Close() error { return l.closeDB() }
+func (l *LevelDBWrapper) Checkpoint() error {
+	if l == nil {
+		return nil
+	}
+	if l.closeFailed {
+		return l.closeErr
+	}
+	if l.db == nil {
+		return nil
+	}
+	if err := l.closeDB(); err != nil {
+		return err
+	}
+	openFn := l.openFn
+	if openFn == nil {
+		openFn = leveldb.OpenFile
+	}
+	db, err := openFn(l.dir, leveldbBenchOptions(l.compression))
 	if err != nil {
 		return err
 	}
@@ -315,6 +373,9 @@ func (l *LevelDBWrapper) CompactStorage(ctx context.Context) error {
 var _ kvstore.Compactor = (*LevelDBWrapper)(nil)
 
 func (l *LevelDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
+	if l == nil || l.db == nil {
+		return nil, leveldb.ErrClosed
+	}
 	var slice *util.Range
 	if start != nil || end != nil {
 		slice = &util.Range{Start: start, Limit: end}
@@ -324,6 +385,9 @@ func (l *LevelDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	return &LevelDBIterator{it: it, reverse: false}, nil
 }
 func (l *LevelDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
+	if l == nil || l.db == nil {
+		return nil, leveldb.ErrClosed
+	}
 	var slice *util.Range
 	if start != nil || end != nil {
 		slice = &util.Range{Start: start, Limit: end}
@@ -344,6 +408,9 @@ func (l *LevelDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, e
 	return &LevelDBIterator{it: it, reverse: true}, nil
 }
 func (l *LevelDBWrapper) NewBatch() (kvstore.Batch, error) {
+	if l == nil || l.db == nil {
+		return nil, leveldb.ErrClosed
+	}
 	return &LevelDBBatch{db: l.db, writeOpts: l.writeOpts}, nil
 }
 

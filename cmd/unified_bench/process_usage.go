@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 // Private diagnostic opt-in. It adds no benchmark/gate schema or CLI option.
@@ -375,6 +377,41 @@ func (o *processUsageDBOwner) close() error {
 	}
 	o.closeOK = true
 	return nil
+}
+
+func (o *processUsageDBOwner) closeForReopen() error {
+	if err := o.close(); err != nil {
+		return err
+	}
+	if o != nil && o.instance != nil {
+		o.instance.Wrapper = nil
+	}
+	return nil
+}
+
+func (o *processUsageDBOwner) adoptReopened(wrapper kvstore.DB) {
+	if o == nil {
+		return
+	}
+	if o.instance != nil {
+		o.instance.Wrapper = wrapper
+	}
+	o.closeAttempted = false
+	o.closeOK = false
+}
+
+func (o *processUsageDBOwner) beginSecondaryHandle() {
+	if o == nil {
+		return
+	}
+	o.closeOK = false
+}
+
+func (o *processUsageDBOwner) endSecondaryHandleClosedOK() {
+	if o == nil {
+		return
+	}
+	o.closeOK = true
 }
 
 func (o *processUsageDBOwner) removeDir() error {

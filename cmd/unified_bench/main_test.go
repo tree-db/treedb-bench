@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -5071,4 +5072,249 @@ func TestBatchWriteSteadyPreSettleHonorsBenchGuardAndCleansUpOpenDBs(t *testing.
 			t.Fatalf("expected temp dir %s removed on early abort with KeepDir=false, got statErr=%v", dir, statErr)
 		}
 	}
+}
+
+type steadyBoundedCheckpointDB struct {
+	steadyCheckpointBatchDB
+	boundedTimeouts []time.Duration
+	onNewBatch      func()
+	onCheckpoint    func(timeout time.Duration) error
+}
+
+func (d *steadyBoundedCheckpointDB) NewBatch() (kvstore.Batch, error) {
+	if d.onNewBatch != nil {
+		d.onNewBatch()
+	}
+	return d.steadyCheckpointBatchDB.NewBatch()
+}
+
+func (d *steadyBoundedCheckpointDB) CheckpointWithTimeout(timeout time.Duration) error {
+	d.checkpointCalls++
+	d.boundedTimeouts = append(d.boundedTimeouts, timeout)
+	if d.onCheckpoint != nil {
+		return d.onCheckpoint(timeout)
+	}
+	return nil
+}
+
+func TestBatchWriteSteadyFinalCheckpointBoundsTimeoutByBenchGuard(t *testing.T) {
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	db := &steadyBoundedCheckpointDB{
+		onNewBatch: func() {
+			// Consume 750ms of the 1s MaxWall budget during the steady write loop
+			// after newBenchGuard initializes the run deadline.
+			nowUnixNs.Store(baseTime.Add(750 * time.Millisecond).UnixNano())
+		},
+		onCheckpoint: func(_ time.Duration) error {
+			// Advance clock past MaxWall during the final timed checkpoint so the
+			// post-checkpoint guard.Checkpoint() fails closed.
+			nowUnixNs.Add(int64(2 * time.Second))
+			return nil
+		},
+	}
+	key := fmt.Sprintf("mock_steady_bounded_ckpt_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, key, func(_ string) (kvstore.DB, error) {
+		return db, nil
+	})
+
+	_, err := runBenchmark(BenchConfig{
+		Keys:      16,
+		ValueSize: 8,
+		BatchSize: 8,
+		DBsArg:    key,
+		TestsArg:  "batch_write_steady",
+		MaxWall:   time.Second,
+		guardNow:  fakeNow,
+		SeedUsed:  1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "max-wall exceeded") {
+		t.Fatalf("expected post-checkpoint MaxWall guard error, got %v", err)
+	}
+	if len(db.boundedTimeouts) != 1 || db.boundedTimeouts[0] != 250*time.Millisecond {
+		t.Fatalf("boundedTimeouts=%v, want [250ms] remaining guard budget", db.boundedTimeouts)
+	}
+}
+
+type panicOnSecondCloseDB struct {
+	steadyCheckpointBatchDB
+	closed  bool
+	closeFn func() error
+}
+
+func (d *panicOnSecondCloseDB) Close() error {
+	if d.closed {
+		panic("double Close on wrapper")
+	}
+	d.closed = true
+	if d.closeFn != nil {
+		return d.closeFn()
+	}
+	return nil
+}
+
+func TestSettleBenchInstancesTracksOwnerAcrossCloseAndReopenFailures(t *testing.T) {
+	t.Run("reopen_failure_does_not_double_close_and_removes_dir", func(t *testing.T) {
+		var openedDir string
+		opens := 0
+		firstWrapper := &panicOnSecondCloseDB{}
+		reopenErr := errors.New("injected settle reopen failure")
+		key := fmt.Sprintf("mock_settle_reopen_fail_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+			opens++
+			if opens == 1 {
+				openedDir = dir
+				return firstWrapper, nil
+			}
+			return nil, reopenErr
+		})
+
+		_, err := runBenchmark(BenchConfig{
+			Keys:              16,
+			ValueSize:         8,
+			BatchSize:         8,
+			DBsArg:            key,
+			TestsArg:          "batch_write,random_read",
+			SettleBeforeScans: true,
+			KeepDir:           false,
+			SeedUsed:          1,
+		})
+		if !errors.Is(err, reopenErr) {
+			t.Fatalf("runBenchmark err=%v, want %v", err, reopenErr)
+		}
+		if _, statErr := os.Stat(openedDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected temp dir removed after clean settle Close + reopen failure, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("close_failure_does_not_retry_and_retains_dir", func(t *testing.T) {
+		var openedDir string
+		closeCalls := 0
+		closeErr := errors.New("injected settle close failure")
+		wrapper := &panicOnSecondCloseDB{
+			closeFn: func() error {
+				closeCalls++
+				return closeErr
+			},
+		}
+		key := fmt.Sprintf("mock_settle_close_fail_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+			openedDir = dir
+			return wrapper, nil
+		})
+
+		_, err := runBenchmark(BenchConfig{
+			Keys:              16,
+			ValueSize:         8,
+			BatchSize:         8,
+			DBsArg:            key,
+			TestsArg:          "batch_write,random_read",
+			SettleBeforeScans: true,
+			KeepDir:           false,
+			SeedUsed:          1,
+		})
+		if !errors.Is(err, closeErr) {
+			t.Fatalf("runBenchmark err=%v, want %v", err, closeErr)
+		}
+		if closeCalls != 1 {
+			t.Fatalf("closeCalls=%d, want 1", closeCalls)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(openedDir) })
+		if _, statErr := os.Stat(openedDir); statErr != nil {
+			t.Fatalf("expected temp dir retained after failed settle Close, statErr=%v", statErr)
+		}
+	})
+}
+
+type mockPostCloseRewriteHandle struct {
+	compactErr error
+	closeErr   error
+}
+
+func (m *mockPostCloseRewriteHandle) CompactStorage(context.Context, treedb.CompactStorageOptions) (treedb.CompactStorageStats, error) {
+	return treedb.CompactStorageStats{}, m.compactErr
+}
+
+func (m *mockPostCloseRewriteHandle) Close() error {
+	return m.closeErr
+}
+
+func TestPostCloseTreeDBVlogRewriteRetainsDirAndJoinsErrorsOnCloseFailure(t *testing.T) {
+	t.Run("close_error_alone_retains_dir", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "db")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "treedb", Dir: dir}}
+		if err := owner.close(); err != nil {
+			t.Fatal(err)
+		}
+		closeErr := errors.New("rewrite handle close failure")
+		_, err := runPostCloseTreeDBCompactStorage(owner, func() (postCloseTreeDBRewriteHandle, error) {
+			return &mockPostCloseRewriteHandle{closeErr: closeErr}, nil
+		})
+		if !errors.Is(err, closeErr) {
+			t.Fatalf("err=%v, want %v", err, closeErr)
+		}
+		if cleanupErr := owner.cleanup(false); cleanupErr != nil {
+			t.Fatalf("cleanupErr=%v, want nil", cleanupErr)
+		}
+		if _, statErr := os.Stat(dir); statErr != nil {
+			t.Fatalf("expected dir retained when rewrite handle Close failed, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("compact_and_close_errors_both_preserved_and_dir_retained", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "db")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "treedb", Dir: dir}}
+		if err := owner.close(); err != nil {
+			t.Fatal(err)
+		}
+		compactErr := errors.New("compact storage failure")
+		closeErr := errors.New("rewrite handle close failure")
+		_, err := runPostCloseTreeDBCompactStorage(owner, func() (postCloseTreeDBRewriteHandle, error) {
+			return &mockPostCloseRewriteHandle{compactErr: compactErr, closeErr: closeErr}, nil
+		})
+		if !errors.Is(err, compactErr) || !errors.Is(err, closeErr) {
+			t.Fatalf("err=%v, want both %v and %v", err, compactErr, closeErr)
+		}
+		if cleanupErr := owner.cleanup(false); cleanupErr != nil {
+			t.Fatalf("cleanupErr=%v, want nil", cleanupErr)
+		}
+		if _, statErr := os.Stat(dir); statErr != nil {
+			t.Fatalf("expected dir retained when rewrite handle Close failed alongside CompactStorage, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("compact_error_with_clean_close_removes_dir", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "db")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "treedb", Dir: dir}}
+		if err := owner.close(); err != nil {
+			t.Fatal(err)
+		}
+		compactErr := errors.New("compact storage failure")
+		_, err := runPostCloseTreeDBCompactStorage(owner, func() (postCloseTreeDBRewriteHandle, error) {
+			return &mockPostCloseRewriteHandle{compactErr: compactErr}, nil
+		})
+		if !errors.Is(err, compactErr) {
+			t.Fatalf("err=%v, want %v", err, compactErr)
+		}
+		if cleanupErr := owner.cleanup(false); cleanupErr != nil {
+			t.Fatalf("cleanupErr=%v, want nil", cleanupErr)
+		}
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected dir removed when rewrite handle closed cleanly, statErr=%v", statErr)
+		}
+	})
 }

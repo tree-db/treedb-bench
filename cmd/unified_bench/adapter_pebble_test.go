@@ -178,3 +178,47 @@ func TestSettlePebbleBackgroundWorkAppliesDeadlineToAsyncFlush(t *testing.T) {
 		t.Fatalf("idle sampling should not run after flush deadline expires")
 	}
 }
+
+func TestSettlePebbleBackgroundWorkAppliesDeadlineToBlockingAsyncFlushStartupAndCloseWaits(t *testing.T) {
+	startupEntered := make(chan struct{})
+	releaseStartup := make(chan struct{})
+	var startupFinished atomic.Bool
+
+	wrapper := &PebbleWrapper{
+		asyncFlushHook: func() (<-chan struct{}, error) {
+			close(startupEntered)
+			<-releaseStartup
+			startupFinished.Store(true)
+			return nil, nil
+		},
+	}
+
+	err := wrapper.SettleBackgroundWork(10 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "flush timed out") {
+		t.Fatalf("expected blocking AsyncFlush startup to time out, got %v", err)
+	}
+	<-startupEntered
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- wrapper.Close()
+	}()
+
+	select {
+	case closeErr := <-closeDone:
+		t.Fatalf("Close returned before in-flight AsyncFlush startup finished: %v", closeErr)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	close(releaseStartup)
+	if closeErr := <-closeDone; closeErr != nil {
+		t.Fatalf("Close after startup release failed: %v", closeErr)
+	}
+	if !startupFinished.Load() {
+		t.Fatalf("Close returned before startup hook completed")
+	}
+	// Once closed, any late startTrackedAsyncFlush call refuses cleanly.
+	if _, lateErr := wrapper.startTrackedAsyncFlush(); lateErr == nil {
+		t.Fatalf("expected startTrackedAsyncFlush after Close to fail")
+	}
+}

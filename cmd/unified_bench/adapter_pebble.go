@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -27,6 +29,12 @@ type PebbleWrapper struct {
 	pointWriteOpts *pebble.WriteOptions
 	batchWriteOpts *pebble.WriteOptions
 	idleNotifyCh   chan struct{}
+
+	closeMu        sync.Mutex
+	closed         bool
+	closeErr       error
+	asyncFlushWG   sync.WaitGroup
+	asyncFlushHook func() (<-chan struct{}, error)
 }
 
 func NewPebble(dir string) (kvstore.DB, error) {
@@ -66,7 +74,54 @@ func NewPebble(dir string) (kvstore.DB, error) {
 }
 
 func (p *PebbleWrapper) Name() string { return "Pebble" }
-func (p *PebbleWrapper) Close() error { return p.db.Close() }
+
+func (p *PebbleWrapper) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.closeMu.Lock()
+	if p.closed {
+		err := p.closeErr
+		p.closeMu.Unlock()
+		return err
+	}
+	p.closed = true
+	db := p.db
+	p.closeMu.Unlock()
+
+	// Wait for any in-flight AsyncFlush startup goroutine before closing Pebble so
+	// a delayed startup after a settle/checkpoint timeout never calls AsyncFlush
+	// on an already-closed *pebble.DB.
+	p.asyncFlushWG.Wait()
+	if db == nil {
+		return nil
+	}
+	err := db.Close()
+	p.closeMu.Lock()
+	p.closeErr = err
+	if err == nil {
+		p.db = nil
+	}
+	p.closeMu.Unlock()
+	return err
+}
+
+func (p *PebbleWrapper) startTrackedAsyncFlush() (<-chan struct{}, error) {
+	p.closeMu.Lock()
+	if p.closed || (p.db == nil && p.asyncFlushHook == nil) {
+		p.closeMu.Unlock()
+		return nil, errors.New("pebble: database is closed")
+	}
+	p.asyncFlushWG.Add(1)
+	db := p.db
+	hook := p.asyncFlushHook
+	p.closeMu.Unlock()
+	defer p.asyncFlushWG.Done()
+	if hook != nil {
+		return hook()
+	}
+	return db.AsyncFlush()
+}
 
 func (p *PebbleWrapper) Get(key []byte) ([]byte, error) {
 	val, closer, err := p.db.Get(key)
@@ -98,12 +153,37 @@ func (p *PebbleWrapper) RangeDeleteMode() string {
 	return kvstore.RangeDeleteModeNative
 }
 
+const defaultPebbleCheckpointTimeout = 120 * time.Second
+
 func (p *PebbleWrapper) Checkpoint() error {
-	if err := p.db.Flush(); err != nil {
+	return p.CheckpointWithTimeout(defaultPebbleCheckpointTimeout)
+}
+
+func (p *PebbleWrapper) CheckpointWithTimeout(timeout time.Duration) error {
+	if p == nil || (p.db == nil && p.asyncFlushHook == nil) {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = defaultPebbleCheckpointTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if err := flushPebbleUntilDeadline(deadline, timeout, "checkpoint", p.startTrackedAsyncFlush); err != nil {
 		return err
 	}
-	if *pebbleCheckpointWaitCompactions {
-		return p.waitCompactions(120 * time.Second)
+	if *pebbleCheckpointWaitCompactions && p.db != nil {
+		return waitForPebbleIdleUntilDeadline(
+			deadline,
+			timeout,
+			pebbleIdleBusyFallbackPoll,
+			pebbleIdleConfirmRecheckDelay,
+			p.idleNotifyCh,
+			func() (int64, int64) {
+				m := p.db.Metrics()
+				return m.Flush.NumInProgress, m.Compact.NumInProgress
+			},
+			nil,
+			nil,
+		)
 	}
 	return nil
 }
@@ -112,27 +192,80 @@ func (p *PebbleWrapper) Checkpoint() error {
 // flushes and compactions to drain within a single shared timeout budget,
 // regardless of -pebble-checkpoint-wait-compactions.
 func (p *PebbleWrapper) SettleBackgroundWork(timeout time.Duration) error {
-	if p == nil || p.db == nil {
+	if p == nil || (p.db == nil && p.asyncFlushHook == nil) {
 		return nil
 	}
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = defaultPebbleCheckpointTimeout
 	}
 	return settlePebbleBackgroundWorkWithHooks(
 		timeout,
 		pebbleIdleBusyFallbackPoll,
 		pebbleIdleConfirmRecheckDelay,
 		p.idleNotifyCh,
-		func() (<-chan struct{}, error) {
-			return p.db.AsyncFlush()
-		},
+		p.startTrackedAsyncFlush,
 		func() (int64, int64) {
+			if p.db == nil {
+				return 0, 0
+			}
 			m := p.db.Metrics()
 			return m.Flush.NumInProgress, m.Compact.NumInProgress
 		},
 		nil,
 		nil,
 	)
+}
+
+type pebbleAsyncFlushStartResult struct {
+	done <-chan struct{}
+	err  error
+}
+
+func flushPebbleUntilDeadline(
+	deadline time.Time,
+	timeout time.Duration,
+	phase string,
+	startAsyncFlush func() (<-chan struct{}, error),
+) error {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+	}
+	timer := time.NewTimer(remaining)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	startCh := make(chan pebbleAsyncFlushStartResult, 1)
+	go func() {
+		done, err := startAsyncFlush()
+		startCh <- pebbleAsyncFlushStartResult{done: done, err: err}
+	}()
+
+	var flushDone <-chan struct{}
+	select {
+	case res := <-startCh:
+		if res.err != nil {
+			return res.err
+		}
+		flushDone = res.done
+	case <-timer.C:
+		return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+	}
+
+	if flushDone != nil {
+		select {
+		case <-flushDone:
+		case <-timer.C:
+			return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+		}
+	}
+	return nil
 }
 
 func settlePebbleBackgroundWorkWithHooks(
@@ -144,32 +277,8 @@ func settlePebbleBackgroundWorkWithHooks(
 	onWaitNotify func(),
 ) error {
 	deadline := time.Now().Add(timeout)
-	flushDone, err := startAsyncFlush()
-	if err != nil {
+	if err := flushPebbleUntilDeadline(deadline, timeout, "pre-settle", startAsyncFlush); err != nil {
 		return err
-	}
-	if flushDone != nil {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			select {
-			case <-flushDone:
-			default:
-				return fmt.Errorf("pebble pre-settle flush timed out after %s", timeout)
-			}
-		} else {
-			timer := time.NewTimer(remaining)
-			select {
-			case <-flushDone:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-			case <-timer.C:
-				return fmt.Errorf("pebble pre-settle flush timed out after %s", timeout)
-			}
-		}
 	}
 	return waitForPebbleIdleUntilDeadline(
 		deadline,

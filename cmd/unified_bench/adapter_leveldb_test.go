@@ -2,11 +2,12 @@ package main
 
 import (
 	"errors"
+	"os"
 	"testing"
 
-	"github.com/tree-db/treedb-bench/kvstore"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 func newLevelDBBatchForTest(t *testing.T, db kvstore.DB) *LevelDBBatch {
@@ -188,4 +189,78 @@ func TestLevelDBBenchOptions_BlockSizeFlag(t *testing.T) {
 	if got := opts.GetBlockSize(); got != 4096 {
 		t.Fatalf("GetBlockSize()=%d, want default %d", got, 4096)
 	}
+}
+
+func TestLevelDBCheckpointReopenAndCloseFailureLifecycle(t *testing.T) {
+	t.Run("reopen_failure_clears_handle_and_allows_cleanup", func(t *testing.T) {
+		dir := t.TempDir()
+		rawDB, err := NewLevelDB(dir)
+		if err != nil {
+			t.Fatalf("NewLevelDB: %v", err)
+		}
+		wrapper := rawDB.(*LevelDBWrapper)
+		closeCalls := 0
+		reopenErr := errors.New("injected leveldb reopen failure")
+		wrapper.closeFn = func(db *leveldb.DB) error {
+			closeCalls++
+			return db.Close()
+		}
+		wrapper.openFn = func(string, *opt.Options) (*leveldb.DB, error) {
+			return nil, reopenErr
+		}
+
+		if err := wrapper.Checkpoint(); !errors.Is(err, reopenErr) {
+			t.Fatalf("Checkpoint err=%v, want %v", err, reopenErr)
+		}
+		if closeCalls != 1 {
+			t.Fatalf("closeCalls=%d, want 1", closeCalls)
+		}
+
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "leveldb", Wrapper: wrapper, Dir: dir}}
+		if err := owner.cleanup(false); err != nil {
+			t.Fatalf("cleanup after Checkpoint reopen failure returned secondary error: %v", err)
+		}
+		if closeCalls != 1 {
+			t.Fatalf("cleanup retried Close on closed LevelDB handle: closeCalls=%d", closeCalls)
+		}
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected temp dir removed after clean underlying Close + reopen failure, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("close_failure_not_retried_and_retains_dir", func(t *testing.T) {
+		dir := t.TempDir()
+		rawDB, err := NewLevelDB(dir)
+		if err != nil {
+			t.Fatalf("NewLevelDB: %v", err)
+		}
+		wrapper := rawDB.(*LevelDBWrapper)
+		underlying := wrapper.db
+		t.Cleanup(func() {
+			if underlying != nil {
+				_ = underlying.Close()
+			}
+		})
+
+		closeCalls := 0
+		closeErr := errors.New("injected leveldb close failure")
+		wrapper.closeFn = func(*leveldb.DB) error {
+			closeCalls++
+			return closeErr
+		}
+
+		if err := wrapper.Checkpoint(); !errors.Is(err, closeErr) {
+			t.Fatalf("Checkpoint err=%v, want %v", err, closeErr)
+		}
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "leveldb", Wrapper: wrapper, Dir: dir}}
+		if err := owner.cleanup(false); !errors.Is(err, closeErr) {
+			t.Fatalf("cleanup err=%v, want preserved %v", err, closeErr)
+		}
+		if closeCalls != 1 {
+			t.Fatalf("cleanup retried failed Close: closeCalls=%d, want 1", closeCalls)
+		}
+		if _, statErr := os.Stat(dir); statErr != nil {
+			t.Fatalf("expected directory retained when underlying Close failed, statErr=%v", statErr)
+		}
+	})
 }

@@ -2578,18 +2578,24 @@ type vacuumIndexOnlineIfNeeded interface {
 type periodicCheckpoint struct {
 	everyOps   int
 	everyBytes int64
+	guard      *benchGuard
 
 	ops   int
 	bytes int64
 }
 
 func newPeriodicCheckpoint(cfg BenchConfig) *periodicCheckpoint {
+	return newPeriodicCheckpointWithGuard(cfg, nil)
+}
+
+func newPeriodicCheckpointWithGuard(cfg BenchConfig, guard *benchGuard) *periodicCheckpoint {
 	if cfg.CheckpointEveryOps <= 0 && cfg.CheckpointEveryBytes <= 0 {
 		return nil
 	}
 	return &periodicCheckpoint{
 		everyOps:   cfg.CheckpointEveryOps,
 		everyBytes: cfg.CheckpointEveryBytes,
+		guard:      guard,
 	}
 }
 
@@ -2745,7 +2751,37 @@ func (p *periodicCheckpoint) Add(db kvstore.DB, opsDelta int, bytesDelta int64) 
 	if !ok {
 		return nil
 	}
-	return cp.Checkpoint()
+	return runDBCheckpointWithGuard(cp, p.guard)
+}
+
+type boundedCheckpointer interface {
+	CheckpointWithTimeout(timeout time.Duration) error
+}
+
+func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
+	if cp == nil {
+		return nil
+	}
+	if guard == nil || guard.deadline.IsZero() {
+		return cp.Checkpoint()
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return err
+	}
+	var err error
+	if bcp, ok := cp.(boundedCheckpointer); ok {
+		timeout := checkpointSettleTimeoutWithGuard(defaultPebbleCheckpointTimeout, guard)
+		err = bcp.CheckpointWithTimeout(timeout)
+	} else {
+		err = cp.Checkpoint()
+	}
+	if err != nil {
+		if guardErr := guard.Checkpoint(); guardErr != nil {
+			return guardErr
+		}
+		return err
+	}
+	return guard.Checkpoint()
 }
 
 // workerDB is called inside the worker goroutine. Engines with goroutine-local
@@ -3276,9 +3312,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 		}
 		start := time.Now()
-		pc := newPeriodicCheckpoint(cfg)
+		pc := newPeriodicCheckpointWithGuard(cfg, guard)
 		if steady && pc == nil && cfg.BatchWriteSteadyCheckpointBytes > 0 {
-			pc = &periodicCheckpoint{everyBytes: cfg.BatchWriteSteadyCheckpointBytes}
+			pc = &periodicCheckpoint{everyBytes: cfg.BatchWriteSteadyCheckpointBytes, guard: guard}
 		}
 		for i := 0; i < total; i += cfg.BatchSize {
 			if i&8191 == 0 {
@@ -3388,7 +3424,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 		if steady {
 			if cp, ok := db.(checkpointer); ok {
-				if err := cp.Checkpoint(); err != nil {
+				if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 					return 0, fmt.Errorf("%s final checkpoint: %w", testLabel, err)
 				}
 			}
@@ -5631,7 +5667,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 		if cfg.SettleBeforeScans && !settledBeforeScans && isSettleBeforeScanTest(testName) {
 			fmt.Fprintf(os.Stderr, "Settling DBs (Close/Open) before %s...\n", testName)
-			if err := settleBenchInstances(instances); err != nil {
+			if err := settleBenchInstances(instances, usageOwners); err != nil {
 				return BenchRun{}, err
 			}
 			settledBeforeScans = true
@@ -5683,7 +5719,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 
 				start := time.Now()
-				checkpointErr := cp.Checkpoint()
+				checkpointErr := runDBCheckpointWithGuard(cp, guard)
 				elapsed := time.Since(start)
 
 				if checkpointCPUFile != nil {
@@ -6157,7 +6193,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if hasStatsProvider {
 			if dirtySinceCheckpoint[i] {
 				if cp, ok := inst.Wrapper.(checkpointer); ok {
-					if err := cp.Checkpoint(); err != nil {
+					if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 						return BenchRun{}, fmt.Errorf("checkpoint %s before final stats: %w", inst.Name, err)
 					}
 					dirtySinceCheckpoint[i] = false
@@ -6239,20 +6275,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return BenchRun{}, err
 			}
-			db, err := treedb.Open(opts)
-			if err != nil {
-				return BenchRun{}, fmt.Errorf("open treedb for compact storage: %w", err)
-			}
-			stats, compactErr := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
-				Mode:          treedb.CompactStorageFull,
-				SyncEachPhase: true,
+			stats, err := runPostCloseTreeDBCompactStorage(usageOwners[i], func() (postCloseTreeDBRewriteHandle, error) {
+				return treedb.Open(opts)
 			})
-			closeErr := db.Close()
-			if compactErr != nil {
-				return BenchRun{}, fmt.Errorf("treedb compact storage: %w", compactErr)
-			}
-			if closeErr != nil {
-				return BenchRun{}, fmt.Errorf("close treedb after compact storage: %w", closeErr)
+			if err != nil {
+				return BenchRun{}, err
 			}
 
 			afterUsage, _ := computeDirDiskUsage(inst.Dir)
@@ -6268,7 +6295,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				afterVacuumUsage, _ = computeDirDiskUsage(inst.Dir)
 				afterVacuumTree, _ = computeTreeDBDiskUsage(inst.Dir)
 			}
-			treedbRewrite[inst.Wrapper.Name()] = treeDBVlogRewriteReport{
+			treedbRewrite[wrapperName] = treeDBVlogRewriteReport{
 				Dir:             inst.Dir,
 				BeforeUsage:     beforeUsage,
 				AfterUsage:      afterUsage,
@@ -9341,13 +9368,61 @@ func isSettleBeforeScanTest(testName string) bool {
 	}
 }
 
-func settleBenchInstances(instances []*DBInstance) error {
-	for _, inst := range instances {
+type postCloseTreeDBRewriteHandle interface {
+	CompactStorage(ctx context.Context, opts treedb.CompactStorageOptions) (treedb.CompactStorageStats, error)
+	Close() error
+}
+
+func runPostCloseTreeDBCompactStorage(
+	owner *processUsageDBOwner,
+	openFn func() (postCloseTreeDBRewriteHandle, error),
+) (treedb.CompactStorageStats, error) {
+	db, err := openFn()
+	if err != nil {
+		return treedb.CompactStorageStats{}, fmt.Errorf("open treedb for compact storage: %w", err)
+	}
+	owner.beginSecondaryHandle()
+	stats, compactErr := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+		Mode:          treedb.CompactStorageFull,
+		SyncEachPhase: true,
+	})
+	closeErr := db.Close()
+	if closeErr == nil {
+		owner.endSecondaryHandleClosedOK()
+	}
+	if compactErr != nil && closeErr != nil {
+		return treedb.CompactStorageStats{}, errors.Join(
+			fmt.Errorf("treedb compact storage: %w", compactErr),
+			fmt.Errorf("close treedb after compact storage: %w", closeErr),
+		)
+	}
+	if compactErr != nil {
+		return treedb.CompactStorageStats{}, fmt.Errorf("treedb compact storage: %w", compactErr)
+	}
+	if closeErr != nil {
+		return treedb.CompactStorageStats{}, fmt.Errorf("close treedb after compact storage: %w", closeErr)
+	}
+	return stats, nil
+}
+
+func settleBenchInstances(instances []*DBInstance, owners []*processUsageDBOwner) error {
+	for i, inst := range instances {
 		if inst == nil || inst.Wrapper == nil {
 			continue
 		}
-		if err := inst.Wrapper.Close(); err != nil {
-			return fmt.Errorf("settle/close %s: %w", inst.Name, err)
+		var owner *processUsageDBOwner
+		if i < len(owners) {
+			owner = owners[i]
+		}
+		if owner != nil {
+			if err := owner.closeForReopen(); err != nil {
+				return fmt.Errorf("settle/close %s: %w", inst.Name, err)
+			}
+		} else {
+			if err := inst.Wrapper.Close(); err != nil {
+				return fmt.Errorf("settle/close %s: %w", inst.Name, err)
+			}
+			inst.Wrapper = nil
 		}
 		factory, err := GetDBFactory(inst.Name)
 		if err != nil {
@@ -9357,7 +9432,11 @@ func settleBenchInstances(instances []*DBInstance) error {
 		if err != nil {
 			return fmt.Errorf("settle/reopen %s: %w", inst.Name, err)
 		}
-		inst.Wrapper = newWrapper
+		if owner != nil {
+			owner.adoptReopened(newWrapper)
+		} else {
+			inst.Wrapper = newWrapper
+		}
 	}
 	return nil
 }
