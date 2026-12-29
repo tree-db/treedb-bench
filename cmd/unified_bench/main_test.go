@@ -7091,8 +7091,130 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			if preCancelActive != 0 {
 				t.Fatalf("fallbackWorkersActive=%d after pre-start compact cancel, want 0", preCancelActive)
 			}
+
+			// 5. Initial DB open in runBenchmark honors -max-wall and retains the
+			// temporary directory while a timed-out factory remains in flight.
+			initOpenEntered := make(chan struct{})
+			initReleaseOpen := make(chan struct{})
+			initLateClose := make(chan struct{})
+			var initReleaseOnce sync.Once
+			var initDir string
+			initEngine := fmt.Sprintf("mock_init_open_timeout_%d", time.Now().UnixNano())
+			registerTempHiddenDB(t, initEngine, func(dir string) (kvstore.DB, error) {
+				initDir = dir
+				close(initOpenEntered)
+				<-initReleaseOpen
+				return &stallingCloseBenchMock{
+					onClose: func() { close(initLateClose) },
+				}, nil
+			})
+			t.Cleanup(func() {
+				initReleaseOnce.Do(func() { close(initReleaseOpen) })
+				if initDir != "" {
+					_ = os.RemoveAll(initDir)
+				}
+			})
+			initDone := make(chan error, 1)
+			go func() {
+				_, bErr := runBenchmark(BenchConfig{
+					Keys:      16,
+					ValueSize: 16,
+					BatchSize: 8,
+					MaxWall:   35 * time.Millisecond,
+					KeepDir:   false,
+					DBsArg:    initEngine,
+					TestsArg:  "sequential_write",
+					SeedUsed:  1,
+				})
+				initDone <- bErr
+			}()
+			<-initOpenEntered
+			select {
+			case bErr := <-initDone:
+				if bErr == nil || (!strings.Contains(bErr.Error(), "max-wall") && !strings.Contains(bErr.Error(), "open timed out")) {
+					t.Fatalf("initial runBenchmark open err=%v, want max-wall/open timeout", bErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("runBenchmark hung past MaxWall on stalled initial open")
+			}
+			if _, statErr := os.Stat(initDir); statErr != nil {
+				t.Fatalf("expected initial temp dir retained while timed-out open remained in flight, statErr=%v", statErr)
+			}
+			initReleaseOnce.Do(func() { close(initReleaseOpen) })
+			select {
+			case <-initLateClose:
+			case <-time.After(2 * time.Second):
+				t.Fatal("late handle returned by timed-out initial open was not closed")
+			}
+
+			// 6. Post-checkpoint and final Stats snapshots in runBenchmark honor
+			// -max-wall and retain the DB directory while a fallback Stats worker
+			// remains active.
+			origCloseBudget := ownerBoundedCloseTimeoutNs.Swap(int64(25 * time.Millisecond))
+			defer ownerBoundedCloseTimeoutNs.Store(origCloseBudget)
+			stalledStatsEntered := make(chan struct{})
+			stalledStatsRelease := make(chan struct{})
+			var stalledStatsEnterOnce, stalledStatsReleaseOnce sync.Once
+			var stalledStatsDir string
+			stalledStatsEngine := fmt.Sprintf("mock_stalled_ckpt_stats_%d", time.Now().UnixNano())
+			registerTempHiddenDB(t, stalledStatsEngine, func(dir string) (kvstore.DB, error) {
+				stalledStatsDir = dir
+				return &stallingCheckpointStatsMock{
+					onStats: func() map[string]string {
+						stalledStatsEnterOnce.Do(func() { close(stalledStatsEntered) })
+						<-stalledStatsRelease
+						return map[string]string{"treedb.cache.queue_len": "0"}
+					},
+				}, nil
+			})
+			t.Cleanup(func() {
+				stalledStatsReleaseOnce.Do(func() { close(stalledStatsRelease) })
+				if stalledStatsDir != "" {
+					_ = os.RemoveAll(stalledStatsDir)
+				}
+			})
+			statsBenchDone := make(chan error, 1)
+			go func() {
+				_, sErr := runBenchmark(BenchConfig{
+					Keys:                   16,
+					ValueSize:              16,
+					BatchSize:              8,
+					CheckpointBetweenTests: true,
+					MaxWall:                80 * time.Millisecond,
+					KeepDir:                false,
+					DBsArg:                 stalledStatsEngine,
+					TestsArg:               "sequential_write",
+					SeedUsed:               1,
+				})
+				statsBenchDone <- sErr
+			}()
+			<-stalledStatsEntered
+			select {
+			case sErr := <-statsBenchDone:
+				if sErr == nil || (!strings.Contains(sErr.Error(), "stats timed out") && !strings.Contains(sErr.Error(), "max-wall")) {
+					t.Fatalf("stalled checkpoint stats err=%v, want stats timeout / max-wall", sErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("runBenchmark hung past MaxWall on stalled post-checkpoint Stats")
+			}
+			if _, statErr := os.Stat(stalledStatsDir); statErr != nil {
+				t.Fatalf("expected dir retained while fallback Stats worker remained active, statErr=%v", statErr)
+			}
+			stalledStatsReleaseOnce.Do(func() { close(stalledStatsRelease) })
 		})
 	})
+}
+
+type stallingCheckpointStatsMock struct {
+	steadyBoundedCheckpointDB
+	onStats func() map[string]string
+}
+
+func (m *stallingCheckpointStatsMock) Stats() map[string]string {
+	if m.onStats != nil {
+		return m.onStats()
+	}
+	return nil
 }
 
 type ctxCheckingRewriteHandle struct {

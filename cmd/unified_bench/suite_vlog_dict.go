@@ -510,8 +510,12 @@ func waitForDictPublish(db kvstore.DB, timeout time.Duration) error {
 		timeout = 5 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
+	statsGuard := &benchGuard{deadline: deadline}
 	for time.Now().Before(deadline) {
-		stats := getTreeDBStats(db)
+		stats, statsErr := sampleDBStatsWithGuard(nil, db, statsGuard, false)
+		if statsErr != nil {
+			return statsErr
+		}
 		if parseUint(stats, "treedb.cache.vlog_dict.last_applied_dict_id") != 0 {
 			return nil
 		}

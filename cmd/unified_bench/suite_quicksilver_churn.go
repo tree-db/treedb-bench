@@ -60,11 +60,15 @@ func quicksilverValidateChurnEngine(c quicksilverConfig, engine string) error {
 	return fmt.Errorf("quicksilver: churn requires a cached public TreeDB engine; got %s", engine)
 }
 
-func quicksilverChurnSnapshotOf(db kvstore.DB) (quicksilverChurnSnapshot, error) {
+func quicksilverChurnSnapshotOf(db kvstore.DB, guard *benchGuard) (quicksilverChurnSnapshot, error) {
+	stats, statsErr := quicksilverStatsWithGuard(db, guard)
+	if statsErr != nil {
+		return quicksilverChurnSnapshot{}, statsErr
+	}
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	rss, supported, err := currentRSSBytes()
-	return quicksilverChurnSnapshot{CapturedAtUnixNano: time.Now().UnixNano(), HeapAlloc: mem.HeapAlloc, RSSBytes: rss, RSSSupported: supported, Stats: quicksilverStats(db)}, err
+	return quicksilverChurnSnapshot{CapturedAtUnixNano: time.Now().UnixNano(), HeapAlloc: mem.HeapAlloc, RSSBytes: rss, RSSSupported: supported, Stats: stats}, err
 }
 
 func quicksilverChurn(db kvstore.DB, c quicksilverConfig, res *quicksilverResult, guard *benchGuard) error {
@@ -73,7 +77,7 @@ func quicksilverChurn(db kvstore.DB, c quicksilverConfig, res *quicksilverResult
 		start := time.Now()
 		r := quicksilverChurnRound{Round: round, RestoredKeys: c.Keys, MutationTargets: c.Updates}
 		var err error
-		if r.Before, err = quicksilverChurnSnapshotOf(db); err != nil {
+		if r.Before, err = quicksilverChurnSnapshotOf(db, guard); err != nil {
 			return err
 		}
 		writeStart := time.Now()
@@ -135,7 +139,7 @@ func quicksilverChurn(db kvstore.DB, c quicksilverConfig, res *quicksilverResult
 			return err
 		}
 		r.VerificationSeconds = time.Since(proofStart).Seconds()
-		if r.After, err = quicksilverChurnSnapshotOf(db); err != nil {
+		if r.After, err = quicksilverChurnSnapshotOf(db, guard); err != nil {
 			return err
 		}
 		r.Seconds = time.Since(start).Seconds()

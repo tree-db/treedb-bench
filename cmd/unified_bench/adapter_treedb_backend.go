@@ -307,6 +307,30 @@ func (d *treeDBBackendAdapter) Stats() map[string]string {
 	d.mu.RUnlock()
 	return stats
 }
+
+func (d *treeDBBackendAdapter) StatsWithTimeout(timeout time.Duration) (map[string]string, error) {
+	if d == nil {
+		return map[string]string{}, nil
+	}
+	var stats map[string]string
+	err := d.gate.runBounded("treedb backend", "stats", timeout, treedbdb.ErrClosed, func() error {
+		d.mu.RLock()
+		db := d.db
+		d.mu.RUnlock()
+		if db == nil {
+			return treedbdb.ErrClosed
+		}
+		stats = db.Stats()
+		return nil
+	})
+	if errors.Is(err, treedbdb.ErrClosed) {
+		d.mu.RLock()
+		cached := cloneStringMap(d.finalStats)
+		d.mu.RUnlock()
+		return cached, nil
+	}
+	return stats, err
+}
 func (d *treeDBBackendAdapter) Print() error {
 	return d.withDB(func(db *treedbdb.DB) error {
 		return db.Print()

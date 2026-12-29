@@ -543,12 +543,42 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 			return
 		}
 		hook := d.StatsHook
-		if d.closing || (d.DB == nil && hook == nil) {
+		if d.DB == nil && hook == nil {
 			won := runState.CompareAndSwap(0, 1)
 			d.closeMu.Unlock()
 			if won {
 				resCh <- statsResult{err: treedb.ErrClosed}
 			}
+			return
+		}
+		if d.closing {
+			closedClean := false
+			if d.closeDoneCh != nil && d.timedOutCloseErr == nil {
+				select {
+				case <-d.closeDoneCh:
+					closedClean = true
+				default:
+				}
+			}
+			if !closedClean {
+				won := runState.CompareAndSwap(0, 1)
+				d.closeMu.Unlock()
+				if won {
+					resCh <- statsResult{err: treedb.ErrClosed}
+				}
+				return
+			}
+			if !runState.CompareAndSwap(0, 1) {
+				d.closeMu.Unlock()
+				return
+			}
+			inner := d.DB
+			d.closeMu.Unlock()
+			if hook != nil {
+				resCh <- statsResult{stats: hook(inner)}
+				return
+			}
+			resCh <- statsResult{stats: inner.Stats()}
 			return
 		}
 		if !runState.CompareAndSwap(0, 1) {

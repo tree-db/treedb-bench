@@ -273,10 +273,11 @@ func quicksilverUpdateStride(n int) int {
 	return stride
 }
 func quicksilverStats(db kvstore.DB) map[string]string {
-	if s, ok := db.(kvstore.StatsProvider); ok {
-		return s.Stats()
-	}
-	return nil
+	stats, _ := quicksilverStatsWithGuard(db, nil)
+	return stats
+}
+func quicksilverStatsWithGuard(db kvstore.DB, guard *benchGuard) (map[string]string, error) {
+	return sampleDBStatsWithGuard(nil, db, guard, false)
 }
 func quicksilverFiles(dir string) (map[string]int64, error) {
 	out := map[string]int64{}
@@ -867,7 +868,10 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		if err != nil {
 			return
 		}
-		res.InitialStats = quicksilverStats(db)
+		res.InitialStats, err = quicksilverStatsWithGuard(db, guard)
+		if err != nil {
+			return
+		}
 		res.InitialVerifiedKeys, res.InitialVerifiedMisses, err = quicksilverVerifyFinalFixture(db, c, res.UpdateStride, guard)
 		if err != nil {
 			return
@@ -901,7 +905,10 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			return res, e
 		}
 		res.InitialCheckpointMS = float64(elapsed) / float64(time.Millisecond)
-		res.InitialStats = quicksilverStats(db)
+		res.InitialStats, err = quicksilverStatsWithGuard(db, guard)
+		if err != nil {
+			return
+		}
 		if err = runDBCloseWithGuard(db, guard); err != nil {
 			db = nil
 			return
@@ -1046,7 +1053,10 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		return res, e
 	}
 	res.FinalCheckpointMS = float64(elapsed) / float64(time.Millisecond)
-	res.FinalStats = quicksilverStats(db)
+	res.FinalStats, err = quicksilverStatsWithGuard(db, guard)
+	if err != nil {
+		return
+	}
 	if err = runDBCloseWithGuard(db, guard); err != nil {
 		db = nil
 		return
