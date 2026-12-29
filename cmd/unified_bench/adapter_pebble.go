@@ -393,8 +393,39 @@ func (p *PebbleWrapper) RangeDeleteMode() string {
 
 const defaultPebbleCheckpointTimeout = 120 * time.Second
 
+func (p *PebbleWrapper) flushSyncTracked(db *pebble.DB) error {
+	if p.asyncFlushHook != nil {
+		done, err := p.asyncFlushHook()
+		if err != nil {
+			return err
+		}
+		if done != nil {
+			<-done
+		}
+		return nil
+	}
+	if db == nil {
+		return nil
+	}
+	return db.Flush()
+}
+
 func (p *PebbleWrapper) Checkpoint() error {
-	return p.CheckpointWithTimeout(defaultPebbleCheckpointTimeout)
+	if p == nil {
+		return nil
+	}
+	db, err := p.enterOp()
+	if err != nil {
+		return err
+	}
+	defer p.leaveOp()
+	if err := p.flushSyncTracked(db); err != nil {
+		return err
+	}
+	if *pebbleCheckpointWaitCompactions && (db != nil || p.metricsSampleHook != nil) {
+		return p.waitCompactionsTracked(db, defaultPebbleCheckpointTimeout)
+	}
+	return nil
 }
 
 func (p *PebbleWrapper) sampleActivityUntilDeadline(deadline time.Time, timeout time.Duration) (int64, int64, error) {
@@ -645,6 +676,10 @@ func (p *PebbleWrapper) waitCompactions(timeout time.Duration) error {
 		return err
 	}
 	defer p.leaveOp()
+	return p.waitCompactionsTracked(db, timeout)
+}
+
+func (p *PebbleWrapper) waitCompactionsTracked(db *pebble.DB, timeout time.Duration) error {
 	if db == nil && p.metricsSampleHook == nil {
 		return nil
 	}

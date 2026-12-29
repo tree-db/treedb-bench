@@ -7623,7 +7623,104 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 		t.Fatalf("waitForDictPublish on completed sample crossing deadline returned %v, want nil", err)
 	}
 
-	// 2. A bounded stats call that itself times out must fail with
+	// 2. Entering a poll iteration just before deadline and crossing deadline
+	// before any stats sample starts (rem <= 0) must end polling cleanly (nil).
+	var stepCalls atomic.Int32
+	stepNow := func() time.Time {
+		n := stepCalls.Add(1)
+		// Call 1: deadline := nowFn().Add(timeout) -> baseTime
+		// Call 2: for nowFn().Before(deadline) -> baseTime + 24ms (< deadline)
+		// Call 3: guard.Checkpoint() inside sampleDBStatsWithGuard -> baseTime + 25ms (== deadline, not After)
+		// Call 4: rem := deadline.Sub(nowFn()) -> baseTime + 25ms (rem == 0!)
+		switch n {
+		case 1:
+			return baseTime
+		case 2:
+			return baseTime.Add(24 * time.Millisecond)
+		default:
+			return baseTime.Add(25 * time.Millisecond)
+		}
+	}
+	var unstartedCalls atomic.Int32
+	unstartedBoundedDB := &boundedStatsCallbackMock{
+		onStatsWithTimeout: func(time.Duration) (map[string]string, error) {
+			unstartedCalls.Add(1)
+			return nil, nil
+		},
+	}
+	if err := waitForDictPublishWithInstAndClock(nil, unstartedBoundedDB, 25*time.Millisecond, stepNow); err != nil {
+		t.Fatalf("waitForDictPublish on rem<=0 pre-start expiry returned %v, want nil", err)
+	}
+	if got := unstartedCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 StatsWithTimeout calls on rem<=0 pre-start expiry, got %d", got)
+	}
+
+	// 3. Fallback timer canceling a stats worker before Stats() starts
+	// (runState == 2) is also ordinary polling expiry (nil error, 0 Stats calls),
+	// whereas mandatory benchmark callers still observe a non-nil error.
+	nowUnixNs.Store(baseTime.UnixNano())
+	preStartEntered := make(chan struct{})
+	preStartRelease := make(chan struct{})
+	preStartExited := make(chan struct{})
+	var preStartReleaseOnce sync.Once
+	defer func() {
+		testBeforeFallbackStatsStartHook.Store(nil)
+		testAfterFallbackStatsExitHook.Store(nil)
+		preStartReleaseOnce.Do(func() { close(preStartRelease) })
+	}()
+	beforeFn := func() {
+		close(preStartEntered)
+		<-preStartRelease
+	}
+	afterFn := func() {
+		close(preStartExited)
+	}
+	testBeforeFallbackStatsStartHook.Store(&beforeFn)
+	testAfterFallbackStatsExitHook.Store(&afterFn)
+	var fallbackStatsCalls atomic.Int32
+	preStartInst := &DBInstance{Name: "treedb_prestart_dict_stats"}
+	preStartFallbackDB := &stallingCheckpointStatsMock{
+		onStats: func() map[string]string {
+			fallbackStatsCalls.Add(1)
+			return nil
+		},
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- waitForDictPublishWithInstAndClock(preStartInst, preStartFallbackDB, 20*time.Millisecond, fakeNow)
+	}()
+	select {
+	case <-preStartEntered:
+	case wErr := <-waitDone:
+		t.Fatalf("waitForDictPublish returned before entering fallback pre-start hook: %v", wErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fallback stats pre-start hook")
+	}
+	nowUnixNs.Store(baseTime.Add(60 * time.Millisecond).UnixNano())
+	select {
+	case wErr := <-waitDone:
+		if wErr != nil {
+			t.Fatalf("waitForDictPublish on pre-start canceled fallback worker returned %v, want nil", wErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pre-start canceled fallback waitForDictPublish")
+	}
+	preStartReleaseOnce.Do(func() { close(preStartRelease) })
+	select {
+	case <-preStartExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled fallback stats worker exit")
+	}
+	testBeforeFallbackStatsStartHook.Store(nil)
+	testAfterFallbackStatsExitHook.Store(nil)
+	if got := fallbackStatsCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 fallback Stats() calls after pre-start cancel, got %d", got)
+	}
+	if _, mandatoryErr := sampleDBStatsWithGuard(nil, unstartedBoundedDB, &benchGuard{deadline: baseTime, maxWall: 25 * time.Millisecond, nowFn: func() time.Time { return baseTime }}, false); !errors.Is(mandatoryErr, errStatsSampleNotStarted) {
+		t.Fatalf("mandatory sampleDBStatsWithGuard on rem<=0 = %v, want errStatsSampleNotStarted", mandatoryErr)
+	}
+
+	// 4. An in-flight bounded stats call that itself times out must fail with
 	// errStatsSampleTimedOut rather than proceeding to unbounded stats reads.
 	nowUnixNs.Store(baseTime.UnixNano())
 	timeoutSampleDB := &boundedStatsCallbackMock{
@@ -7636,8 +7733,8 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 		t.Fatalf("waitForDictPublish on timed-out bounded stats = %v, want errStatsSampleTimedOut", err)
 	}
 
-	// 3. A stalled fallback Stats() worker on the timer path must also preserve
-	// errStatsSampleTimedOut even when guard.Checkpoint() observes max-wall expiry.
+	// 5. A stalled in-flight fallback Stats() worker on the timer path must also
+	// preserve errStatsSampleTimedOut even when guard.Checkpoint() observes max-wall expiry.
 	nowUnixNs.Store(baseTime.UnixNano())
 	stalledFallbackRelease := make(chan struct{})
 	defer close(stalledFallbackRelease)
@@ -7653,7 +7750,7 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 		t.Fatalf("waitForDictPublish on stalled fallback Stats() = %v, want errStatsSampleTimedOut", err)
 	}
 
-	// 4. A genuine non-timeout sampling error must still propagate even if the
+	// 6. A genuine non-timeout sampling error must still propagate even if the
 	// sample completed after the local polling deadline.
 	nowUnixNs.Store(baseTime.UnixNano())
 	wantErr := errors.New("corrupt stats snapshot")
@@ -7665,6 +7762,50 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 	}
 	if err := waitForDictPublishWithInstAndClock(nil, errSampleDB, 25*time.Millisecond, fakeNow); !errors.Is(err, wantErr) {
 		t.Fatalf("waitForDictPublish on genuine error past deadline = %v, want %v", err, wantErr)
+	}
+}
+
+func TestPebbleFlushOnlyCheckpointHasNoFlushDeadline(t *testing.T) {
+	prevWait := *pebbleCheckpointWaitCompactions
+	*pebbleCheckpointWaitCompactions = false
+	t.Cleanup(func() { *pebbleCheckpointWaitCompactions = prevWait })
+
+	rawDB, err := NewPebble(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPebble: %v", err)
+	}
+	pw, ok := rawDB.(*PebbleWrapper)
+	if !ok {
+		_ = rawDB.Close()
+		t.Fatalf("NewPebble returned %T, want *PebbleWrapper", rawDB)
+	}
+	t.Cleanup(func() { _ = pw.Close() })
+
+	var deadlineCalls atomic.Int32
+	var flushCalls atomic.Int32
+	pw.checkpointDeadlineHook = func(time.Time, time.Duration) {
+		deadlineCalls.Add(1)
+	}
+	pw.asyncFlushHook = func() (<-chan struct{}, error) {
+		flushCalls.Add(1)
+		done := make(chan struct{})
+		close(done)
+		return done, nil
+	}
+	if err := pw.Checkpoint(); err != nil {
+		t.Fatalf("flush-only Checkpoint(): %v", err)
+	}
+	if got := flushCalls.Load(); got != 1 {
+		t.Fatalf("flushCalls=%d, want 1", got)
+	}
+	if got := deadlineCalls.Load(); got != 0 {
+		t.Fatalf("flush-only Checkpoint() imposed %d deadlines, want 0", got)
+	}
+	if err := pw.CheckpointWithTimeout(50 * time.Millisecond); err != nil {
+		t.Fatalf("CheckpointWithTimeout: %v", err)
+	}
+	if got := deadlineCalls.Load(); got != 1 {
+		t.Fatalf("CheckpointWithTimeout deadlineCalls=%d, want 1", got)
 	}
 }
 

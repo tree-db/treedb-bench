@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+var errBoundedOpCanceledBeforeStart = errors.New("bounded operation canceled before start")
 
 const (
 	adapterGateClosingBit   = uint64(1) << 63
@@ -263,8 +266,9 @@ func (g *adapterCloseGate) runBounded(
 	fn func() error,
 ) error {
 	timeoutErr := fmt.Errorf("%s %s timed out after %s", label, opName, timeout)
+	notStartedErr := fmt.Errorf("%w: %s %s timed out after %s", errBoundedOpCanceledBeforeStart, label, opName, timeout)
 	if timeout <= 0 {
-		return timeoutErr
+		return notStartedErr
 	}
 	deadline := time.Now().Add(timeout)
 	if err := g.enter(closedErr); err != nil {
@@ -273,7 +277,7 @@ func (g *adapterCloseGate) runBounded(
 	rem := time.Until(deadline)
 	if rem <= 0 {
 		g.leave()
-		return timeoutErr
+		return notStartedErr
 	}
 	timer := time.NewTimer(rem)
 	defer func() {
@@ -299,7 +303,7 @@ func (g *adapterCloseGate) runBounded(
 			if runState.CompareAndSwap(0, 2) {
 				g.leave()
 			}
-			resCh <- timeoutErr
+			resCh <- notStartedErr
 			return
 		}
 		if !runState.CompareAndSwap(0, 1) {
@@ -323,6 +327,10 @@ func (g *adapterCloseGate) runBounded(
 	case <-timer.C:
 		if runState.CompareAndSwap(0, 2) {
 			g.leave()
+			return notStartedErr
+		}
+		if runState.Load() == 2 {
+			return notStartedErr
 		}
 		return timeoutErr
 	}

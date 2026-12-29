@@ -502,6 +502,10 @@ func (d *DB) DeleteSync(key []byte) error {
 // work has run.
 func (d *DB) Stats() map[string]string { return d.DB.Stats() }
 
+// ErrStatsCanceledBeforeStart indicates that a StatsWithTimeout call expired
+// before admitting/starting an underlying Stats snapshot.
+var ErrStatsCanceledBeforeStart = errors.New("treedb stats canceled before start")
+
 // StatsWithTimeout collects diagnostic stats within timeout while keeping the
 // worker tracked against Close/CloseWithTimeout until the underlying call exits.
 // Workers that have not started before timeout expires are canceled before
@@ -511,8 +515,9 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 		return nil, nil
 	}
 	timeoutErr := fmt.Errorf("treedb stats timed out after %s", timeout)
+	notStartedErr := fmt.Errorf("%w: treedb stats timed out after %s", ErrStatsCanceledBeforeStart, timeout)
 	if timeout <= 0 {
-		return nil, timeoutErr
+		return nil, notStartedErr
 	}
 	deadline := time.Now().Add(timeout)
 	timer := time.NewTimer(timeout)
@@ -607,15 +612,16 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 		}
 		return res.stats, res.err
 	case <-timer.C:
-		if !runState.CompareAndSwap(0, 2) {
-			select {
-			case res := <-resCh:
-				if errors.Is(res.err, treedb.ErrClosed) {
-					return nil, nil
-				}
-				return res.stats, res.err
-			default:
+		if runState.CompareAndSwap(0, 2) || runState.Load() == 2 {
+			return nil, notStartedErr
+		}
+		select {
+		case res := <-resCh:
+			if errors.Is(res.err, treedb.ErrClosed) {
+				return nil, nil
 			}
+			return res.stats, res.err
+		default:
 		}
 		return nil, timeoutErr
 	}

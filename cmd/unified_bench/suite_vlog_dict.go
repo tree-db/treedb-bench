@@ -502,14 +502,15 @@ func writeBatches(batcher kvstore.Batcher, keyBase, count, batchSize int, values
 	return valPos, nil
 }
 
-// isCompletedStatsPastDeadlineError reports whether err came solely from the
-// post-sample guard checkpoint firing after a stats sample already completed,
-// rather than from a timed-out/in-flight stats call or another sampling error.
-func isCompletedStatsPastDeadlineError(err error) bool {
+// isBestEffortDictPollExpiry reports whether err came solely from expiry of the
+// best-effort dictionary polling window—either after a stats sample already
+// completed or before a stats sample started—rather than from an in-flight
+// timed-out stats call or another sampling error.
+func isBestEffortDictPollExpiry(err error) bool {
 	if err == nil || errors.Is(err, errStatsSampleTimedOut) {
 		return false
 	}
-	var check func(error) (hasLeaf bool, allGuardMaxWall bool)
+	var check func(error) (hasLeaf bool, allExpiry bool)
 	check = func(e error) (bool, bool) {
 		if e == nil {
 			return false, true
@@ -531,13 +532,13 @@ func isCompletedStatsPastDeadlineError(err error) bool {
 			}
 			return sawLeaf, true
 		}
-		if errors.Is(e, errBenchGuardMaxWall) {
+		if errors.Is(e, errBenchGuardMaxWall) || errors.Is(e, errStatsSampleNotStarted) {
 			return true, true
 		}
 		return true, false
 	}
-	hasLeaf, allGuardMaxWall := check(err)
-	return hasLeaf && allGuardMaxWall
+	hasLeaf, allExpiry := check(err)
+	return hasLeaf && allExpiry
 }
 
 func waitForDictPublish(db kvstore.DB, timeout time.Duration) error {
@@ -563,7 +564,7 @@ func waitForDictPublishWithInstAndClock(inst *DBInstance, db kvstore.DB, timeout
 	for nowFn().Before(deadline) {
 		stats, statsErr := sampleDBStatsWithGuard(inst, db, statsGuard, inst != nil)
 		if statsErr != nil {
-			if isCompletedStatsPastDeadlineError(statsErr) {
+			if isBestEffortDictPollExpiry(statsErr) {
 				return nil
 			}
 			return statsErr

@@ -1920,10 +1920,23 @@ type boundedStatsProvider interface {
 	StatsWithTimeout(timeout time.Duration) (map[string]string, error)
 }
 
-var errStatsSampleTimedOut = errors.New("stats sample timed out")
+var (
+	errStatsSampleNotStarted = errors.New("stats deadline expired before sample started")
+	errStatsSampleTimedOut   = errors.New("stats sample timed out")
+
+	testBeforeFallbackStatsStartHook atomic.Pointer[func()]
+	testAfterFallbackStatsExitHook   atomic.Pointer[func()]
+)
+
+func isStatsNotStartedError(err error) bool {
+	return err != nil && (errors.Is(err, errStatsSampleNotStarted) ||
+		errors.Is(err, treedbadapter.ErrStatsCanceledBeforeStart) ||
+		errors.Is(err, errBoundedOpCanceledBeforeStart))
+}
 
 func isStatsTimeoutError(err error) bool {
-	return err != nil && (errors.Is(err, errStatsSampleTimedOut) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "stats timed out"))
+	return err != nil && !isStatsNotStartedError(err) &&
+		(errors.Is(err, errStatsSampleTimedOut) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "stats timed out"))
 }
 
 func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, trackOnInst bool) (map[string]string, error) {
@@ -1951,13 +1964,15 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 	deadline := guard.deadline
 	rem := deadline.Sub(nowFn())
 	if rem <= 0 {
-		timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
-		return nil, errors.Join(timeoutErr, guard.Checkpoint())
+		notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
+		return nil, errors.Join(notStartedErr, guard.Checkpoint())
 	}
 	if bsp, ok := db.(boundedStatsProvider); ok {
 		stats, err := bsp.StatsWithTimeout(rem)
 		if err != nil {
-			if isStatsTimeoutError(err) && !errors.Is(err, errStatsSampleTimedOut) {
+			if isStatsNotStartedError(err) && !errors.Is(err, errStatsSampleNotStarted) {
+				err = fmt.Errorf("%w: %w", errStatsSampleNotStarted, err)
+			} else if isStatsTimeoutError(err) && !errors.Is(err, errStatsSampleTimedOut) {
 				err = fmt.Errorf("%w: %w", errStatsSampleTimedOut, err)
 			}
 			return nil, errors.Join(err, guard.Checkpoint())
@@ -1980,9 +1995,17 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 			}
 		}
 	}()
+	beforeStartPtr := testBeforeFallbackStatsStartHook.Load()
+	afterExitPtr := testAfterFallbackStatsExitHook.Load()
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	statsCh := make(chan map[string]string, 1)
 	go func() {
+		if afterExitPtr != nil && *afterExitPtr != nil {
+			defer (*afterExitPtr)()
+		}
+		if beforeStartPtr != nil && *beforeStartPtr != nil {
+			(*beforeStartPtr)()
+		}
 		if !nowFn().Before(deadline) {
 			if runState.CompareAndSwap(0, 2) && tracked {
 				inst.endFallbackWorker()
@@ -2013,12 +2036,17 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 			if tracked {
 				inst.endFallbackWorker()
 			}
-		} else {
-			select {
-			case stats := <-statsCh:
-				return stats, guard.Checkpoint()
-			default:
-			}
+			notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
+			return nil, errors.Join(notStartedErr, guard.Checkpoint())
+		}
+		if runState.Load() == 2 {
+			notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
+			return nil, errors.Join(notStartedErr, guard.Checkpoint())
+		}
+		select {
+		case stats := <-statsCh:
+			return stats, guard.Checkpoint()
+		default:
 		}
 		timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
 		return nil, errors.Join(timeoutErr, guard.Checkpoint())
