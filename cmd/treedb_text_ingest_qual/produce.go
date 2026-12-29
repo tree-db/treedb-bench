@@ -358,6 +358,7 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	}
 	result := row{
 		Mode: mode, Scale: scale, Repetition: repetition,
+		Profile: d.profile, MemtableMode: d.memMode,
 		FixtureSHA256: fixtureSHA, IDsSHA256: idsSHA,
 		PeakRSSScope: "fresh_process_per_mode", PeakRSSPID: os.Getpid(),
 		SourceDocuments: scale, GeneratedChunks: chunks, IndexedLiveRows: live,

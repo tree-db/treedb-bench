@@ -144,6 +144,8 @@ type row struct {
 	Mode               string `json:"mode"`
 	Scale              int    `json:"scale"`
 	Repetition         int    `json:"repetition"`
+	Profile            string `json:"profile,omitempty"`
+	MemtableMode       string `json:"memtable_mode,omitempty"`
 	FixtureSHA256      string `json:"fixture_sha256"`
 	IDsSHA256          string `json:"ids_sha256"`
 	PeakRSSScope       string `json:"peak_rss_scope"`
@@ -564,6 +566,15 @@ func validateRow(r row) error {
 	}
 	if !validScale || r.Repetition < 1 {
 		return fmt.Errorf("invalid scale or repetition")
+	}
+	if r.Profile != "" || r.MemtableMode != "" {
+		if r.Mode == "source_chunk" {
+			if r.Profile != "raw-backend" || r.MemtableMode != "raw-backend" {
+				return fmt.Errorf("source_chunk must record raw-backend storage path, got profile=%q memtable_mode=%q", r.Profile, r.MemtableMode)
+			}
+		} else if r.Profile != "command_wal_durable" || r.MemtableMode != "cow_btree" {
+			return fmt.Errorf("%s must record command_wal_durable/cow_btree storage path, got profile=%q memtable_mode=%q", r.Mode, r.Profile, r.MemtableMode)
+		}
 	}
 	if r.PeakRSSScope != "fresh_process_per_mode" || r.PeakRSSPID < 1 {
 		return fmt.Errorf("peak RSS requires a fresh process measurement")

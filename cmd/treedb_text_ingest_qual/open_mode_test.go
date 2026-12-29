@@ -65,6 +65,9 @@ func TestProduceModeSourceChunkAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("produceMode(source_chunk): %v", err)
 	}
+	if r.Profile != "raw-backend" || r.MemtableMode != "raw-backend" {
+		t.Fatalf("source_chunk storage path = (%q, %q), want (raw-backend, raw-backend)", r.Profile, r.MemtableMode)
+	}
 	if !r.ParentsTextIndexed || r.GeneratedChunks <= 0 {
 		t.Fatalf("unexpected source_chunk result: parents=%t chunks=%d", r.ParentsTextIndexed, r.GeneratedChunks)
 	}

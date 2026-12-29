@@ -52,8 +52,27 @@ func (s *scoreboardDB) Close() error {
 	return err
 }
 
+func parseScoreboardProfile(profileFlag string) (treedb.Profile, bool, error) {
+	raw := strings.TrimSpace(profileFlag)
+	if raw == "raw-backend" {
+		return "", true, nil
+	}
+	if raw == "" {
+		return treedb.ProfileCommandWALDurable, false, nil
+	}
+	parsed, ok := treedb.ParsePublicProfile(raw, treedb.ProfileCommandWALDurable)
+	if !ok {
+		return "", false, fmt.Errorf("unsupported -profile %q (want command_wal_durable, command_wal_relaxed, no_wal_fast, or raw-backend)", profileFlag)
+	}
+	return parsed, false, nil
+}
+
 func openScoreboardDB(dir, profileFlag string) (*scoreboardDB, error) {
-	if strings.TrimSpace(profileFlag) == "raw-backend" {
+	prof, rawBackend, err := parseScoreboardProfile(profileFlag)
+	if err != nil {
+		return nil, err
+	}
+	if rawBackend {
 		raw, err := backenddb.Open(backenddb.Options{Dir: dir})
 		if err != nil {
 			return nil, err
@@ -64,14 +83,6 @@ func openScoreboardDB(dir, profileFlag string) (*scoreboardDB, error) {
 			profile: "raw-backend",
 			memMode: "raw-backend",
 		}, nil
-	}
-	prof := treedb.ProfileCommandWALDurable
-	if raw := strings.TrimSpace(profileFlag); raw != "" {
-		parsed, ok := treedb.ParsePublicProfile(raw, treedb.ProfileCommandWALDurable)
-		if !ok {
-			return nil, fmt.Errorf("unsupported -profile %q (want command_wal_durable, command_wal_relaxed, no_wal_fast, or raw-backend)", profileFlag)
-		}
-		prof = parsed
 	}
 	opts := treedb.OptionsForSemantic(prof, dir)
 	owner, err := treedb.Open(opts)
@@ -160,6 +171,9 @@ func main() {
 	docs := parseCorpus(corpusRaw)
 	if len(docs) != spec.Corpus.DocumentCount {
 		fatalf("corpus document count=%d want %d", len(docs), spec.Corpus.DocumentCount)
+	}
+	if _, _, err := parseScoreboardProfile(*profileFlag); err != nil {
+		fatalf("%v", err)
 	}
 	must(os.RemoveAll(*dbDir))
 	must(os.MkdirAll(*dbDir, 0o755))
