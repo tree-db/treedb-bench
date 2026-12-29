@@ -6,10 +6,14 @@ import (
 	"math"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedb "treedb.dev"
 )
 
 func TestAdapterGetAfterCloseDoesNotError(t *testing.T) {
@@ -375,5 +379,60 @@ func TestAdapterSetReadWorkers_ClampsAndNormalizes(t *testing.T) {
 	adapter.SetReadWorkers(int(overMax))
 	if got := adapter.readWorkers.Load(); got != math.MaxInt32 {
 		t.Fatalf("expected clamped readWorkers=%d got=%d", math.MaxInt32, got)
+	}
+}
+
+func TestAdapterCheckpointWithTimeoutDoesNotRaceClose(t *testing.T) {
+	ckptEntered := make(chan struct{})
+	releaseCkpt := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseCkpt) }) })
+
+	var ckptActive atomic.Bool
+	var racedWithCkpt atomic.Bool
+	var lateClosed atomic.Bool
+
+	adapter := &DB{
+		CloseWaitTimeout: 15 * time.Millisecond,
+		CheckpointHook: func(*treedb.DB) error {
+			ckptActive.Store(true)
+			close(ckptEntered)
+			<-releaseCkpt
+			ckptActive.Store(false)
+			return nil
+		},
+		CloseHook: func(*treedb.DB) error {
+			if ckptActive.Load() {
+				racedWithCkpt.Store(true)
+			}
+			lateClosed.Store(true)
+			return nil
+		},
+	}
+
+	err := adapter.CheckpointWithTimeout(10 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "checkpoint timed out") {
+		t.Fatalf("expected checkpoint timeout, got %v", err)
+	}
+	<-ckptEntered
+
+	closeErr := adapter.Close()
+	if closeErr == nil || !strings.Contains(closeErr.Error(), "close timed out") {
+		t.Fatalf("expected bounded Close timeout while Checkpoint still running, got %v", closeErr)
+	}
+	if lateClosed.Load() {
+		t.Fatalf("CloseHook ran while Checkpoint was still in flight")
+	}
+
+	releaseOnce.Do(func() { close(releaseCkpt) })
+	deadline := time.Now().Add(time.Second)
+	for !lateClosed.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !lateClosed.Load() {
+		t.Fatalf("expected deferred CloseHook to run after in-flight Checkpoint finished")
+	}
+	if racedWithCkpt.Load() {
+		t.Fatalf("CloseHook overlapped with in-flight CheckpointHook")
 	}
 }

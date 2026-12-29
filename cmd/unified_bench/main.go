@@ -9494,21 +9494,55 @@ func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, gu
 		return true, nil
 	}
 	if isTreeDBInstance(inst) {
-		if _, _, err := waitForTreeDBQueueDrainInstance(inst, settleTimeout); err != nil {
+		nowFn := time.Now
+		if guard != nil && guard.nowFn != nil {
+			nowFn = guard.nowFn
+		}
+		settleDeadline := nowFn().Add(settleTimeout)
+		remainingBudget := func() (time.Duration, error) {
+			if err := guard.Checkpoint(); err != nil {
+				return 0, err
+			}
+			rem := settleDeadline.Sub(nowFn())
+			if rem <= 0 {
+				return 0, fmt.Errorf("checkpoint settle timeout: treedb pre-settlement exceeded %s", settleTimeout)
+			}
+			return rem, nil
+		}
+
+		rem, err := remainingBudget()
+		if err != nil {
+			return false, err
+		}
+		if _, _, err := waitForTreeDBQueueDrainInstanceWithClock(inst, rem, nowFn); err != nil {
+			return false, err
+		}
+
+		rem, err = remainingBudget()
+		if err != nil {
+			return false, err
+		}
+		if cp, ok := inst.Wrapper.(checkpointer); ok {
+			if bcp, ok := cp.(boundedCheckpointer); ok {
+				if err := bcp.CheckpointWithTimeout(rem); err != nil {
+					if guardErr := guard.Checkpoint(); guardErr != nil {
+						return false, guardErr
+					}
+					return false, err
+				}
+			} else if err := runDBCheckpointWithGuard(cp, guard); err != nil {
+				return false, err
+			}
+		}
+
+		rem, err = remainingBudget()
+		if err != nil {
+			return false, err
+		}
+		if _, _, err := waitForTreeDBQueueDrainInstanceWithClock(inst, rem, nowFn); err != nil {
 			return false, err
 		}
 		if err := guard.Checkpoint(); err != nil {
-			return false, err
-		}
-		cp, ok := inst.Wrapper.(checkpointer)
-		if !ok {
-			return true, nil
-		}
-		if err := runDBCheckpointWithGuard(cp, guard); err != nil {
-			return false, err
-		}
-		settleTimeout = checkpointSettleTimeoutWithGuard(timeout, guard)
-		if _, _, err := waitForTreeDBQueueDrainInstance(inst, settleTimeout); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -9539,6 +9573,10 @@ func checkpointSettleTimeoutWithGuard(timeout time.Duration, guard *benchGuard) 
 }
 
 func waitForTreeDBQueueDrainInstance(inst *DBInstance, timeout time.Duration) (time.Duration, bool, error) {
+	return waitForTreeDBQueueDrainInstanceWithClock(inst, timeout, time.Now)
+}
+
+func waitForTreeDBQueueDrainInstanceWithClock(inst *DBInstance, timeout time.Duration, nowFn func() time.Time) (time.Duration, bool, error) {
 	if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
 		return 0, false, nil
 	}
@@ -9546,8 +9584,11 @@ func waitForTreeDBQueueDrainInstance(inst *DBInstance, timeout time.Duration) (t
 	if !ok {
 		return 0, false, nil
 	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	timeout = checkpointSettleTimeoutOrDefault(timeout)
-	start := time.Now()
+	start := nowFn()
 	deadline := start.Add(timeout)
 	for {
 		stats := sp.Stats()
@@ -9568,10 +9609,10 @@ func waitForTreeDBQueueDrainInstance(inst *DBInstance, timeout time.Duration) (t
 			pending = true
 		}
 		if !pending {
-			return time.Since(start), true, nil
+			return nowFn().Sub(start), true, nil
 		}
-		if time.Now().After(deadline) {
-			return time.Since(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+		if nowFn().After(deadline) {
+			return nowFn().Sub(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

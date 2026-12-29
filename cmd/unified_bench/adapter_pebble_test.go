@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/tree-db/treedb-bench/kvstore"
 )
 
@@ -301,6 +302,88 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 				wrapperClosed = true
 			}
 			if wrapperClosed {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+}
+
+func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeout(t *testing.T) {
+	neverFlushDone := make(chan struct{})
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseClose) })
+	})
+
+	var openedDir string
+	key := fmt.Sprintf("mock_pebble_blocked_close_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+		openedDir = dir
+		raw, err := NewPebble(dir)
+		if err != nil {
+			return nil, err
+		}
+		pw := raw.(*PebbleWrapper)
+		pw.closeWaitTimeout = 15 * time.Millisecond
+		pw.asyncFlushHook = func() (<-chan struct{}, error) {
+			// Startup succeeds immediately, returning a flush completion channel that never closes.
+			return neverFlushDone, nil
+		}
+		pw.closeDBHook = func(db *pebble.DB) error {
+			close(closeEntered)
+			<-releaseClose
+			if db != nil {
+				return db.Close()
+			}
+			return nil
+		}
+		return pw, nil
+	})
+
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := runBenchmark(BenchConfig{
+			Keys:      16,
+			ValueSize: 8,
+			BatchSize: 8,
+			DBsArg:    key,
+			TestsArg:  "batch_write_steady",
+			KeepDir:   false,
+			MaxWall:   20 * time.Millisecond,
+			guardNow:  fakeNow,
+			SeedUsed:  1,
+		})
+		done <- err
+	}()
+
+	<-closeEntered
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "flush timed out") || !strings.Contains(err.Error(), "pebble close timed out") {
+			t.Fatalf("expected joined flush + underlying close timeout error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runBenchmark hung waiting for blocked Pebble db.Close()")
+	}
+
+	if _, statErr := os.Stat(openedDir); statErr != nil {
+		t.Fatalf("expected Pebble directory retained while underlying db.Close() is still in flight, statErr=%v", statErr)
+	}
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseClose) })
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := os.RemoveAll(openedDir); err == nil {
 				break
 			}
 			time.Sleep(5 * time.Millisecond)

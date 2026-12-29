@@ -9,10 +9,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tree-db/treedb-bench/kvstore"
 	treedb "treedb.dev"
 )
+
+const defaultTreeDBAdapterCloseWait = 5 * time.Second
 
 // DB adapts TreeDB's public API to kvstore interfaces.
 type DB struct {
@@ -20,6 +23,17 @@ type DB struct {
 	NameStr          string
 	readWorkers      atomic.Int32
 	readBatchGetMany func(db *treedb.DB, keys [][]byte) ([][]byte, error)
+
+	closeMu             sync.Mutex
+	closed              bool
+	underlyingClosed    bool
+	abandonedClose      bool
+	closeErr            error
+	inFlightCheckpoints int
+	checkpointsDoneCh   chan struct{}
+	CloseWaitTimeout    time.Duration
+	CheckpointHook      func(*treedb.DB) error
+	CloseHook           func(*treedb.DB) error
 }
 
 const (
@@ -108,7 +122,160 @@ func (d *DB) Name() string {
 }
 
 func (d *DB) Close() error {
-	return d.DB.Close()
+	if d == nil {
+		return nil
+	}
+	d.closeMu.Lock()
+	if d.closed {
+		err := d.closeErr
+		d.closeMu.Unlock()
+		return err
+	}
+	d.closed = true
+	inFlight := d.inFlightCheckpoints
+	waitCh := d.checkpointsDoneCh
+	waitBudget := d.CloseWaitTimeout
+	if waitBudget <= 0 {
+		waitBudget = defaultTreeDBAdapterCloseWait
+	}
+	d.closeMu.Unlock()
+
+	closeDeadline := time.Now().Add(waitBudget)
+	if inFlight > 0 && waitCh != nil {
+		rem := time.Until(closeDeadline)
+		if rem <= 0 {
+			rem = time.Nanosecond
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-waitCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+			timeoutErr := fmt.Errorf("treedb close timed out after %s waiting for in-flight Checkpoint", waitBudget)
+			d.closeMu.Lock()
+			if d.inFlightCheckpoints > 0 {
+				d.abandonedClose = true
+				d.closeErr = timeoutErr
+				d.closeMu.Unlock()
+				return timeoutErr
+			}
+			d.closeMu.Unlock()
+		}
+	}
+
+	d.closeMu.Lock()
+	if d.underlyingClosed {
+		err := d.closeErr
+		d.closeMu.Unlock()
+		return err
+	}
+	d.underlyingClosed = true
+	inner := d.DB
+	closeHook := d.CloseHook
+	d.closeMu.Unlock()
+
+	if inner == nil && closeHook == nil {
+		return nil
+	}
+	closeFn := func() error {
+		if closeHook != nil {
+			return closeHook(inner)
+		}
+		return inner.Close()
+	}
+
+	rem := time.Until(closeDeadline)
+	if rem <= 0 {
+		timeoutErr := fmt.Errorf("treedb close timed out after %s", waitBudget)
+		d.closeMu.Lock()
+		d.closeErr = timeoutErr
+		d.closeMu.Unlock()
+		go func() { _ = closeFn() }()
+		return timeoutErr
+	}
+
+	closeResCh := make(chan error, 1)
+	go func() {
+		closeResCh <- closeFn()
+	}()
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	select {
+	case err := <-closeResCh:
+		if err != nil {
+			d.closeMu.Lock()
+			d.closeErr = err
+			d.closeMu.Unlock()
+		}
+		return err
+	case <-timer.C:
+		timeoutErr := fmt.Errorf("treedb close timed out after %s", waitBudget)
+		d.closeMu.Lock()
+		d.closeErr = timeoutErr
+		d.closeMu.Unlock()
+		return timeoutErr
+	}
+}
+
+func (d *DB) runTrackedCheckpoint() error {
+	d.closeMu.Lock()
+	if d.closed || (d.DB == nil && d.CheckpointHook == nil) {
+		d.closeMu.Unlock()
+		return treedb.ErrClosed
+	}
+	if d.inFlightCheckpoints == 0 {
+		d.checkpointsDoneCh = make(chan struct{})
+	}
+	d.inFlightCheckpoints++
+	inner := d.DB
+	hook := d.CheckpointHook
+	d.closeMu.Unlock()
+
+	defer func() {
+		var lateCloseFn func()
+		d.closeMu.Lock()
+		d.inFlightCheckpoints--
+		if d.inFlightCheckpoints == 0 {
+			if d.checkpointsDoneCh != nil {
+				close(d.checkpointsDoneCh)
+				d.checkpointsDoneCh = nil
+			}
+			if d.abandonedClose && !d.underlyingClosed {
+				d.underlyingClosed = true
+				closeInner := d.DB
+				closeHook := d.CloseHook
+				lateCloseFn = func() {
+					if closeHook != nil {
+						_ = closeHook(closeInner)
+					} else if closeInner != nil {
+						_ = closeInner.Close()
+					}
+				}
+			}
+		}
+		d.closeMu.Unlock()
+		if lateCloseFn != nil {
+			lateCloseFn()
+		}
+	}()
+
+	if hook != nil {
+		return hook(inner)
+	}
+	return inner.Checkpoint()
 }
 
 func (d *DB) Get(key []byte) ([]byte, error) {
@@ -322,7 +489,42 @@ func (d *DB) Stats() map[string]string { return d.DB.Stats() }
 
 func (d *DB) Print() error { return d.DB.Print() }
 
-func (d *DB) Checkpoint() error { return d.DB.Checkpoint() }
+func (d *DB) Checkpoint() error {
+	if d == nil {
+		return nil
+	}
+	return d.runTrackedCheckpoint()
+}
+
+func (d *DB) CheckpointWithTimeout(timeout time.Duration) error {
+	if d == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		return fmt.Errorf("treedb checkpoint timed out after %s", timeout)
+	}
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	resCh := make(chan error, 1)
+	go func() {
+		resCh <- d.runTrackedCheckpoint()
+	}()
+
+	select {
+	case err := <-resCh:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("treedb checkpoint timed out after %s", timeout)
+	}
+}
 
 func (d *DB) VacuumIndexOnline(ctx context.Context) error { return d.DB.VacuumIndexOnline(ctx) }
 

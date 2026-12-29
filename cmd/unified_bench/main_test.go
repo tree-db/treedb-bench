@@ -5200,6 +5200,62 @@ func (d *setHookBoundedCheckpointDB) Set(k, v []byte) error {
 	return d.steadyBoundedCheckpointDB.Set(k, v)
 }
 
+type mockTreeDBSharedDeadlineDB struct {
+	steadyBoundedCheckpointDB
+	onStats func() map[string]string
+}
+
+func (d *mockTreeDBSharedDeadlineDB) Stats() map[string]string {
+	if d.onStats != nil {
+		return d.onStats()
+	}
+	return nil
+}
+
+func TestPreSettleBeforeBatchWriteSteadyTreeDBSharesSingleDeadlineAcrossDrainsAndCheckpoint(t *testing.T) {
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	phase := 0
+	mockDB := &mockTreeDBSharedDeadlineDB{}
+	mockDB.onStats = func() map[string]string {
+		switch phase {
+		case 0:
+			// First drain consumes 400ms before reporting empty queue.
+			phase = 1
+			nowUnixNs.Add(int64(400 * time.Millisecond))
+			return map[string]string{"treedb.cache.queue_len": "1"}
+		case 1:
+			phase = 2
+			return map[string]string{"treedb.cache.queue_len": "0"}
+		default:
+			// Second drain stays dirty; only 250ms remain on the 1s shared budget,
+			// so advancing 300ms must trigger timeout under the shared deadline.
+			nowUnixNs.Add(int64(300 * time.Millisecond))
+			return map[string]string{"treedb.cache.queue_len": "1"}
+		}
+	}
+	mockDB.onCheckpoint = func(_ time.Duration) error {
+		// Middle checkpoint consumes 350ms of the remaining 600ms budget.
+		nowUnixNs.Add(int64(350 * time.Millisecond))
+		return nil
+	}
+
+	guard := &benchGuard{nowFn: fakeNow}
+	inst := &DBInstance{Name: "treedb", Wrapper: mockDB}
+	_, err := preSettleBeforeBatchWriteSteady(inst, time.Second, guard)
+	if err == nil || !strings.Contains(err.Error(), "checkpoint settle timeout") {
+		t.Fatalf("expected shared 1s settle deadline timeout on second drain, got %v", err)
+	}
+	if len(mockDB.boundedTimeouts) != 1 || mockDB.boundedTimeouts[0] != 600*time.Millisecond {
+		t.Fatalf("middle CheckpointWithTimeout received %v, want [600ms] remaining after 400ms first drain", mockDB.boundedTimeouts)
+	}
+}
+
 type panicOnSecondCloseDB struct {
 	steadyCheckpointBatchDB
 	closed  bool

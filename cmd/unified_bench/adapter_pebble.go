@@ -38,6 +38,7 @@ type PebbleWrapper struct {
 	asyncFlushDrainedCh  chan struct{}
 	closeWaitTimeout     time.Duration
 	asyncFlushHook       func() (<-chan struct{}, error)
+	closeDBHook          func(*pebble.DB) error
 }
 
 func NewPebble(dir string) (kvstore.DB, error) {
@@ -99,13 +100,18 @@ func (p *PebbleWrapper) Close() error {
 	}
 	p.closeMu.Unlock()
 
-	// Bound the cleanup wait for any in-flight AsyncFlush startup goroutine: if
-	// startup remains wedged past waitBudget, fail Close without closing Pebble
-	// while startup is active (so directory cleanup is skipped and the benchmark
-	// timeout returns promptly to the caller). If the wedged startup later
-	// unblocks, its defer closes Pebble once inFlightAsyncFlushes drops to zero.
+	closeDeadline := time.Now().Add(waitBudget)
+
+	// Apply one shared cleanup deadline across both in-flight AsyncFlush startup
+	// draining and the underlying Pebble db.Close() call. If either phase stays
+	// blocked past closeDeadline, return an error so directory cleanup is skipped
+	// while the outstanding operation finishes in the background.
 	if inFlight > 0 && waitCh != nil {
-		timer := time.NewTimer(waitBudget)
+		rem := time.Until(closeDeadline)
+		if rem <= 0 {
+			rem = time.Nanosecond
+		}
+		timer := time.NewTimer(rem)
 		select {
 		case <-waitCh:
 			if !timer.Stop() {
@@ -129,18 +135,59 @@ func (p *PebbleWrapper) Close() error {
 
 	p.closeMu.Lock()
 	db := p.db
+	closeHook := p.closeDBHook
 	p.db = nil
 	p.closeMu.Unlock()
-	if db == nil {
+	if db == nil && closeHook == nil {
 		return nil
 	}
-	err := db.Close()
-	if err != nil {
-		p.closeMu.Lock()
-		p.closeErr = err
-		p.closeMu.Unlock()
+	closeFn := func() error {
+		if closeHook != nil {
+			return closeHook(db)
+		}
+		return db.Close()
 	}
-	return err
+
+	rem := time.Until(closeDeadline)
+	if rem <= 0 {
+		timeoutErr := fmt.Errorf("pebble close timed out after %s", waitBudget)
+		p.closeMu.Lock()
+		p.closeErr = timeoutErr
+		p.closeMu.Unlock()
+		go func() { _ = closeFn() }()
+		return timeoutErr
+	}
+
+	closeResCh := make(chan error, 1)
+	go func() {
+		closeResCh <- closeFn()
+	}()
+
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	select {
+	case err := <-closeResCh:
+		if err != nil {
+			p.closeMu.Lock()
+			p.closeErr = err
+			p.closeMu.Unlock()
+		}
+		return err
+	case <-timer.C:
+		timeoutErr := fmt.Errorf("pebble close timed out after %s", waitBudget)
+		p.closeMu.Lock()
+		p.closeErr = timeoutErr
+		p.closeMu.Unlock()
+		return timeoutErr
+	}
 }
 
 func (p *PebbleWrapper) startTrackedAsyncFlush() (<-chan struct{}, error) {

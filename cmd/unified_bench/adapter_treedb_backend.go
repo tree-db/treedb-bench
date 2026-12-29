@@ -2,22 +2,27 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sync"
+	"time"
 
+	"github.com/tree-db/treedb-bench/kvstore"
 	"treedb.dev/engine/batch"
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
-	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 type treeDBBackendAdapter struct {
-	mu         sync.RWMutex
-	db         *treedbdb.DB
-	leafLog    treedbdb.LeafPageLogCloser
-	name       string
-	finalStats map[string]string
-	closed     bool
-	closeErr   error
+	mu               sync.RWMutex
+	db               *treedbdb.DB
+	leafLog          treedbdb.LeafPageLogCloser
+	name             string
+	finalStats       map[string]string
+	closed           bool
+	closeErr         error
+	closeMu          sync.Mutex
+	closeStarted     bool
+	closeWaitTimeout time.Duration
 }
 
 func NewTreeDBBackend(dir string) (kvstore.DB, error) {
@@ -89,25 +94,66 @@ func (d *treeDBBackendAdapter) Close() error {
 	if d == nil {
 		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return d.closeErr
+	d.closeMu.Lock()
+	if d.closeStarted {
+		err := d.closeErr
+		d.closeMu.Unlock()
+		return err
 	}
-	db := d.db
-	leafLog := d.leafLog
-	d.finalStats = cloneStringMap(db.Stats())
-
-	err := db.Close()
-	if leafLog != nil {
-		err = errors.Join(err, leafLog.Close())
+	d.closeStarted = true
+	waitBudget := d.closeWaitTimeout
+	if waitBudget <= 0 {
+		waitBudget = 5 * time.Second
 	}
+	d.closeMu.Unlock()
 
-	d.db = nil
-	d.leafLog = nil
-	d.closed = true
-	d.closeErr = err
-	return err
+	resCh := make(chan error, 1)
+	go func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.closed {
+			resCh <- d.closeErr
+			return
+		}
+		db := d.db
+		leafLog := d.leafLog
+		d.finalStats = cloneStringMap(db.Stats())
+
+		err := db.Close()
+		if leafLog != nil {
+			err = errors.Join(err, leafLog.Close())
+		}
+
+		d.db = nil
+		d.leafLog = nil
+		d.closed = true
+		d.closeErr = err
+		resCh <- err
+	}()
+
+	timer := time.NewTimer(waitBudget)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	select {
+	case err := <-resCh:
+		d.closeMu.Lock()
+		d.closeErr = err
+		d.closeMu.Unlock()
+		return err
+	case <-timer.C:
+		timeoutErr := fmt.Errorf("treedb backend close timed out after %s", waitBudget)
+		d.closeMu.Lock()
+		d.closeErr = timeoutErr
+		d.closeMu.Unlock()
+		return timeoutErr
+	}
 }
 
 func (d *treeDBBackendAdapter) withDB(fn func(*treedbdb.DB) error) error {
@@ -206,6 +252,33 @@ func (d *treeDBBackendAdapter) Checkpoint() error {
 		defer b.Close()
 		return b.WriteSync()
 	})
+}
+func (d *treeDBBackendAdapter) CheckpointWithTimeout(timeout time.Duration) error {
+	if d == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		return fmt.Errorf("treedb backend checkpoint timed out after %s", timeout)
+	}
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	resCh := make(chan error, 1)
+	go func() {
+		resCh <- d.Checkpoint()
+	}()
+	select {
+	case err := <-resCh:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("treedb backend checkpoint timed out after %s", timeout)
+	}
 }
 func (d *treeDBBackendAdapter) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	var iter kvstore.Iterator
