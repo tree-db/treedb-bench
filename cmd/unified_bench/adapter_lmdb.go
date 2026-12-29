@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"runtime"
-	"strconv"
 	"sync"
 	"time"
 
@@ -18,26 +17,8 @@ import (
 
 var (
 	errLMDBClosed              = errors.New("lmdb: database is closed")
-	errLMDBBatchThreadMismatch = errors.New("lmdb: write batch used from non-creating goroutine")
+	errLMDBBatchThreadMismatch = errors.New("lmdb: write batch used from non-creating OS thread")
 )
-
-func lmdbGoroutineID() int64 {
-	var buf [48]byte
-	nw := runtime.Stack(buf[:], false)
-	const prefix = "goroutine "
-	if nw <= len(prefix) {
-		return 0
-	}
-	i := len(prefix)
-	for i < nw && buf[i] != ' ' {
-		i++
-	}
-	id, err := strconv.ParseInt(string(buf[len(prefix):i]), 10, 64)
-	if err != nil {
-		return 0
-	}
-	return id
-}
 
 func init() {
 	RegisterPreparedDB("lmdb", prepareLMDBOpen)
@@ -494,7 +475,7 @@ type LMDBBatch struct {
 	wrapper      *LMDBWrapper
 	txn          *lmdb.Txn
 	dbi          lmdb.DBI
-	ownerGoid    int64
+	ownerTID     uint64
 	threadLocked bool
 	mu           sync.Mutex
 	finished     bool
@@ -507,11 +488,21 @@ func (b *LMDBBatch) releaseSlot() {
 	}
 }
 
+func (b *LMDBBatch) checkOwnerThreadLocked() error {
+	if b.ownerTID != 0 && lmdbCurrentOSThreadID() != b.ownerTID {
+		return errLMDBBatchThreadMismatch
+	}
+	return nil
+}
+
 func (b *LMDBBatch) Set(key, value []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.finished || b.txn == nil {
 		return errLMDBClosed
+	}
+	if err := b.checkOwnerThreadLocked(); err != nil {
+		return err
 	}
 	return b.txn.Put(b.dbi, key, value, 0)
 }
@@ -520,6 +511,9 @@ func (b *LMDBBatch) Delete(key []byte) error {
 	defer b.mu.Unlock()
 	if b.finished || b.txn == nil {
 		return errLMDBClosed
+	}
+	if err := b.checkOwnerThreadLocked(); err != nil {
+		return err
 	}
 	err := b.txn.Del(b.dbi, key, nil)
 	if lmdb.IsNotFound(err) {
@@ -533,9 +527,9 @@ func (b *LMDBBatch) Commit() error {
 		b.mu.Unlock()
 		return errLMDBClosed
 	}
-	if b.ownerGoid != 0 && lmdbGoroutineID() != b.ownerGoid {
+	if err := b.checkOwnerThreadLocked(); err != nil {
 		b.mu.Unlock()
-		return errLMDBBatchThreadMismatch
+		return err
 	}
 	b.finished = true
 	txn := b.txn
@@ -560,9 +554,9 @@ func (b *LMDBBatch) Close() error {
 		b.mu.Unlock()
 		return nil
 	}
-	if b.ownerGoid != 0 && lmdbGoroutineID() != b.ownerGoid {
+	if err := b.checkOwnerThreadLocked(); err != nil {
 		b.mu.Unlock()
-		return errLMDBBatchThreadMismatch
+		return err
 	}
 	b.finished = true
 	txn := b.txn
@@ -585,8 +579,8 @@ func (l *LMDBWrapper) NewBatch() (kvstore.Batch, error) {
 	if err != nil {
 		return nil, err
 	}
-	ownerGoid := lmdbGoroutineID()
 	runtime.LockOSThread()
+	ownerTID := lmdbCurrentOSThreadID()
 	txn, err := env.BeginTxn(nil, 0)
 	if err != nil {
 		runtime.UnlockOSThread()
@@ -597,7 +591,7 @@ func (l *LMDBWrapper) NewBatch() (kvstore.Batch, error) {
 		wrapper:      l,
 		txn:          txn,
 		dbi:          l.dbi,
-		ownerGoid:    ownerGoid,
+		ownerTID:     ownerTID,
 		threadLocked: true,
 	}, nil
 }

@@ -175,3 +175,81 @@ func TestLMDBBatchConcurrentCloseDuringCommitAndDoubleClose(t *testing.T) {
 		}
 	}
 }
+
+func TestLMDBBatchRejectsCrossGoroutineStagingAndFinalizeWhileOpen(t *testing.T) {
+	raw, err := NewLMDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLMDB: %v", err)
+	}
+	w := raw.(*LMDBWrapper)
+	defer func() { _ = w.Close() }()
+
+	if err := w.Set([]byte("preexisting"), []byte("v_pre")); err != nil {
+		t.Fatalf("seed Set: %v", err)
+	}
+
+	batchCh := make(chan kvstore.Batch, 1)
+	allowCommit := make(chan struct{})
+	ownerErrCh := make(chan error, 1)
+	go func() {
+		b, bErr := w.NewBatch()
+		if bErr != nil {
+			ownerErrCh <- bErr
+			close(batchCh)
+			return
+		}
+		if sErr := b.Set([]byte("owner"), []byte("v_owner")); sErr != nil {
+			_ = b.Close()
+			ownerErrCh <- sErr
+			close(batchCh)
+			return
+		}
+		batchCh <- b
+		<-allowCommit
+		ownerErrCh <- b.Commit()
+	}()
+
+	b := <-batchCh
+	if b == nil {
+		t.Fatalf("owner NewBatch/Set failed: %v", <-ownerErrCh)
+	}
+
+	// Attempt Set, Delete, Commit, and Close from a different goroutine while
+	// the owner keeps the batch open on its pinned OS thread.
+	foreignErrs := make(chan [4]error, 1)
+	go func() {
+		var errs [4]error
+		errs[0] = b.Set([]byte("foreign"), []byte("v_foreign"))
+		errs[1] = b.Delete([]byte("preexisting"))
+		errs[2] = b.Commit()
+		errs[3] = b.Close()
+		foreignErrs <- errs
+	}()
+
+	errs := <-foreignErrs
+	for idx, op := range []string{"Set", "Delete", "Commit", "Close"} {
+		if !errors.Is(errs[idx], errLMDBBatchThreadMismatch) {
+			close(allowCommit)
+			_ = <-ownerErrCh
+			t.Fatalf("foreign goroutine %s err=%v, want %v", op, errs[idx], errLMDBBatchThreadMismatch)
+		}
+	}
+
+	close(allowCommit)
+	if oErr := <-ownerErrCh; oErr != nil {
+		t.Fatalf("owner Commit after rejected foreign ops: %v", oErr)
+	}
+
+	gotOwner, err := w.Get([]byte("owner"))
+	if err != nil || string(gotOwner) != "v_owner" {
+		t.Fatalf("Get(owner)=(%q, %v), want (\"v_owner\", nil)", gotOwner, err)
+	}
+	gotPre, err := w.Get([]byte("preexisting"))
+	if err != nil || string(gotPre) != "v_pre" {
+		t.Fatalf("Get(preexisting)=(%q, %v), want (\"v_pre\", nil)", gotPre, err)
+	}
+	gotForeign, err := w.Get([]byte("foreign"))
+	if err != nil || gotForeign != nil {
+		t.Fatalf("Get(foreign)=(%q, %v), want (nil, nil)", gotForeign, err)
+	}
+}
