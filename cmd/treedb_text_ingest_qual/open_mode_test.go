@@ -59,7 +59,7 @@ func TestOpenIngestQualDBUsesSemanticCOWProfile(t *testing.T) {
 	}
 }
 
-func TestProduceModeSourceChunkUsesSemanticCOWProfile(t *testing.T) {
+func TestProduceModeSourceChunkAndReopen(t *testing.T) {
 	dir := t.TempDir()
 	r, err := produceMode(dir, "source_chunk", 8, 1)
 	if err != nil {

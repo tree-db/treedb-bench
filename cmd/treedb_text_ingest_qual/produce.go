@@ -167,7 +167,13 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return row{}, err
 	}
-	d, err := openIngestQualDB(dir, "")
+	// IngestChunkedDocuments currently requires a direct backend handle (c.db != nil);
+	// NativeSemanticBackend() leaves c.db nil (collections/document_chunking.go:362).
+	openProfile := ""
+	if mode == "source_chunk" {
+		openProfile = "raw-backend"
+	}
+	d, err := openIngestQualDB(dir, openProfile)
 	if err != nil {
 		return row{}, err
 	}
@@ -300,7 +306,7 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	}
 
 	reopenValidationStart := time.Now()
-	d2, err := openIngestQualDB(dir, "")
+	d2, err := openIngestQualDB(dir, openProfile)
 	if err != nil {
 		return row{}, fmt.Errorf("reopen: %w", err)
 	}
