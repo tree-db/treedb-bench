@@ -270,7 +270,7 @@ func (p *PebbleWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if p == nil || (p.db == nil && p.asyncFlushHook == nil) {
 		return nil
 	}
-	if timeout <= 0 {
+	if timeout <= 0 || timeout > defaultPebbleCheckpointTimeout {
 		timeout = defaultPebbleCheckpointTimeout
 	}
 	deadline := time.Now().Add(timeout)

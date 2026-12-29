@@ -2766,8 +2766,11 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	}
 	var err error
 	if bcp, ok := cp.(boundedCheckpointer); ok {
-		timeout := checkpointSettleTimeoutWithGuard(defaultPebbleCheckpointTimeout, guard)
-		err = bcp.CheckpointWithTimeout(timeout)
+		remaining := guard.deadline.Sub(guard.now())
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		err = bcp.CheckpointWithTimeout(remaining)
 	} else {
 		err = cp.Checkpoint()
 	}
@@ -9542,7 +9545,7 @@ func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, gu
 		if _, _, err := waitForTreeDBQueueDrainInstanceWithClock(inst, rem, nowFn); err != nil {
 			return false, err
 		}
-		if err := guard.Checkpoint(); err != nil {
+		if _, err := remainingBudget(); err != nil {
 			return false, err
 		}
 		return true, nil

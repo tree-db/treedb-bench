@@ -3,12 +3,14 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/tree-db/treedb-bench/kvstore"
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
-	"github.com/tree-db/treedb-bench/kvstore"
 )
 
 func TestTreeDBBackendCommandWALVariantPersistsFeatureAndAppendsTypedFrames(t *testing.T) {
@@ -359,5 +361,38 @@ func TestTreeDBCommandWALAliasResolvesToBackendVariant(t *testing.T) {
 	}
 	if factory == nil {
 		t.Fatal("GetDBFactory returned nil factory")
+	}
+}
+
+func TestTreeDBBackendCloseTimeoutSynchronizesAndPreservesTimeoutResult(t *testing.T) {
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	closeFinished := make(chan struct{})
+
+	adapter := &treeDBBackendAdapter{
+		name:             "TreeDB (backend test)",
+		closeWaitTimeout: 10 * time.Millisecond,
+		closeHook: func(*treedbdb.DB, treedbdb.LeafPageLogCloser) error {
+			close(closeEntered)
+			<-releaseClose
+			close(closeFinished)
+			return nil
+		},
+	}
+
+	err := adapter.Close()
+	if err == nil || !strings.Contains(err.Error(), "close timed out") {
+		t.Fatalf("first Close err=%v, want timeout error", err)
+	}
+	<-closeEntered
+
+	// Complete the background close with nil error and verify no -race hazard
+	// and that subsequent Close() calls preserve the returned timeout error.
+	close(releaseClose)
+	<-closeFinished
+
+	secondErr := adapter.Close()
+	if secondErr == nil || secondErr.Error() != err.Error() {
+		t.Fatalf("second Close err=%v, want preserved %v", secondErr, err)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -204,7 +205,7 @@ func runValueLogDictSuite(baseCfg BenchConfig) (string, error) {
 	return sb.String(), nil
 }
 
-func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize int) (valueLogDictSuiteResult, error) {
+func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize int) (result valueLogDictSuiteResult, resultErr error) {
 	restore := snapshotTreeDBFlags()
 	defer restore.restore()
 
@@ -218,13 +219,16 @@ func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize in
 	if err != nil {
 		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: temp dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	owner := &processUsageDBOwner{instance: &DBInstance{Name: "treedb", Dir: dir}}
+	defer func() {
+		resultErr = errors.Join(resultErr, owner.cleanup(false))
+	}()
 
 	db, err := factory(dir)
 	if err != nil {
 		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: open: %w", err)
 	}
-	defer func() { _ = db.Close() }()
+	owner.instance.Wrapper = db
 
 	batcher, ok := db.(kvstore.Batcher)
 	if !ok {
@@ -305,8 +309,8 @@ func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize in
 	mbPerSec := float64(measureKeys*tc.valueSz) / elapsed.Seconds() / (1024 * 1024)
 
 	// Close to flush buffers before inspecting on-disk sizes.
-	if err := db.Close(); err != nil {
-		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: close: %w", err)
+	if err := owner.close(); err != nil {
+		return valueLogDictSuiteResult{}, fmt.Errorf("vlog_dict: %w", err)
 	}
 
 	walAfter, err := walDirBreakdown(filepath.Join(dir, "wal"))

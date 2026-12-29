@@ -19,10 +19,11 @@ type treeDBBackendAdapter struct {
 	name             string
 	finalStats       map[string]string
 	closed           bool
-	closeErr         error
 	closeMu          sync.Mutex
 	closeStarted     bool
+	closeErr         error
 	closeWaitTimeout time.Duration
+	closeHook        func(*treedbdb.DB, treedbdb.LeafPageLogCloser) error
 }
 
 func NewTreeDBBackend(dir string) (kvstore.DB, error) {
@@ -112,22 +113,34 @@ func (d *treeDBBackendAdapter) Close() error {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		if d.closed {
-			resCh <- d.closeErr
+			d.closeMu.Lock()
+			prevErr := d.closeErr
+			d.closeMu.Unlock()
+			resCh <- prevErr
 			return
 		}
 		db := d.db
 		leafLog := d.leafLog
-		d.finalStats = cloneStringMap(db.Stats())
+		closeHook := d.closeHook
+		if db != nil {
+			d.finalStats = cloneStringMap(db.Stats())
+		}
 
-		err := db.Close()
-		if leafLog != nil {
-			err = errors.Join(err, leafLog.Close())
+		var err error
+		if closeHook != nil {
+			err = closeHook(db, leafLog)
+		} else {
+			if db != nil {
+				err = db.Close()
+			}
+			if leafLog != nil {
+				err = errors.Join(err, leafLog.Close())
+			}
 		}
 
 		d.db = nil
 		d.leafLog = nil
 		d.closed = true
-		d.closeErr = err
 		resCh <- err
 	}()
 
