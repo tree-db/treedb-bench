@@ -5592,11 +5592,11 @@ func TestBatchWriteSteadySettlesFlushOnlyCheckpointAndDictWarmupBeforeTimer(t *t
 		}
 		// Warmup writes 1 batch (8 keys, since last_applied_dict_id=="1" is immediately published),
 		// then in-place TreeDB pre-settlement checkpoints that 1 warmup batch before the 4 timed
-		// steady batches (32 keys), followed by the final timed checkpoint (4 commits) and pre-stats
-		// end-of-run checkpoint (0 commits).
-		if db.checkpointCalls != 3 || len(db.commitsAtCheckpoints) != 3 ||
-			db.commitsAtCheckpoints[0] != 1 || db.commitsAtCheckpoints[1] != 4 || db.commitsAtCheckpoints[2] != 0 {
-			t.Fatalf("checkpointCalls=%d commitsAtCheckpoints=%v, want 3 checkpoints with [1 4 0] batch commits",
+		// steady batches (32 keys), followed by the final timed checkpoint (4 commits)—without any
+		// redundant post-run final-stats checkpoint.
+		if db.checkpointCalls != 2 || len(db.commitsAtCheckpoints) != 2 ||
+			db.commitsAtCheckpoints[0] != 1 || db.commitsAtCheckpoints[1] != 4 {
+			t.Fatalf("checkpointCalls=%d commitsAtCheckpoints=%v, want 2 checkpoints with [1 4] batch commits",
 				db.checkpointCalls, db.commitsAtCheckpoints)
 		}
 	})
@@ -8887,4 +8887,47 @@ func (m *blockingPlainCloseMockDB) Close() error {
 		return m.onClose()
 	}
 	return nil
+}
+
+type statsProvidingSteadyCheckpointMockDB struct {
+	flushOnlyCheckpointSettlerDB
+	statsCalls int
+}
+
+func (d *statsProvidingSteadyCheckpointMockDB) Stats() map[string]string {
+	d.statsCalls++
+	return map[string]string{"ok": "1"}
+}
+
+func TestBatchWriteSteadyFinalCheckpointClearsDurabilityDebtAndTracksBackgroundDebtSeparately(t *testing.T) {
+	for _, settlesOnCheckpoint := range []bool{true, false} {
+		db := &statsProvidingSteadyCheckpointMockDB{
+			flushOnlyCheckpointSettlerDB: flushOnlyCheckpointSettlerDB{
+				settlesOnCheckpoint: settlesOnCheckpoint,
+			},
+		}
+		key := fmt.Sprintf("mock_steady_final_ckpt_stats_%v_%d", settlesOnCheckpoint, time.Now().UnixNano())
+		registerTempHiddenDB(t, key, func(_ string) (kvstore.DB, error) {
+			return db, nil
+		})
+
+		if _, err := runBenchmark(BenchConfig{
+			Keys:                   32,
+			ValueSize:              16,
+			BatchSize:              8,
+			CheckpointBetweenTests: false,
+			DBsArg:                 key,
+			TestsArg:               "batch_write_steady",
+			SeedUsed:               1,
+		}); err != nil {
+			t.Fatalf("runBenchmark(settlesOnCheckpoint=%v): %v", settlesOnCheckpoint, err)
+		}
+		if db.checkpointCalls != 1 {
+			t.Fatalf("settlesOnCheckpoint=%v: checkpointCalls=%d, want 1 (no redundant pre-final-stats checkpoint)",
+				settlesOnCheckpoint, db.checkpointCalls)
+		}
+		if db.statsCalls == 0 {
+			t.Fatalf("settlesOnCheckpoint=%v: expected final Stats() sample", settlesOnCheckpoint)
+		}
+	}
 }

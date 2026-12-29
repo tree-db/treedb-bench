@@ -3595,6 +3595,22 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 	batchDeleteRangeReports := make(map[string]map[string]batchDeleteRangeReport)
 	readHitReports := make(map[string]map[string]readHitReport)
 	testAllocs := make(map[string]map[string]testAllocMetrics)
+	dirtySinceCheckpoint := make([]bool, len(instances))
+	unsettledBackgroundSinceTest := make([]bool, len(instances))
+	recordCompletedCheckpointForDB := func(db kvstore.DB) {
+		if db == nil {
+			return
+		}
+		for idx, candidate := range instances {
+			if candidate != nil && candidate.Wrapper == db {
+				dirtySinceCheckpoint[idx] = false
+				if checkpointFullySettlesInstance(candidate) {
+					unsettledBackgroundSinceTest[idx] = false
+				}
+				return
+			}
+		}
+	}
 	var lastTestActualOps int
 
 	keyspacePlan := planBenchKeyspaces(cfg.Keys, cfg.AllowCrossPhaseOverlap)
@@ -4159,6 +4175,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 				if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 					return 0, fmt.Errorf("%s final checkpoint: %w", testLabel, err)
 				}
+				recordCompletedCheckpointForDB(db)
 			}
 		}
 		elapsed := time.Since(start)
@@ -6441,8 +6458,6 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 	// For live progress table
 	liveTbl := newLiveTable(os.Stderr, instances, finalTestOrder, displayNames)
 
-	dirtySinceCheckpoint := make([]bool, len(instances))
-	unsettledBackgroundSinceTest := make([]bool, len(instances))
 	if needsEncodedPreload {
 		for i := range instances {
 			dirtySinceCheckpoint[i] = true
