@@ -866,18 +866,42 @@ func (d *DB) CheckpointWithTimeout(timeout time.Duration) error {
 	}
 }
 
-func (d *DB) VacuumIndexOnline(ctx context.Context) error { return d.DB.VacuumIndexOnline(ctx) }
+func (d *DB) VacuumIndexOnline(ctx context.Context) error {
+	if d == nil {
+		return kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return inner.VacuumIndexOnline(ctx)
+}
 
 type vacuumIndexOnlineIfNeededEngine interface {
 	VacuumIndexOnlineIfNeeded(ctx context.Context) (treedb.VacuumOnlineStats, error)
 }
 
 func (d *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) error {
-	if v, ok := any(d.DB).(vacuumIndexOnlineIfNeededEngine); ok {
+	if d == nil {
+		return kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if v, ok := any(inner).(vacuumIndexOnlineIfNeededEngine); ok {
 		_, err := v.VacuumIndexOnlineIfNeeded(ctx)
 		return err
 	}
-	return d.DB.VacuumIndexOnline(ctx)
+	return inner.VacuumIndexOnline(ctx)
 }
 
 func (d *DB) CompactStorage(ctx context.Context) error {
@@ -886,13 +910,18 @@ func (d *DB) CompactStorage(ctx context.Context) error {
 }
 
 func (d *DB) CompactStorageWithReport(ctx context.Context) (kvstore.CompactStorageReport, error) {
-	if d == nil || d.DB == nil {
+	if d == nil {
 		return kvstore.CompactStorageReport{}, kvstore.ErrUnsupported
 	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.CompactStorageReport{}, kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	stats, err := d.DB.CompactStorage(ctx, treedb.CompactStorageOptions{
+	stats, err := inner.CompactStorage(ctx, treedb.CompactStorageOptions{
 		Mode: treedb.CompactStorageFull,
 	})
 	if err != nil {

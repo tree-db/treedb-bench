@@ -275,6 +275,7 @@ type BenchConfig struct {
 	QuicksilverMeasureDir string
 	QuicksilverVerifyDir  string
 	KeepDir               bool
+	deferCleanupOnSuccess bool
 	Progress              bool
 	SeedUsed              int64
 
@@ -3007,7 +3008,98 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	return errors.Join(err, guard.Checkpoint())
 }
 
-var testBeforeOpenStartHook atomic.Pointer[func()]
+var (
+	testBeforeOpenStartHook     atomic.Pointer[func()]
+	testAfterOpenWorkerExitHook atomic.Pointer[func()]
+)
+
+func runInstMaintenanceWithGuard(
+	inst *DBInstance,
+	opLabel string,
+	guard *benchGuard,
+	fn func(context.Context) error,
+) error {
+	label := opLabel
+	if inst != nil && inst.Name != "" {
+		label = inst.Name + " " + opLabel
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return fn(context.Background())
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return err
+	}
+	if guard.deadline.IsZero() {
+		err := fn(context.Background())
+		return errors.Join(err, guard.Checkpoint())
+	}
+	nowFn := guardNowFn(guard)
+	deadline := guard.deadline
+	rem := deadline.Sub(nowFn())
+	if rem <= 0 {
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("%s timed out after %s", label, rem)
+	}
+	ctx, cancel := contextWithBenchGuard(guard)
+	defer cancel()
+
+	tracked := false
+	if inst != nil {
+		if err := inst.beginFallbackWorker(); err != nil {
+			return errors.Join(err, guard.Checkpoint())
+		}
+		tracked = true
+	}
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	resCh := make(chan error, 1)
+	go func() {
+		if !nowFn().Before(deadline) {
+			if runState.CompareAndSwap(0, 2) && tracked {
+				inst.endFallbackWorker()
+			}
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			return
+		}
+		released := false
+		defer func() {
+			if tracked && !released {
+				inst.endFallbackWorker()
+			}
+		}()
+		err := fn(ctx)
+		if tracked {
+			released = true
+			inst.endFallbackWorker()
+		}
+		resCh <- err
+	}()
+	select {
+	case err := <-resCh:
+		return errors.Join(err, guard.Checkpoint())
+	case <-timer.C:
+		cancel()
+		if runState.CompareAndSwap(0, 2) && tracked {
+			inst.endFallbackWorker()
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("%s timed out after %s", label, rem)
+	}
+}
 
 func contextWithBenchGuard(guard *benchGuard) (context.Context, context.CancelFunc) {
 	if guard == nil || guard.deadline.IsZero() {
@@ -3026,6 +3118,10 @@ func contextWithBenchGuard(guard *benchGuard) (context.Context, context.CancelFu
 }
 
 func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, guard *benchGuard) (db kvstore.DB, inFlight bool, err error) {
+	return runDBOpenWithGuardAndCleanup(label, dir, factory, inst, guard, nil)
+}
+
+func runDBOpenWithGuardAndCleanup(label, dir string, factory DBFactory, inst *DBInstance, guard *benchGuard, onAbandonedSafeClose func()) (db kvstore.DB, inFlight bool, err error) {
 	if factory == nil {
 		return nil, false, fmt.Errorf("nil DB factory for %s", label)
 	}
@@ -3094,6 +3190,7 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 		acquiredWorker = true
 	}
 	beforeStartPtr := testBeforeOpenStartHook.Load()
+	afterExitPtr := testAfterOpenWorkerExitHook.Load()
 	go func() {
 		defer func() {
 			mu.Lock()
@@ -3102,6 +3199,9 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 			mu.Unlock()
 			if needEnd {
 				inst.endFallbackWorker()
+			}
+			if afterExitPtr != nil && *afterExitPtr != nil {
+				(*afterExitPtr)()
 			}
 		}()
 		if beforeStartPtr != nil && *beforeStartPtr != nil {
@@ -3133,12 +3233,18 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 			resCh <- openResult{db: opened, err: openErr}
 		}
 		mu.Unlock()
-		if late && opened != nil {
-			budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
-			if budget <= 0 {
-				budget = defaultOwnerBoundedCloseTimeout
+		if late {
+			safeClosed := opened == nil
+			if !safeClosed {
+				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+				if budget <= 0 {
+					budget = defaultOwnerBoundedCloseTimeout
+				}
+				safeClosed = closeDBWrapperBounded(label, opened, budget) == nil
 			}
-			_ = closeDBWrapperBounded(label, opened, budget)
+			if safeClosed && onAbandonedSafeClose != nil {
+				onAbandonedSafeClose()
+			}
 		}
 	}()
 
@@ -3148,13 +3254,13 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 			return nil, false, errors.Join(res.err, guard.Checkpoint())
 		}
 		if gErr := guard.Checkpoint(); gErr != nil {
-			closeErr := closeDBWrapperBounded(label, res.db, defaultTimedOutWorkerCloseWait)
+			closeErr := closeDBWrapperBounded(label, res.db, expiredOwnerCloseBudget())
 			return nil, closeErr != nil, errors.Join(gErr, closeErr)
 		}
 		return res.db, false, nil
 	case <-timer.C:
 		mu.Lock()
-		if openState == openPending {
+		if openState != openStarted {
 			openState = openCanceled
 			if acquiredWorker {
 				acquiredWorker = false
@@ -3173,7 +3279,7 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 			if res.err != nil {
 				return nil, false, errors.Join(res.err, guard.Checkpoint())
 			}
-			closeErr := closeDBWrapperBounded(label, res.db, defaultTimedOutWorkerCloseWait)
+			closeErr := closeDBWrapperBounded(label, res.db, expiredOwnerCloseBudget())
 			gErr := guard.Checkpoint()
 			if gErr == nil {
 				gErr = fmt.Errorf("%s open timed out after %s", label, rem)
@@ -3331,8 +3437,9 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 	// without masking the primary error or double-closing after normal shutdown.
 	var usageOwners []*processUsageDBOwner
 	defer func() {
+		keep := cfg.KeepDir || (resultErr == nil && cfg.deferCleanupOnSuccess)
 		for _, owner := range usageOwners {
-			resultErr = errors.Join(resultErr, owner.cleanup(cfg.KeepDir))
+			resultErr = errors.Join(resultErr, owner.cleanup(keep))
 		}
 	}()
 
@@ -3357,17 +3464,18 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			TreeDBVlogCompressionMode:    vlogCompressionMode,
 			TreeDBVlogCompressionModeSet: vlogCompressionModeSet,
 		}
-		db, inFlight, err := runDBOpenWithGuard(name, dir, factory, inst, guard)
+		owner := &processUsageDBOwner{instance: inst, guard: guard}
+		owner.beginPendingOpen()
+		usageOwners = append(usageOwners, owner)
+		db, inFlight, err := runDBOpenWithGuardAndCleanup(name, dir, factory, inst, guard, owner.endSecondaryHandleClosedOK)
 		if err != nil {
-			var rmErr error
-			if !inFlight && !cfg.KeepDir {
-				rmErr = os.RemoveAll(dir)
+			if !inFlight {
+				owner.endSecondaryHandleClosedOK()
 			}
-			return BenchRun{}, errors.Join(fmt.Errorf("init %s: %w", name, err), rmErr)
+			return BenchRun{}, fmt.Errorf("init %s: %w", name, err)
 		}
-		inst.Wrapper = db
+		owner.adoptReopened(db)
 		instances = append(instances, inst)
-		usageOwners = append(usageOwners, &processUsageDBOwner{instance: inst, guard: guard})
 	}
 	_ = usage
 	if len(instances) == 0 {
@@ -6314,9 +6422,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 					}
 
 					start := time.Now()
-					vacCtx, vacCancel := contextWithBenchGuard(guard)
-					vacErr := runVacuum(vacCtx)
-					vacCancel()
+					vacErr := runInstMaintenanceWithGuard(inst, "vacuum", guard, runVacuum)
 					if vacErr != nil {
 						return BenchRun{}, fmt.Errorf("vacuum %s before %s: %w", inst.Name, testName, vacErr)
 					}
@@ -6786,15 +6892,19 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			beforeUsage, _ := computeDirDiskUsage(inst.Dir)
 			if detailed, ok := inst.Wrapper.(kvstore.DetailedCompactor); ok {
 				compactStart := time.Now()
-				cmpCtx, cmpCancel := contextWithBenchGuard(guard)
-				report, err := detailed.CompactStorageWithReport(cmpCtx)
-				cmpCancel()
+				repCh := make(chan kvstore.CompactStorageReport, 1)
+				err := runInstMaintenanceWithGuard(inst, "compact", guard, func(cmpCtx context.Context) error {
+					rep, cErr := detailed.CompactStorageWithReport(cmpCtx)
+					if cErr != nil {
+						return cErr
+					}
+					repCh <- rep
+					return nil
+				})
 				if err != nil {
 					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
 				}
-				if err := guard.Checkpoint(); err != nil {
-					return BenchRun{}, err
-				}
+				report := <-repCh
 				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
 				fully := report.FullyCompacted
 				policyFully := report.PolicyFullyCompacted
@@ -6810,14 +6920,9 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 				}
 			} else if compactor, ok := inst.Wrapper.(kvstore.Compactor); ok {
 				compactStart := time.Now()
-				cmpCtx, cmpCancel := contextWithBenchGuard(guard)
-				cmpErr := compactor.CompactStorage(cmpCtx)
-				cmpCancel()
+				cmpErr := runInstMaintenanceWithGuard(inst, "compact", guard, compactor.CompactStorage)
 				if cmpErr != nil {
 					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, cmpErr)
-				}
-				if err := guard.Checkpoint(); err != nil {
-					return BenchRun{}, err
 				}
 				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
 				compactionReport[wrapperName] = dbCompactionReport{
@@ -6926,7 +7031,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 				}
 			}
 		}
-		if !cfg.KeepDir {
+		if !cfg.KeepDir && !cfg.deferCleanupOnSuccess {
 			if err := usageOwners[i].removeDir(); err != nil {
 				return BenchRun{}, err
 			}
@@ -9289,7 +9394,7 @@ func runFlushThrashSuite(baseCfg BenchConfig) (string, error) {
 	// runaway memory usage or severe commit thrash.
 	cfg := baseCfg
 	cfg.Progress = false
-	cfg.KeepDir = true
+	cfg.deferCleanupOnSuccess = true
 	cfg.DBsArg = "treedb,leveldb"
 	cfg.TestsArg = "random_write,batch_write"
 
@@ -9310,13 +9415,9 @@ func runFlushThrashSuite(baseCfg BenchConfig) (string, error) {
 		return "", err
 	}
 
-	diag, retainedDirs, diagErr := suiteTreeDBCacheStatsWithGuard(run.Instances, suiteGuard)
-	cleanErr := suiteCleanupDirsExcept(run.Instances, retainedDirs)
+	diag, diagErr := suiteTreeDBCacheStatsAndCleanup(run.Instances, suiteGuard, baseCfg.KeepDir)
 	if diagErr != nil {
 		return "", diagErr
-	}
-	if cleanErr != nil {
-		return "", cleanErr
 	}
 
 	var sb strings.Builder
@@ -9347,7 +9448,7 @@ func runBigKeysGuardSuite(baseCfg BenchConfig) (string, error) {
 	// big keycount led to stalls or runaway memory/backlog.
 	cfg := baseCfg
 	cfg.Progress = false
-	cfg.KeepDir = true
+	cfg.deferCleanupOnSuccess = true
 	cfg.DBsArg = "treedb"
 	cfg.TestsArg = "random_write,batch_write"
 
@@ -9373,13 +9474,9 @@ func runBigKeysGuardSuite(baseCfg BenchConfig) (string, error) {
 		return "", err
 	}
 
-	diag, retainedDirs, diagErr := suiteTreeDBCacheStatsWithGuard(run.Instances, suiteGuard)
-	cleanErr := suiteCleanupDirsExcept(run.Instances, retainedDirs)
+	diag, diagErr := suiteTreeDBCacheStatsAndCleanup(run.Instances, suiteGuard, baseCfg.KeepDir)
 	if diagErr != nil {
 		return "", diagErr
-	}
-	if cleanErr != nil {
-		return "", cleanErr
 	}
 
 	var sb strings.Builder
@@ -9458,39 +9555,61 @@ func runSloadReadHeavySuite(baseCfg BenchConfig) (string, error) {
 }
 
 func suiteTreeDBCacheStats(instances []*DBInstance) (string, error) {
-	out, _, err := suiteTreeDBCacheStatsWithGuard(instances, nil)
-	return out, err
+	return suiteTreeDBCacheStatsAndCleanup(instances, nil, true)
 }
 
-func suiteTreeDBCacheStatsWithGuard(instances []*DBInstance, guard *benchGuard) (string, map[string]bool, error) {
-	var sb strings.Builder
-	retainedDirs := make(map[string]bool)
+func suiteTreeDBCacheStatsAndCleanup(instances []*DBInstance, guard *benchGuard, keepDir bool) (out string, err error) {
+	type suiteDirItem struct {
+		orig   *DBInstance
+		reopen *DBInstance
+		owner  *processUsageDBOwner
+	}
+	items := make([]suiteDirItem, 0, len(instances))
 	for _, inst := range instances {
-		if inst == nil || inst.Dir == "" || !isTreeDBInstance(inst) {
+		if inst == nil || inst.Dir == "" {
 			continue
 		}
-		if err := guard.Checkpoint(); err != nil {
-			return "", retainedDirs, err
+		reopenInst := &DBInstance{Name: inst.Name, Dir: inst.Dir}
+		owner := &processUsageDBOwner{
+			instance:       reopenInst,
+			guard:          guard,
+			closeAttempted: true,
+			closeOK:        true,
 		}
-		factory, err := GetDBFactory(inst.Name)
-		if err != nil {
-			return "", retainedDirs, fmt.Errorf("suite: reopen treedb for stats (%s): %w", inst.Name, err)
+		items = append(items, suiteDirItem{orig: inst, reopen: reopenInst, owner: owner})
+	}
+	defer func() {
+		for _, item := range items {
+			err = errors.Join(err, item.owner.cleanup(keepDir))
 		}
-		db, inFlight, err := runDBOpenWithGuard(inst.Name, inst.Dir, factory, inst, guard)
-		if err != nil {
-			if inFlight {
-				retainedDirs[inst.Dir] = true
+	}()
+
+	var sb strings.Builder
+	for _, item := range items {
+		if !isTreeDBInstance(item.orig) {
+			continue
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return "", gErr
+		}
+		factory, fErr := GetDBFactory(item.orig.Name)
+		if fErr != nil {
+			return "", fmt.Errorf("suite: reopen treedb for stats (%s): %w", item.orig.Name, fErr)
+		}
+		item.owner.beginSecondaryHandle()
+		db, inFlight, openErr := runDBOpenWithGuardAndCleanup(item.reopen.Name, item.reopen.Dir, factory, item.reopen, guard, item.owner.endSecondaryHandleClosedOK)
+		if openErr != nil {
+			if !inFlight {
+				item.owner.endSecondaryHandleClosedOK()
 			}
-			return "", retainedDirs, fmt.Errorf("suite: reopen treedb for stats (%s): %w", inst.Name, err)
+			return "", fmt.Errorf("suite: reopen treedb for stats (%s): %w", item.orig.Name, openErr)
 		}
+		item.owner.adoptReopened(db)
 		if _, ok := db.(kvstore.StatsProvider); ok {
-			stats, statsErr := sampleDBStatsWithGuard(inst, db, guard, true)
+			stats, statsErr := sampleDBStatsWithGuard(item.reopen, db, guard, true)
 			if statsErr != nil {
-				closeErr := runDBCloseWithGuard(db, guard)
-				if closeErr != nil {
-					retainedDirs[inst.Dir] = true
-				}
-				return "", retainedDirs, errors.Join(fmt.Errorf("suite: treedb stats (%s): %w", inst.Name, statsErr), closeErr)
+				closeErr := item.owner.closeForReopenWithGuard(guard)
+				return "", errors.Join(fmt.Errorf("suite: treedb stats (%s): %w", item.orig.Name, statsErr), closeErr)
 			}
 			keys := make([]string, 0, len(stats))
 			for k := range stats {
@@ -9506,12 +9625,11 @@ func suiteTreeDBCacheStatsWithGuard(instances []*DBInstance, guard *benchGuard) 
 				sb.WriteString("\n")
 			}
 		}
-		if closeErr := runDBCloseWithGuard(db, guard); closeErr != nil {
-			retainedDirs[inst.Dir] = true
-			return "", retainedDirs, fmt.Errorf("suite: close treedb after stats (%s): %w", inst.Name, closeErr)
+		if closeErr := item.owner.closeForReopenWithGuard(guard); closeErr != nil {
+			return "", fmt.Errorf("suite: close treedb after stats (%s): %w", item.orig.Name, closeErr)
 		}
 	}
-	return sb.String(), retainedDirs, nil
+	return sb.String(), nil
 }
 
 func suiteCleanupDirs(instances []*DBInstance) error {
@@ -10079,7 +10197,10 @@ func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard
 	return cErr == nil, errors.Join(cErr, guard.Checkpoint())
 }
 
-var testBeforePostCloseCompactStartHook atomic.Pointer[func()]
+var (
+	testBeforePostCloseCompactStartHook     atomic.Pointer[func()]
+	testAfterPostCloseCompactWorkerExitHook atomic.Pointer[func()]
+)
 
 func runPostCloseTreeDBCompactStorage(
 	owner *processUsageDBOwner,
@@ -10195,12 +10316,18 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 				resCh <- openRes{db: opened, err: openErr}
 			}
 			mu.Unlock()
-			if late && opened != nil {
-				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
-				if budget <= 0 {
-					budget = defaultOwnerBoundedCloseTimeout
+			if late {
+				safeClosed := opened == nil
+				if !safeClosed {
+					budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+					if budget <= 0 {
+						budget = defaultOwnerBoundedCloseTimeout
+					}
+					safeClosed = closePostCloseRewriteHandleBounded(opened, budget) == nil
 				}
-				_ = closePostCloseRewriteHandleBounded(opened, budget)
+				if safeClosed {
+					owner.endSecondaryHandleClosedOK()
+				}
 			}
 		}()
 		select {
@@ -10222,7 +10349,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 			db = res.db
 		case <-timer.C:
 			mu.Lock()
-			if openState == 0 {
+			if openState != 1 {
 				openState = 2
 				if acquired {
 					acquired = false
@@ -10317,6 +10444,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 			acquired = true
 		}
 		beforeCompactPtr := testBeforePostCloseCompactStartHook.Load()
+		afterCompactExitPtr := testAfterPostCloseCompactWorkerExitHook.Load()
 		go func() {
 			defer func() {
 				mu.Lock()
@@ -10325,6 +10453,9 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 				mu.Unlock()
 				if needEnd {
 					inst.endFallbackWorker()
+				}
+				if afterCompactExitPtr != nil && *afterCompactExitPtr != nil {
+					(*afterCompactExitPtr)()
 				}
 			}()
 			if beforeCompactPtr != nil && *beforeCompactPtr != nil {
@@ -10363,7 +10494,9 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 				if budget <= 0 {
 					budget = defaultOwnerBoundedCloseTimeout
 				}
-				_ = closePostCloseRewriteHandleBounded(db, budget)
+				if closePostCloseRewriteHandleBounded(db, budget) == nil {
+					owner.endSecondaryHandleClosedOK()
+				}
 			}
 		}()
 		timer := time.NewTimer(rem)
@@ -10382,7 +10515,7 @@ func runPostCloseTreeDBCompactStorageWithGuard(
 		case <-timer.C:
 			cancel()
 			mu.Lock()
-			if cmpState == 0 {
+			if cmpState != 1 {
 				cmpState = 2
 				if acquired {
 					acquired = false
@@ -10462,6 +10595,7 @@ func runPostCloseTreeDBOfflineVacuumWithGuard(
 	owner.beginSecondaryHandle()
 	var mu sync.Mutex
 	runState := 0 // 0=pending, 1=started, 2=canceled
+	abandoned := false
 	resCh := make(chan error, 1)
 	var inst *DBInstance
 	if owner != nil {
@@ -10500,7 +10634,20 @@ func runPostCloseTreeDBOfflineVacuumWithGuard(
 		}
 		runState = 1
 		mu.Unlock()
-		resCh <- vacuumFn()
+		vacErr := vacuumFn()
+		mu.Lock()
+		late := abandoned
+		if !late {
+			if acquired {
+				acquired = false
+				inst.endFallbackWorker()
+			}
+			resCh <- vacErr
+		}
+		mu.Unlock()
+		if late {
+			owner.endSecondaryHandleClosedOK()
+		}
 	}()
 	timer := time.NewTimer(rem)
 	defer func() {
@@ -10517,7 +10664,7 @@ func runPostCloseTreeDBOfflineVacuumWithGuard(
 		return errors.Join(err, guard.Checkpoint())
 	case <-timer.C:
 		mu.Lock()
-		if runState == 0 {
+		if runState != 1 {
 			runState = 2
 			if acquired {
 				acquired = false
@@ -10526,7 +10673,19 @@ func runPostCloseTreeDBOfflineVacuumWithGuard(
 			mu.Unlock()
 			owner.endSecondaryHandleClosedOK()
 		} else {
-			mu.Unlock()
+			select {
+			case err := <-resCh:
+				mu.Unlock()
+				owner.endSecondaryHandleClosedOK()
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("treedb offline vacuum timed out after %s", rem)
+				}
+				return errors.Join(err, gErr)
+			default:
+				abandoned = true
+				mu.Unlock()
+			}
 		}
 		if gErr := guard.Checkpoint(); gErr != nil {
 			return gErr
@@ -10565,10 +10724,12 @@ func settleBenchInstancesWithGuard(instances []*DBInstance, owners []*processUsa
 		if err != nil {
 			return err
 		}
+		var onAbandonedSafeClose func()
 		if owner != nil {
 			owner.beginSecondaryHandle()
+			onAbandonedSafeClose = owner.endSecondaryHandleClosedOK
 		}
-		newWrapper, inFlight, err := runDBOpenWithGuard(inst.Name, inst.Dir, factory, inst, guard)
+		newWrapper, inFlight, err := runDBOpenWithGuardAndCleanup(inst.Name, inst.Dir, factory, inst, guard, onAbandonedSafeClose)
 		if err != nil {
 			if owner != nil && !inFlight {
 				owner.endSecondaryHandleClosedOK()

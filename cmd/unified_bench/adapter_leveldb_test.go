@@ -1103,11 +1103,25 @@ func TestLevelDBPreStartCheckpointTimeoutPreservesOldHandleWithoutLatchingError(
 		<-releaseStart
 	}
 
-	ckptErr := wrapper.CheckpointWithTimeout(25 * time.Millisecond)
-	if ckptErr == nil || !strings.Contains(ckptErr.Error(), "leveldb checkpoint timed out") {
-		t.Fatalf("CheckpointWithTimeout err=%v, want checkpoint timeout", ckptErr)
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- wrapper.CheckpointWithTimeout(50 * time.Millisecond)
+	}()
+	select {
+	case <-hookEntered:
+	case ckptErr := <-ckptDone:
+		t.Fatalf("CheckpointWithTimeout returned before entering beforeReopenStartHook: %v", ckptErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for beforeReopenStartHook entry")
 	}
-	<-hookEntered
+	select {
+	case ckptErr := <-ckptDone:
+		if ckptErr == nil || !strings.Contains(ckptErr.Error(), "leveldb checkpoint timed out") {
+			t.Fatalf("CheckpointWithTimeout err=%v, want checkpoint timeout", ckptErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LevelDB pre-start CheckpointWithTimeout timeout")
+	}
 
 	// Even before the delayed worker wakes up, the timer must have restored
 	// oldDB and released reopenSem without latching reopenTimedOut.

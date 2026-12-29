@@ -44,6 +44,7 @@ type PebbleWrapper struct {
 	closeWaitTimeout       time.Duration
 	asyncFlushHook         func() (<-chan struct{}, error)
 	beforeFlushStartHook   func()
+	afterFlushExitHook     func()
 	closeDBHook            func(*pebble.DB) error
 	metricsSampleHook      func(*pebble.DB) (flushesInProgress, compactionsInProgress int64)
 	checkpointDeadlineHook func(deadline time.Time, budget time.Duration)
@@ -275,10 +276,14 @@ func (p *PebbleWrapper) flushTrackedUntilDeadline(deadline time.Time, timeout ti
 	}()
 
 	beforeStart := p.beforeFlushStartHook
+	afterExit := p.afterFlushExitHook
 	asyncHook := p.asyncFlushHook
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	startCh := make(chan pebbleAsyncFlushStartResult, 1)
 	go func() {
+		if afterExit != nil {
+			defer afterExit()
+		}
 		if beforeStart != nil {
 			beforeStart()
 		}

@@ -28,6 +28,7 @@ type adapterCloseGate struct {
 	timedOutCloseErr       error
 	closeWaitTimeout       time.Duration
 	beforeBoundedStartHook func()
+	afterBoundedExitHook   func()
 }
 
 func (g *adapterCloseGate) isClosing() bool {
@@ -284,9 +285,13 @@ func (g *adapterCloseGate) runBounded(
 		}
 	}()
 	beforeStart := g.beforeBoundedStartHook
+	afterExit := g.afterBoundedExitHook
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan error, 1)
 	go func() {
+		if afterExit != nil {
+			defer afterExit()
+		}
 		if beforeStart != nil {
 			beforeStart()
 		}

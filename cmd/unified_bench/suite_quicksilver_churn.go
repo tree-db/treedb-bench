@@ -61,7 +61,11 @@ func quicksilverValidateChurnEngine(c quicksilverConfig, engine string) error {
 }
 
 func quicksilverChurnSnapshotOf(db kvstore.DB, guard *benchGuard) (quicksilverChurnSnapshot, error) {
-	stats, statsErr := quicksilverStatsWithGuard(db, guard)
+	return quicksilverChurnSnapshotOfWithInst(nil, db, guard)
+}
+
+func quicksilverChurnSnapshotOfWithInst(inst *DBInstance, db kvstore.DB, guard *benchGuard) (quicksilverChurnSnapshot, error) {
+	stats, statsErr := quicksilverStatsWithInstGuard(inst, db, guard)
 	if statsErr != nil {
 		return quicksilverChurnSnapshot{}, statsErr
 	}
@@ -72,12 +76,16 @@ func quicksilverChurnSnapshotOf(db kvstore.DB, guard *benchGuard) (quicksilverCh
 }
 
 func quicksilverChurn(db kvstore.DB, c quicksilverConfig, res *quicksilverResult, guard *benchGuard) error {
+	return quicksilverChurnWithInst(nil, db, c, res, guard)
+}
+
+func quicksilverChurnWithInst(inst *DBInstance, db kvstore.DB, c quicksilverConfig, res *quicksilverResult, guard *benchGuard) error {
 	res.Churn = &quicksilverChurnResult{Shape: c.ChurnShape, WriterSemantics: "insert identities already exist and are SET again; original targets restored before mutations", Label: "bounded write/automatic-maintenance characterization; not warmed read throughput or a steady-state bound", LeafGenerationPackMaintenanceEnv: os.Getenv("TREEDB_ENABLE_LEAF_GENERATION_PACK_MAINTENANCE")}
 	for round := 1; round <= c.ChurnRounds; round++ {
 		start := time.Now()
 		r := quicksilverChurnRound{Round: round, RestoredKeys: c.Keys, MutationTargets: c.Updates}
 		var err error
-		if r.Before, err = quicksilverChurnSnapshotOf(db, guard); err != nil {
+		if r.Before, err = quicksilverChurnSnapshotOfWithInst(inst, db, guard); err != nil {
 			return err
 		}
 		writeStart := time.Now()
@@ -139,7 +147,7 @@ func quicksilverChurn(db kvstore.DB, c quicksilverConfig, res *quicksilverResult
 			return err
 		}
 		r.VerificationSeconds = time.Since(proofStart).Seconds()
-		if r.After, err = quicksilverChurnSnapshotOf(db, guard); err != nil {
+		if r.After, err = quicksilverChurnSnapshotOfWithInst(inst, db, guard); err != nil {
 			return err
 		}
 		r.Seconds = time.Since(start).Seconds()

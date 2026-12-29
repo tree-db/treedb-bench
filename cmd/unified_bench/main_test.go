@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-bench/kvstore"
+	treedbadapter "github.com/tree-db/treedb-bench/kvstore/adapters/treedb"
 	treedb "treedb.dev"
+	treedbdb "treedb.dev/engine/db"
 )
 
 type errorBatchReaderDB struct {
@@ -6367,6 +6369,7 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 		var g adapterCloseGate
 		hookEntered := make(chan struct{})
 		releaseStart := make(chan struct{})
+		workerExited := make(chan struct{})
 		var releaseOnce sync.Once
 		defer func() { releaseOnce.Do(func() { close(releaseStart) }) }()
 
@@ -6376,15 +6379,32 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 			close(hookEntered)
 			<-releaseStart
 		}
-
-		err := g.runBounded("test", "checkpoint", 20*time.Millisecond, errors.New("closed"), func() error {
-			fnCalls.Add(1)
-			return nil
-		})
-		if err == nil || !strings.Contains(err.Error(), "test checkpoint timed out") {
-			t.Fatalf("runBounded err=%v, want timeout", err)
+		g.afterBoundedExitHook = func() {
+			close(workerExited)
 		}
-		<-hookEntered
+
+		boundedDone := make(chan error, 1)
+		go func() {
+			boundedDone <- g.runBounded("test", "checkpoint", 45*time.Millisecond, errors.New("closed"), func() error {
+				fnCalls.Add(1)
+				return nil
+			})
+		}()
+		select {
+		case <-hookEntered:
+		case err := <-boundedDone:
+			t.Fatalf("runBounded returned before entering beforeBoundedStartHook: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for beforeBoundedStartHook entry")
+		}
+		select {
+		case err := <-boundedDone:
+			if err == nil || !strings.Contains(err.Error(), "test checkpoint timed out") {
+				t.Fatalf("runBounded err=%v, want timeout", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runBounded timeout")
+		}
 
 		// Even while the worker is still parked before fn(), the timer must have
 		// canceled it and released its gate slot so closeSync completes promptly.
@@ -6405,7 +6425,11 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 		}
 
 		releaseOnce.Do(func() { close(releaseStart) })
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-workerExited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for canceled runBounded worker to exit")
+		}
 		if got := fnCalls.Load(); got != 0 {
 			t.Fatalf("expired runBounded worker still invoked fn %d times, want 0", got)
 		}
@@ -6928,30 +6952,62 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			// 1. Pre-start timeout in runDBOpenWithGuard must cancel before invoking factory.
 			hookEntered := make(chan struct{})
 			releaseHook := make(chan struct{})
+			openWorkerExited := make(chan struct{})
 			var releaseOnce sync.Once
-			defer func() { releaseOnce.Do(func() { close(releaseHook) }) }()
+			defer func() {
+				testBeforeOpenStartHook.Store(nil)
+				testAfterOpenWorkerExitHook.Store(nil)
+				releaseOnce.Do(func() { close(releaseHook) })
+			}()
 
 			hookFn := func() {
 				close(hookEntered)
 				<-releaseHook
 			}
+			exitFn := func() {
+				close(openWorkerExited)
+			}
 			testBeforeOpenStartHook.Store(&hookFn)
-			defer testBeforeOpenStartHook.Store(nil)
+			testAfterOpenWorkerExitHook.Store(&exitFn)
 
 			inst := &DBInstance{Name: "pebble", Dir: t.TempDir()}
-			guard := &benchGuard{deadline: time.Now().Add(20 * time.Millisecond)}
+			guard := &benchGuard{deadline: time.Now().Add(50 * time.Millisecond)}
 			var factoryCalls atomic.Int32
-			_, inFlight, openErr := runDBOpenWithGuard("pebble", inst.Dir, func(string) (kvstore.DB, error) {
-				factoryCalls.Add(1)
-				return &mockBoundedCloseDB{}, nil
-			}, inst, guard)
-			if openErr == nil || inFlight {
-				t.Fatalf("pre-start expired runDBOpenWithGuard=(inFlight=%v, err=%v), want false / timeout", inFlight, openErr)
+			type openCallRes struct {
+				inFlight bool
+				err      error
 			}
-			<-hookEntered
+			openResCh := make(chan openCallRes, 1)
+			go func() {
+				_, inFlight, openErr := runDBOpenWithGuard("pebble", inst.Dir, func(string) (kvstore.DB, error) {
+					factoryCalls.Add(1)
+					return &mockBoundedCloseDB{}, nil
+				}, inst, guard)
+				openResCh <- openCallRes{inFlight: inFlight, err: openErr}
+			}()
+			select {
+			case <-hookEntered:
+			case oRes := <-openResCh:
+				t.Fatalf("runDBOpenWithGuard returned before entering pre-start hook: %+v", oRes)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for runDBOpenWithGuard pre-start hook")
+			}
+			select {
+			case oRes := <-openResCh:
+				if oRes.err == nil || oRes.inFlight {
+					t.Fatalf("pre-start expired runDBOpenWithGuard=(inFlight=%v, err=%v), want false / timeout", oRes.inFlight, oRes.err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for runDBOpenWithGuard pre-start timeout")
+			}
 			releaseOnce.Do(func() { close(releaseHook) })
+			select {
+			case <-openWorkerExited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for canceled runDBOpenWithGuard worker to exit")
+			}
 			testBeforeOpenStartHook.Store(nil)
-			time.Sleep(15 * time.Millisecond)
+			testAfterOpenWorkerExitHook.Store(nil)
 			if got := factoryCalls.Load(); got != 0 {
 				t.Fatalf("expired unstarted open still invoked factory %d times, want 0", got)
 			}
@@ -7041,44 +7097,70 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			// when the deadline expires before the compaction goroutine starts, closing the
 			// reopened handle cleanly without invoking CompactStorage.
 			preCancelInst := &DBInstance{Name: "treedb", Dir: t.TempDir()}
-			preCancelGuard := &benchGuard{deadline: time.Now().Add(20 * time.Millisecond)}
+			preCancelGuard := &benchGuard{deadline: time.Now().Add(60 * time.Millisecond)}
 			preCancelOwner := &processUsageDBOwner{instance: preCancelInst, guard: preCancelGuard}
 			if err := preCancelOwner.closeWithGuard(preCancelGuard); err != nil {
 				t.Fatalf("preCancelOwner.closeWithGuard: %v", err)
 			}
 			cmpHookEntered := make(chan struct{})
 			cmpReleaseHook := make(chan struct{})
+			cmpWorkerExited := make(chan struct{})
 			var cmpReleaseOnce sync.Once
 			defer func() {
 				testBeforePostCloseCompactStartHook.Store(nil)
+				testAfterPostCloseCompactWorkerExitHook.Store(nil)
 				cmpReleaseOnce.Do(func() { close(cmpReleaseHook) })
 			}()
 			cmpHookFn := func() {
 				close(cmpHookEntered)
 				<-cmpReleaseHook
 			}
+			cmpExitFn := func() {
+				close(cmpWorkerExited)
+			}
 			testBeforePostCloseCompactStartHook.Store(&cmpHookFn)
+			testAfterPostCloseCompactWorkerExitHook.Store(&cmpExitFn)
 			var preCancelCompactCalls atomic.Int32
 			var preCancelCloseCalls atomic.Int32
-			_, preCancelErr := runPostCloseTreeDBCompactStorageWithGuard(preCancelOwner, preCancelGuard, func() (postCloseTreeDBRewriteHandle, error) {
-				return &ctxCheckingRewriteHandle{
-					onCompact: func(context.Context) error {
-						preCancelCompactCalls.Add(1)
-						return nil
-					},
-					onClose: func() error {
-						preCancelCloseCalls.Add(1)
-						return nil
-					},
-				}, nil
-			})
-			if preCancelErr == nil {
-				t.Fatal("expected preCancelErr when CompactStorage did not start before deadline")
+			preCancelDone := make(chan error, 1)
+			go func() {
+				_, cErr := runPostCloseTreeDBCompactStorageWithGuard(preCancelOwner, preCancelGuard, func() (postCloseTreeDBRewriteHandle, error) {
+					return &ctxCheckingRewriteHandle{
+						onCompact: func(context.Context) error {
+							preCancelCompactCalls.Add(1)
+							return nil
+						},
+						onClose: func() error {
+							preCancelCloseCalls.Add(1)
+							return nil
+						},
+					}, nil
+				})
+				preCancelDone <- cErr
+			}()
+			select {
+			case <-cmpHookEntered:
+			case cErr := <-preCancelDone:
+				t.Fatalf("runPostCloseTreeDBCompactStorageWithGuard returned before entering compaction pre-start hook: %v", cErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for compaction pre-start hook entry")
 			}
-			<-cmpHookEntered
+			select {
+			case preCancelErr := <-preCancelDone:
+				if preCancelErr == nil || (!strings.Contains(preCancelErr.Error(), "compact storage timed out") && !strings.Contains(preCancelErr.Error(), "max-wall")) {
+					t.Fatalf("preCancelErr=%v, want compact storage timeout / max-wall", preCancelErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for pre-start compact storage timeout")
+			}
 			cmpReleaseOnce.Do(func() { close(cmpReleaseHook) })
+			select {
+			case <-cmpWorkerExited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for canceled compaction worker to exit")
+			}
 			testBeforePostCloseCompactStartHook.Store(nil)
-			time.Sleep(15 * time.Millisecond)
+			testAfterPostCloseCompactWorkerExitHook.Store(nil)
 			if got := preCancelCompactCalls.Load(); got != 0 {
 				t.Fatalf("expired unstarted CompactStorage ran %d times, want 0", got)
 			}
@@ -7092,13 +7174,19 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 				t.Fatalf("fallbackWorkersActive=%d after pre-start compact cancel, want 0", preCancelActive)
 			}
 
-			// 5. Initial DB open in runBenchmark honors -max-wall and retains the
-			// temporary directory while a timed-out factory remains in flight.
+			// 5. Initial DB open in runBenchmark honors -max-wall, retains the
+			// temporary directory while a timed-out factory remains in flight, and
+			// removes the disposable directory once the late handle closes cleanly.
 			initOpenEntered := make(chan struct{})
 			initReleaseOpen := make(chan struct{})
 			initLateClose := make(chan struct{})
+			initWorkerExited := make(chan struct{})
 			var initReleaseOnce sync.Once
 			var initDir string
+			initExitFn := func() {
+				close(initWorkerExited)
+			}
+			testAfterOpenWorkerExitHook.Store(&initExitFn)
 			initEngine := fmt.Sprintf("mock_init_open_timeout_%d", time.Now().UnixNano())
 			registerTempHiddenDB(t, initEngine, func(dir string) (kvstore.DB, error) {
 				initDir = dir
@@ -7109,6 +7197,7 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 				}, nil
 			})
 			t.Cleanup(func() {
+				testAfterOpenWorkerExitHook.Store(nil)
 				initReleaseOnce.Do(func() { close(initReleaseOpen) })
 				if initDir != "" {
 					_ = os.RemoveAll(initDir)
@@ -7145,6 +7234,15 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			case <-initLateClose:
 			case <-time.After(2 * time.Second):
 				t.Fatal("late handle returned by timed-out initial open was not closed")
+			}
+			select {
+			case <-initWorkerExited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for late initial open worker to exit")
+			}
+			testAfterOpenWorkerExitHook.Store(nil)
+			if _, statErr := os.Stat(initDir); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected initial temp dir removed once late open handle closed cleanly, statErr=%v", statErr)
 			}
 
 			// 6. Post-checkpoint and final Stats snapshots in runBenchmark honor
@@ -7201,8 +7299,339 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 				t.Fatalf("expected dir retained while fallback Stats worker remained active, statErr=%v", statErr)
 			}
 			stalledStatsReleaseOnce.Do(func() { close(stalledStatsRelease) })
+
+			// 7. -compact-after-run enforces -max-wall even when an adapter's
+			// CompactStorage blocks ignoring ctx, retaining the DB directory while
+			// compaction remains active.
+			stalledCompactEntered := make(chan struct{})
+			stalledCompactRelease := make(chan struct{})
+			var stalledCompactReleaseOnce sync.Once
+			var stalledCompactDir string
+			stalledCompactEngine := fmt.Sprintf("mock_stalled_compact_after_run_%d", time.Now().UnixNano())
+			registerTempHiddenDB(t, stalledCompactEngine, func(dir string) (kvstore.DB, error) {
+				stalledCompactDir = dir
+				return &stallingCompactorMock{
+					onCompact: func(context.Context) error {
+						close(stalledCompactEntered)
+						<-stalledCompactRelease
+						return nil
+					},
+				}, nil
+			})
+			compactBenchFinished := make(chan struct{})
+			t.Cleanup(func() {
+				stalledCompactReleaseOnce.Do(func() { close(stalledCompactRelease) })
+				select {
+				case <-compactBenchFinished:
+				case <-time.After(2 * time.Second):
+				}
+				if stalledCompactDir != "" {
+					_ = os.RemoveAll(stalledCompactDir)
+				}
+			})
+			compactBenchDone := make(chan error, 1)
+			go func() {
+				defer close(compactBenchFinished)
+				_, cErr := runBenchmark(BenchConfig{
+					Keys:            16,
+					ValueSize:       16,
+					BatchSize:       8,
+					CompactAfterRun: true,
+					MaxWall:         80 * time.Millisecond,
+					KeepDir:         false,
+					DBsArg:          stalledCompactEngine,
+					TestsArg:        "sequential_write",
+					SeedUsed:        1,
+				})
+				compactBenchDone <- cErr
+			}()
+			select {
+			case <-stalledCompactEntered:
+			case cErr := <-compactBenchDone:
+				t.Fatalf("runBenchmark returned before entering CompactStorage: %v", cErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for CompactStorage entry")
+			}
+			select {
+			case cErr := <-compactBenchDone:
+				if cErr == nil || (!strings.Contains(cErr.Error(), "compact timed out") && !strings.Contains(cErr.Error(), "max-wall")) {
+					t.Fatalf("stalled CompactAfterRun err=%v, want compact timeout / max-wall", cErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("runBenchmark hung past MaxWall on stalled CompactStorage")
+			}
+			if _, statErr := os.Stat(stalledCompactDir); statErr != nil {
+				t.Fatalf("expected dir retained while in-flight CompactStorage prevented Close, statErr=%v", statErr)
+			}
+			stalledCompactReleaseOnce.Do(func() { close(stalledCompactRelease) })
+			<-compactBenchFinished
+
+			// 8. quicksilverReadPhaseWithInst enforces -max-wall on stalled StatsBefore
+			// before launching reader/writer goroutines and tracks the fallback stats
+			// worker on qsInst so owner cleanup waits rather than closing concurrently.
+			qsStatsEntered := make(chan struct{})
+			qsStatsRelease := make(chan struct{})
+			var qsStatsReleaseOnce sync.Once
+			t.Cleanup(func() {
+				qsStatsReleaseOnce.Do(func() { close(qsStatsRelease) })
+			})
+			qsStatsClosed := make(chan struct{})
+			qsPhaseCfg := quicksilverConfig{Keys: 16, Reads: 16, Updates: 4, Workers: 2, ReadBatch: 1, Duration: 50 * time.Millisecond, Case: "compress4k"}.resolved()
+			qsFixture := newQuicksilverFixture(qsPhaseCfg)
+			qsBaseTime := time.Unix(1_700_000_000, 0)
+			var qsNowUnixNs atomic.Int64
+			qsNowUnixNs.Store(qsBaseTime.UnixNano())
+			qsFakeNow := func() time.Time {
+				return time.Unix(0, qsNowUnixNs.Load())
+			}
+			qsMock := &quicksilverStalledPhaseStatsMock{
+				onStats: func() map[string]string {
+					qsNowUnixNs.Store(qsBaseTime.Add(50 * time.Millisecond).UnixNano())
+					close(qsStatsEntered)
+					<-qsStatsRelease
+					return map[string]string{"phase": "stats"}
+				},
+				onClose: func() {
+					close(qsStatsClosed)
+				},
+			}
+			qsPhaseInst := &DBInstance{Name: "qs_stalled_stats", Wrapper: qsMock, fallbackCloseWaitBudget: 20 * time.Millisecond}
+			qsPhaseGuard := &benchGuard{deadline: qsBaseTime.Add(30 * time.Millisecond), maxWall: 30 * time.Millisecond, nowFn: qsFakeNow}
+			qsPhaseOwner := &processUsageDBOwner{instance: qsPhaseInst, guard: qsPhaseGuard}
+			var qsWriterStarted atomic.Bool
+			qsPhaseDone := make(chan error, 1)
+			go func() {
+				_, pErr := quicksilverReadPhaseWithInst(
+					qsPhaseInst,
+					qsMock,
+					qsPhaseCfg,
+					qsFixture,
+					3,
+					qsPhaseGuard,
+					func(context.Context) error {
+						qsWriterStarted.Store(true)
+						return nil
+					},
+					nil,
+				)
+				qsPhaseDone <- pErr
+			}()
+			select {
+			case <-qsStatsEntered:
+			case pErr := <-qsPhaseDone:
+				t.Fatalf("quicksilverReadPhaseWithInst returned before entering StatsBefore: %v", pErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for Quicksilver StatsBefore entry")
+			}
+			select {
+			case pErr := <-qsPhaseDone:
+				if pErr == nil || (!strings.Contains(pErr.Error(), "stats timed out") && !strings.Contains(pErr.Error(), "max-wall")) {
+					t.Fatalf("quicksilverReadPhaseWithInst err=%v, want stats timeout / max-wall", pErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("quicksilverReadPhaseWithInst hung past MaxWall on stalled StatsBefore")
+			}
+			if qsWriterStarted.Load() || qsMock.getCalls.Load() != 0 {
+				t.Fatalf("expected readers/writer not launched before StatsBefore completed (writerStarted=%v, getCalls=%d)", qsWriterStarted.Load(), qsMock.getCalls.Load())
+			}
+			if closeErr := qsPhaseOwner.closeBoundedForCleanupWithGuard(qsPhaseGuard); closeErr == nil {
+				t.Fatal("expected owner close to fail while fallback Quicksilver StatsBefore worker remained active")
+			}
+			select {
+			case <-qsStatsClosed:
+				t.Fatal("underlying DB closed while fallback Quicksilver StatsBefore worker was still running")
+			default:
+			}
+			qsStatsReleaseOnce.Do(func() { close(qsStatsRelease) })
+			select {
+			case <-qsStatsClosed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for background drain close after Quicksilver StatsBefore worker exited")
+			}
+
+			// 9. suiteTreeDBCacheStatsAndCleanup removes disposable dirs after a
+			// timed-out reopen closes cleanly, while honoring keepDir=true.
+			for _, keepSuiteDir := range []bool{false, true} {
+				suiteDir := filepath.Join(t.TempDir(), fmt.Sprintf("suite_stats_keep_%v", keepSuiteDir))
+				if err := os.MkdirAll(suiteDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				suiteOpenEntered := make(chan struct{})
+				suiteReleaseOpen := make(chan struct{})
+				suiteLateClose := make(chan struct{})
+				suiteWorkerExited := make(chan struct{})
+				var suiteReleaseOnce sync.Once
+				suiteExitFn := func() {
+					close(suiteWorkerExited)
+				}
+				testAfterOpenWorkerExitHook.Store(&suiteExitFn)
+				suiteBaseTime := time.Unix(1_700_000_100, 0)
+				var suiteNowUnixNs atomic.Int64
+				suiteNowUnixNs.Store(suiteBaseTime.UnixNano())
+				suiteFakeNow := func() time.Time {
+					return time.Unix(0, suiteNowUnixNs.Load())
+				}
+				suiteEngine := fmt.Sprintf("treedb_mock_suite_stats_%v_%d", keepSuiteDir, time.Now().UnixNano())
+				registerTempHiddenDB(t, suiteEngine, func(string) (kvstore.DB, error) {
+					suiteNowUnixNs.Store(suiteBaseTime.Add(50 * time.Millisecond).UnixNano())
+					close(suiteOpenEntered)
+					<-suiteReleaseOpen
+					return &stallingCloseBenchMock{
+						onClose: func() { close(suiteLateClose) },
+					}, nil
+				})
+				t.Cleanup(func() {
+					testAfterOpenWorkerExitHook.Store(nil)
+					suiteReleaseOnce.Do(func() { close(suiteReleaseOpen) })
+				})
+				suiteInst := &DBInstance{
+					Name:    suiteEngine,
+					Dir:     suiteDir,
+					Wrapper: &treedbadapter.DB{},
+				}
+				suiteStatsGuard := &benchGuard{deadline: suiteBaseTime.Add(30 * time.Millisecond), maxWall: 30 * time.Millisecond, nowFn: suiteFakeNow}
+				suiteDone := make(chan error, 1)
+				go func() {
+					_, sErr := suiteTreeDBCacheStatsAndCleanup([]*DBInstance{suiteInst}, suiteStatsGuard, keepSuiteDir)
+					suiteDone <- sErr
+				}()
+				<-suiteOpenEntered
+				select {
+				case sErr := <-suiteDone:
+					if sErr == nil || (!strings.Contains(sErr.Error(), "open timed out") && !strings.Contains(sErr.Error(), "max-wall")) {
+						t.Fatalf("suiteTreeDBCacheStatsAndCleanup(keep=%v) err=%v, want open timeout/max-wall", keepSuiteDir, sErr)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("suiteTreeDBCacheStatsAndCleanup(keep=%v) hung past MaxWall", keepSuiteDir)
+				}
+				if _, statErr := os.Stat(suiteDir); statErr != nil {
+					t.Fatalf("expected suiteDir retained while timed-out reopen remained in flight (keep=%v), statErr=%v", keepSuiteDir, statErr)
+				}
+				suiteReleaseOnce.Do(func() { close(suiteReleaseOpen) })
+				select {
+				case <-suiteLateClose:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for late close in suiteTreeDBCacheStatsAndCleanup(keep=%v)", keepSuiteDir)
+				}
+				select {
+				case <-suiteWorkerExited:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for late open worker exit in suiteTreeDBCacheStatsAndCleanup(keep=%v)", keepSuiteDir)
+				}
+				testAfterOpenWorkerExitHook.Store(nil)
+				_, statErr := os.Stat(suiteDir)
+				if keepSuiteDir {
+					if statErr != nil {
+						t.Fatalf("expected suiteDir retained when keepDir=true, statErr=%v", statErr)
+					}
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("expected suiteDir removed after safe late close when keepDir=false, statErr=%v", statErr)
+				}
+			}
 		})
 	})
+}
+
+func TestTreeDBBackendAdapterStatsWithTimeoutDelayedCompletionNoRace(t *testing.T) {
+	rawDB, err := NewTreeDBBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTreeDBBackend: %v", err)
+	}
+	adapter, ok := rawDB.(*treeDBBackendAdapter)
+	if !ok {
+		_ = rawDB.Close()
+		t.Fatalf("NewTreeDBBackend returned %T, want *treeDBBackendAdapter", rawDB)
+	}
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	workerExited := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseHook) })
+		_ = adapter.Close()
+	})
+	adapter.statsHook = func(db *treedbdb.DB) map[string]string {
+		close(hookEntered)
+		<-releaseHook
+		return db.Stats()
+	}
+	adapter.gate.afterBoundedExitHook = func() {
+		close(workerExited)
+	}
+	type statsRes struct {
+		stats map[string]string
+		err   error
+	}
+	done := make(chan statsRes, 1)
+	go func() {
+		st, sErr := adapter.StatsWithTimeout(20 * time.Millisecond)
+		done <- statsRes{stats: st, err: sErr}
+	}()
+	select {
+	case <-hookEntered:
+	case res := <-done:
+		t.Fatalf("StatsWithTimeout returned before entering statsHook: %+v", res)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for statsHook entry")
+	}
+	select {
+	case res := <-done:
+		if res.err == nil || !strings.Contains(res.err.Error(), "stats timed out") {
+			t.Fatalf("StatsWithTimeout=(%v, %v), want nil / stats timed out", res.stats, res.err)
+		}
+		if res.stats != nil {
+			t.Fatalf("expected nil stats on timeout, got %v", res.stats)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StatsWithTimeout deadline expiry")
+	}
+	releaseOnce.Do(func() { close(releaseHook) })
+	select {
+	case <-workerExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for delayed StatsWithTimeout worker to exit")
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("adapter.Close after delayed StatsWithTimeout completion: %v", err)
+	}
+}
+
+type quicksilverStalledPhaseStatsMock struct {
+	steadyBoundedCheckpointDB
+	getCalls atomic.Int64
+	onStats  func() map[string]string
+	onClose  func()
+}
+
+func (m *quicksilverStalledPhaseStatsMock) Get(key []byte) ([]byte, error) {
+	m.getCalls.Add(1)
+	return m.steadyBoundedCheckpointDB.Get(key)
+}
+
+func (m *quicksilverStalledPhaseStatsMock) Stats() map[string]string {
+	if m.onStats != nil {
+		return m.onStats()
+	}
+	return nil
+}
+
+func (m *quicksilverStalledPhaseStatsMock) Close() error {
+	if m.onClose != nil {
+		m.onClose()
+	}
+	return nil
+}
+
+type stallingCompactorMock struct {
+	steadyBoundedCheckpointDB
+	onCompact func(context.Context) error
+}
+
+func (m *stallingCompactorMock) CompactStorage(ctx context.Context) error {
+	if m.onCompact != nil {
+		return m.onCompact(ctx)
+	}
+	return nil
 }
 
 type stallingCheckpointStatsMock struct {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -358,11 +359,13 @@ func validateProcessUsageOutputPath(path string, cfg BenchConfig, dbName string)
 // Selected-mode ownership only. A failed original Close is never retried and
 // its directory is retained because release of the DB's resources is unproved.
 type processUsageDBOwner struct {
+	mu              sync.Mutex
 	instance        *DBInstance
 	guard           *benchGuard
 	closeAttempted  bool
 	closeOK         bool
 	removeAttempted bool
+	pendingDropDir  bool
 }
 
 type boundedCloser interface {
@@ -426,8 +429,18 @@ func (o *processUsageDBOwner) close() error {
 	return o.closeWithGuard(nil)
 }
 
+func (o *processUsageDBOwner) isCloseAttempted() bool {
+	if o == nil {
+		return true
+	}
+	o.mu.Lock()
+	attempted := o.closeAttempted
+	o.mu.Unlock()
+	return attempted
+}
+
 func (o *processUsageDBOwner) closeWithGuard(guard *benchGuard) error {
-	if o == nil || o.closeAttempted {
+	if o.isCloseAttempted() {
 		return nil
 	}
 	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
@@ -493,18 +506,31 @@ func (o *processUsageDBOwner) closeBoundedForCleanupWithGuard(guard *benchGuard)
 }
 
 func (o *processUsageDBOwner) closeWithMode(bounded bool, explicitBudget time.Duration, deadline time.Time, nowFn func() time.Time) error {
-	if o == nil || o.closeAttempted {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	if o.closeAttempted {
+		o.mu.Unlock()
 		return nil
 	}
 	o.closeAttempted = true
-	if o.instance == nil {
+	inst := o.instance
+	if inst == nil {
 		o.closeOK = true
+		o.mu.Unlock()
 		return nil
 	}
-	wrapper := o.instance.Wrapper
+	wrapper := inst.Wrapper
+	fallbackBudget := inst.fallbackCloseWaitBudget
+	instName := inst.Name
+	o.mu.Unlock()
+
 	if wrapper == nil {
-		_, _ = o.instance.waitFallbackWorkersForClose(0, false)
+		_, _ = inst.waitFallbackWorkersForClose(0, false)
+		o.mu.Lock()
 		o.closeOK = true
+		o.mu.Unlock()
 		return nil
 	}
 	var err error
@@ -519,18 +545,17 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool, explicitBudget time.Du
 		if explicitBudget > 0 && (explicitBudget < waitBudget || !deadline.IsZero()) {
 			waitBudget = explicitBudget
 		}
-		if o.instance.fallbackCloseWaitBudget > 0 {
-			waitBudget = o.instance.fallbackCloseWaitBudget
+		if fallbackBudget > 0 {
+			waitBudget = fallbackBudget
 		}
 		waitStart := nowFn()
-		waited, waitErr := o.instance.waitFallbackWorkersForClose(waitBudget, true)
+		waited, waitErr := inst.waitFallbackWorkersForClose(waitBudget, true)
 		if waitErr != nil {
-			inst := o.instance
 			go func() {
 				_, _ = inst.waitFallbackWorkersForClose(0, false)
 				_ = wrapper.Close()
 			}()
-			return fmt.Errorf("close %s: %w", o.instance.Name, waitErr)
+			return fmt.Errorf("close %s: %w", instName, waitErr)
 		}
 		rem := waitBudget
 		if !deadline.IsZero() {
@@ -544,15 +569,17 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool, explicitBudget time.Du
 				rem = time.Nanosecond
 			}
 		}
-		err = closeDBWrapperBounded(o.instance.Name, wrapper, rem)
+		err = closeDBWrapperBounded(instName, wrapper, rem)
 	} else {
-		_, _ = o.instance.waitFallbackWorkersForClose(0, false)
+		_, _ = inst.waitFallbackWorkersForClose(0, false)
 		err = wrapper.Close()
 	}
 	if err != nil {
-		return fmt.Errorf("close %s: %w", o.instance.Name, err)
+		return fmt.Errorf("close %s: %w", instName, err)
 	}
+	o.mu.Lock()
 	o.closeOK = true
+	o.mu.Unlock()
 	return nil
 }
 
@@ -564,45 +591,87 @@ func (o *processUsageDBOwner) closeForReopenWithGuard(guard *benchGuard) error {
 	if err := o.closeWithGuard(guard); err != nil {
 		return err
 	}
-	if o != nil && o.instance != nil {
-		o.instance.Wrapper = nil
+	if o != nil {
+		o.mu.Lock()
+		if o.instance != nil {
+			o.instance.Wrapper = nil
+		}
+		o.mu.Unlock()
 	}
 	return nil
+}
+
+func (o *processUsageDBOwner) beginPendingOpen() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.closeAttempted = true
+	o.closeOK = false
+	o.mu.Unlock()
 }
 
 func (o *processUsageDBOwner) adoptReopened(wrapper kvstore.DB) {
 	if o == nil {
 		return
 	}
+	o.mu.Lock()
 	if o.instance != nil {
 		o.instance.Wrapper = wrapper
 		o.instance.resetFallbackWorkersAfterReopen()
 	}
 	o.closeAttempted = false
 	o.closeOK = false
+	o.mu.Unlock()
 }
 
 func (o *processUsageDBOwner) beginSecondaryHandle() {
 	if o == nil {
 		return
 	}
+	o.mu.Lock()
+	o.closeAttempted = true
 	o.closeOK = false
+	o.mu.Unlock()
 }
 
 func (o *processUsageDBOwner) endSecondaryHandleClosedOK() {
 	if o == nil {
 		return
 	}
+	o.mu.Lock()
 	o.closeOK = true
+	var dir string
+	if o.pendingDropDir && !o.removeAttempted && o.instance != nil && o.instance.Dir != "" {
+		o.removeAttempted = true
+		dir = o.instance.Dir
+	}
+	o.mu.Unlock()
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
 }
 
 func (o *processUsageDBOwner) removeDir() error {
-	if !o.closeOK || o.removeAttempted {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	if o.instance == nil || o.instance.Dir == "" || o.removeAttempted {
+		o.mu.Unlock()
+		return nil
+	}
+	if !o.closeOK {
+		o.pendingDropDir = true
+		o.mu.Unlock()
 		return nil
 	}
 	o.removeAttempted = true
-	if err := os.RemoveAll(o.instance.Dir); err != nil {
-		return fmt.Errorf("remove %s directory: %w", o.instance.Name, err)
+	name := o.instance.Name
+	dir := o.instance.Dir
+	o.mu.Unlock()
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("remove %s directory: %w", name, err)
 	}
 	return nil
 }

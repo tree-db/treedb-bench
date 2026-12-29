@@ -189,6 +189,10 @@ func TestSettlePebbleBackgroundWorkAppliesDeadlineToAsyncFlush(t *testing.T) {
 func TestSettlePebbleBackgroundWorkAppliesDeadlineToBlockingAsyncFlushStartupAndCloseWaits(t *testing.T) {
 	startupEntered := make(chan struct{})
 	releaseStartup := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseStartup) })
+	})
 	var startupFinished atomic.Bool
 
 	wrapper := &PebbleWrapper{
@@ -200,11 +204,25 @@ func TestSettlePebbleBackgroundWorkAppliesDeadlineToBlockingAsyncFlushStartupAnd
 		},
 	}
 
-	err := wrapper.SettleBackgroundWork(10 * time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "flush timed out") {
-		t.Fatalf("expected blocking AsyncFlush startup to time out, got %v", err)
+	settleDone := make(chan error, 1)
+	go func() {
+		settleDone <- wrapper.SettleBackgroundWork(40 * time.Millisecond)
+	}()
+	select {
+	case <-startupEntered:
+	case err := <-settleDone:
+		t.Fatalf("SettleBackgroundWork returned before entering asyncFlushHook: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for asyncFlushHook entry")
 	}
-	<-startupEntered
+	select {
+	case err := <-settleDone:
+		if err == nil || !strings.Contains(err.Error(), "flush timed out") {
+			t.Fatalf("expected blocking AsyncFlush startup to time out, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SettleBackgroundWork timeout")
+	}
 
 	closeDone := make(chan error, 1)
 	go func() {
@@ -229,12 +247,22 @@ func TestSettlePebbleBackgroundWorkAppliesDeadlineToBlockingAsyncFlushStartupAnd
 	case <-time.After(10 * time.Millisecond):
 	}
 
-	close(releaseStartup)
-	if closeErr := <-closeDone; closeErr != nil {
-		t.Fatalf("Close after startup release failed: %v", closeErr)
+	releaseOnce.Do(func() { close(releaseStartup) })
+	select {
+	case closeErr := <-closeDone:
+		if closeErr != nil {
+			t.Fatalf("Close after startup release failed: %v", closeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close after startup release")
 	}
-	if secondErr := <-secondCloseDone; secondErr != nil {
-		t.Fatalf("concurrent Close after startup release failed: %v", secondErr)
+	select {
+	case secondErr := <-secondCloseDone:
+		if secondErr != nil {
+			t.Fatalf("concurrent Close after startup release failed: %v", secondErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for concurrent Close after startup release")
 	}
 	if !startupFinished.Load() {
 		t.Fatalf("Close returned before startup hook completed")
@@ -398,11 +426,25 @@ func TestPebbleCheckpointBoundsStalledMetricsSampleAndTracksOpUntilExit(t *testi
 		},
 	}
 
-	err := wrapper.CheckpointWithTimeout(15 * time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "metrics sample timed out") {
-		t.Fatalf("expected stalled Pebble metrics sample to time out, got %v", err)
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- wrapper.CheckpointWithTimeout(40 * time.Millisecond)
+	}()
+	select {
+	case <-sampleEntered:
+	case err := <-ckptDone:
+		t.Fatalf("CheckpointWithTimeout returned before entering metricsSampleHook: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for metricsSampleHook entry")
 	}
-	<-sampleEntered
+	select {
+	case err := <-ckptDone:
+		if err == nil || !strings.Contains(err.Error(), "metrics sample timed out") {
+			t.Fatalf("expected stalled Pebble metrics sample to time out, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CheckpointWithTimeout metrics timeout")
+	}
 
 	closeErr := wrapper.CloseWithTimeout(15 * time.Millisecond)
 	if closeErr == nil || !strings.Contains(closeErr.Error(), "pebble close timed out") {
@@ -413,8 +455,17 @@ func TestPebbleCheckpointBoundsStalledMetricsSampleAndTracksOpUntilExit(t *testi
 	}
 
 	releaseOnce.Do(func() { close(releaseSample) })
-	if syncErr := wrapper.Close(); syncErr != nil {
-		t.Fatalf("synchronous Close after releasing metrics sample worker failed: %v", syncErr)
+	syncCloseDone := make(chan error, 1)
+	go func() {
+		syncCloseDone <- wrapper.Close()
+	}()
+	select {
+	case syncErr := <-syncCloseDone:
+		if syncErr != nil {
+			t.Fatalf("synchronous Close after releasing metrics sample worker failed: %v", syncErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for synchronous Close after releasing metrics sample worker")
 	}
 	if !closed.Load() {
 		t.Fatalf("expected closeDBHook to finish once metrics sample worker exited")
@@ -429,15 +480,60 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 	releaseStartup := make(chan struct{})
 	var releaseOnce sync.Once
 	var (
+		fixtureMu       sync.Mutex
 		openedDir       string
 		capturedWrapper *PebbleWrapper
 	)
+
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+
+	key := fmt.Sprintf("mock_pebble_blocked_startup_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+		raw, err := NewPebble(dir)
+		if err != nil {
+			return nil, err
+		}
+		pw := raw.(*PebbleWrapper)
+		pw.closeWaitTimeout = 15 * time.Millisecond
+		pw.asyncFlushHook = func() (<-chan struct{}, error) {
+			close(startupEntered)
+			<-releaseStartup
+			return nil, nil
+		}
+		fixtureMu.Lock()
+		openedDir = dir
+		capturedWrapper = pw
+		fixtureMu.Unlock()
+		nowUnixNs.Store(baseTime.Add(480 * time.Millisecond).UnixNano())
+		return pw, nil
+	})
+
+	benchDone := make(chan struct{})
+	done := make(chan error, 1)
+	// Register cleanup after registerTempHiddenDB (LIFO) so blocking hooks are
+	// released and runBenchmark exits before reading fixture state or
+	// unregistering the hidden DB factory.
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(releaseStartup) })
-		if capturedWrapper != nil {
+		select {
+		case <-benchDone:
+		case <-time.After(2 * time.Second):
+			t.Errorf("timed out waiting for runBenchmark goroutine to exit during cleanup")
+			return
+		}
+		fixtureMu.Lock()
+		pw := capturedWrapper
+		dir := openedDir
+		fixtureMu.Unlock()
+		if pw != nil {
 			closeDone := make(chan error, 1)
 			go func() {
-				closeDone <- capturedWrapper.Close()
+				closeDone <- pw.Close()
 			}()
 			select {
 			case closeErr := <-closeDone:
@@ -450,40 +546,15 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 				return
 			}
 		}
-		if openedDir != "" {
-			if err := os.RemoveAll(openedDir); err != nil {
-				t.Errorf("RemoveAll(%s) after Pebble Close() failed: %v", openedDir, err)
+		if dir != "" {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Errorf("RemoveAll(%s) after Pebble Close() failed: %v", dir, err)
 			}
 		}
 	})
 
-	key := fmt.Sprintf("mock_pebble_blocked_startup_%d", time.Now().UnixNano())
-	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
-		openedDir = dir
-		raw, err := NewPebble(dir)
-		if err != nil {
-			return nil, err
-		}
-		pw := raw.(*PebbleWrapper)
-		capturedWrapper = pw
-		pw.closeWaitTimeout = 15 * time.Millisecond
-		pw.asyncFlushHook = func() (<-chan struct{}, error) {
-			close(startupEntered)
-			<-releaseStartup
-			return nil, nil
-		}
-		return pw, nil
-	})
-
-	var nowUnixNs atomic.Int64
-	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
-	nowUnixNs.Store(baseTime.UnixNano())
-	fakeNow := func() time.Time {
-		return time.Unix(0, nowUnixNs.Load())
-	}
-
-	done := make(chan error, 1)
 	go func() {
+		defer close(benchDone)
 		_, err := runBenchmark(BenchConfig{
 			Keys:      16,
 			ValueSize: 8,
@@ -491,7 +562,7 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 			DBsArg:    key,
 			TestsArg:  "batch_write_steady",
 			KeepDir:   false,
-			MaxWall:   20 * time.Millisecond,
+			MaxWall:   500 * time.Millisecond,
 			guardNow:  fakeNow,
 			SeedUsed:  1,
 		})
@@ -514,8 +585,11 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 		t.Fatalf("runBenchmark hung waiting for permanently blocked AsyncFlush startup")
 	}
 
+	fixtureMu.Lock()
+	dir := openedDir
+	fixtureMu.Unlock()
 	// Directory must be retained while Pebble's close was deferred due to in-flight startup.
-	if _, statErr := os.Stat(openedDir); statErr != nil {
+	if _, statErr := os.Stat(dir); statErr != nil {
 		t.Fatalf("expected Pebble directory retained while in-flight startup prevented Close, statErr=%v", statErr)
 	}
 }
@@ -526,43 +600,25 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 	releaseClose := make(chan struct{})
 	var releaseOnce sync.Once
 	var (
+		fixtureMu       sync.Mutex
 		openedDir       string
 		capturedWrapper *PebbleWrapper
 	)
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(releaseClose) })
-		if capturedWrapper != nil {
-			closeDone := make(chan error, 1)
-			go func() {
-				closeDone <- capturedWrapper.Close()
-			}()
-			select {
-			case closeErr := <-closeDone:
-				if closeErr != nil {
-					t.Errorf("deferred Pebble Close() failed: %v", closeErr)
-					return
-				}
-			case <-time.After(2 * time.Second):
-				t.Errorf("timed out waiting for deferred Pebble Close() to finish")
-				return
-			}
-		}
-		if openedDir != "" {
-			if err := os.RemoveAll(openedDir); err != nil {
-				t.Errorf("RemoveAll(%s) after Pebble Close() failed: %v", openedDir, err)
-			}
-		}
-	})
+
+	var nowUnixNs atomic.Int64
+	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
 
 	key := fmt.Sprintf("mock_pebble_blocked_close_%d", time.Now().UnixNano())
 	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
-		openedDir = dir
 		raw, err := NewPebble(dir)
 		if err != nil {
 			return nil, err
 		}
 		pw := raw.(*PebbleWrapper)
-		capturedWrapper = pw
 		pw.closeWaitTimeout = 15 * time.Millisecond
 		pw.asyncFlushHook = func() (<-chan struct{}, error) {
 			// Startup succeeds immediately, returning a flush completion channel that never closes.
@@ -576,18 +632,53 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 			}
 			return nil
 		}
+		fixtureMu.Lock()
+		openedDir = dir
+		capturedWrapper = pw
+		fixtureMu.Unlock()
+		nowUnixNs.Store(baseTime.Add(480 * time.Millisecond).UnixNano())
 		return pw, nil
 	})
 
-	var nowUnixNs atomic.Int64
-	baseTime := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
-	nowUnixNs.Store(baseTime.UnixNano())
-	fakeNow := func() time.Time {
-		return time.Unix(0, nowUnixNs.Load())
-	}
-
+	benchDone := make(chan struct{})
 	done := make(chan error, 1)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseClose) })
+		select {
+		case <-benchDone:
+		case <-time.After(2 * time.Second):
+			t.Errorf("timed out waiting for runBenchmark goroutine to exit during cleanup")
+			return
+		}
+		fixtureMu.Lock()
+		pw := capturedWrapper
+		dir := openedDir
+		fixtureMu.Unlock()
+		if pw != nil {
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- pw.Close()
+			}()
+			select {
+			case closeErr := <-closeDone:
+				if closeErr != nil {
+					t.Errorf("deferred Pebble Close() failed: %v", closeErr)
+					return
+				}
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for deferred Pebble Close() to finish")
+				return
+			}
+		}
+		if dir != "" {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Errorf("RemoveAll(%s) after Pebble Close() failed: %v", dir, err)
+			}
+		}
+	})
+
 	go func() {
+		defer close(benchDone)
 		_, err := runBenchmark(BenchConfig{
 			Keys:      16,
 			ValueSize: 8,
@@ -595,7 +686,7 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 			DBsArg:    key,
 			TestsArg:  "batch_write_steady",
 			KeepDir:   false,
-			MaxWall:   20 * time.Millisecond,
+			MaxWall:   500 * time.Millisecond,
 			guardNow:  fakeNow,
 			SeedUsed:  1,
 		})
@@ -618,7 +709,10 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 		t.Fatalf("runBenchmark hung waiting for blocked Pebble db.Close()")
 	}
 
-	if _, statErr := os.Stat(openedDir); statErr != nil {
+	fixtureMu.Lock()
+	dir := openedDir
+	fixtureMu.Unlock()
+	if _, statErr := os.Stat(dir); statErr != nil {
 		t.Fatalf("expected Pebble directory retained while underlying db.Close() is still in flight, statErr=%v", statErr)
 	}
 }
@@ -633,6 +727,7 @@ func TestPebbleTimedOutCheckpointSkipsUnstartedLateFlush(t *testing.T) {
 
 	hookEntered := make(chan struct{})
 	releaseStart := make(chan struct{})
+	workerExited := make(chan struct{})
 	var releaseOnce sync.Once
 	defer func() { releaseOnce.Do(func() { close(releaseStart) }) }()
 
@@ -641,6 +736,9 @@ func TestPebbleTimedOutCheckpointSkipsUnstartedLateFlush(t *testing.T) {
 		close(hookEntered)
 		<-releaseStart
 	}
+	p.afterFlushExitHook = func() {
+		close(workerExited)
+	}
 	p.asyncFlushHook = func() (<-chan struct{}, error) {
 		flushCalls.Add(1)
 		ch := make(chan struct{})
@@ -648,13 +746,31 @@ func TestPebbleTimedOutCheckpointSkipsUnstartedLateFlush(t *testing.T) {
 		return ch, nil
 	}
 
-	ckptErr := p.CheckpointWithTimeout(20 * time.Millisecond)
-	if ckptErr == nil || !strings.Contains(ckptErr.Error(), "flush timed out") {
-		t.Fatalf("CheckpointWithTimeout err=%v, want flush timeout", ckptErr)
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- p.CheckpointWithTimeout(40 * time.Millisecond)
+	}()
+	select {
+	case <-hookEntered:
+	case ckptErr := <-ckptDone:
+		t.Fatalf("CheckpointWithTimeout returned before entering beforeFlushStartHook: %v", ckptErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for beforeFlushStartHook entry")
 	}
-	<-hookEntered
+	select {
+	case ckptErr := <-ckptDone:
+		if ckptErr == nil || !strings.Contains(ckptErr.Error(), "flush timed out") {
+			t.Fatalf("CheckpointWithTimeout err=%v, want flush timeout", ckptErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CheckpointWithTimeout flush timeout")
+	}
 	releaseOnce.Do(func() { close(releaseStart) })
-	time.Sleep(15 * time.Millisecond)
+	select {
+	case <-workerExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled flush worker to exit")
+	}
 	if got := flushCalls.Load(); got != 0 {
 		t.Fatalf("expired CheckpointWithTimeout worker still started %d late flush(es), want 0", got)
 	}

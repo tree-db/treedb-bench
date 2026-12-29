@@ -446,17 +446,19 @@ func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
 	if w == nil || w.db == nil {
 		return kvstore.ErrUnsupported
 	}
-	if err := w.enterOp(); err != nil {
+	if err := w.enterGateOnly(); err != nil {
 		return kvstore.ErrUnsupported
 	}
-	defer w.leaveOp()
+	defer w.leaveGateOnly()
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
 	w.allowReads()
-	if _, err := w.sess.VacuumVLOG(); err != nil {
+	compactSess := w.db.NewSessionPerGoro()
+	defer func() { _ = compactSess.Close() }()
+	if _, err := compactSess.VacuumVLOG(); err != nil {
 		return err
 	}
 	if ctx != nil {
@@ -464,7 +466,7 @@ func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
 			return err
 		}
 	}
-	_, err := w.sess.VacuumKV()
+	_, err := compactSess.VacuumKV()
 	return err
 }
 

@@ -24,6 +24,7 @@ type treeDBBackendAdapter struct {
 	gate             adapterCloseGate
 	closeWaitTimeout time.Duration
 	closeHook        func(*treedbdb.DB, treedbdb.LeafPageLogCloser) error
+	statsHook        func(*treedbdb.DB) map[string]string
 }
 
 func NewTreeDBBackend(dir string) (kvstore.DB, error) {
@@ -312,24 +313,33 @@ func (d *treeDBBackendAdapter) StatsWithTimeout(timeout time.Duration) (map[stri
 	if d == nil {
 		return map[string]string{}, nil
 	}
-	var stats map[string]string
+	statsCh := make(chan map[string]string, 1)
 	err := d.gate.runBounded("treedb backend", "stats", timeout, treedbdb.ErrClosed, func() error {
 		d.mu.RLock()
 		db := d.db
+		closed := d.closed
+		statsHook := d.statsHook
 		d.mu.RUnlock()
-		if db == nil {
+		if db == nil || closed {
 			return treedbdb.ErrClosed
 		}
-		stats = db.Stats()
+		if statsHook != nil {
+			statsCh <- statsHook(db)
+			return nil
+		}
+		statsCh <- db.Stats()
 		return nil
 	})
-	if errors.Is(err, treedbdb.ErrClosed) {
-		d.mu.RLock()
-		cached := cloneStringMap(d.finalStats)
-		d.mu.RUnlock()
-		return cached, nil
+	if err != nil {
+		if errors.Is(err, treedbdb.ErrClosed) {
+			d.mu.RLock()
+			cached := cloneStringMap(d.finalStats)
+			d.mu.RUnlock()
+			return cached, nil
+		}
+		return nil, err
 	}
-	return stats, err
+	return <-statsCh, nil
 }
 func (d *treeDBBackendAdapter) Print() error {
 	return d.withDB(func(db *treedbdb.DB) error {
