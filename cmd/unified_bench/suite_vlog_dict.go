@@ -534,7 +534,7 @@ func isBestEffortDictPollExpiry(err error) bool {
 			}
 			return sawLeaf, true
 		}
-		if errors.Is(e, errBenchGuardMaxWall) || errors.Is(e, errStatsSampleNotStarted) {
+		if errors.Is(e, errBenchGuardMaxWall) || isStatsNotStartedError(e) || isStatsCompletedLateError(e) {
 			return true, true
 		}
 		return true, false

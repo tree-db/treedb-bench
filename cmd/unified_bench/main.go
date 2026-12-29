@@ -1932,8 +1932,9 @@ type boundedStatsProvider interface {
 }
 
 var (
-	errStatsSampleNotStarted = errors.New("stats deadline expired before sample started")
-	errStatsSampleTimedOut   = errors.New("stats sample timed out")
+	errStatsSampleNotStarted    = errors.New("stats deadline expired before sample started")
+	errStatsSampleCompletedLate = errors.New("stats sample completed after deadline")
+	errStatsSampleTimedOut      = errors.New("stats sample timed out")
 
 	testBeforeFallbackStatsStartHook atomic.Pointer[func()]
 	testAfterFallbackStatsExitHook   atomic.Pointer[func()]
@@ -1945,8 +1946,14 @@ func isStatsNotStartedError(err error) bool {
 		errors.Is(err, errBoundedOpCanceledBeforeStart))
 }
 
+func isStatsCompletedLateError(err error) bool {
+	return err != nil && (errors.Is(err, errStatsSampleCompletedLate) ||
+		errors.Is(err, treedbadapter.ErrStatsCompletedAfterDeadline) ||
+		errors.Is(err, errBoundedOpCompletedAfterDeadline))
+}
+
 func isStatsTimeoutError(err error) bool {
-	return err != nil && !isStatsNotStartedError(err) &&
+	return err != nil && !isStatsNotStartedError(err) && !isStatsCompletedLateError(err) &&
 		(errors.Is(err, errStatsSampleTimedOut) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "stats timed out"))
 }
 
@@ -1983,6 +1990,8 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 		if err != nil {
 			if isStatsNotStartedError(err) && !errors.Is(err, errStatsSampleNotStarted) {
 				err = fmt.Errorf("%w: %w", errStatsSampleNotStarted, err)
+			} else if isStatsCompletedLateError(err) && !errors.Is(err, errStatsSampleCompletedLate) {
+				err = fmt.Errorf("%w: %w", errStatsSampleCompletedLate, err)
 			} else if isStatsTimeoutError(err) && !errors.Is(err, errStatsSampleTimedOut) {
 				err = fmt.Errorf("%w: %w", errStatsSampleTimedOut, err)
 			}
@@ -2046,8 +2055,8 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 	}()
 	unwrapStatsSample := func(res fallbackStatsSample) (map[string]string, error) {
 		if !res.finishedAt.Before(deadline) {
-			timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
-			return nil, errors.Join(timeoutErr, guard.Checkpoint())
+			completedLateErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleCompletedLate, rem)
+			return nil, errors.Join(completedLateErr, guard.Checkpoint())
 		}
 		return res.stats, guard.Checkpoint()
 	}

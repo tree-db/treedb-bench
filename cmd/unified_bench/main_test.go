@@ -7751,7 +7751,42 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 		t.Fatalf("waitForDictPublish on stalled fallback Stats() = %v, want errStatsSampleTimedOut", err)
 	}
 
-	// 6. A genuine non-timeout sampling error must still propagate even if the
+	// 6. Completed-late results (both bounded ErrStatsCompletedAfterDeadline and
+	// fallback Stats() finishing at/after the deadline with worker tracking
+	// already released) end best-effort dictionary polling cleanly (nil), while
+	// mandatory callers observe errStatsSampleCompletedLate (not errStatsSampleTimedOut).
+	nowUnixNs.Store(baseTime.UnixNano())
+	boundedCompletedLateDB := &boundedStatsCallbackMock{
+		onStatsWithTimeout: func(d time.Duration) (map[string]string, error) {
+			nowUnixNs.Store(baseTime.Add(60 * time.Millisecond).UnixNano())
+			return nil, fmt.Errorf("%w: treedb stats timed out after %s", treedbadapter.ErrStatsCompletedAfterDeadline, d)
+		},
+	}
+	if err := waitForDictPublishWithInstAndClock(nil, boundedCompletedLateDB, 25*time.Millisecond, fakeNow); err != nil {
+		t.Fatalf("waitForDictPublish on bounded completed-late stats = %v, want nil", err)
+	}
+	nowUnixNs.Store(baseTime.UnixNano())
+	if _, mandatoryErr := sampleDBStatsWithGuard(nil, boundedCompletedLateDB, &benchGuard{deadline: baseTime.Add(25 * time.Millisecond), maxWall: 25 * time.Millisecond, nowFn: fakeNow}, false); !errors.Is(mandatoryErr, errStatsSampleCompletedLate) || errors.Is(mandatoryErr, errStatsSampleTimedOut) {
+		t.Fatalf("mandatory sampleDBStatsWithGuard on bounded completed-late = %v, want errStatsSampleCompletedLate without errStatsSampleTimedOut", mandatoryErr)
+	}
+
+	nowUnixNs.Store(baseTime.UnixNano())
+	fallbackCompletedLateInst := &DBInstance{Name: "treedb_completed_late_fallback"}
+	fallbackCompletedLateDB := &stallingCheckpointStatsMock{
+		onStats: func() map[string]string {
+			nowUnixNs.Store(baseTime.Add(60 * time.Millisecond).UnixNano())
+			return map[string]string{"treedb.cache.vlog_dict.last_applied_dict_id": "0"}
+		},
+	}
+	if err := waitForDictPublishWithInstAndClock(fallbackCompletedLateInst, fallbackCompletedLateDB, 25*time.Millisecond, fakeNow); err != nil {
+		t.Fatalf("waitForDictPublish on completed-late fallback Stats() = %v, want nil", err)
+	}
+	nowUnixNs.Store(baseTime.UnixNano())
+	if _, mandatoryErr := sampleDBStatsWithGuard(fallbackCompletedLateInst, fallbackCompletedLateDB, &benchGuard{deadline: baseTime.Add(25 * time.Millisecond), maxWall: 25 * time.Millisecond, nowFn: fakeNow}, true); !errors.Is(mandatoryErr, errStatsSampleCompletedLate) || errors.Is(mandatoryErr, errStatsSampleTimedOut) {
+		t.Fatalf("mandatory sampleDBStatsWithGuard on completed-late fallback = %v, want errStatsSampleCompletedLate without errStatsSampleTimedOut", mandatoryErr)
+	}
+
+	// 7. A genuine non-timeout sampling error must still propagate even if the
 	// sample completed after the local polling deadline.
 	nowUnixNs.Store(baseTime.UnixNano())
 	wantErr := errors.New("corrupt stats snapshot")

@@ -605,3 +605,51 @@ func TestAdapterBoundedWorkersCancelWhenUnstartedBeforeTimeout(t *testing.T) {
 		t.Fatalf("CloseHook calls=%d, want 1", got)
 	}
 }
+
+func TestAdapterStatsWithTimeoutDistinguishesCompletedLateFromInFlightTimeout(t *testing.T) {
+	base := time.Unix(1_700_000_900, 0)
+	var nowUnixNs atomic.Int64
+	nowUnixNs.Store(base.UnixNano())
+
+	lateAdapter := &DB{
+		NameStr: "TreeDB",
+		nowFn: func() time.Time {
+			return time.Unix(0, nowUnixNs.Load())
+		},
+		StatsHook: func(*treedb.DB) map[string]string {
+			nowUnixNs.Store(base.Add(500 * time.Millisecond).UnixNano())
+			return map[string]string{"ok": "1"}
+		},
+		CloseHook: func(*treedb.DB) error { return nil },
+	}
+	if _, err := lateAdapter.StatsWithTimeout(250 * time.Millisecond); !errors.Is(err, ErrStatsCompletedAfterDeadline) {
+		t.Fatalf("completed-late StatsWithTimeout err=%v, want ErrStatsCompletedAfterDeadline", err)
+	}
+	lateAdapter.closeMu.Lock()
+	inFlight := lateAdapter.inFlightCheckpoints
+	lateAdapter.closeMu.Unlock()
+	if inFlight != 0 {
+		t.Fatalf("inFlightCheckpoints=%d after completed-late stats return, want 0", inFlight)
+	}
+
+	releaseStalled := make(chan struct{})
+	stalledAdapter := &DB{
+		NameStr: "TreeDB",
+		StatsHook: func(*treedb.DB) map[string]string {
+			<-releaseStalled
+			return map[string]string{"ok": "1"}
+		},
+		CloseHook: func(*treedb.DB) error { return nil },
+	}
+	defer func() {
+		close(releaseStalled)
+		_ = stalledAdapter.Close()
+	}()
+	_, err := stalledAdapter.StatsWithTimeout(20 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "stats timed out") {
+		t.Fatalf("in-flight stalled StatsWithTimeout err=%v, want timeout", err)
+	}
+	if errors.Is(err, ErrStatsCompletedAfterDeadline) || errors.Is(err, ErrStatsCanceledBeforeStart) {
+		t.Fatalf("in-flight stalled StatsWithTimeout err=%v must not wrap completed-late or canceled-before-start", err)
+	}
+}

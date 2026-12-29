@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-var errBoundedOpCanceledBeforeStart = errors.New("bounded operation canceled before start")
+var (
+	errBoundedOpCanceledBeforeStart    = errors.New("bounded operation canceled before start")
+	errBoundedOpCompletedAfterDeadline = errors.New("bounded operation completed after deadline")
+)
 
 const (
 	adapterGateClosingBit   = uint64(1) << 63
@@ -292,6 +295,7 @@ func (g *adapterCloseGate) runBounded(
 ) error {
 	timeoutErr := fmt.Errorf("%s %s timed out after %s", label, opName, timeout)
 	notStartedErr := fmt.Errorf("%w: %s %s timed out after %s", errBoundedOpCanceledBeforeStart, label, opName, timeout)
+	completedLateErr := fmt.Errorf("%w: %s %s timed out after %s", errBoundedOpCompletedAfterDeadline, label, opName, timeout)
 	if timeout <= 0 {
 		return notStartedErr
 	}
@@ -358,7 +362,7 @@ func (g *adapterCloseGate) runBounded(
 			return res.err
 		}
 		if !res.finishedAt.Before(deadline) {
-			return timeoutErr
+			return completedLateErr
 		}
 		return nil
 	case <-timer.C:
@@ -374,9 +378,10 @@ func (g *adapterCloseGate) runBounded(
 			if res.err != nil {
 				return res.err
 			}
-			if res.finishedAt.Before(deadline) {
-				return nil
+			if !res.finishedAt.Before(deadline) {
+				return completedLateErr
 			}
+			return nil
 		default:
 		}
 		return timeoutErr

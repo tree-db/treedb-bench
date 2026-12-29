@@ -37,6 +37,14 @@ type DB struct {
 	CloseHook              func(*treedb.DB) error
 	StatsHook              func(*treedb.DB) map[string]string
 	QueuePendingHook       func(*treedb.DB) (bool, error)
+	nowFn                  func() time.Time
+}
+
+func (d *DB) now() time.Time {
+	if d != nil && d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
 }
 
 const (
@@ -525,6 +533,11 @@ func (d *DB) Stats() map[string]string { return d.DB.Stats() }
 // before admitting/starting an underlying Stats snapshot.
 var ErrStatsCanceledBeforeStart = errors.New("treedb stats canceled before start")
 
+// ErrStatsCompletedAfterDeadline indicates that a StatsWithTimeout call's
+// underlying Stats snapshot finished and released its tracked slot, but only
+// at or after the requested deadline.
+var ErrStatsCompletedAfterDeadline = errors.New("treedb stats completed after deadline")
+
 // StatsWithTimeout collects diagnostic stats within timeout while keeping the
 // worker tracked against Close/CloseWithTimeout until the underlying call exits.
 // Workers that have not started before timeout expires are canceled before
@@ -535,10 +548,11 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 	}
 	timeoutErr := fmt.Errorf("treedb stats timed out after %s", timeout)
 	notStartedErr := fmt.Errorf("%w: treedb stats timed out after %s", ErrStatsCanceledBeforeStart, timeout)
+	completedLateErr := fmt.Errorf("%w: treedb stats timed out after %s", ErrStatsCompletedAfterDeadline, timeout)
 	if timeout <= 0 {
 		return nil, notStartedErr
 	}
-	deadline := time.Now().Add(timeout)
+	deadline := d.now().Add(timeout)
 	timer := time.NewTimer(timeout)
 	defer func() {
 		if !timer.Stop() {
@@ -557,12 +571,12 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan statsResult, 1)
 	go func() {
-		if runState.Load() != 0 || !time.Now().Before(deadline) {
+		if runState.Load() != 0 || !d.now().Before(deadline) {
 			runState.CompareAndSwap(0, 2)
 			return
 		}
 		d.closeMu.Lock()
-		if runState.Load() != 0 || !time.Now().Before(deadline) {
+		if runState.Load() != 0 || !d.now().Before(deadline) {
 			runState.CompareAndSwap(0, 2)
 			d.closeMu.Unlock()
 			return
@@ -572,7 +586,7 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 			won := runState.CompareAndSwap(0, 1)
 			d.closeMu.Unlock()
 			if won {
-				resCh <- statsResult{finishedAt: time.Now(), err: treedb.ErrClosed}
+				resCh <- statsResult{finishedAt: d.now(), err: treedb.ErrClosed}
 			}
 			return
 		}
@@ -589,7 +603,7 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 				won := runState.CompareAndSwap(0, 1)
 				d.closeMu.Unlock()
 				if won {
-					resCh <- statsResult{finishedAt: time.Now(), err: treedb.ErrClosed}
+					resCh <- statsResult{finishedAt: d.now(), err: treedb.ErrClosed}
 				}
 				return
 			}
@@ -605,7 +619,7 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 			} else {
 				st = inner.Stats()
 			}
-			resCh <- statsResult{stats: st, finishedAt: time.Now()}
+			resCh <- statsResult{stats: st, finishedAt: d.now()}
 			return
 		}
 		if !runState.CompareAndSwap(0, 1) {
@@ -618,7 +632,12 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 		d.inFlightCheckpoints++
 		inner := d.DB
 		d.closeMu.Unlock()
-		defer d.endTrackedOp()
+		released := false
+		defer func() {
+			if !released {
+				d.endTrackedOp()
+			}
+		}()
 
 		var st map[string]string
 		if hook != nil {
@@ -626,7 +645,10 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 		} else {
 			st = inner.Stats()
 		}
-		resCh <- statsResult{stats: st, finishedAt: time.Now()}
+		finishedAt := d.now()
+		released = true
+		d.endTrackedOp()
+		resCh <- statsResult{stats: st, finishedAt: finishedAt}
 	}()
 
 	unwrapStatsRes := func(res statsResult) (map[string]string, error) {
@@ -637,7 +659,7 @@ func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) 
 			return nil, res.err
 		}
 		if !res.finishedAt.Before(deadline) {
-			return nil, timeoutErr
+			return nil, completedLateErr
 		}
 		return res.stats, nil
 	}

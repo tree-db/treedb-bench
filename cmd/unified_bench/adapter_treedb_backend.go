@@ -368,9 +368,10 @@ func (d *treeDBBackendAdapter) StatsWithTimeout(timeout time.Duration) (map[stri
 	if d == nil {
 		return map[string]string{}, nil
 	}
-	timeoutErr := fmt.Errorf("treedb backend stats timed out after %s", timeout)
+	notStartedErr := fmt.Errorf("%w: treedb backend stats timed out after %s", errBoundedOpCanceledBeforeStart, timeout)
+	completedLateErr := fmt.Errorf("%w: treedb backend stats timed out after %s", errBoundedOpCompletedAfterDeadline, timeout)
 	if timeout <= 0 {
-		return nil, timeoutErr
+		return nil, notStartedErr
 	}
 	deadline := time.Now().Add(timeout)
 	statsCh := make(chan map[string]string, 1)
@@ -392,7 +393,7 @@ func (d *treeDBBackendAdapter) StatsWithTimeout(timeout time.Duration) (map[stri
 	})
 	if err != nil {
 		if errors.Is(err, treedbdb.ErrClosed) {
-			return d.loadFinalStatsCloneBounded(deadline, timeoutErr)
+			return d.loadFinalStatsCloneBounded(deadline, completedLateErr)
 		}
 		return nil, err
 	}
