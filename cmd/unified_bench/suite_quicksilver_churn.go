@@ -113,7 +113,7 @@ func quicksilverChurn(db kvstore.DB, c quicksilverConfig, res *quicksilverResult
 		}
 		r.WriteSeconds = time.Since(writeStart).Seconds()
 		checkpointStart := time.Now()
-		if err := db.(checkpointer).Checkpoint(); err != nil {
+		if err := runDBCheckpointWithGuard(db.(checkpointer), guard); err != nil {
 			return err
 		}
 		r.CheckpointSeconds = time.Since(checkpointStart).Seconds()

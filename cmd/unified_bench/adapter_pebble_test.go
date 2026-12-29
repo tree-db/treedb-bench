@@ -330,11 +330,35 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 	startupEntered := make(chan struct{})
 	releaseStartup := make(chan struct{})
 	var releaseOnce sync.Once
+	var (
+		openedDir       string
+		capturedWrapper *PebbleWrapper
+	)
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(releaseStartup) })
+		if capturedWrapper != nil {
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- capturedWrapper.Close()
+			}()
+			select {
+			case closeErr := <-closeDone:
+				if closeErr != nil {
+					t.Errorf("deferred Pebble Close() failed: %v", closeErr)
+					return
+				}
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for deferred Pebble Close() to finish")
+				return
+			}
+		}
+		if openedDir != "" {
+			if err := os.RemoveAll(openedDir); err != nil {
+				t.Errorf("RemoveAll(%s) after Pebble Close() failed: %v", openedDir, err)
+			}
+		}
 	})
 
-	var openedDir string
 	key := fmt.Sprintf("mock_pebble_blocked_startup_%d", time.Now().UnixNano())
 	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
 		openedDir = dir
@@ -343,6 +367,7 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 			return nil, err
 		}
 		pw := raw.(*PebbleWrapper)
+		capturedWrapper = pw
 		pw.closeWaitTimeout = 15 * time.Millisecond
 		pw.asyncFlushHook = func() (<-chan struct{}, error) {
 			close(startupEntered)
@@ -395,21 +420,6 @@ func TestRunBenchmarkReturnsWhenPebbleAsyncFlushStartupStaysBlocked(t *testing.T
 	if _, statErr := os.Stat(openedDir); statErr != nil {
 		t.Fatalf("expected Pebble directory retained while in-flight startup prevented Close, statErr=%v", statErr)
 	}
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(releaseStartup) })
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			wrapperClosed := false
-			// Allow the deferred lateCloseDB.Close() to release locks before RemoveAll.
-			if err := os.RemoveAll(openedDir); err == nil {
-				wrapperClosed = true
-			}
-			if wrapperClosed {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	})
 }
 
 func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeout(t *testing.T) {
@@ -417,11 +427,35 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 	closeEntered := make(chan struct{})
 	releaseClose := make(chan struct{})
 	var releaseOnce sync.Once
+	var (
+		openedDir       string
+		capturedWrapper *PebbleWrapper
+	)
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(releaseClose) })
+		if capturedWrapper != nil {
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- capturedWrapper.Close()
+			}()
+			select {
+			case closeErr := <-closeDone:
+				if closeErr != nil {
+					t.Errorf("deferred Pebble Close() failed: %v", closeErr)
+					return
+				}
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for deferred Pebble Close() to finish")
+				return
+			}
+		}
+		if openedDir != "" {
+			if err := os.RemoveAll(openedDir); err != nil {
+				t.Errorf("RemoveAll(%s) after Pebble Close() failed: %v", openedDir, err)
+			}
+		}
 	})
 
-	var openedDir string
 	key := fmt.Sprintf("mock_pebble_blocked_close_%d", time.Now().UnixNano())
 	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
 		openedDir = dir
@@ -430,6 +464,7 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 			return nil, err
 		}
 		pw := raw.(*PebbleWrapper)
+		capturedWrapper = pw
 		pw.closeWaitTimeout = 15 * time.Millisecond
 		pw.asyncFlushHook = func() (<-chan struct{}, error) {
 			// Startup succeeds immediately, returning a flush completion channel that never closes.
@@ -488,14 +523,4 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 	if _, statErr := os.Stat(openedDir); statErr != nil {
 		t.Fatalf("expected Pebble directory retained while underlying db.Close() is still in flight, statErr=%v", statErr)
 	}
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(releaseClose) })
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if err := os.RemoveAll(openedDir); err == nil {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	})
 }

@@ -5593,3 +5593,161 @@ func TestBatchWriteSteadySettlesFlushOnlyCheckpointAndDictWarmupBeforeTimer(t *t
 		}
 	})
 }
+
+type failingCheckpointAdapter struct {
+	steadyCheckpointBatchDB
+	onCheckpoint func(timeout time.Duration, bounded bool) error
+}
+
+func (f *failingCheckpointAdapter) Name() string { return "TreeDB" }
+
+func (f *failingCheckpointAdapter) Checkpoint() error {
+	f.checkpointCalls++
+	if f.onCheckpoint != nil {
+		return f.onCheckpoint(0, false)
+	}
+	return nil
+}
+
+func (f *failingCheckpointAdapter) CheckpointWithTimeout(timeout time.Duration) error {
+	f.checkpointCalls++
+	if f.onCheckpoint != nil {
+		return f.onCheckpoint(timeout, true)
+	}
+	return nil
+}
+
+func TestRunDBCheckpointWithGuardPreservesJoinedErrorsAndHonorsRSSOnlyGuard(t *testing.T) {
+	t.Run("joins_checkpoint_and_guard_deadline_errors", func(t *testing.T) {
+		base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+		now := base
+		guard := newBenchGuard(BenchConfig{
+			MaxWall:  50 * time.Millisecond,
+			guardNow: func() time.Time { return now },
+		})
+		sentinelErr := errors.New("injected checkpoint failure")
+		cp := &failingCheckpointAdapter{
+			onCheckpoint: func(_ time.Duration, _ bool) error {
+				now = base.Add(100 * time.Millisecond)
+				return sentinelErr
+			},
+		}
+
+		err := runDBCheckpointWithGuard(cp, guard)
+		if !errors.Is(err, sentinelErr) || err == nil || !strings.Contains(err.Error(), "max-wall exceeded") {
+			t.Fatalf("runDBCheckpointWithGuard err=%v, want both %v and max-wall exceeded", err, sentinelErr)
+		}
+
+		now = base
+		guard2 := newBenchGuard(BenchConfig{
+			MaxWall:  50 * time.Millisecond,
+			guardNow: func() time.Time { return now },
+		})
+		cp2 := &failingCheckpointAdapter{
+			onCheckpoint: func(_ time.Duration, _ bool) error {
+				now = base.Add(100 * time.Millisecond)
+				return sentinelErr
+			},
+		}
+		_, settleErr := preSettleBeforeBatchWriteSteady(&DBInstance{Name: "treedb", Wrapper: cp2}, time.Second, guard2)
+		if !errors.Is(settleErr, sentinelErr) || settleErr == nil || !strings.Contains(settleErr.Error(), "max-wall exceeded") {
+			t.Fatalf("preSettleBeforeBatchWriteSteady err=%v, want both %v and max-wall exceeded", settleErr, sentinelErr)
+		}
+	})
+
+	t.Run("honors_rss_only_guard_pre_and_post_checkpoint", func(t *testing.T) {
+		var rssBytes uint64 = 32 * 1024 * 1024
+		guard := newBenchGuard(BenchConfig{MaxRSSMB: 64})
+		guard.rssFn = func() (uint64, bool, error) {
+			return rssBytes, true, nil
+		}
+		cp := &failingCheckpointAdapter{
+			onCheckpoint: func(_ time.Duration, bounded bool) error {
+				if bounded {
+					t.Fatalf("RSS-only guard without wall deadline should call synchronous Checkpoint(), got bounded")
+				}
+				// Cross the 64 MiB RSS cap during the checkpoint.
+				rssBytes = 96 * 1024 * 1024
+				return nil
+			},
+		}
+		err := runDBCheckpointWithGuard(cp, guard)
+		if err == nil || !strings.Contains(err.Error(), "max-rss-mb exceeded") {
+			t.Fatalf("post-checkpoint RSS-only guard err=%v, want max-rss-mb exceeded", err)
+		}
+		if cp.checkpointCalls != 1 {
+			t.Fatalf("checkpointCalls=%d, want 1", cp.checkpointCalls)
+		}
+
+		// Subsequent checkpoint when already over RSS cap must fail pre-checkpoint without invoking cp.Checkpoint().
+		err = runDBCheckpointWithGuard(cp, guard)
+		if err == nil || !strings.Contains(err.Error(), "max-rss-mb exceeded") {
+			t.Fatalf("pre-checkpoint RSS-only guard err=%v, want max-rss-mb exceeded", err)
+		}
+		if cp.checkpointCalls != 1 {
+			t.Fatalf("pre-checkpoint RSS guard failed to block Checkpoint(): calls=%d, want 1", cp.checkpointCalls)
+		}
+	})
+}
+
+type quicksilverBoundedTimeoutMockDB struct {
+	steadyCheckpointBatchDB
+	boundedTimeouts   []time.Duration
+	boundedCloseCalls int
+	syncCloseCalls    int
+	checkpointErr     error
+	boundedCloseErr   error
+}
+
+func (q *quicksilverBoundedTimeoutMockDB) CheckpointWithTimeout(timeout time.Duration) error {
+	q.boundedTimeouts = append(q.boundedTimeouts, timeout)
+	return q.checkpointErr
+}
+
+func (q *quicksilverBoundedTimeoutMockDB) Close() error {
+	q.syncCloseCalls++
+	return nil
+}
+
+func (q *quicksilverBoundedTimeoutMockDB) CloseWithTimeout(_ time.Duration) error {
+	q.boundedCloseCalls++
+	return q.boundedCloseErr
+}
+
+func TestQuicksilverInitialCheckpointHonorsGuardAndBoundedCleanupClose(t *testing.T) {
+	ckptErr := errors.New("quicksilver checkpoint timed out")
+	closeTimeoutErr := errors.New("quicksilver bounded close timed out")
+	mock := &quicksilverBoundedTimeoutMockDB{
+		checkpointErr:   ckptErr,
+		boundedCloseErr: closeTimeoutErr,
+	}
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	cfg := BenchConfig{
+		MaxWall:  500 * time.Millisecond,
+		guardNow: func() time.Time { return base },
+	}
+	qsCfg := quicksilverConfig{
+		Keys:        16,
+		Reads:       16,
+		Updates:     4,
+		Workers:     1,
+		ReadBatch:   1,
+		Duration:    10 * time.Millisecond,
+		Case:        "random4k",
+		ChurnRounds: 0,
+		Seed:        1,
+	}
+	_, err := runQuicksilverEngine(cfg, qsCfg, "pebble", func(string) (kvstore.DB, error) {
+		return mock, nil
+	}, t.TempDir())
+	if !errors.Is(err, ckptErr) || !errors.Is(err, closeTimeoutErr) {
+		t.Fatalf("runQuicksilverEngine err=%v, want joined %v and %v", err, ckptErr, closeTimeoutErr)
+	}
+	if len(mock.boundedTimeouts) != 1 || mock.boundedTimeouts[0] != 500*time.Millisecond {
+		t.Fatalf("boundedTimeouts=%v, want [500ms]", mock.boundedTimeouts)
+	}
+	if mock.boundedCloseCalls != 1 || mock.syncCloseCalls != 0 {
+		t.Fatalf("quicksilver failure cleanup close calls: bounded=%d sync=%d, want 1 and 0",
+			mock.boundedCloseCalls, mock.syncCloseCalls)
+	}
+}

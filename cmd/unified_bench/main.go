@@ -2513,6 +2513,7 @@ type benchGuard struct {
 
 	maxRSSMB    int
 	maxRSSBytes uint64
+	rssFn       func() (uint64, bool, error)
 }
 
 func (g *benchGuard) now() time.Time {
@@ -2549,7 +2550,11 @@ func (g *benchGuard) Checkpoint() error {
 		return fmt.Errorf("guard: max-wall exceeded (%s)", g.maxWall)
 	}
 	if g.maxRSSBytes > 0 {
-		rss, ok, err := currentRSSBytes()
+		rssFn := g.rssFn
+		if rssFn == nil {
+			rssFn = currentRSSBytes
+		}
+		rss, ok, err := rssFn()
 		if err != nil {
 			return fmt.Errorf("guard: rss: %w", err)
 		}
@@ -2758,29 +2763,27 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	if cp == nil {
 		return nil
 	}
-	if guard == nil || guard.deadline.IsZero() {
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
 		return cp.Checkpoint()
 	}
 	if err := guard.Checkpoint(); err != nil {
 		return err
 	}
 	var err error
-	if bcp, ok := cp.(boundedCheckpointer); ok {
-		remaining := guard.deadline.Sub(guard.now())
-		if remaining <= 0 {
-			remaining = time.Nanosecond
+	if !guard.deadline.IsZero() {
+		if bcp, ok := cp.(boundedCheckpointer); ok {
+			remaining := guard.deadline.Sub(guard.now())
+			if remaining <= 0 {
+				remaining = time.Nanosecond
+			}
+			err = bcp.CheckpointWithTimeout(remaining)
+		} else {
+			err = cp.Checkpoint()
 		}
-		err = bcp.CheckpointWithTimeout(remaining)
 	} else {
 		err = cp.Checkpoint()
 	}
-	if err != nil {
-		if guardErr := guard.Checkpoint(); guardErr != nil {
-			return guardErr
-		}
-		return err
-	}
-	return guard.Checkpoint()
+	return errors.Join(err, guard.Checkpoint())
 }
 
 // workerDB is called inside the worker goroutine. Engines with goroutine-local
@@ -9565,10 +9568,7 @@ func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, gu
 		if cp, ok := inst.Wrapper.(checkpointer); ok {
 			if bcp, ok := cp.(boundedCheckpointer); ok {
 				if err := bcp.CheckpointWithTimeout(rem); err != nil {
-					if guardErr := guard.Checkpoint(); guardErr != nil {
-						return false, guardErr
-					}
-					return false, err
+					return false, errors.Join(err, guard.Checkpoint())
 				}
 			} else if err := runDBCheckpointWithGuard(cp, guard); err != nil {
 				return false, err

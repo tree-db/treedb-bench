@@ -729,7 +729,7 @@ func quicksilverProfilePhase(cfg BenchConfig, name, engine string, fn func(func(
 	}
 	return p, err
 }
-func quicksilverCheckpoint(db kvstore.DB, cfg BenchConfig, engine, label string) (elapsed time.Duration, err error) {
+func quicksilverCheckpoint(db kvstore.DB, cfg BenchConfig, guard *benchGuard, engine, label string) (elapsed time.Duration, err error) {
 	hooks := profileHooksFromConfig(cfg)
 	// Concurrent readers and a writer may have their own CPU capture; checkpoint
 	// capture is a separate final boundary, never nested with a read CPU profile.
@@ -741,7 +741,7 @@ func quicksilverCheckpoint(db kvstore.DB, cfg BenchConfig, engine, label string)
 		return 0, err
 	}
 	t := time.Now()
-	err = db.(checkpointer).Checkpoint()
+	err = runDBCheckpointWithGuard(db.(checkpointer), guard)
 	elapsed = time.Since(t)
 	if f != nil {
 		hooks.stopCPUProfile()
@@ -827,7 +827,11 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	res.wrapper = db
 	defer func() {
 		if db != nil {
-			err = errors.Join(err, db.Close())
+			if bc, ok := db.(boundedCloser); ok {
+				err = errors.Join(err, bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout))
+			} else {
+				err = errors.Join(err, db.Close())
+			}
 		}
 	}()
 	if _, ok := db.(kvstore.Batcher); !ok {
@@ -880,7 +884,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			}
 			res.FixtureAnalysisSeconds = time.Since(t).Seconds()
 		}
-		elapsed, e = quicksilverCheckpoint(db, cfg, engine, "quicksilver_initial")
+		elapsed, e = quicksilverCheckpoint(db, cfg, guard, engine, "quicksilver_initial")
 		if e != nil {
 			return res, e
 		}
@@ -1006,7 +1010,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			// Four checkpoints at approximately quarter intervals (all four at defaults).
 			if (i+1)*4/batches > i*4/batches {
 				start = time.Now()
-				if e := wdb.(checkpointer).Checkpoint(); e != nil {
+				if e := runDBCheckpointWithGuard(wdb.(checkpointer), guard); e != nil {
 					return e
 				}
 				res.Checkpoints = append(res.Checkpoints, float64(time.Since(start))/float64(time.Millisecond))
@@ -1024,7 +1028,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	if res.UpdatedKeys != c.Updates {
 		return res, fmt.Errorf("quicksilver: incomplete updates %d/%d", res.UpdatedKeys, c.Updates)
 	}
-	elapsed, e = quicksilverCheckpoint(db, cfg, engine, "quicksilver_final")
+	elapsed, e = quicksilverCheckpoint(db, cfg, guard, engine, "quicksilver_final")
 	if e != nil {
 		return res, e
 	}
