@@ -133,12 +133,14 @@ func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
 	var busy atomic.Bool
 	busy.Store(true)
 	var slept []time.Duration
+	samples := 0
 	err := waitForPebbleIdleWithHooks(
 		5*time.Second,
 		time.Hour, // fallback poll never fires if notify wakes select
 		pebbleIdleConfirmRecheckDelay,
 		notify,
 		func() (int64, int64) {
+			samples++
 			if busy.Load() {
 				return 0, 1
 			}
@@ -155,8 +157,56 @@ func TestWaitForPebbleIdleWithNotifyWakesPromptlyOnEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("waitForPebbleIdleWithHooks: %v", err)
 	}
-	if len(slept) != 1 || slept[0] != pebbleIdleConfirmRecheckDelay {
-		t.Fatalf("slept = %v, want single idle confirm delay [%s]", slept, pebbleIdleConfirmRecheckDelay)
+	if samples != 3 {
+		t.Fatalf("samples = %d, want 3 (1 busy + 2 consecutive idle samples)", samples)
+	}
+	if len(slept) != 0 {
+		t.Fatalf("slept = %v, want 0 fixed confirmation sleeps charged after busy-to-idle transition", slept)
+	}
+
+	// Busy-to-idle transition with remaining budget shorter than
+	// pebbleIdleConfirmRecheckDelay (100us) must still take the second idle
+	// confirmation sample immediately instead of sleeping away the budget.
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	deadline := base.Add(10 * time.Millisecond)
+	now := base.Add(9950 * time.Microsecond) // 50us < 100us remaining
+	busy.Store(true)
+	shortBudgetSamples := 0
+	var shortBudgetSleeps []time.Duration
+	notifyShort := make(chan struct{}, 1)
+	err = waitForPebbleIdleUntilDeadlineWithClock(
+		deadline,
+		10*time.Millisecond,
+		time.Millisecond,
+		pebbleIdleConfirmRecheckDelay,
+		notifyShort,
+		func() (int64, int64) {
+			shortBudgetSamples++
+			if busy.Load() {
+				return 1, 0
+			}
+			return 0, 0
+		},
+		func(d time.Duration) {
+			shortBudgetSleeps = append(shortBudgetSleeps, d)
+			now = now.Add(d)
+		},
+		func() {
+			busy.Store(false)
+			notifyShort <- struct{}{}
+		},
+		func() time.Time {
+			return now
+		},
+	)
+	if err != nil {
+		t.Fatalf("busy-to-idle with <100us remaining failed: %v", err)
+	}
+	if shortBudgetSamples != 3 {
+		t.Fatalf("shortBudgetSamples = %d, want 3 (1 busy + 2 idle)", shortBudgetSamples)
+	}
+	if len(shortBudgetSleeps) != 0 {
+		t.Fatalf("shortBudgetSleeps = %v, want 0", shortBudgetSleeps)
 	}
 }
 

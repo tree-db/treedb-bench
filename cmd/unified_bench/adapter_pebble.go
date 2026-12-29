@@ -827,8 +827,8 @@ func waitForPebbleIdleUntilDeadlineErrWithClock(
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	_ = idleConfirmDelay
 	idleStreak := 0
-	sawBusy := false
 	var lastFlushes, lastCompactions int64
 	for {
 		if !nowFn().Before(deadline) {
@@ -850,31 +850,20 @@ func waitForPebbleIdleUntilDeadlineErrWithClock(
 			if idleStreak >= 2 {
 				return nil
 			}
-			// On the already-idle path (no in-progress flush or compaction seen),
 			// Pebble's flush/compact completion path schedules any follow-up work
 			// synchronously under DB.mu before clearing flushing/compactingCount.
-			// Yield once and re-sample immediately without charging a fixed 100us
-			// confirmation sleep inside timed checkpoints.
-			if !sawBusy {
-				runtime.Gosched()
-				continue
-			}
-		} else {
-			sawBusy = true
-			idleStreak = 0
-			if !now.Before(deadline) {
-				return fmt.Errorf("pebble checkpoint wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
-					timeout, lastFlushes, lastCompactions, idleStreak)
-			}
+			// Yield once and re-sample immediately—both on the already-idle path
+			// and after busy background work drains—without charging a fixed sleep
+			// or consuming a short remaining budget before the second sample.
+			runtime.Gosched()
+			continue
+		}
+		idleStreak = 0
+		if !now.Before(deadline) {
+			return fmt.Errorf("pebble checkpoint wait timed out after %s with flushes_in_progress=%d compactions_in_progress=%d (idle_streak=%d)",
+				timeout, lastFlushes, lastCompactions, idleStreak)
 		}
 		waitFor := busyPollInterval
-		if idleStreak > 0 {
-			// Yield once after busy background work drains so any follow-up
-			// goroutine woken by FlushEnd or CompactionEnd can run before the
-			// short confirmation recheck.
-			runtime.Gosched()
-			waitFor = idleConfirmDelay
-		}
 		remaining := deadline.Sub(now)
 		if remaining < waitFor {
 			waitFor = remaining
@@ -882,7 +871,7 @@ func waitForPebbleIdleUntilDeadlineErrWithClock(
 		if waitFor <= 0 {
 			continue
 		}
-		if notify == nil || idleStreak > 0 {
+		if notify == nil {
 			sleepFn(waitFor)
 			continue
 		}
