@@ -22,6 +22,14 @@ import (
 
 func init() { RegisterDB("rocksdb", NewRocksDB) }
 
+var (
+	_ checkpointer                 = (*RocksDBWrapper)(nil)
+	_ boundedCheckpointer          = (*RocksDBWrapper)(nil)
+	_ backgroundWorkSettler        = (*RocksDBWrapper)(nil)
+	_ checkpointSettlementReporter = (*RocksDBWrapper)(nil)
+	_ boundedCloser                = (*RocksDBWrapper)(nil)
+)
+
 // The C API copies writes and allocates reads; Go callers receive owned bytes.
 type RocksDBWrapper struct {
 	db   *C.rocksdb_t
@@ -198,6 +206,45 @@ func (r *RocksDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	return r.gate.runBounded("rocksdb", "checkpoint", timeout, kvstore.ErrUnsupported, r.closeUnderlying, r.runCheckpointUnchecked)
 }
 
+// CheckpointSettlesBackgroundWork reports false because RocksDB's Checkpoint()
+// only waits for a memtable flush, not pending or running background compactions.
+func (r *RocksDBWrapper) CheckpointSettlesBackgroundWork() bool {
+	return false
+}
+
+func (r *RocksDBWrapper) readPropertyUnchecked(key string) (string, bool) {
+	name := C.CString(key)
+	p := C.rocksdb_property_value(r.db, name)
+	C.free(unsafe.Pointer(name))
+	if p == nil {
+		return "", false
+	}
+	val := C.GoString(p)
+	C.rocksdb_free(unsafe.Pointer(p))
+	return val, true
+}
+
+// SettleBackgroundWork flushes pending memtables and waits in place for active
+// and queued RocksDB flushes and compactions to drain within timeout.
+func (r *RocksDBWrapper) SettleBackgroundWork(timeout time.Duration) error {
+	if r == nil {
+		return nil
+	}
+	if r.db == nil {
+		return kvstore.ErrUnsupported
+	}
+	timeout = checkpointSettleTimeoutOrDefault(timeout)
+	cancelCh := make(chan struct{})
+	defer close(cancelCh)
+	return r.gate.runBounded("rocksdb", "settle", timeout, kvstore.ErrUnsupported, r.closeUnderlying, func() error {
+		deadline := time.Now().Add(timeout)
+		if err := r.runCheckpointUnchecked(); err != nil {
+			return err
+		}
+		return waitForRocksDBIdleUntilDeadline(deadline, timeout, cancelCh, r.readPropertyUnchecked, time.Now)
+	})
+}
+
 func (r *RocksDBWrapper) Stats() map[string]string {
 	m := map[string]string{"rocksdb.version": r.Name(), "rocksdb.compression": "snappy", "rocksdb.bloom_bits_per_key": "10", "rocksdb.write_buffer_bytes": strconv.Itoa(64 << 20), "rocksdb.block_cache_capacity_bytes": strconv.Itoa(64 << 20), "rocksdb.sync_writes": "true", "rocksdb.verify_checksums": "true"}
 	if r == nil || r.db == nil {
@@ -228,13 +275,19 @@ type rocksDBSnapshot struct {
 
 func (s *rocksDBSnapshot) closeUnderlying() error {
 	if s.ro != nil {
-		C.rocksdb_readoptions_destroy(s.ro)
-		if s.owner != nil && s.owner.db != nil {
-			C.rocksdb_release_snapshot(s.owner.db, s.snapshot)
+		ro := s.ro
+		snap := s.snapshot
+		s.ro = nil
+		s.snapshot = nil
+		C.rocksdb_readoptions_destroy(ro)
+		if s.owner != nil && s.owner.db != nil && snap != nil {
+			C.rocksdb_release_snapshot(s.owner.db, snap)
 		}
 	}
 	if s.owner != nil {
-		s.owner.leaveOp()
+		owner := s.owner
+		s.owner = nil
+		owner.leaveOp()
 	}
 	return nil
 }
@@ -250,13 +303,16 @@ func (r *RocksDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
 }
 func (s *rocksDBSnapshot) Get(key []byte) ([]byte, error) { return s.GetAppend(key, nil) }
 func (s *rocksDBSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
-	if s == nil || s.owner == nil || s.ro == nil {
+	if s == nil {
 		return nil, kvstore.ErrUnsupported
 	}
 	if err := s.gate.enter(kvstore.ErrUnsupported); err != nil {
 		return nil, err
 	}
 	defer s.gate.leave(s.closeUnderlying)
+	if s.owner == nil || s.ro == nil {
+		return nil, kvstore.ErrUnsupported
+	}
 	// s holds an active owner op lease until Close() drains s.gate.
 	return s.owner.getAppendUnchecked(s.ro, key, dst)
 }
@@ -264,7 +320,13 @@ func (s *rocksDBSnapshot) Close() error {
 	if s == nil {
 		return nil
 	}
-	return s.gate.closeSync(s.closeUnderlying)
+	runNow, fastLocked, prevErr := s.gate.beginCloseSyncInline()
+	if !runNow {
+		return prevErr
+	}
+	err := s.closeUnderlying()
+	s.gate.finishCloseSyncInline(err, fastLocked)
+	return err
 }
 
 type rocksDBBatch struct {

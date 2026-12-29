@@ -9668,6 +9668,9 @@ func preSettleBeforeBatchWriteSteady(inst *DBInstance, timeout time.Duration, gu
 	settleTimeout := checkpointSettleTimeoutWithGuard(timeout, guard)
 	if settler, ok := inst.Wrapper.(backgroundWorkSettler); ok {
 		if err := settler.SettleBackgroundWork(settleTimeout); err != nil {
+			return false, errors.Join(err, guard.Checkpoint())
+		}
+		if err := guard.Checkpoint(); err != nil {
 			return false, err
 		}
 		return true, nil

@@ -6236,3 +6236,142 @@ func TestMaxWallGuardedCheckpointsSupportBadgerPeriodicSteadyAndQuicksilver(t *t
 		}
 	})
 }
+
+func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
+	closeInline := func(g *adapterCloseGate, fn func() error) error {
+		runNow, fastLocked, prevErr := g.beginCloseSyncInline()
+		if !runNow {
+			return prevErr
+		}
+		var err error
+		if fn != nil {
+			err = fn()
+		}
+		g.finishCloseSyncInline(err, fastLocked)
+		return err
+	}
+
+	t.Run("uncontended_closeSyncInline_runs_inline_zero_alloc_and_once", func(t *testing.T) {
+		closedErr := errors.New("closed")
+		gPrealloc := &adapterCloseGate{}
+		calls := 0
+		allocs := testing.AllocsPerRun(100, func() {
+			*gPrealloc = adapterCloseGate{}
+			runNow, fastLocked, prevErr := gPrealloc.beginCloseSyncInline()
+			if !runNow || prevErr != nil {
+				t.Fatalf("beginCloseSyncInline=(%v, %v)", runNow, prevErr)
+			}
+			calls++
+			gPrealloc.finishCloseSyncInline(nil, fastLocked)
+		})
+		if allocs != 0 {
+			t.Fatalf("uncontended inline close allocs=%v, want 0", allocs)
+		}
+		if calls != 101 {
+			t.Fatalf("calls=%d, want 101", calls)
+		}
+
+		var g adapterCloseGate
+		var closeCalls atomic.Int32
+		wantErr := errors.New("release err")
+		if err := closeInline(&g, func() error {
+			closeCalls.Add(1)
+			return wantErr
+		}); !errors.Is(err, wantErr) {
+			t.Fatalf("first closeInline err=%v, want %v", err, wantErr)
+		}
+		if err := closeInline(&g, func() error {
+			closeCalls.Add(1)
+			return nil
+		}); !errors.Is(err, wantErr) {
+			t.Fatalf("second closeInline err=%v, want %v", err, wantErr)
+		}
+		if got := closeCalls.Load(); got != 1 {
+			t.Fatalf("closeUnderlying ran %d times, want 1", got)
+		}
+		if err := g.enter(closedErr); !errors.Is(err, closedErr) {
+			t.Fatalf("enter after closeInline err=%v, want %v", err, closedErr)
+		}
+	})
+
+	t.Run("contended_closeSyncInline_waits_for_active_reader_and_runs_once", func(t *testing.T) {
+		closedErr := errors.New("closed")
+		var g adapterCloseGate
+		var closeCalls atomic.Int32
+		closeFn := func() error {
+			closeCalls.Add(1)
+			return nil
+		}
+		if err := g.enter(closedErr); err != nil {
+			t.Fatalf("enter: %v", err)
+		}
+		closeDone := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				closeDone <- closeInline(&g, closeFn)
+			}()
+		}
+		select {
+		case err := <-closeDone:
+			t.Fatalf("closeInline completed while reader still held gate: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		if got := closeCalls.Load(); got != 0 {
+			t.Fatalf("closeUnderlying ran %d times before reader left gate", got)
+		}
+
+		g.leave(closeFn)
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("contended closeInline err=%v, want nil", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for contended closeInline")
+			}
+		}
+		if got := closeCalls.Load(); got != 1 {
+			t.Fatalf("closeUnderlying ran %d times, want 1", got)
+		}
+	})
+
+	t.Run("waitForRocksDBIdleUntilDeadline_waits_two_idle_samples_and_times_out", func(t *testing.T) {
+		var sample atomic.Int32
+		start := time.Now()
+		err := waitForRocksDBIdleUntilDeadline(
+			start.Add(time.Second),
+			time.Second,
+			nil,
+			func(key string) (string, bool) {
+				if key == "rocksdb.num-running-compactions" && sample.Add(1) <= 2 {
+					return "1", true
+				}
+				return "0", true
+			},
+			time.Now,
+		)
+		if err != nil {
+			t.Fatalf("waitForRocksDBIdleUntilDeadline expected idle success, got %v", err)
+		}
+		if got := sample.Load(); got < 4 {
+			t.Fatalf("compaction property sampled %d times, want >= 4 (2 busy + 2 consecutive idle)", got)
+		}
+
+		err = waitForRocksDBIdleUntilDeadline(
+			time.Now().Add(20*time.Millisecond),
+			20*time.Millisecond,
+			nil,
+			func(key string) (string, bool) {
+				if key == "rocksdb.compaction-pending" {
+					return "1", true
+				}
+				return "0", true
+			},
+			time.Now,
+		)
+		if err == nil || !strings.Contains(err.Error(), "rocksdb settle timed out") {
+			t.Fatalf("expected rocksdb settle timeout when compaction stays pending, got %v", err)
+		}
+	})
+}

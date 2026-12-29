@@ -21,6 +21,7 @@ type adapterCloseGate struct {
 	opState          atomic.Uint64
 	closeMu          sync.Mutex
 	closeDoneCh      chan struct{}
+	inlineWaitCh     chan struct{}
 	underlyingRan    bool
 	finalCloseErr    error
 	timedOutCloseErr error
@@ -48,6 +49,13 @@ func (g *adapterCloseGate) leave(closeUnderlying func() error) {
 func (g *adapterCloseGate) tryStartUnderlyingClose(closeUnderlying func() error) {
 	var run func()
 	g.closeMu.Lock()
+	if g.inlineWaitCh != nil {
+		waitCh := g.inlineWaitCh
+		g.inlineWaitCh = nil
+		g.closeMu.Unlock()
+		close(waitCh)
+		return
+	}
 	if !g.underlyingRan && g.closeDoneCh != nil {
 		g.underlyingRan = true
 		doneCh := g.closeDoneCh
@@ -116,6 +124,76 @@ func (g *adapterCloseGate) closeSync(closeUnderlying func() error) error {
 	err := g.finalCloseErr
 	g.closeMu.Unlock()
 	return err
+}
+
+var closedAdapterGateCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+// beginCloseSyncInline seals the gate for synchronous inline teardown without
+// allocating a closure, channel, or goroutine when no operations are active.
+// When runNow is true, the caller MUST run its teardown inline and then call
+// finishCloseSyncInline(err, fastLocked). Do not combine with closeWithTimeout
+// on the same gate.
+func (g *adapterCloseGate) beginCloseSyncInline() (runNow bool, fastLocked bool, prevErr error) {
+	g.closeMu.Lock()
+	if g.closeDoneCh != nil {
+		doneCh := g.closeDoneCh
+		g.closeMu.Unlock()
+		<-doneCh
+		g.closeMu.Lock()
+		err := g.finalCloseErr
+		g.closeMu.Unlock()
+		return false, false, err
+	}
+
+	drained := false
+	for {
+		cur := g.opState.Load()
+		if cur&adapterGateClosingBit != 0 {
+			drained = (cur == adapterGateClosingBit)
+			break
+		}
+		if g.opState.CompareAndSwap(cur, cur|adapterGateClosingBit) {
+			drained = (cur == 0)
+			break
+		}
+	}
+
+	g.underlyingRan = true
+	if drained {
+		return true, true, nil
+	}
+
+	doneCh := make(chan struct{})
+	waitCh := make(chan struct{})
+	g.closeDoneCh = doneCh
+	g.inlineWaitCh = waitCh
+	if g.opState.Load() == adapterGateClosingBit {
+		g.inlineWaitCh = nil
+		close(waitCh)
+	}
+	g.closeMu.Unlock()
+	<-waitCh
+	return true, false, nil
+}
+
+func (g *adapterCloseGate) finishCloseSyncInline(err error, fastLocked bool) {
+	if fastLocked {
+		g.finalCloseErr = err
+		g.closeDoneCh = closedAdapterGateCh
+		g.closeMu.Unlock()
+		return
+	}
+	g.closeMu.Lock()
+	g.finalCloseErr = err
+	doneCh := g.closeDoneCh
+	g.closeMu.Unlock()
+	if doneCh != nil {
+		close(doneCh)
+	}
 }
 
 func (g *adapterCloseGate) closeWithTimeout(label string, timeout time.Duration, closeUnderlying func() error) error {

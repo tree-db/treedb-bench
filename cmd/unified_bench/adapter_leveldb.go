@@ -181,6 +181,7 @@ type LevelDBWrapper struct {
 	stateCond       *sync.Cond
 	reopenSem       chan struct{}
 	closingCh       chan struct{}
+	reopenAbortCh   chan struct{}
 	activeOps       int
 	activeHandles   int
 	drainingHandles bool
@@ -509,29 +510,75 @@ func (l *LevelDBWrapper) getClosingCh() chan struct{} {
 	return ch
 }
 
-func (l *LevelDBWrapper) acquireReopenSemForCheckpoint(deadline time.Time, hasDeadline bool) (acquired bool, closed bool) {
+func (l *LevelDBWrapper) signalReopenAbortLocked() {
+	if l.reopenAbortCh == nil {
+		l.reopenAbortCh = make(chan struct{})
+	}
+	select {
+	case <-l.reopenAbortCh:
+	default:
+		close(l.reopenAbortCh)
+	}
+}
+
+func (l *LevelDBWrapper) getReopenAbortCh() chan struct{} {
+	l.stateMu.Lock()
+	if l.reopenAbortCh == nil {
+		l.reopenAbortCh = make(chan struct{})
+		if l.closeFailed || l.reopenTimedOut || l.reopenErr != nil {
+			close(l.reopenAbortCh)
+		}
+	}
+	ch := l.reopenAbortCh
+	l.stateMu.Unlock()
+	return ch
+}
+
+func (l *LevelDBWrapper) terminalCheckpointAbortErr() error {
+	l.stateMu.Lock()
+	defer l.stateMu.Unlock()
+	if l.closeFailed {
+		return l.closeErr
+	}
+	if l.reopenTimedOut {
+		return l.reopenTimeoutErr
+	}
+	if !l.closing && l.reopenErr != nil {
+		return l.reopenErr
+	}
+	return leveldb.ErrClosed
+}
+
+func (l *LevelDBWrapper) acquireReopenSemForCheckpoint(deadline time.Time, hasDeadline bool) (acquired bool, abortErr error) {
 	sem := l.getReopenSem()
 	closingCh := l.getClosingCh()
+	abortCh := l.getReopenAbortCh()
 	select {
 	case <-closingCh:
-		return false, true
+		return false, l.terminalCheckpointAbortErr()
+	case <-abortCh:
+		return false, l.terminalCheckpointAbortErr()
 	default:
 	}
 	if !hasDeadline {
 		select {
 		case <-closingCh:
-			return false, true
+			return false, l.terminalCheckpointAbortErr()
+		case <-abortCh:
+			return false, l.terminalCheckpointAbortErr()
 		case sem <- struct{}{}:
-			return true, false
+			return true, nil
 		}
 	}
 	rem := time.Until(deadline)
 	if rem <= 0 {
 		select {
 		case <-closingCh:
-			return false, true
+			return false, l.terminalCheckpointAbortErr()
+		case <-abortCh:
+			return false, l.terminalCheckpointAbortErr()
 		default:
-			return false, false
+			return false, nil
 		}
 	}
 	timer := time.NewTimer(rem)
@@ -545,15 +592,19 @@ func (l *LevelDBWrapper) acquireReopenSemForCheckpoint(deadline time.Time, hasDe
 	}()
 	select {
 	case <-closingCh:
-		return false, true
+		return false, l.terminalCheckpointAbortErr()
+	case <-abortCh:
+		return false, l.terminalCheckpointAbortErr()
 	case sem <- struct{}{}:
-		return true, false
+		return true, nil
 	case <-timer.C:
 		select {
 		case <-closingCh:
-			return false, true
+			return false, l.terminalCheckpointAbortErr()
+		case <-abortCh:
+			return false, l.terminalCheckpointAbortErr()
 		default:
-			return false, false
+			return false, nil
 		}
 	}
 }
@@ -635,6 +686,7 @@ func (l *LevelDBWrapper) startCloseOnce() chan struct{} {
 			if err != nil {
 				l.closeFailed = true
 				l.closeErr = err
+				l.signalReopenAbortLocked()
 			} else {
 				l.db = nil
 			}
@@ -737,10 +789,10 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		return nil
 	}
 	sem := l.getReopenSem()
-	acquired, closedBeforeSem := l.acquireReopenSemForCheckpoint(deadline, hasDeadline)
+	acquired, abortErr := l.acquireReopenSemForCheckpoint(deadline, hasDeadline)
 	if !acquired {
-		if closedBeforeSem {
-			return leveldb.ErrClosed
+		if abortErr != nil {
+			return abortErr
 		}
 		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
 	}
@@ -851,6 +903,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 				attempt.timedOut = true
 				l.reopenTimedOut = true
 				l.reopenTimeoutErr = timeoutErrForReopen()
+				l.signalReopenAbortLocked()
 			}
 			l.stateMu.Unlock()
 			if !skipOpen {
@@ -867,11 +920,13 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		if closeErr != nil {
 			l.closeFailed = true
 			l.closeErr = closeErr
+			l.signalReopenAbortLocked()
 		} else {
 			if hasDeadline && !l.closing && !l.reopenTimedOut && !time.Now().Before(deadline) {
 				attempt.timedOut = true
 				l.reopenTimedOut = true
 				l.reopenTimeoutErr = timeoutErrForReopen()
+				l.signalReopenAbortLocked()
 			}
 			if l.closing || l.reopenTimedOut || attempt.timedOut {
 				// Keep l.reopening=true and reopenSem held while closing the
@@ -887,6 +942,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 					if lateCloseErr != nil {
 						l.closeFailed = true
 						l.closeErr = lateCloseErr
+						l.signalReopenAbortLocked()
 					}
 				}
 			} else {
@@ -894,6 +950,9 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 				// this unlock waits on reopenSem and then closes l.db == newDB.
 				l.db = newDB
 				l.reopenErr = openErr
+				if openErr != nil {
+					l.signalReopenAbortLocked()
+				}
 			}
 		}
 		attempt.done = true
@@ -980,6 +1039,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		if !l.reopenTimedOut {
 			l.reopenTimedOut = true
 			l.reopenTimeoutErr = timeoutErr
+			l.signalReopenAbortLocked()
 		} else {
 			timeoutErr = l.reopenTimeoutErr
 		}

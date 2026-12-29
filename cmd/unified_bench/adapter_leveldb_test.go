@@ -891,3 +891,102 @@ func TestLevelDBDelayedCheckpointTimerDoesNotAbortSubsequentReopen(t *testing.T)
 		t.Fatalf("Get(k1) after second checkpoint = (%q, %v), want (\"v1\", nil)", val, err)
 	}
 }
+
+func TestLevelDBReopenTimeoutWakesQueuedAndSubsequentCheckpointsWhileSemHeld(t *testing.T) {
+	dir, err := os.MkdirTemp("", "leveldb-reopen-abort-wake-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	rawDB, err := NewLevelDB(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+	wrapper.closeWaitTimeout = 25 * time.Millisecond
+
+	openEntered := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+		enterOnce.Do(func() { close(openEntered) })
+		<-releaseOpen
+		return leveldb.OpenFile(path, opts)
+	}
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseOpen) })
+		_ = wrapper.Close()
+		_ = os.RemoveAll(dir)
+	})
+
+	ckpt1Done := make(chan error, 1)
+	go func() {
+		ckpt1Done <- wrapper.CheckpointWithTimeout(40 * time.Millisecond)
+	}()
+	select {
+	case <-openEntered:
+	case err := <-ckpt1Done:
+		t.Fatalf("first checkpoint exited before openFn blocked: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for first checkpoint to enter openFn")
+	}
+
+	// Queue both an untimed Checkpoint() and a long-deadline CheckpointWithTimeout
+	// behind reopenSem before ckpt1 times out.
+	queuedUntimed := make(chan error, 1)
+	go func() {
+		queuedUntimed <- wrapper.Checkpoint()
+	}()
+	queuedBounded := make(chan error, 1)
+	go func() {
+		queuedBounded <- wrapper.CheckpointWithTimeout(5 * time.Second)
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	var latchedErr error
+	select {
+	case latchedErr = <-ckpt1Done:
+		if latchedErr == nil || !strings.Contains(latchedErr.Error(), "leveldb checkpoint timed out") {
+			t.Fatalf("first checkpoint err=%v, want leveldb checkpoint timed out", latchedErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("first checkpoint did not time out promptly")
+	}
+
+	// Both queued callers must wake immediately with the latched reopen-timeout
+	// error while openFn is still blocked holding reopenSem.
+	for label, ch := range map[string]chan error{"untimed": queuedUntimed, "bounded_5s": queuedBounded} {
+		select {
+		case err := <-ch:
+			if err == nil || err.Error() != latchedErr.Error() {
+				t.Fatalf("queued %s checkpoint err=%v, want %v", label, err, latchedErr)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("queued %s checkpoint failed to wake promptly on reopen timeout", label)
+		}
+	}
+
+	// Newly arriving unbounded and bounded checkpoints must also return the
+	// latched error immediately while reopenSem remains held.
+	start := time.Now()
+	if err := wrapper.Checkpoint(); err == nil || err.Error() != latchedErr.Error() {
+		t.Fatalf("subsequent untimed Checkpoint err=%v, want %v", err, latchedErr)
+	}
+	if err := wrapper.CheckpointWithTimeout(5 * time.Second); err == nil || err.Error() != latchedErr.Error() {
+		t.Fatalf("subsequent bounded CheckpointWithTimeout err=%v, want %v", err, latchedErr)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("subsequent checkpoints took %s, want immediate latched error", elapsed)
+	}
+
+	// reopenSem must still be held by the stalled openFn worker so bounded Close
+	// cannot race the native handle.
+	if closeErr := wrapper.CloseWithTimeout(25 * time.Millisecond); closeErr == nil || !strings.Contains(closeErr.Error(), "leveldb close timed out") {
+		t.Fatalf("CloseWithTimeout while openFn still holds reopenSem: got %v, want close timed out", closeErr)
+	}
+
+	releaseOnce.Do(func() { close(releaseOpen) })
+	if closeErr := wrapper.Close(); closeErr != nil {
+		t.Fatalf("synchronous Close after releasing openFn: %v", closeErr)
+	}
+}
