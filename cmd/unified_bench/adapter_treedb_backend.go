@@ -95,6 +95,15 @@ func newTreeDBBackend(dir string, commandWAL bool, name string) (kvstore.DB, err
 
 func (d *treeDBBackendAdapter) Name() string { return d.name }
 
+// TreeDBQueuePendingWithTimeout reports no cached write-queue backlog in O(1)
+// because the raw backend adapter bypasses engine/caching without a flush queue.
+func (d *treeDBBackendAdapter) TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error) {
+	if timeout <= 0 {
+		return false, fmt.Errorf("treedb backend queue sample timed out after %s", timeout)
+	}
+	return false, nil
+}
+
 func (d *treeDBBackendAdapter) startCloseOnce() chan struct{} {
 	d.closeMu.Lock()
 	if d.closing {

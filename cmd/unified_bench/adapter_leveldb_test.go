@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -419,4 +420,82 @@ func TestLevelDBSnapshotAndIteratorHoldersDoNotDeadlockWithCloseOrCheckpoint(t *
 			t.Fatalf("timed out waiting for Close to finish after iterator release")
 		}
 	})
+}
+
+func TestLevelDBHeldIteratorBoundsGuardedCheckpointAndCleanupWithoutClosingHandleOrRemovingDir(t *testing.T) {
+	dir, err := os.MkdirTemp("", "leveldb-held-iter-timeout-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	rawDB, err := NewLevelDB(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+	wrapper.closeWaitTimeout = 20 * time.Millisecond
+
+	var it kvstore.Iterator
+	t.Cleanup(func() {
+		if it != nil {
+			_ = it.Close()
+		}
+		_ = wrapper.Close()
+		_ = os.RemoveAll(dir)
+	})
+
+	if err := wrapper.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set k1: %v", err)
+	}
+	if err := wrapper.Set([]byte("k2"), []byte("v2")); err != nil {
+		t.Fatalf("Set k2: %v", err)
+	}
+	it, err = wrapper.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+	if !it.Valid() || string(it.Key()) != "k1" || string(it.Value()) != "v1" {
+		t.Fatalf("initial iterator state invalid: valid=%v key=%q val=%q", it.Valid(), it.Key(), it.Value())
+	}
+
+	guard := newBenchGuard(BenchConfig{MaxWall: 25 * time.Millisecond})
+	ckptErr := runDBCheckpointWithGuard(wrapper, guard)
+	if ckptErr == nil || !strings.Contains(ckptErr.Error(), "leveldb checkpoint timed out") {
+		t.Fatalf("expected guarded LevelDB checkpoint timeout while iterator held, got %v", ckptErr)
+	}
+
+	// The held iterator and underlying LevelDB handle must remain open and usable.
+	if !it.Valid() || string(it.Key()) != "k1" || string(it.Value()) != "v1" {
+		t.Fatalf("held iterator invalidated by timed-out checkpoint: valid=%v key=%q val=%q", it.Valid(), it.Key(), it.Value())
+	}
+	it.Next()
+	if !it.Valid() || string(it.Key()) != "k2" || string(it.Value()) != "v2" {
+		t.Fatalf("held iterator Next() failed after timed-out checkpoint: valid=%v key=%q val=%q", it.Valid(), it.Key(), it.Value())
+	}
+
+	// Error cleanup with the iterator still open must time out without closing the
+	// live handle or deleting the directory.
+	owner := &processUsageDBOwner{instance: &DBInstance{Name: "leveldb", Wrapper: wrapper, Dir: dir}}
+	cleanupErr := owner.cleanup(false)
+	if cleanupErr == nil || !strings.Contains(cleanupErr.Error(), "leveldb close timed out") {
+		t.Fatalf("expected bounded cleanup close timeout while iterator held, got %v", cleanupErr)
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatalf("expected LevelDB directory retained while held iterator prevented close, statErr=%v", statErr)
+	}
+	if !it.Valid() || string(it.Key()) != "k2" || string(it.Value()) != "v2" {
+		t.Fatalf("held iterator invalidated during timed-out cleanup close: valid=%v key=%q val=%q", it.Valid(), it.Key(), it.Value())
+	}
+
+	// Once the caller releases the iterator, synchronous Close completes cleanly.
+	if err := it.Close(); err != nil {
+		t.Fatalf("it.Close: %v", err)
+	}
+	it = nil
+	if err := wrapper.Close(); err != nil {
+		t.Fatalf("synchronous wrapper.Close() after iterator release failed: %v", err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("RemoveAll after clean Close failed: %v", err)
+	}
 }

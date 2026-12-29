@@ -35,6 +35,8 @@ type DB struct {
 	CloseWaitTimeout       time.Duration
 	CheckpointHook         func(*treedb.DB) error
 	CloseHook              func(*treedb.DB) error
+	StatsHook              func(*treedb.DB) map[string]string
+	QueuePendingHook       func(*treedb.DB) (bool, error)
 }
 
 const (
@@ -237,46 +239,75 @@ func (d *DB) CloseWithTimeout(timeout time.Duration) error {
 	}
 }
 
-func (d *DB) runTrackedCheckpoint() error {
+func (d *DB) beginTrackedOp(hasHook bool) (*treedb.DB, error) {
 	d.closeMu.Lock()
-	if d.closing || (d.DB == nil && d.CheckpointHook == nil) {
+	if d.closing || (d.DB == nil && !hasHook) {
 		d.closeMu.Unlock()
-		return treedb.ErrClosed
+		return nil, treedb.ErrClosed
 	}
 	if d.inFlightCheckpoints == 0 {
 		d.checkpointsDoneCh = make(chan struct{})
 	}
 	d.inFlightCheckpoints++
 	inner := d.DB
+	d.closeMu.Unlock()
+	return inner, nil
+}
+
+func (d *DB) endTrackedOp() {
+	var lateCloseFn func()
+	d.closeMu.Lock()
+	d.inFlightCheckpoints--
+	if d.inFlightCheckpoints == 0 {
+		if d.checkpointsDoneCh != nil {
+			close(d.checkpointsDoneCh)
+			d.checkpointsDoneCh = nil
+		}
+		if d.closing && !d.underlyingCloseStarted {
+			d.underlyingCloseStarted = true
+			lateCloseFn = d.buildUnderlyingCloseRunnerLocked()
+		}
+	}
+	d.closeMu.Unlock()
+	if lateCloseFn != nil {
+		// Run deferred shutdown asynchronously so the finishing tracked
+		// operation can return its own result without waiting for inner.Close().
+		go lateCloseFn()
+	}
+}
+
+func (d *DB) runTrackedCheckpoint() error {
+	d.closeMu.Lock()
 	hook := d.CheckpointHook
 	d.closeMu.Unlock()
 
-	defer func() {
-		var lateCloseFn func()
-		d.closeMu.Lock()
-		d.inFlightCheckpoints--
-		if d.inFlightCheckpoints == 0 {
-			if d.checkpointsDoneCh != nil {
-				close(d.checkpointsDoneCh)
-				d.checkpointsDoneCh = nil
-			}
-			if d.closing && !d.underlyingCloseStarted {
-				d.underlyingCloseStarted = true
-				lateCloseFn = d.buildUnderlyingCloseRunnerLocked()
-			}
-		}
-		d.closeMu.Unlock()
-		if lateCloseFn != nil {
-			// Run deferred shutdown asynchronously so the finishing Checkpoint
-			// call can return its own result without waiting for inner.Close().
-			go lateCloseFn()
-		}
-	}()
+	inner, err := d.beginTrackedOp(hook != nil)
+	if err != nil {
+		return err
+	}
+	defer d.endTrackedOp()
 
 	if hook != nil {
 		return hook(inner)
 	}
 	return inner.Checkpoint()
+}
+
+func (d *DB) runTrackedStats() (map[string]string, error) {
+	d.closeMu.Lock()
+	hook := d.StatsHook
+	d.closeMu.Unlock()
+
+	inner, err := d.beginTrackedOp(hook != nil)
+	if err != nil {
+		return nil, err
+	}
+	defer d.endTrackedOp()
+
+	if hook != nil {
+		return hook(inner), nil
+	}
+	return inner.Stats(), nil
 }
 
 func (d *DB) Get(key []byte) ([]byte, error) {
@@ -487,6 +518,175 @@ func (d *DB) DeleteSync(key []byte) error {
 // post-close snapshot to capture TreeDB stats after final checkpoint/cleanup
 // work has run.
 func (d *DB) Stats() map[string]string { return d.DB.Stats() }
+
+// StatsWithTimeout collects diagnostic stats within timeout while keeping the
+// worker tracked against Close/CloseWithTimeout until the underlying call exits.
+func (d *DB) StatsWithTimeout(timeout time.Duration) (map[string]string, error) {
+	if d == nil {
+		return nil, nil
+	}
+	if timeout <= 0 {
+		return nil, fmt.Errorf("treedb stats timed out after %s", timeout)
+	}
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	type statsResult struct {
+		stats map[string]string
+		err   error
+	}
+	resCh := make(chan statsResult, 1)
+	go func() {
+		stats, err := d.runTrackedStats()
+		resCh <- statsResult{stats: stats, err: err}
+	}()
+
+	select {
+	case res := <-resCh:
+		if errors.Is(res.err, treedb.ErrClosed) {
+			return nil, nil
+		}
+		return res.stats, res.err
+	case <-timer.C:
+		return nil, fmt.Errorf("treedb stats timed out after %s", timeout)
+	}
+}
+
+type lightweightCacheQueuePendingEngine interface {
+	CacheQueuePending() bool
+}
+
+func treeDBQueuePendingFromStatsMap(stats map[string]string) bool {
+	if len(stats) == 0 {
+		return false
+	}
+	for _, key := range []string{
+		"treedb.cache.queue_len",
+		"treedb.cache.queue_backlog_bytes",
+		"treedb.cache.flush_apply.coordinator.active",
+		"treedb.cache.flush_apply.coordinator.active_workers",
+		"treedb.cache.flush_apply.coordinator.in_flight_bytes",
+	} {
+		raw, ok := stats[key]
+		if !ok {
+			continue
+		}
+		if v, err := parseQueueStatInt64(raw); err == nil && v > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func parseQueueStatInt64(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("empty stat")
+	}
+	var neg bool
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if s[0] == '+' {
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, errors.New("invalid stat")
+	}
+	var val int64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, errors.New("non-digit stat")
+		}
+		digit := int64(c - '0')
+		if val > (math.MaxInt64-digit)/10 {
+			return 0, errors.New("stat overflow")
+		}
+		val = val*10 + digit
+	}
+	if neg {
+		return -val, nil
+	}
+	return val, nil
+}
+
+// TreeDBQueuePendingWithTimeout checks whether cached TreeDB write/flush queues
+// have pending work within timeout, preferring a lightweight queue probe when
+// supported and keeping any fallback sampling worker tracked against Close.
+func (d *DB) TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error) {
+	if d == nil {
+		return false, nil
+	}
+	if timeout <= 0 {
+		return false, fmt.Errorf("treedb queue sample timed out after %s", timeout)
+	}
+	d.closeMu.Lock()
+	queueHook := d.QueuePendingHook
+	statsHook := d.StatsHook
+	innerDB := d.DB
+	d.closeMu.Unlock()
+
+	var lightweight lightweightCacheQueuePendingEngine
+	if queueHook == nil && statsHook == nil && innerDB != nil {
+		if lw, ok := any(innerDB).(lightweightCacheQueuePendingEngine); ok {
+			lightweight = lw
+		}
+	}
+	if queueHook != nil || lightweight != nil {
+		timer := time.NewTimer(timeout)
+		defer func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}()
+		type queueRes struct {
+			pending bool
+			err     error
+		}
+		resCh := make(chan queueRes, 1)
+		go func() {
+			inner, err := d.beginTrackedOp(queueHook != nil)
+			if err != nil {
+				if errors.Is(err, treedb.ErrClosed) {
+					resCh <- queueRes{pending: false, err: nil}
+					return
+				}
+				resCh <- queueRes{err: err}
+				return
+			}
+			defer d.endTrackedOp()
+			if queueHook != nil {
+				p, qErr := queueHook(inner)
+				resCh <- queueRes{pending: p, err: qErr}
+				return
+			}
+			resCh <- queueRes{pending: lightweight.CacheQueuePending()}
+		}()
+		select {
+		case res := <-resCh:
+			return res.pending, res.err
+		case <-timer.C:
+			return false, fmt.Errorf("treedb queue sample timed out after %s", timeout)
+		}
+	}
+
+	stats, err := d.StatsWithTimeout(timeout)
+	if err != nil {
+		return false, err
+	}
+	return treeDBQueuePendingFromStatsMap(stats), nil
+}
 
 func (d *DB) Print() error { return d.DB.Print() }
 

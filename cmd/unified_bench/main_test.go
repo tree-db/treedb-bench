@@ -5803,3 +5803,82 @@ func (p *quicksilverCloseTrackingProxy) CloseWithTimeout(timeout time.Duration) 
 	p.onBounded()
 	return p.DB.(boundedCloser).CloseWithTimeout(timeout)
 }
+
+type blockingTreeDBStatsMock struct {
+	steadyCheckpointBatchDB
+	onStats func() map[string]string
+}
+
+func (b *blockingTreeDBStatsMock) Name() string { return "TreeDB" }
+
+func (b *blockingTreeDBStatsMock) Stats() map[string]string {
+	if b.onStats != nil {
+		return b.onStats()
+	}
+	return nil
+}
+
+func TestWaitForTreeDBQueueDrainBoundsBlockedSampleRejectsExpiredIdleAndCapsSleep(t *testing.T) {
+	t.Run("bounds_blocked_stats_call", func(t *testing.T) {
+		releaseStats := make(chan struct{})
+		defer close(releaseStats)
+
+		mock := &blockingTreeDBStatsMock{
+			onStats: func() map[string]string {
+				<-releaseStats
+				return map[string]string{"treedb.cache.queue_len": "0"}
+			},
+		}
+		inst := &DBInstance{Name: "treedb", Wrapper: mock}
+		start := time.Now()
+		_, settled, err := waitForTreeDBQueueDrainInstance(inst, 20*time.Millisecond)
+		if !settled {
+			t.Fatalf("settled=false, want true")
+		}
+		if err == nil || !strings.Contains(err.Error(), "checkpoint settle timeout") {
+			t.Fatalf("expected timeout error on blocked Stats(), got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("blocked Stats() exceeded bounded deadline: elapsed=%s", elapsed)
+		}
+	})
+
+	t.Run("rejects_idle_sample_finishing_at_or_after_deadline_and_caps_sleep", func(t *testing.T) {
+		base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+		now := base
+		var sleeps []time.Duration
+		calls := 0
+		mock := &blockingTreeDBStatsMock{
+			onStats: func() map[string]string {
+				calls++
+				if calls == 1 {
+					// 7 ms elapsed -> 3 ms remaining (< 10 ms default poll).
+					now = base.Add(7 * time.Millisecond)
+					return map[string]string{"treedb.cache.queue_len": "1"}
+				}
+				// Second sample returns idle right AT the 10 ms deadline -> must be rejected.
+				now = base.Add(10 * time.Millisecond)
+				return map[string]string{"treedb.cache.queue_len": "0"}
+			},
+		}
+		inst := &DBInstance{Name: "treedb", Wrapper: mock}
+		_, settled, err := waitForTreeDBQueueDrainInstanceWithHooks(
+			inst,
+			10*time.Millisecond,
+			func() time.Time { return now },
+			func(d time.Duration) {
+				sleeps = append(sleeps, d)
+				now = now.Add(2 * time.Millisecond) // 9 ms (< 10 ms deadline) before sample #2
+			},
+		)
+		if !settled {
+			t.Fatalf("settled=false, want true")
+		}
+		if err == nil || !strings.Contains(err.Error(), "checkpoint settle timeout") {
+			t.Fatalf("expected idle sample finishing at deadline to fail closed, got %v", err)
+		}
+		if len(sleeps) != 1 || sleeps[0] != 3*time.Millisecond {
+			t.Fatalf("polling sleeps=%v, want single capped [3ms] sleep", sleeps)
+		}
+	})
+}

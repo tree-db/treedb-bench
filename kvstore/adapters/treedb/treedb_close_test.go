@@ -471,3 +471,59 @@ func TestAdapterCheckpointWithTimeoutDoesNotRaceClose(t *testing.T) {
 		t.Fatalf("CloseHook overlapped with in-flight CheckpointHook")
 	}
 }
+
+func TestAdapterQueuePendingAndStatsWithTimeoutTrackInFlightOpAgainstClose(t *testing.T) {
+	statsEntered := make(chan struct{})
+	releaseStats := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseStats) })
+	})
+
+	var statsActive atomic.Bool
+	var racedWithStats atomic.Bool
+	var closed atomic.Bool
+
+	adapter := &DB{
+		CloseWaitTimeout: 15 * time.Millisecond,
+		StatsHook: func(*treedb.DB) map[string]string {
+			statsActive.Store(true)
+			close(statsEntered)
+			<-releaseStats
+			statsActive.Store(false)
+			return map[string]string{"treedb.cache.queue_len": "0"}
+		},
+		CloseHook: func(*treedb.DB) error {
+			if statsActive.Load() {
+				racedWithStats.Store(true)
+			}
+			closed.Store(true)
+			return nil
+		},
+	}
+
+	_, err := adapter.TreeDBQueuePendingWithTimeout(15 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected TreeDBQueuePendingWithTimeout timeout, got %v", err)
+	}
+	<-statsEntered
+
+	closeErr := adapter.CloseWithTimeout(15 * time.Millisecond)
+	if closeErr == nil || !strings.Contains(closeErr.Error(), "close timed out") {
+		t.Fatalf("expected CloseWithTimeout to wait and time out while stats sample is still active, got %v", closeErr)
+	}
+	if closed.Load() {
+		t.Fatalf("CloseHook ran while blocked StatsHook was still active")
+	}
+
+	releaseOnce.Do(func() { close(releaseStats) })
+	if syncErr := adapter.Close(); syncErr != nil {
+		t.Fatalf("synchronous Close after releasing StatsHook failed: %v", syncErr)
+	}
+	if !closed.Load() {
+		t.Fatalf("expected CloseHook to run once StatsHook completed")
+	}
+	if racedWithStats.Load() {
+		t.Fatalf("CloseHook overlapped with in-flight StatsHook")
+	}
+}

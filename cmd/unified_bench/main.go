@@ -5714,7 +5714,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						return BenchRun{}, err
 					}
 					settleTimeout := checkpointSettleTimeoutWithGuard(cfg.CheckpointSettleTimeout, guard)
-					settleDur, settled, settleErr := waitForTreeDBQueueDrainInstance(inst, settleTimeout)
+					settleDur, settled, settleErr := waitForTreeDBQueueDrainInstanceWithClock(inst, settleTimeout, guardNowFn(guard))
 					if settleErr != nil {
 						return BenchRun{}, fmt.Errorf("settle %s before checkpoint %s: %w", inst.Name, testName, settleErr)
 					}
@@ -5804,7 +5804,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// For read tests we want the post-checkpoint state to reflect settled
 			// persisted-tree reads rather than transient queued memtables.
 			if isSettleBeforeScanTest(testName) {
-				if err := waitForTreeDBQueueDrain(instances, 2*time.Second); err != nil {
+				if err := waitForTreeDBQueueDrainWithGuard(instances, 2*time.Second, guard); err != nil {
 					return BenchRun{}, err
 				}
 			}
@@ -6159,7 +6159,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return BenchRun{}, err
 				}
 				settleTimeout := checkpointSettleTimeoutWithGuard(cfg.CheckpointSettleTimeout, guard)
-				settleDur, settled, settleErr := waitForTreeDBQueueDrainInstance(inst, settleTimeout)
+				settleDur, settled, settleErr := waitForTreeDBQueueDrainInstanceWithClock(inst, settleTimeout, guardNowFn(guard))
 				if settleErr != nil {
 					return BenchRun{}, fmt.Errorf("settle %s before checkpoint %s: %w", inst.Name, checkpointPostRunLabel, settleErr)
 				}
@@ -9612,96 +9612,220 @@ func checkpointSettleTimeoutWithGuard(timeout time.Duration, guard *benchGuard) 
 	return timeout
 }
 
+func guardNowFn(guard *benchGuard) func() time.Time {
+	if guard != nil && guard.nowFn != nil {
+		return guard.nowFn
+	}
+	return time.Now
+}
+
+type treeDBQueuePendingSampler interface {
+	TreeDBQueuePendingWithTimeout(timeout time.Duration) (bool, error)
+}
+
+type boundedStatsSampler interface {
+	StatsWithTimeout(timeout time.Duration) (map[string]string, error)
+}
+
+func treeDBQueuePendingFromStats(stats map[string]string) bool {
+	if len(stats) == 0 {
+		return false
+	}
+	if queueLen, ok := parseStatInt64(stats, "treedb.cache.queue_len"); ok && queueLen > 0 {
+		return true
+	}
+	if backlogBytes, ok := parseStatInt64(stats, "treedb.cache.queue_backlog_bytes"); ok && backlogBytes > 0 {
+		return true
+	}
+	if active, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active"); ok && active > 0 {
+		return true
+	}
+	if activeWorkers, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active_workers"); ok && activeWorkers > 0 {
+		return true
+	}
+	if inFlightBytes, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.in_flight_bytes"); ok && inFlightBytes > 0 {
+		return true
+	}
+	return false
+}
+
+func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, totalTimeout time.Duration) (pending bool, supported bool, err error) {
+	if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
+		return false, false, nil
+	}
+	if qp, ok := inst.Wrapper.(treeDBQueuePendingSampler); ok {
+		if budget <= 0 {
+			return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
+		}
+		p, qErr := qp.TreeDBQueuePendingWithTimeout(budget)
+		if qErr != nil {
+			return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s: %w", totalTimeout, qErr)
+		}
+		return p, true, nil
+	}
+	sp, ok := inst.Wrapper.(kvstore.StatsProvider)
+	if !ok {
+		return false, false, nil
+	}
+	if budget <= 0 {
+		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
+	}
+	if bsp, ok := inst.Wrapper.(boundedStatsSampler); ok {
+		stats, sErr := bsp.StatsWithTimeout(budget)
+		if sErr != nil {
+			return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s: %w", totalTimeout, sErr)
+		}
+		return treeDBQueuePendingFromStats(stats), true, nil
+	}
+
+	timer := time.NewTimer(budget)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	statsCh := make(chan map[string]string, 1)
+	go func() {
+		statsCh <- sp.Stats()
+	}()
+	select {
+	case stats := <-statsCh:
+		return treeDBQueuePendingFromStats(stats), true, nil
+	case <-timer.C:
+		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
+	}
+}
+
 func waitForTreeDBQueueDrainInstance(inst *DBInstance, timeout time.Duration) (time.Duration, bool, error) {
 	return waitForTreeDBQueueDrainInstanceWithClock(inst, timeout, time.Now)
 }
 
 func waitForTreeDBQueueDrainInstanceWithClock(inst *DBInstance, timeout time.Duration, nowFn func() time.Time) (time.Duration, bool, error) {
+	return waitForTreeDBQueueDrainInstanceWithHooks(inst, timeout, nowFn, time.Sleep)
+}
+
+func waitForTreeDBQueueDrainInstanceWithHooks(
+	inst *DBInstance,
+	timeout time.Duration,
+	nowFn func() time.Time,
+	sleepFn func(time.Duration),
+) (time.Duration, bool, error) {
 	if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
 		return 0, false, nil
 	}
-	sp, ok := inst.Wrapper.(kvstore.StatsProvider)
-	if !ok {
+	_, hasQueueSampler := inst.Wrapper.(treeDBQueuePendingSampler)
+	_, hasStats := inst.Wrapper.(kvstore.StatsProvider)
+	if !hasQueueSampler && !hasStats {
 		return 0, false, nil
 	}
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
 	timeout = checkpointSettleTimeoutOrDefault(timeout)
 	start := nowFn()
 	deadline := start.Add(timeout)
 	for {
-		stats := sp.Stats()
-		pending := false
-		if queueLen, ok := parseStatInt64(stats, "treedb.cache.queue_len"); ok && queueLen > 0 {
-			pending = true
+		beforeSample := nowFn()
+		remaining := deadline.Sub(beforeSample)
+		if remaining <= 0 {
+			return beforeSample.Sub(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
 		}
-		if backlogBytes, ok := parseStatInt64(stats, "treedb.cache.queue_backlog_bytes"); ok && backlogBytes > 0 {
-			pending = true
+		pending, supported, err := sampleTreeDBInstanceQueuePending(inst, remaining, timeout)
+		if !supported {
+			return 0, false, nil
 		}
-		if active, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active"); ok && active > 0 {
-			pending = true
+		afterSample := nowFn()
+		if err != nil {
+			return afterSample.Sub(start), true, err
 		}
-		if activeWorkers, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active_workers"); ok && activeWorkers > 0 {
-			pending = true
-		}
-		if inFlightBytes, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.in_flight_bytes"); ok && inFlightBytes > 0 {
-			pending = true
+		if !afterSample.Before(deadline) {
+			return afterSample.Sub(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
 		}
 		if !pending {
-			return nowFn().Sub(start), true, nil
+			return afterSample.Sub(start), true, nil
 		}
-		if nowFn().After(deadline) {
-			return nowFn().Sub(start), true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+		sleepFor := 10 * time.Millisecond
+		if rem := deadline.Sub(afterSample); rem < sleepFor {
+			sleepFor = rem
 		}
-		time.Sleep(10 * time.Millisecond)
+		if sleepFor > 0 {
+			sleepFn(sleepFor)
+		}
 	}
 }
 
 func waitForTreeDBQueueDrain(instances []*DBInstance, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+	return waitForTreeDBQueueDrainWithGuard(instances, timeout, nil)
+}
+
+func waitForTreeDBQueueDrainWithGuard(instances []*DBInstance, timeout time.Duration, guard *benchGuard) error {
+	return waitForTreeDBQueueDrainWithHooks(
+		instances,
+		checkpointSettleTimeoutWithGuard(timeout, guard),
+		guardNowFn(guard),
+		time.Sleep,
+	)
+}
+
+func waitForTreeDBQueueDrainWithHooks(
+	instances []*DBInstance,
+	timeout time.Duration,
+	nowFn func() time.Time,
+	sleepFn func(time.Duration),
+) error {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	timeout = checkpointSettleTimeoutOrDefault(timeout)
+	deadline := nowFn().Add(timeout)
 	for {
 		pending := false
 		for _, inst := range instances {
 			if inst == nil || inst.Wrapper == nil || !isTreeDBInstance(inst) {
 				continue
 			}
-			sp, ok := inst.Wrapper.(kvstore.StatsProvider)
-			if !ok {
+			rem := deadline.Sub(nowFn())
+			if rem <= 0 {
+				return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+			}
+			instPending, supported, err := sampleTreeDBInstanceQueuePending(inst, rem, timeout)
+			if !supported {
 				continue
 			}
-			stats := sp.Stats()
-			if len(stats) == 0 {
-				continue
+			if err != nil {
+				return err
 			}
-			if queueLen, ok := parseStatInt64(stats, "treedb.cache.queue_len"); ok && queueLen > 0 {
+			if !nowFn().Before(deadline) {
+				return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+			}
+			if instPending {
 				pending = true
 				break
 			}
-			if backlogBytes, ok := parseStatInt64(stats, "treedb.cache.queue_backlog_bytes"); ok && backlogBytes > 0 {
-				pending = true
-				break
-			}
-			if active, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active"); ok && active > 0 {
-				pending = true
-				break
-			}
-			if activeWorkers, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.active_workers"); ok && activeWorkers > 0 {
-				pending = true
-				break
-			}
-			if inFlightBytes, ok := parseStatInt64(stats, "treedb.cache.flush_apply.coordinator.in_flight_bytes"); ok && inFlightBytes > 0 {
-				pending = true
-				break
-			}
+		}
+		afterPass := nowFn()
+		if !afterPass.Before(deadline) {
+			return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
 		}
 		if !pending {
 			return nil
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", timeout)
+		sleepFor := 10 * time.Millisecond
+		if rem := deadline.Sub(afterPass); rem < sleepFor {
+			sleepFor = rem
 		}
-		time.Sleep(10 * time.Millisecond)
+		if sleepFor > 0 {
+			sleepFn(sleepFor)
+		}
 	}
 }
 

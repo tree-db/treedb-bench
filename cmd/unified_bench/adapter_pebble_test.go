@@ -53,17 +53,17 @@ func TestWaitCompactionsTimeoutReturnsError(t *testing.T) {
 		t.Fatalf("unexpected timeout error message: %v", err)
 	}
 
-	// Single idle sample right at timeout must still error rather than silently succeed.
+	// Zero remaining budget must fail closed before starting a new sample.
 	calls := 0
 	err = waitForPebbleIdle(0, time.Millisecond, func() (int64, int64) {
 		calls++
 		return 0, 0
 	})
 	if err == nil {
-		t.Fatalf("expected timeout error when deadline expires after only 1 idle sample")
+		t.Fatalf("expected timeout error when deadline is already expired")
 	}
-	if calls != 1 {
-		t.Fatalf("expected 1 sample call at 0 timeout, got %d", calls)
+	if calls != 0 {
+		t.Fatalf("expected 0 sample calls at 0 timeout, got %d", calls)
 	}
 }
 
@@ -100,30 +100,31 @@ func TestPebbleCheckpointWaitCompactionsIntegration(t *testing.T) {
 }
 
 func TestWaitForPebbleIdleUsesIdleConfirmDelayWithoutBusyPollSleep(t *testing.T) {
-	var sleeps []time.Duration
-	samples := 0
+	// Already-idle path must confirm with 2 samples and 0 sleep charged to throughput.
+	var alreadyIdleSleeps []time.Duration
+	alreadyIdleSamples := 0
 	err := waitForPebbleIdleWithHooks(
 		10*time.Second,
 		50*time.Millisecond,
 		pebbleIdleConfirmRecheckDelay,
 		make(chan struct{}, 1),
 		func() (int64, int64) {
-			samples++
+			alreadyIdleSamples++
 			return 0, 0
 		},
 		func(d time.Duration) {
-			sleeps = append(sleeps, d)
+			alreadyIdleSleeps = append(alreadyIdleSleeps, d)
 		},
 		nil,
 	)
 	if err != nil {
-		t.Fatalf("waitForPebbleIdleWithHooks: %v", err)
+		t.Fatalf("already-idle waitForPebbleIdleWithHooks: %v", err)
 	}
-	if samples != 2 {
-		t.Fatalf("samples = %d, want 2 consecutive idle samples", samples)
+	if alreadyIdleSamples != 2 {
+		t.Fatalf("alreadyIdleSamples = %d, want 2 consecutive idle samples", alreadyIdleSamples)
 	}
-	if len(sleeps) != 1 || sleeps[0] != pebbleIdleConfirmRecheckDelay {
-		t.Fatalf("sleeps = %v, want single idle confirm delay [%s] without 50ms busy poll", sleeps, pebbleIdleConfirmRecheckDelay)
+	if len(alreadyIdleSleeps) != 0 {
+		t.Fatalf("alreadyIdleSleeps = %v, want 0 sleeps on already-idle path", alreadyIdleSleeps)
 	}
 }
 
@@ -301,7 +302,8 @@ func TestPebbleIteratorConcurrentCloseSynchronizesCompletionAndLeaveOp(t *testin
 func TestWaitForPebbleIdleRejectsSecondIdleSampleAfterDeadline(t *testing.T) {
 	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
 	deadline := base.Add(10 * time.Millisecond)
-	now := base.Add(9950 * time.Microsecond) // 50us before deadline on first sample
+	now := base.Add(9950 * time.Microsecond) // 50us before deadline
+	samples := 0
 
 	err := waitForPebbleIdleUntilDeadlineWithClock(
 		deadline,
@@ -310,11 +312,41 @@ func TestWaitForPebbleIdleRejectsSecondIdleSampleAfterDeadline(t *testing.T) {
 		pebbleIdleConfirmRecheckDelay,
 		nil,
 		func() (int64, int64) {
+			samples++
+			if samples == 2 {
+				// Advance past deadline while the confirmation sample runs.
+				now = deadline.Add(10 * time.Microsecond)
+			}
 			return 0, 0
 		},
+		nil,
+		nil,
+		func() time.Time {
+			return now
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected idle confirmation finishing after deadline to fail closed, got %v", err)
+	}
+	if samples != 2 {
+		t.Fatalf("samples = %d, want 2", samples)
+	}
+
+	// Also verify no extra sample starts once a wait exhausts the budget.
+	now = base.Add(9950 * time.Microsecond)
+	postWaitSamples := 0
+	err = waitForPebbleIdleUntilDeadlineWithClock(
+		deadline,
+		10*time.Millisecond,
+		time.Millisecond,
+		pebbleIdleConfirmRecheckDelay,
+		nil,
+		func() (int64, int64) {
+			postWaitSamples++
+			return 0, 1
+		},
 		func(d time.Duration) {
-			// Advance past deadline during the clipped confirmation sleep.
-			now = deadline.Add(10 * time.Microsecond)
+			now = deadline
 		},
 		nil,
 		func() time.Time {
@@ -322,7 +354,73 @@ func TestWaitForPebbleIdleRejectsSecondIdleSampleAfterDeadline(t *testing.T) {
 		},
 	)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("expected idle confirmation after deadline to fail closed, got %v", err)
+		t.Fatalf("expected timeout after busy wait exhausted budget, got %v", err)
+	}
+	if postWaitSamples != 1 {
+		t.Fatalf("postWaitSamples = %d, want 1 without starting another sample at/after deadline", postWaitSamples)
+	}
+}
+
+func TestPebbleCheckpointBoundsStalledMetricsSampleAndTracksOpUntilExit(t *testing.T) {
+	orig := *pebbleCheckpointWaitCompactions
+	*pebbleCheckpointWaitCompactions = true
+	t.Cleanup(func() { *pebbleCheckpointWaitCompactions = orig })
+
+	sampleEntered := make(chan struct{})
+	releaseSample := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseSample) })
+	})
+
+	var sampleActive atomic.Bool
+	var racedWithClose atomic.Bool
+	var closed atomic.Bool
+
+	wrapper := &PebbleWrapper{
+		closeWaitTimeout: 15 * time.Millisecond,
+		asyncFlushHook: func() (<-chan struct{}, error) {
+			return nil, nil
+		},
+		metricsSampleHook: func(*pebble.DB) (int64, int64) {
+			sampleActive.Store(true)
+			close(sampleEntered)
+			<-releaseSample
+			sampleActive.Store(false)
+			return 0, 0
+		},
+		closeDBHook: func(*pebble.DB) error {
+			if sampleActive.Load() {
+				racedWithClose.Store(true)
+			}
+			closed.Store(true)
+			return nil
+		},
+	}
+
+	err := wrapper.CheckpointWithTimeout(15 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "metrics sample timed out") {
+		t.Fatalf("expected stalled Pebble metrics sample to time out, got %v", err)
+	}
+	<-sampleEntered
+
+	closeErr := wrapper.CloseWithTimeout(15 * time.Millisecond)
+	if closeErr == nil || !strings.Contains(closeErr.Error(), "pebble close timed out") {
+		t.Fatalf("expected CloseWithTimeout to time out while metrics sample worker is active, got %v", closeErr)
+	}
+	if closed.Load() {
+		t.Fatalf("closeDBHook ran while stalled metrics sample worker was still active")
+	}
+
+	releaseOnce.Do(func() { close(releaseSample) })
+	if syncErr := wrapper.Close(); syncErr != nil {
+		t.Fatalf("synchronous Close after releasing metrics sample worker failed: %v", syncErr)
+	}
+	if !closed.Load() {
+		t.Fatalf("expected closeDBHook to finish once metrics sample worker exited")
+	}
+	if racedWithClose.Load() {
+		t.Fatalf("closeDBHook raced with active metrics sample worker")
 	}
 }
 
