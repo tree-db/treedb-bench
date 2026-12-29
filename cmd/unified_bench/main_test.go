@@ -6881,5 +6881,47 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 				t.Fatal("late handle returned after timed-out Quicksilver reopen was not closed")
 			}
 		})
+
+		t.Run("successful_guarded_reopen_keeps_fallback_worker_count_balanced", func(t *testing.T) {
+			inst := &DBInstance{
+				Name:    "pebble",
+				Wrapper: &steadyCheckpointBatchDB{},
+				Dir:     t.TempDir(),
+			}
+			guard := &benchGuard{deadline: time.Now().Add(5 * time.Second)}
+			owner := &processUsageDBOwner{instance: inst, guard: guard}
+			if err := owner.closeForReopenWithGuard(guard); err != nil {
+				t.Fatalf("closeForReopenWithGuard: %v", err)
+			}
+			owner.beginSecondaryHandle()
+			reopened, inFlight, err := runDBOpenWithGuard("pebble", inst.Dir, func(string) (kvstore.DB, error) {
+				return &mockBoundedCloseDB{}, nil
+			}, inst, guard)
+			if err != nil || inFlight {
+				t.Fatalf("runDBOpenWithGuard=(%v, %v), want nil/false", inFlight, err)
+			}
+			owner.adoptReopened(reopened)
+
+			inst.fallbackWorkMu.Lock()
+			active := inst.fallbackWorkersActive
+			closing := inst.fallbackClosing
+			inst.fallbackWorkMu.Unlock()
+			if active != 0 || closing {
+				t.Fatalf("post-reopen fallback state: active=%d closing=%v, want 0/false", active, closing)
+			}
+
+			// A subsequent fallback worker must increment active to 1 and block
+			// bounded owner close until released.
+			if err := inst.beginFallbackWorker(); err != nil {
+				t.Fatalf("beginFallbackWorker after guarded reopen: %v", err)
+			}
+			inst.fallbackCloseWaitBudget = 20 * time.Millisecond
+			closeErr := owner.closeBoundedForCleanup()
+			if closeErr == nil || !strings.Contains(closeErr.Error(), "waiting for 1 fallback stats worker") {
+				inst.endFallbackWorker()
+				t.Fatalf("closeBoundedForCleanup with active post-reopen worker: got %v, want fallback worker timeout", closeErr)
+			}
+			inst.endFallbackWorker()
+		})
 	})
 }

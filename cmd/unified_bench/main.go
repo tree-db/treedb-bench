@@ -176,7 +176,9 @@ func (inst *DBInstance) endFallbackWorker() {
 		return
 	}
 	inst.fallbackWorkMu.Lock()
-	inst.fallbackWorkersActive--
+	if inst.fallbackWorkersActive > 0 {
+		inst.fallbackWorkersActive--
+	}
 	if inst.fallbackWorkersActive == 0 && inst.fallbackWorkCond != nil {
 		inst.fallbackWorkCond.Broadcast()
 	}
@@ -231,7 +233,9 @@ func (inst *DBInstance) resetFallbackWorkersAfterReopen() {
 		return
 	}
 	inst.fallbackWorkMu.Lock()
-	inst.fallbackClosing = false
+	if inst.fallbackWorkersActive == 0 {
+		inst.fallbackClosing = false
+	}
 	inst.fallbackWorkMu.Unlock()
 }
 
@@ -2928,17 +2932,28 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 		}
 	}()
 
+	acquiredWorker := false
 	if inst != nil {
-		inst.beginFallbackWorker()
+		inst.resetFallbackWorkersAfterReopen()
+		if err := inst.beginFallbackWorker(); err != nil {
+			return nil, false, err
+		}
+		acquiredWorker = true
 	}
 	go func() {
-		if inst != nil {
-			defer inst.endFallbackWorker()
-		}
+		defer func() {
+			if acquiredWorker {
+				inst.endFallbackWorker()
+			}
+		}()
 		opened, openErr := factory(dir)
 		mu.Lock()
 		late := abandoned
 		if !late {
+			if acquiredWorker {
+				acquiredWorker = false
+				inst.endFallbackWorker()
+			}
 			resCh <- openResult{db: opened, err: openErr}
 		}
 		mu.Unlock()
