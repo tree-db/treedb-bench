@@ -6477,6 +6477,31 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 			t.Fatalf("expected rocksdb settle timeout when compaction stays pending, got %v", err)
 		}
 	})
+
+	t.Run("sampleRocksDBPendingWork_rejects_missing_compaction_counters", func(t *testing.T) {
+		missingCompactionProp := func(key string) (string, bool) {
+			switch key {
+			case "rocksdb.num-running-compactions", "rocksdb.compaction-pending":
+				return "", false
+			default:
+				return "0", true
+			}
+		}
+		if _, err := sampleRocksDBPendingWork(missingCompactionProp); err == nil ||
+			!strings.Contains(err.Error(), "rocksdb.num-running-compactions") ||
+			!strings.Contains(err.Error(), "rocksdb.compaction-pending") {
+			t.Fatalf("sampleRocksDBPendingWork with missing compaction counters err=%v, want missing compaction properties error", err)
+		}
+		if err := waitForRocksDBIdleUntilDeadline(
+			time.Now().Add(time.Second),
+			time.Second,
+			nil,
+			missingCompactionProp,
+			time.Now,
+		); err == nil || !strings.Contains(err.Error(), "rocksdb.compaction-pending") {
+			t.Fatalf("waitForRocksDBIdleUntilDeadline with missing compaction counters err=%v, want error instead of idle", err)
+		}
+	})
 }
 
 type stallingCloseBenchMock struct {
@@ -9089,4 +9114,138 @@ func TestBadgerAndTreeDBBackendBatchOpsSerializeWithConcurrentClose(t *testing.T
 			t.Fatalf("gate opState=%d after overdue claim rejection, want 0", state)
 		}
 	})
+}
+
+type namedSteadyBackgroundSettlerDB struct {
+	steadyBackgroundSettlerDB
+	label string
+}
+
+func (d *namedSteadyBackgroundSettlerDB) Name() string { return d.label }
+
+type namedInPlacePreSyncMockDB struct {
+	inPlacePreSyncMockDB
+	label string
+}
+
+func (d *namedInPlacePreSyncMockDB) Name() string { return d.label }
+
+func TestBatchWriteSteadyPreSettleReportRoundTripsBenchRunIsolationAndBenchprof(t *testing.T) {
+	const settlerKey = "SettlerReportMock"
+	const durabilityOnlyKey = "PreSyncOnlyReportMock"
+	settlerName := fmt.Sprintf("mock_settler_report_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, settlerName, func(string) (kvstore.DB, error) {
+		return &namedSteadyBackgroundSettlerDB{label: settlerKey}, nil
+	})
+	durabilityOnlyName := fmt.Sprintf("mock_presync_only_report_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, durabilityOnlyName, func(string) (kvstore.DB, error) {
+		return &namedInPlacePreSyncMockDB{
+			inPlacePreSyncMockDB: inPlacePreSyncMockDB{settlesCompactions: false},
+			label:                durabilityOnlyKey,
+		}, nil
+	})
+
+	run, err := runBenchmark(BenchConfig{
+		Keys:      32,
+		ValueSize: 16,
+		BatchSize: 16,
+		DBsArg:    settlerName + "," + durabilityOnlyName,
+		TestsArg:  "sequential_write,batch_write_steady",
+		SeedUsed:  1,
+	})
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+
+	wantSettler := batchWriteSteadyPreSettleReport{
+		DurabilityNeeded:    true,
+		DurabilityPreSynced: true,
+		DurabilitySettled:   true,
+		BackgroundNeeded:    true,
+		BackgroundSettled:   true,
+		PriorWorkMayOverlap: false,
+	}
+	wantDurabilityOnly := batchWriteSteadyPreSettleReport{
+		DurabilityNeeded:    true,
+		DurabilityPreSynced: true,
+		DurabilitySettled:   true,
+		BackgroundNeeded:    true,
+		BackgroundSettled:   false,
+		PriorWorkMayOverlap: true,
+	}
+
+	if got, ok := run.BatchWriteSteadyPreSettle[settlerKey]; !ok || got != wantSettler {
+		t.Fatalf("BenchRun settler pre-settle = (%+v, ok=%v), want %+v", got, ok, wantSettler)
+	}
+	if got, ok := run.BatchWriteSteadyPreSettle[durabilityOnlyKey]; !ok || got != wantDurabilityOnly {
+		t.Fatalf("BenchRun durability-only pre-settle = (%+v, ok=%v), want %+v", got, ok, wantDurabilityOnly)
+	}
+
+	// Verify isolated JSON round-trip and merge.
+	isoDir := t.TempDir()
+	isoPath := filepath.Join(isoDir, "isolated.json")
+	if err := writeIsolatedBenchRunJSON(isoPath, run); err != nil {
+		t.Fatalf("writeIsolatedBenchRunJSON: %v", err)
+	}
+	payload, err := readIsolatedBenchRunJSON(isoPath)
+	if err != nil {
+		t.Fatalf("readIsolatedBenchRunJSON: %v", err)
+	}
+	merged := mergeIsolatedBenchRuns(run.Config, []isolatedBenchRunPayload{payload})
+	if got := merged.BatchWriteSteadyPreSettle[settlerKey]; got != wantSettler {
+		t.Fatalf("merged settler pre-settle = %+v, want %+v", got, wantSettler)
+	}
+	if got := merged.BatchWriteSteadyPreSettle[durabilityOnlyKey]; got != wantDurabilityOnly {
+		t.Fatalf("merged durability-only pre-settle = %+v, want %+v", got, wantDurabilityOnly)
+	}
+
+	// Verify benchprof_results.json export preserves the per-adapter settlement outcome.
+	bpJSONPath := filepath.Join(isoDir, "benchprof_results.json")
+	bpMDPath := filepath.Join(isoDir, "benchprof_results.md")
+	if err := writeBenchprofArtifactsToPaths(bpJSONPath, bpMDPath, "native-fastpath", []BenchRun{merged}); err != nil {
+		t.Fatalf("writeBenchprofArtifactsToPaths: %v", err)
+	}
+	raw, err := os.ReadFile(bpJSONPath)
+	if err != nil {
+		t.Fatalf("read benchprof_results.json: %v", err)
+	}
+	var exported benchprofExport
+	if err := json.Unmarshal(raw, &exported); err != nil {
+		t.Fatalf("unmarshal benchprof_results.json: %v", err)
+	}
+	if len(exported.Runs) != 1 {
+		t.Fatalf("exported runs=%d, want 1", len(exported.Runs))
+	}
+	if got := exported.Runs[0].BatchWriteSteadyPreSettle[settlerKey]; got != wantSettler {
+		t.Fatalf("benchprof settler pre-settle = %+v, want %+v", got, wantSettler)
+	}
+	if got := exported.Runs[0].BatchWriteSteadyPreSettle[durabilityOnlyKey]; got != wantDurabilityOnly {
+		t.Fatalf("benchprof durability-only pre-settle = %+v, want %+v", got, wantDurabilityOnly)
+	}
+
+	// With -checkpoint-between-tests, durability was already synced by the between-test
+	// checkpoint while background compactions on durability-only adapters remain unsettled.
+	ckptRun, err := runBenchmark(BenchConfig{
+		Keys:                   32,
+		ValueSize:              16,
+		BatchSize:              16,
+		CheckpointBetweenTests: true,
+		DBsArg:                 durabilityOnlyName,
+		TestsArg:               "sequential_write,batch_write_steady",
+		SeedUsed:               1,
+	})
+	if err != nil {
+		t.Fatalf("runBenchmark(CheckpointBetweenTests): %v", err)
+	}
+	wantCkptDurabilityOnly := batchWriteSteadyPreSettleReport{
+		DurabilityNeeded:    false,
+		DurabilityPreSynced: false,
+		DurabilitySettled:   true,
+		BackgroundNeeded:    true,
+		BackgroundSettled:   false,
+		PriorWorkMayOverlap: true,
+	}
+	if got := ckptRun.BatchWriteSteadyPreSettle[durabilityOnlyKey]; got != wantCkptDurabilityOnly {
+		t.Fatalf("CheckpointBetweenTests durability-only pre-settle = %+v, want %+v", got, wantCkptDurabilityOnly)
+	}
 }

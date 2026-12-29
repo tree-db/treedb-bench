@@ -1206,3 +1206,89 @@ func TestLevelDBCheckpointReopenReusesCapturedInitialOptions(t *testing.T) {
 		t.Fatalf("second reopen BlockSize=%d after caller mutated reopen opts copy, want 8192", reopenedBlockSize)
 	}
 }
+
+func TestLevelDBEnterHandleReturnsTransientReopenErrorWhileDBCleared(t *testing.T) {
+	dir := t.TempDir()
+	rawDB, err := NewLevelDB(dir)
+	if err != nil {
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+	t.Cleanup(func() { _ = wrapper.Close() })
+
+	if err := wrapper.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	reopenPaused := make(chan struct{})
+	releaseReopen := make(chan struct{})
+	var pauseOnce sync.Once
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseReopen) })
+	})
+
+	wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+		pauseOnce.Do(func() { close(reopenPaused) })
+		<-releaseReopen
+		return leveldb.OpenFile(path, opts)
+	}
+
+	ckptErrCh := make(chan error, 1)
+	go func() {
+		ckptErrCh <- wrapper.Checkpoint()
+	}()
+
+	select {
+	case <-reopenPaused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for LevelDB checkpoint reopen pause")
+	}
+
+	wrapper.stateMu.Lock()
+	dbCleared := wrapper.db == nil
+	reopening := wrapper.reopening
+	wrapper.stateMu.Unlock()
+	if !dbCleared || !reopening {
+		t.Fatalf("unexpected state during reopen pause: dbCleared=%v reopening=%v, want true/true", dbCleared, reopening)
+	}
+
+	if snap, err := wrapper.AcquireReadSnapshot(); !errors.Is(err, errLevelDBReopenInProgress) {
+		if snap != nil {
+			_ = snap.Close()
+		}
+		t.Fatalf("AcquireReadSnapshot while l.db==nil && reopening: err=%v, want errLevelDBReopenInProgress", err)
+	}
+	if it, err := wrapper.Iterator(nil, nil); !errors.Is(err, errLevelDBReopenInProgress) {
+		if it != nil {
+			_ = it.Close()
+		}
+		t.Fatalf("Iterator while l.db==nil && reopening: err=%v, want errLevelDBReopenInProgress", err)
+	}
+	if it, err := wrapper.ReverseIterator(nil, nil); !errors.Is(err, errLevelDBReopenInProgress) {
+		if it != nil {
+			_ = it.Close()
+		}
+		t.Fatalf("ReverseIterator while l.db==nil && reopening: err=%v, want errLevelDBReopenInProgress", err)
+	}
+
+	releaseOnce.Do(func() { close(releaseReopen) })
+	select {
+	case err := <-ckptErrCh:
+		if err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for LevelDB Checkpoint completion")
+	}
+
+	snap, err := wrapper.AcquireReadSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireReadSnapshot after reopen: %v", err)
+	}
+	defer func() { _ = snap.Close() }()
+	got, err := snap.Get([]byte("k1"))
+	if err != nil || string(got) != "v1" {
+		t.Fatalf("snapshot Get(k1) after reopen = (%q, %v), want (\"v1\", nil)", got, err)
+	}
+}

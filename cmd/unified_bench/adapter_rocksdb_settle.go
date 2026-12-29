@@ -24,22 +24,22 @@ func sampleRocksDBPendingWork(readProp func(string) (string, bool)) (uint64, err
 	if readProp == nil {
 		return 0, fmt.Errorf("rocksdb property reader unavailable")
 	}
-	recognized := 0
 	var pending uint64
+	var missing []string
 	for _, key := range rocksDBPendingWorkProperties {
 		raw, ok := readProp(key)
 		if !ok {
+			missing = append(missing, key)
 			continue
 		}
-		recognized++
 		v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
 		if err != nil {
 			return 0, fmt.Errorf("rocksdb property %s=%q: %w", key, raw, err)
 		}
 		pending += v
 	}
-	if recognized == 0 {
-		return 0, fmt.Errorf("rocksdb background-work properties unavailable")
+	if len(missing) > 0 {
+		return 0, fmt.Errorf("rocksdb background-work properties unavailable: %s", strings.Join(missing, ", "))
 	}
 	return pending, nil
 }

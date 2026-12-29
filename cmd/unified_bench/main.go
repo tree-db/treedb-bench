@@ -346,6 +346,7 @@ type BenchRun struct {
 	CheckpointDurations       map[string]map[string]time.Duration
 	CheckpointSettleDurations map[string]map[string]time.Duration
 	CheckpointTreeDBStats     map[string]map[string]map[string]string
+	BatchWriteSteadyPreSettle map[string]batchWriteSteadyPreSettleReport
 	VacuumDurations           map[string]map[string]time.Duration
 	VacuumIndexBytes          map[string]map[string][2]uint64 // [0]=before, [1]=after (best-effort; treedb only)
 	TreeDBDiskUsage           map[string]treeDBDiskUsage
@@ -429,6 +430,7 @@ type benchprofExportRun struct {
 	CheckpointDurationsSeconds map[string]map[string]float64                `json:"checkpoint_durations_seconds,omitempty"`
 	CheckpointSettleSeconds    map[string]map[string]float64                `json:"checkpoint_settle_seconds,omitempty"`
 	CheckpointTreeDBStats      map[string]map[string]map[string]string      `json:"checkpoint_treedb_stats,omitempty"`
+	BatchWriteSteadyPreSettle  map[string]batchWriteSteadyPreSettleReport   `json:"batch_write_steady_pre_settle,omitempty"`
 	TreeDBPerf                 map[string]map[string]treeDBPerfMetrics      `json:"treedb_perf,omitempty"`
 	TreeDBStats                map[string]map[string]string                 `json:"treedb_stats,omitempty"`
 	BatchDeleteRange           map[string]map[string]batchDeleteRangeReport `json:"batch_delete_range,omitempty"`
@@ -437,6 +439,15 @@ type benchprofExportRun struct {
 	MemoryUsage                map[string]dbMemoryReport                    `json:"memory_usage,omitempty"`
 	TestAllocs                 map[string]map[string]testAllocMetrics       `json:"test_allocs,omitempty"`
 	CollectionWorkloads        []benchprofCollectionWorkload                `json:"collection_workloads,omitempty"`
+}
+
+type batchWriteSteadyPreSettleReport struct {
+	DurabilityNeeded    bool `json:"durability_needed"`
+	DurabilityPreSynced bool `json:"durability_pre_synced"`
+	DurabilitySettled   bool `json:"durability_settled"`
+	BackgroundNeeded    bool `json:"background_needed"`
+	BackgroundSettled   bool `json:"background_settled"`
+	PriorWorkMayOverlap bool `json:"prior_work_may_overlap"`
 }
 
 type scanDiag struct {
@@ -1845,6 +1856,7 @@ func writeBenchprofArtifactsToPaths(jsonPath, markdownPath, executionPath string
 			CheckpointDurationsSeconds: benchprofJSONDurationSeconds(run.CheckpointDurations),
 			CheckpointSettleSeconds:    benchprofJSONDurationSeconds(run.CheckpointSettleDurations),
 			CheckpointTreeDBStats:      selectedBenchprofCheckpointTreeDBStats(run.CheckpointTreeDBStats),
+			BatchWriteSteadyPreSettle:  run.BatchWriteSteadyPreSettle,
 			TreeDBPerf:                 run.TreeDBPerf,
 			TreeDBStats:                selectedBenchprofTreeDBStats(run.TreeDBStats),
 			BatchDeleteRange:           run.BatchDeleteRange,
@@ -3622,6 +3634,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 	checkpointDurations := make(map[string]map[string]time.Duration)
 	checkpointSettleDurations := make(map[string]map[string]time.Duration)
 	checkpointTreeDBStats := make(map[string]map[string]map[string]string)
+	batchWriteSteadyPreSettle := make(map[string]batchWriteSteadyPreSettleReport)
 	vacuumDurations := make(map[string]map[string]time.Duration)
 	vacuumIndexBytes := make(map[string]map[string][2]uint64)
 	treeDBPerf := make(map[string]map[string]treeDBPerfMetrics)
@@ -6655,33 +6668,48 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			// not settle background compactions, clear prior durability and/or
 			// background work in place before starting batch_write_steady's timer.
 			for instIdx, inst := range instances {
+				dbName := inst.Name
+				if inst.Wrapper != nil && inst.Wrapper.Name() != "" {
+					dbName = inst.Wrapper.Name()
+				}
 				needPreSync := dirtySinceCheckpoint[instIdx]
 				needBgSettle := unsettledBackgroundSinceTest[instIdx]
-				if !needPreSync && !needBgSettle {
-					continue
+				report := batchWriteSteadyPreSettleReport{
+					DurabilityNeeded:  needPreSync,
+					BackgroundNeeded:  needBgSettle,
+					DurabilitySettled: !needPreSync,
+					BackgroundSettled: !needBgSettle,
 				}
-				if err := guard.Checkpoint(); err != nil {
-					return BenchRun{}, err
-				}
-				settled, preSynced, err := preSettleBeforeBatchWriteSteadyWithState(inst, needPreSync, cfg.CheckpointSettleTimeout, guard)
-				if err != nil {
-					return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
-				}
-				if preSynced {
-					dirtySinceCheckpoint[instIdx] = false
-				}
-				if settled {
-					unsettledBackgroundSinceTest[instIdx] = false
-					if isTreeDBInstance(inst) {
-						dirtySinceCheckpoint[instIdx] = false
+				if needPreSync || needBgSettle {
+					if err := guard.Checkpoint(); err != nil {
+						return BenchRun{}, err
 					}
-				} else if needBgSettle {
+					settled, preSynced, err := preSettleBeforeBatchWriteSteadyWithState(inst, needPreSync, cfg.CheckpointSettleTimeout, guard)
+					if err != nil {
+						return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
+					}
 					if preSynced {
-						fmt.Fprintf(os.Stderr, "Note: %s pre-synced durability work before %s, but adapter does not settle background compactions in place; prior compactions may still overlap\n", inst.Name, testName)
-					} else {
-						fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
+						dirtySinceCheckpoint[instIdx] = false
+						report.DurabilityPreSynced = true
+						report.DurabilitySettled = true
+					}
+					if settled {
+						unsettledBackgroundSinceTest[instIdx] = false
+						report.BackgroundSettled = true
+						if isTreeDBInstance(inst) {
+							dirtySinceCheckpoint[instIdx] = false
+							report.DurabilitySettled = true
+						}
+					} else if needBgSettle {
+						if preSynced {
+							fmt.Fprintf(os.Stderr, "Note: %s pre-synced durability work before %s, but adapter does not settle background compactions in place; prior compactions may still overlap\n", inst.Name, testName)
+						} else {
+							fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
+						}
 					}
 				}
+				report.PriorWorkMayOverlap = !report.DurabilitySettled || !report.BackgroundSettled
+				batchWriteSteadyPreSettle[dbName] = report
 			}
 		}
 
@@ -7251,6 +7279,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 		CheckpointDurations:       checkpointDurations,
 		CheckpointSettleDurations: checkpointSettleDurations,
 		CheckpointTreeDBStats:     checkpointTreeDBStats,
+		BatchWriteSteadyPreSettle: batchWriteSteadyPreSettle,
 		VacuumDurations:           vacuumDurations,
 		VacuumIndexBytes:          vacuumIndexBytes,
 		TreeDBDiskUsage:           treedbDisk,
@@ -11095,7 +11124,7 @@ func preSettleBeforeBatchWriteSteadyWithState(
 		if err := guard.Checkpoint(); err != nil {
 			return false, false, err
 		}
-		return true, false, nil
+		return true, true, nil
 	}
 	if isTreeDBInstance(inst) {
 		nowFn := time.Now

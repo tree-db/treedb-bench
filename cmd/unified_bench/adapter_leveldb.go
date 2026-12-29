@@ -422,18 +422,21 @@ func (l *LevelDBWrapper) enterHandle() (*leveldb.DB, error) {
 		l.stateMu.Unlock()
 		return nil, err
 	}
-	if l.closing || l.db == nil {
-		reopenErr := l.reopenErr
-		closed := l.closing
+	if l.closing {
 		l.stateMu.Unlock()
-		if !closed && reopenErr != nil {
-			return nil, reopenErr
-		}
 		return nil, leveldb.ErrClosed
 	}
 	if l.drainingHandles || l.reopening {
 		l.stateMu.Unlock()
 		return nil, errLevelDBReopenInProgress
+	}
+	if l.db == nil {
+		reopenErr := l.reopenErr
+		l.stateMu.Unlock()
+		if reopenErr != nil {
+			return nil, reopenErr
+		}
+		return nil, leveldb.ErrClosed
 	}
 	l.activeHandles++
 	db := l.db
