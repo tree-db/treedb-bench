@@ -1,0 +1,213 @@
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	adapterGateClosingBit   = uint64(1) << 63
+	defaultAdapterCloseWait = 5 * time.Second
+)
+
+// adapterCloseGate coordinates active operations (including bounded
+// CheckpointWithTimeout workers, iterators, snapshots, and batches) against
+// synchronous Close and bounded CloseWithTimeout so underlying database handles
+// are never closed—and benchmark directories are never removed—while an
+// operation remains in flight.
+type adapterCloseGate struct {
+	opState          atomic.Uint64
+	closeMu          sync.Mutex
+	closeDoneCh      chan struct{}
+	underlyingRan    bool
+	finalCloseErr    error
+	timedOutCloseErr error
+	closeWaitTimeout time.Duration
+}
+
+func (g *adapterCloseGate) enter(closedErr error) error {
+	for {
+		cur := g.opState.Load()
+		if cur&adapterGateClosingBit != 0 {
+			return closedErr
+		}
+		if g.opState.CompareAndSwap(cur, cur+1) {
+			return nil
+		}
+	}
+}
+
+func (g *adapterCloseGate) leave(closeUnderlying func() error) {
+	if g.opState.Add(^uint64(0)) == adapterGateClosingBit {
+		g.tryStartUnderlyingClose(closeUnderlying)
+	}
+}
+
+func (g *adapterCloseGate) tryStartUnderlyingClose(closeUnderlying func() error) {
+	var run func()
+	g.closeMu.Lock()
+	if !g.underlyingRan && g.closeDoneCh != nil {
+		g.underlyingRan = true
+		doneCh := g.closeDoneCh
+		run = func() {
+			var err error
+			if closeUnderlying != nil {
+				err = closeUnderlying()
+			}
+			g.closeMu.Lock()
+			g.finalCloseErr = err
+			close(doneCh)
+			g.closeMu.Unlock()
+		}
+	}
+	g.closeMu.Unlock()
+	if run != nil {
+		go run()
+	}
+}
+
+func (g *adapterCloseGate) seal() {
+	for {
+		cur := g.opState.Load()
+		if cur&adapterGateClosingBit != 0 {
+			return
+		}
+		if g.opState.CompareAndSwap(cur, cur|adapterGateClosingBit) {
+			return
+		}
+	}
+}
+
+func (g *adapterCloseGate) startCloseOnce(closeUnderlying func() error) chan struct{} {
+	g.closeMu.Lock()
+	if g.closeDoneCh != nil {
+		doneCh := g.closeDoneCh
+		g.closeMu.Unlock()
+		return doneCh
+	}
+	doneCh := make(chan struct{})
+	g.closeDoneCh = doneCh
+	g.closeMu.Unlock()
+
+	for {
+		cur := g.opState.Load()
+		if cur&adapterGateClosingBit != 0 {
+			if cur == adapterGateClosingBit {
+				g.tryStartUnderlyingClose(closeUnderlying)
+			}
+			break
+		}
+		if g.opState.CompareAndSwap(cur, cur|adapterGateClosingBit) {
+			if cur == 0 {
+				g.tryStartUnderlyingClose(closeUnderlying)
+			}
+			break
+		}
+	}
+	return doneCh
+}
+
+func (g *adapterCloseGate) closeSync(closeUnderlying func() error) error {
+	doneCh := g.startCloseOnce(closeUnderlying)
+	<-doneCh
+	g.closeMu.Lock()
+	err := g.finalCloseErr
+	g.closeMu.Unlock()
+	return err
+}
+
+func (g *adapterCloseGate) closeWithTimeout(label string, timeout time.Duration, closeUnderlying func() error) error {
+	g.closeMu.Lock()
+	if g.timedOutCloseErr != nil {
+		err := g.timedOutCloseErr
+		g.closeMu.Unlock()
+		return err
+	}
+	waitBudget := timeout
+	if g.closeWaitTimeout > 0 {
+		waitBudget = g.closeWaitTimeout
+	}
+	if waitBudget <= 0 {
+		waitBudget = defaultAdapterCloseWait
+	}
+	g.closeMu.Unlock()
+
+	doneCh := g.startCloseOnce(closeUnderlying)
+	timer := time.NewTimer(waitBudget)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	select {
+	case <-doneCh:
+		g.closeMu.Lock()
+		if g.timedOutCloseErr != nil {
+			err := g.timedOutCloseErr
+			g.closeMu.Unlock()
+			return err
+		}
+		err := g.finalCloseErr
+		g.closeMu.Unlock()
+		return err
+	case <-timer.C:
+		timeoutErr := fmt.Errorf("%s close timed out after %s", label, waitBudget)
+		g.closeMu.Lock()
+		if g.timedOutCloseErr == nil {
+			g.timedOutCloseErr = timeoutErr
+		} else {
+			timeoutErr = g.timedOutCloseErr
+		}
+		g.closeMu.Unlock()
+		return timeoutErr
+	}
+}
+
+func (g *adapterCloseGate) runBounded(
+	label, opName string,
+	timeout time.Duration,
+	closedErr error,
+	closeUnderlying func() error,
+	fn func() error,
+) error {
+	if timeout <= 0 {
+		return fmt.Errorf("%s %s timed out after %s", label, opName, timeout)
+	}
+	if err := g.enter(closedErr); err != nil {
+		return err
+	}
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	resCh := make(chan error, 1)
+	go func() {
+		released := false
+		defer func() {
+			if !released {
+				g.leave(closeUnderlying)
+			}
+		}()
+		err := fn()
+		released = true
+		g.leave(closeUnderlying)
+		resCh <- err
+	}()
+	select {
+	case err := <-resCh:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("%s %s timed out after %s", label, opName, timeout)
+	}
+}

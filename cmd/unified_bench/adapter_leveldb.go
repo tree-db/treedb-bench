@@ -171,10 +171,16 @@ func (i *LevelDBIterator) Error() error { return i.it.Error() }
 
 var errLevelDBReopenInProgress = errors.New("leveldb: checkpoint reopen in progress")
 
+type levelDBReopenAttempt struct {
+	done     bool
+	timedOut bool
+}
+
 type LevelDBWrapper struct {
 	stateMu         sync.Mutex
 	stateCond       *sync.Cond
 	reopenSem       chan struct{}
+	closingCh       chan struct{}
 	activeOps       int
 	activeHandles   int
 	drainingHandles bool
@@ -187,17 +193,19 @@ type LevelDBWrapper struct {
 	compression opt.Compression
 	writeOpts   *opt.WriteOptions
 
-	closeDoneCh      chan struct{}
-	finalCloseErr    error
-	timedOutCloseErr error
-	closeWaitTimeout time.Duration
-	closeFailed      bool
-	closeErr         error
-	reopenTimedOut   bool
-	reopenTimeoutErr error
-	reopenErr        error
-	closeFn          func(*leveldb.DB) error
-	openFn           func(string, *opt.Options) (*leveldb.DB, error)
+	closeDoneCh            chan struct{}
+	finalCloseErr          error
+	timedOutCloseErr       error
+	closeWaitTimeout       time.Duration
+	closeFailed            bool
+	closeErr               error
+	reopenTimedOut         bool
+	reopenTimeoutErr       error
+	reopenErr              error
+	closeFn                func(*leveldb.DB) error
+	openFn                 func(string, *opt.Options) (*leveldb.DB, error)
+	afterReopenReleaseHook func()
+	onCheckpointTimerFired func()
 }
 
 type levelDBReadSnapshot struct {
@@ -488,15 +496,43 @@ func (l *LevelDBWrapper) getReopenSem() chan struct{} {
 	return sem
 }
 
-func (l *LevelDBWrapper) acquireReopenSem(deadline time.Time, hasDeadline bool) bool {
+func (l *LevelDBWrapper) getClosingCh() chan struct{} {
+	l.stateMu.Lock()
+	if l.closingCh == nil {
+		l.closingCh = make(chan struct{})
+		if l.closing {
+			close(l.closingCh)
+		}
+	}
+	ch := l.closingCh
+	l.stateMu.Unlock()
+	return ch
+}
+
+func (l *LevelDBWrapper) acquireReopenSemForCheckpoint(deadline time.Time, hasDeadline bool) (acquired bool, closed bool) {
 	sem := l.getReopenSem()
+	closingCh := l.getClosingCh()
+	select {
+	case <-closingCh:
+		return false, true
+	default:
+	}
 	if !hasDeadline {
-		sem <- struct{}{}
-		return true
+		select {
+		case <-closingCh:
+			return false, true
+		case sem <- struct{}{}:
+			return true, false
+		}
 	}
 	rem := time.Until(deadline)
 	if rem <= 0 {
-		return false
+		select {
+		case <-closingCh:
+			return false, true
+		default:
+			return false, false
+		}
 	}
 	timer := time.NewTimer(rem)
 	defer func() {
@@ -508,10 +544,17 @@ func (l *LevelDBWrapper) acquireReopenSem(deadline time.Time, hasDeadline bool) 
 		}
 	}()
 	select {
+	case <-closingCh:
+		return false, true
 	case sem <- struct{}{}:
-		return true
+		return true, false
 	case <-timer.C:
-		return false
+		select {
+		case <-closingCh:
+			return false, true
+		default:
+			return false, false
+		}
 	}
 }
 
@@ -551,8 +594,12 @@ func (l *LevelDBWrapper) startCloseOnce() chan struct{} {
 		return doneCh
 	}
 	// Signal closing promptly under stateMu so any waiting or incoming operations
-	// wake/abort immediately without waiting behind reopenSem.
+	// and queued checkpoint semaphore waiters wake/abort immediately.
 	l.closing = true
+	if l.closingCh == nil {
+		l.closingCh = make(chan struct{})
+	}
+	close(l.closingCh)
 	doneCh := make(chan struct{})
 	l.closeDoneCh = doneCh
 	if l.stateCond != nil {
@@ -690,7 +737,11 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		return nil
 	}
 	sem := l.getReopenSem()
-	if !l.acquireReopenSem(deadline, hasDeadline) {
+	acquired, closedBeforeSem := l.acquireReopenSemForCheckpoint(deadline, hasDeadline)
+	if !acquired {
+		if closedBeforeSem {
+			return leveldb.ErrClosed
+		}
 		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
 	}
 
@@ -776,6 +827,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
 	}
 	oldDB := l.db
+	attempt := &levelDBReopenAttempt{}
 	// Clear l.db before dropping stateMu so the handle remains inaccessible
 	// until reopen succeeds within the deadline.
 	l.db = nil
@@ -792,10 +844,11 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		var openErr error
 		if closeErr == nil {
 			l.stateMu.Lock()
-			skipOpen := l.closing || l.reopenTimedOut || (hasDeadline && !time.Now().Before(deadline))
+			skipOpen := l.closing || l.reopenTimedOut || attempt.timedOut || (hasDeadline && !time.Now().Before(deadline))
 			if hasDeadline && !skipOpen {
 				// Re-verified under stateMu right before starting OpenFile.
 			} else if hasDeadline && !l.closing && !l.reopenTimedOut {
+				attempt.timedOut = true
 				l.reopenTimedOut = true
 				l.reopenTimeoutErr = timeoutErrForReopen()
 			}
@@ -816,10 +869,11 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 			l.closeErr = closeErr
 		} else {
 			if hasDeadline && !l.closing && !l.reopenTimedOut && !time.Now().Before(deadline) {
+				attempt.timedOut = true
 				l.reopenTimedOut = true
 				l.reopenTimeoutErr = timeoutErrForReopen()
 			}
-			if l.closing || l.reopenTimedOut {
+			if l.closing || l.reopenTimedOut || attempt.timedOut {
 				// Keep l.reopening=true and reopenSem held while closing the
 				// unpublished handle outside stateMu so shutdown/cleanup cannot
 				// complete or remove the directory until newDB is closed.
@@ -842,7 +896,8 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 				l.reopenErr = openErr
 			}
 		}
-		timedOut := l.reopenTimedOut
+		attempt.done = true
+		timedOut := l.reopenTimedOut || attempt.timedOut
 		timedOutErr := l.reopenTimeoutErr
 		closingNow := l.closing
 		l.reopening = false
@@ -873,6 +928,7 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 	rem := time.Until(deadline)
 	if rem <= 0 {
 		l.stateMu.Lock()
+		attempt.done = true
 		l.db = oldDB
 		l.reopening = false
 		l.drainingHandles = false
@@ -892,23 +948,35 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 			}
 		}
 	}()
+	afterReleaseHook := l.afterReopenReleaseHook
+	onTimerFired := l.onCheckpointTimerFired
 	resCh := make(chan error, 1)
 	go func() {
-		resCh <- runReopen()
+		err := runReopen()
+		if afterReleaseHook != nil {
+			afterReleaseHook()
+		}
+		resCh <- err
 	}()
 	select {
 	case err := <-resCh:
 		return err
 	case <-timer.C:
+		if onTimerFired != nil {
+			onTimerFired()
+		}
 		timeoutErr := timeoutErrForReopen()
 		l.stateMu.Lock()
-		if !l.reopening {
-			// runReopen already completed its atomic publication/discard under
-			// stateMu before the timer handler acquired stateMu; return its exact
-			// outcome rather than latching reopenTimedOut after publication.
+		if attempt.done {
+			// This checkpoint's own runReopen already completed its atomic
+			// publication/discard under stateMu (even if a subsequent checkpoint
+			// has since acquired reopenSem and set l.reopening=true). Return this
+			// attempt's exact outcome without latching reopenTimedOut against the
+			// newer reopen.
 			l.stateMu.Unlock()
 			return <-resCh
 		}
+		attempt.timedOut = true
 		if !l.reopenTimedOut {
 			l.reopenTimedOut = true
 			l.reopenTimeoutErr = timeoutErr

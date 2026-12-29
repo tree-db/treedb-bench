@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
+	"sync"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/tree-db/treedb-bench/kvstore"
@@ -12,28 +15,82 @@ var (
 	badgerNoSync = flag.Bool("badger-nosync", true, "Badger: disable SyncWrites")
 )
 
+var errBadgerClosed = errors.New("badger: database is closed")
+
 func init() {
 	RegisterDB("badger", NewBadger)
 }
 
 type BadgerBatch struct {
-	wb *badger.WriteBatch
+	wrapper   *BadgerWrapper
+	wb        *badger.WriteBatch
+	closeOnce sync.Once
 }
 
-func (b *BadgerBatch) Set(key, value []byte) error { return b.wb.Set(key, value) }
-func (b *BadgerBatch) Delete(key []byte) error     { return b.wb.Delete(key) }
-func (b *BadgerBatch) Commit() error               { return b.wb.Flush() }
-func (b *BadgerBatch) CommitSync() error           { return b.wb.Flush() }
-func (b *BadgerBatch) Close() error                { b.wb.Cancel(); return nil }
+func (b *BadgerBatch) Set(key, value []byte) error {
+	if b == nil || b.wrapper == nil {
+		return errBadgerClosed
+	}
+	if _, err := b.wrapper.enterOp(); err != nil {
+		return err
+	}
+	defer b.wrapper.leaveOp()
+	return b.wb.Set(key, value)
+}
+
+func (b *BadgerBatch) Delete(key []byte) error {
+	if b == nil || b.wrapper == nil {
+		return errBadgerClosed
+	}
+	if _, err := b.wrapper.enterOp(); err != nil {
+		return err
+	}
+	defer b.wrapper.leaveOp()
+	return b.wb.Delete(key)
+}
+
+func (b *BadgerBatch) Commit() error {
+	if b == nil || b.wrapper == nil {
+		return errBadgerClosed
+	}
+	if _, err := b.wrapper.enterOp(); err != nil {
+		return err
+	}
+	defer b.wrapper.leaveOp()
+	return b.wb.Flush()
+}
+
+func (b *BadgerBatch) CommitSync() error {
+	return b.Commit()
+}
+
+func (b *BadgerBatch) Close() error {
+	if b == nil {
+		return nil
+	}
+	b.closeOnce.Do(func() {
+		if b.wrapper != nil {
+			if _, err := b.wrapper.enterOp(); err == nil {
+				b.wb.Cancel()
+				b.wrapper.leaveOp()
+			}
+		} else if b.wb != nil {
+			b.wb.Cancel()
+		}
+	})
+	return nil
+}
 
 type BadgerIterator struct {
-	txn     *badger.Txn
-	it      *badger.Iterator
-	end     []byte
-	keyBuf  []byte
-	valBuf  []byte
-	lastErr error
-	reverse bool
+	wrapper   *BadgerWrapper
+	txn       *badger.Txn
+	it        *badger.Iterator
+	end       []byte
+	keyBuf    []byte
+	valBuf    []byte
+	lastErr   error
+	reverse   bool
+	closeOnce sync.Once
 }
 
 func (i *BadgerIterator) Valid() bool {
@@ -66,14 +123,29 @@ func (i *BadgerIterator) KeyCopy(dst []byte) []byte   { return append(dst, i.Key
 func (i *BadgerIterator) ValueCopy(dst []byte) []byte { return append(dst, i.Value()...) }
 
 func (i *BadgerIterator) Close() error {
-	i.it.Close()
-	i.txn.Discard()
+	if i == nil {
+		return nil
+	}
+	i.closeOnce.Do(func() {
+		if i.it != nil {
+			i.it.Close()
+		}
+		if i.txn != nil {
+			i.txn.Discard()
+		}
+		if i.wrapper != nil {
+			i.wrapper.leaveOp()
+		}
+	})
 	return nil
 }
 func (i *BadgerIterator) Error() error { return i.lastErr }
 
 type BadgerWrapper struct {
-	db *badger.DB
+	db             *badger.DB
+	gate           adapterCloseGate
+	checkpointHook func() error
+	onBeforeClose  func()
 }
 
 func NewBadger(dir string) (kvstore.DB, error) {
@@ -85,21 +157,87 @@ func NewBadger(dir string) (kvstore.DB, error) {
 	return &BadgerWrapper{db: db}, nil
 }
 
-func (b *BadgerWrapper) Name() string { return "Badger" }
-func (b *BadgerWrapper) Checkpoint() error {
-	if b == nil || b.db == nil {
+func (b *BadgerWrapper) closeUnderlying() error {
+	if b == nil {
 		return nil
 	}
-	return b.db.Sync()
+	if b.onBeforeClose != nil {
+		b.onBeforeClose()
+	}
+	if b.db == nil {
+		return nil
+	}
+	return b.db.Close()
 }
+
+func (b *BadgerWrapper) enterOp() (*badger.DB, error) {
+	if b == nil || (b.db == nil && b.checkpointHook == nil) {
+		return nil, errBadgerClosed
+	}
+	if err := b.gate.enter(errBadgerClosed); err != nil {
+		return nil, err
+	}
+	return b.db, nil
+}
+
+func (b *BadgerWrapper) leaveOp() {
+	if b != nil {
+		b.gate.leave(b.closeUnderlying)
+	}
+}
+
+func (b *BadgerWrapper) runCheckpointUnchecked(db *badger.DB) error {
+	if b.checkpointHook != nil {
+		return b.checkpointHook()
+	}
+	if db == nil {
+		return nil
+	}
+	return db.Sync()
+}
+
+func (b *BadgerWrapper) Name() string { return "Badger" }
+
+func (b *BadgerWrapper) Checkpoint() error {
+	if b == nil || (b.db == nil && b.checkpointHook == nil) {
+		return nil
+	}
+	db, err := b.enterOp()
+	if err != nil {
+		return err
+	}
+	defer b.leaveOp()
+	return b.runCheckpointUnchecked(db)
+}
+
+func (b *BadgerWrapper) CheckpointWithTimeout(timeout time.Duration) error {
+	if b == nil || (b.db == nil && b.checkpointHook == nil) {
+		return nil
+	}
+	return b.gate.runBounded("badger", "checkpoint", timeout, errBadgerClosed, b.closeUnderlying, func() error {
+		return b.runCheckpointUnchecked(b.db)
+	})
+}
+
 func (b *BadgerWrapper) Set(k, v []byte) error {
-	return b.db.Update(func(txn *badger.Txn) error {
+	db, err := b.enterOp()
+	if err != nil {
+		return err
+	}
+	defer b.leaveOp()
+	return db.Update(func(txn *badger.Txn) error {
 		return txn.Set(k, v)
 	})
 }
+
 func (b *BadgerWrapper) Get(k []byte) ([]byte, error) {
+	db, err := b.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	defer b.leaveOp()
 	var out []byte
-	err := b.db.View(func(txn *badger.Txn) error {
+	err = db.View(func(txn *badger.Txn) error {
 		it, err := txn.Get(k)
 		if err != nil {
 			if err == badger.ErrKeyNotFound {
@@ -112,15 +250,38 @@ func (b *BadgerWrapper) Get(k []byte) ([]byte, error) {
 	})
 	return out, err
 }
+
 func (b *BadgerWrapper) Delete(k []byte) error {
-	return b.db.Update(func(txn *badger.Txn) error {
+	db, err := b.enterOp()
+	if err != nil {
+		return err
+	}
+	defer b.leaveOp()
+	return db.Update(func(txn *badger.Txn) error {
 		return txn.Delete(k)
 	})
 }
-func (b *BadgerWrapper) Close() error { return b.db.Close() }
+
+func (b *BadgerWrapper) Close() error {
+	if b == nil {
+		return nil
+	}
+	return b.gate.closeSync(b.closeUnderlying)
+}
+
+func (b *BadgerWrapper) CloseWithTimeout(timeout time.Duration) error {
+	if b == nil {
+		return nil
+	}
+	return b.gate.closeWithTimeout("badger", timeout, b.closeUnderlying)
+}
 
 func (b *BadgerWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
-	txn := b.db.NewTransaction(false)
+	db, err := b.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	txn := db.NewTransaction(false)
 	opts := badger.DefaultIteratorOptions
 	opts.PrefetchValues = true
 	it := txn.NewIterator(opts)
@@ -134,11 +295,15 @@ func (b *BadgerWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	if end != nil {
 		endCopy = append([]byte(nil), end...)
 	}
-	return &BadgerIterator{txn: txn, it: it, end: endCopy}, nil
+	return &BadgerIterator{wrapper: b, txn: txn, it: it, end: endCopy}, nil
 }
 
 func (b *BadgerWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
-	txn := b.db.NewTransaction(false)
+	db, err := b.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	txn := db.NewTransaction(false)
 	opts := badger.DefaultIteratorOptions
 	opts.PrefetchValues = true
 	opts.Reverse = true
@@ -162,9 +327,14 @@ func (b *BadgerWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, er
 	if start != nil {
 		startCopy = append([]byte(nil), start...)
 	}
-	return &BadgerIterator{txn: txn, it: it, end: startCopy, reverse: true}, nil
+	return &BadgerIterator{wrapper: b, txn: txn, it: it, end: startCopy, reverse: true}, nil
 }
 
 func (b *BadgerWrapper) NewBatch() (kvstore.Batch, error) {
-	return &BadgerBatch{wb: b.db.NewWriteBatch()}, nil
+	db, err := b.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	defer b.leaveOp()
+	return &BadgerBatch{wrapper: b, wb: db.NewWriteBatch()}, nil
 }

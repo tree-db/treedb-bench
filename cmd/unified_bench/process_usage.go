@@ -382,19 +382,43 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
 		return nil
 	}
 	o.closeAttempted = true
-	if o.instance == nil || o.instance.Wrapper == nil {
+	if o.instance == nil {
+		o.closeOK = true
+		return nil
+	}
+	wrapper := o.instance.Wrapper
+	if wrapper == nil {
+		_ = o.instance.waitFallbackWorkersForClose(0, false)
 		o.closeOK = true
 		return nil
 	}
 	var err error
 	if bounded {
-		if bc, ok := o.instance.Wrapper.(boundedCloser); ok {
-			err = bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout)
+		waitBudget := defaultOwnerBoundedCloseTimeout
+		if o.instance.fallbackCloseWaitBudget > 0 {
+			waitBudget = o.instance.fallbackCloseWaitBudget
+		}
+		waitStart := time.Now()
+		if waitErr := o.instance.waitFallbackWorkersForClose(waitBudget, true); waitErr != nil {
+			inst := o.instance
+			go func() {
+				_ = inst.waitFallbackWorkersForClose(0, false)
+				_ = wrapper.Close()
+			}()
+			return fmt.Errorf("close %s: %w", o.instance.Name, waitErr)
+		}
+		rem := waitBudget - time.Since(waitStart)
+		if rem <= 0 {
+			rem = time.Nanosecond
+		}
+		if bc, ok := wrapper.(boundedCloser); ok {
+			err = bc.CloseWithTimeout(rem)
 		} else {
-			err = o.instance.Wrapper.Close()
+			err = wrapper.Close()
 		}
 	} else {
-		err = o.instance.Wrapper.Close()
+		_ = o.instance.waitFallbackWorkersForClose(0, false)
+		err = wrapper.Close()
 	}
 	if err != nil {
 		return fmt.Errorf("close %s: %w", o.instance.Name, err)
@@ -419,6 +443,7 @@ func (o *processUsageDBOwner) adoptReopened(wrapper kvstore.DB) {
 	}
 	if o.instance != nil {
 		o.instance.Wrapper = wrapper
+		o.instance.resetFallbackWorkersAfterReopen()
 	}
 	o.closeAttempted = false
 	o.closeOK = false

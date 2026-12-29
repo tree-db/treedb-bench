@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -5891,6 +5892,225 @@ func TestWaitForTreeDBQueueDrainBoundsBlockedSampleRejectsExpiredIdleAndCapsSlee
 		}
 		if len(sleeps) != 1 || sleeps[0] != 3*time.Millisecond {
 			t.Fatalf("polling sleeps=%v, want single capped [3ms] sleep", sleeps)
+		}
+	})
+}
+
+type blockingFallbackStatsCloseMock struct {
+	steadyCheckpointBatchDB
+	onStats func() map[string]string
+	closed  atomic.Bool
+}
+
+func (b *blockingFallbackStatsCloseMock) Name() string { return "TreeDB" }
+
+func (b *blockingFallbackStatsCloseMock) Stats() map[string]string {
+	if b.onStats != nil {
+		return b.onStats()
+	}
+	return nil
+}
+
+func (b *blockingFallbackStatsCloseMock) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestFallbackStatsWorkerTimeoutBlocksEarlyOwnerCleanupAndRetainsDir(t *testing.T) {
+	dir, err := os.MkdirTemp("", "treedb-fallback-stats-cleanup-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	statsEntered := make(chan struct{})
+	releaseStats := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseStats) })
+		_ = os.RemoveAll(dir)
+	})
+
+	mock := &blockingFallbackStatsCloseMock{
+		onStats: func() map[string]string {
+			close(statsEntered)
+			<-releaseStats
+			return map[string]string{"treedb.cache.queue_len": "0"}
+		},
+	}
+	inst := &DBInstance{
+		Name:                    "treedb",
+		Wrapper:                 mock,
+		Dir:                     dir,
+		fallbackCloseWaitBudget: 25 * time.Millisecond,
+	}
+
+	drainDone := make(chan error, 1)
+	go func() {
+		_, _, drainErr := waitForTreeDBQueueDrainInstance(inst, 20*time.Millisecond)
+		drainDone <- drainErr
+	}()
+	select {
+	case <-statsEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for fallback Stats() worker to start")
+	}
+	select {
+	case drainErr := <-drainDone:
+		if drainErr == nil || !strings.Contains(drainErr.Error(), "checkpoint settle timeout") {
+			t.Fatalf("expected checkpoint settle timeout, got %v", drainErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("waitForTreeDBQueueDrainInstance hung on blocked Stats()")
+	}
+
+	// Owner cleanup while fallback Stats() is still running must time out without
+	// calling mock.Close() or removing dir.
+	owner := &processUsageDBOwner{instance: inst}
+	cleanupErr := owner.cleanup(false)
+	if cleanupErr == nil || !strings.Contains(cleanupErr.Error(), "fallback stats worker") {
+		t.Fatalf("cleanup while fallback Stats() active: got %v, want fallback stats worker timeout", cleanupErr)
+	}
+	if mock.closed.Load() {
+		t.Fatalf("mock.Close() ran while fallback Stats() worker was still in flight")
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatalf("expected directory retained while fallback Stats() remained active, statErr=%v", statErr)
+	}
+
+	// Once fallback Stats() returns, the deferred background closer must close mock.
+	releaseOnce.Do(func() { close(releaseStats) })
+	deadline := time.Now().Add(2 * time.Second)
+	for !mock.closed.Load() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("deferred Close() did not run after fallback Stats() worker exited")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestMaxWallGuardedCheckpointsSupportBadgerPeriodicSteadyAndQuicksilver(t *testing.T) {
+	t.Run("periodic_steady_and_quicksilver_succeed_with_max_wall", func(t *testing.T) {
+		// 1. Periodic + final steady-state checkpoint on Badger under -max-wall.
+		cfg := BenchConfig{
+			DBsArg:             "badger",
+			TestsArg:           "batch_write_steady",
+			Keys:               200,
+			ValueSize:          64,
+			BatchSize:          50,
+			CheckpointEveryOps: 100,
+			MaxWall:            30 * time.Second,
+			Progress:           false,
+			KeepDir:            false,
+			SeedUsed:           1,
+		}
+
+		run, err := runBenchmark(cfg)
+		if err != nil {
+			t.Fatalf("runBenchmark(badger, batch_write_steady, -max-wall): %v", err)
+		}
+		if _, ok := run.Results["batch_write_steady"]["Badger"]; !ok {
+			t.Fatalf("missing Badger batch_write_steady result: %+v", run.Results)
+		}
+
+		// 2. Quicksilver guarded checkpoint boundary on Badger and YogaDB + full
+		// guarded Quicksilver realistic run under -max-wall.
+		badgerQS, err := NewBadger(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewBadger for quicksilverCheckpoint: %v", err)
+		}
+		defer func() { _ = badgerQS.Close() }()
+		yogaQS, err := NewYogaDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewYogaDB for quicksilverCheckpoint: %v", err)
+		}
+		defer func() { _ = yogaQS.Close() }()
+		benchCfg := BenchConfig{MaxWall: 30 * time.Second}
+		qsGuard := newBenchGuard(benchCfg)
+		if _, err := quicksilverCheckpoint(badgerQS, benchCfg, qsGuard, "badger", "quicksilver_initial"); err != nil {
+			t.Fatalf("quicksilverCheckpoint(badger, -max-wall): %v", err)
+		}
+		if _, err := quicksilverCheckpoint(yogaQS, benchCfg, qsGuard, "yogadb", "quicksilver_initial"); err != nil {
+			t.Fatalf("quicksilverCheckpoint(yogadb, -max-wall): %v", err)
+		}
+		qsCfg := quicksilverRealisticSmokeConfig()
+		qsCfg.Keys = 16
+		qsCfg.Updates = 8
+		qsCfg.ReadBatch = 1
+		if _, err := runQuicksilverEngine(benchCfg, qsCfg, "pebble", NewPebble, t.TempDir()); err != nil {
+			t.Fatalf("runQuicksilverEngine(pebble, -max-wall): %v", err)
+		}
+	})
+
+	t.Run("stalled_badger_checkpoint_bounds_wait_and_cleanup_retains_dir", func(t *testing.T) {
+		dir, err := os.MkdirTemp("", "badger-bounded-ckpt-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		rawDB, err := NewBadger(dir)
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			t.Fatalf("NewBadger: %v", err)
+		}
+		wrapper := rawDB.(*BadgerWrapper)
+		wrapper.gate.closeWaitTimeout = 25 * time.Millisecond
+
+		ckptEntered := make(chan struct{})
+		releaseCkpt := make(chan struct{})
+		var releaseOnce sync.Once
+		var underlyingClosed atomic.Bool
+		wrapper.onBeforeClose = func() {
+			underlyingClosed.Store(true)
+		}
+		wrapper.checkpointHook = func() error {
+			close(ckptEntered)
+			<-releaseCkpt
+			return nil
+		}
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(releaseCkpt) })
+			_ = wrapper.Close()
+			_ = os.RemoveAll(dir)
+		})
+
+		guard := newBenchGuard(BenchConfig{MaxWall: 30 * time.Millisecond})
+		ckptDone := make(chan error, 1)
+		go func() {
+			ckptDone <- runDBCheckpointWithGuard(wrapper, guard)
+		}()
+		select {
+		case <-ckptEntered:
+		case ckptErr := <-ckptDone:
+			t.Fatalf("runDBCheckpointWithGuard returned before checkpointHook: %v", ckptErr)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for Badger checkpointHook")
+		}
+
+		select {
+		case ckptErr := <-ckptDone:
+			if ckptErr == nil || !strings.Contains(ckptErr.Error(), "badger checkpoint timed out") {
+				t.Fatalf("expected badger checkpoint timeout, got %v", ckptErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Badger guarded checkpoint hung past MaxWall")
+		}
+
+		owner := &processUsageDBOwner{instance: &DBInstance{Name: "badger", Wrapper: wrapper, Dir: dir}}
+		cleanupErr := owner.cleanup(false)
+		if cleanupErr == nil || !strings.Contains(cleanupErr.Error(), "badger close timed out") {
+			t.Fatalf("cleanup while Badger checkpoint still running: got %v, want badger close timed out", cleanupErr)
+		}
+		if underlyingClosed.Load() {
+			t.Fatalf("badger.DB.Close() ran while checkpointHook was still in flight")
+		}
+		if _, statErr := os.Stat(dir); statErr != nil {
+			t.Fatalf("expected directory retained while Badger checkpoint remained in flight, statErr=%v", statErr)
+		}
+
+		releaseOnce.Do(func() { close(releaseCkpt) })
+		if closeErr := wrapper.Close(); closeErr != nil {
+			t.Fatalf("synchronous Close after unblocking Badger checkpoint failed: %v", closeErr)
+		}
+		if !underlyingClosed.Load() {
+			t.Fatalf("expected underlying Badger DB closed after checkpoint exit")
 		}
 	})
 }

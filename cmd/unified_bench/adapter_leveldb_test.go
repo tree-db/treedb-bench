@@ -536,9 +536,15 @@ func TestLevelDBStalledReopenOpenFnUnblocksWaitingAndNewOpsAndTracksUntilExit(t 
 
 	ckptDone := make(chan error, 1)
 	go func() {
-		ckptDone <- wrapper.CheckpointWithTimeout(30 * time.Millisecond)
+		ckptDone <- wrapper.CheckpointWithTimeout(150 * time.Millisecond)
 	}()
-	<-openEntered
+	select {
+	case <-openEntered:
+	case ckptErr := <-ckptDone:
+		t.Fatalf("CheckpointWithTimeout returned before entering openFn: %v", ckptErr)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for CheckpointWithTimeout to enter openFn")
+	}
 
 	// Start a concurrent Set while reopen is still in progress (before timeout).
 	waitingSetDone := make(chan error, 1)
@@ -710,9 +716,15 @@ func TestLevelDBConcurrentCloseRacingWithReopenPublicationNeverLeaksHandle(t *te
 
 		ckptDone := make(chan error, 1)
 		go func() {
-			ckptDone <- wrapper.CheckpointWithTimeout(time.Second)
+			ckptDone <- wrapper.CheckpointWithTimeout(3 * time.Second)
 		}()
-		<-openReturning
+		select {
+		case <-openReturning:
+		case ckptErr := <-ckptDone:
+			t.Fatalf("iter %d CheckpointWithTimeout returned before openReturning hook: %v", iter, ckptErr)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d timed out waiting for openReturning hook", iter)
+		}
 
 		// Race Close() right as openFn returns newDB toward publication.
 		closeErr := wrapper.Close()
@@ -726,5 +738,156 @@ func TestLevelDBConcurrentCloseRacingWithReopenPublicationNeverLeaksHandle(t *te
 		if rem := openHandles.Load(); rem != 0 {
 			t.Fatalf("iter %d leaked %d open LevelDB handle(s) across Close/reopen publication race", iter, rem)
 		}
+	}
+}
+
+func TestLevelDBCloseWakesCheckpointsQueuedBehindReopenSem(t *testing.T) {
+	rawDB, err := NewLevelDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+	if err := wrapper.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	// Hold a live iterator so Close() acquires reopenSem and blocks waiting for
+	// activeHandles to drain.
+	it, err := wrapper.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+	itClosed := false
+	defer func() {
+		if !itClosed {
+			_ = it.Close()
+		}
+		_ = wrapper.Close()
+	}()
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- wrapper.Close()
+	}()
+
+	// Wait until Close() has acquired reopenSem (len(sem) == 1) while draining it.
+	sem := wrapper.getReopenSem()
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for len(sem) == 0 {
+		if !time.Now().Before(waitDeadline) {
+			t.Fatalf("timed out waiting for Close() to acquire reopenSem")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Both untimed Checkpoint() and timed CheckpointWithTimeout() queued behind
+	// reopenSem must observe shutdown promptly and return leveldb.ErrClosed
+	// rather than blocking until iterator release or reporting a timeout.
+	untimedDone := make(chan error, 1)
+	go func() {
+		untimedDone <- wrapper.Checkpoint()
+	}()
+	select {
+	case err := <-untimedDone:
+		if !errors.Is(err, leveldb.ErrClosed) {
+			t.Fatalf("untimed Checkpoint queued behind Close: got %v, want %v", err, leveldb.ErrClosed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("untimed Checkpoint stayed blocked behind Close holding reopenSem")
+	}
+
+	timedErr := wrapper.CheckpointWithTimeout(500 * time.Millisecond)
+	if !errors.Is(timedErr, leveldb.ErrClosed) {
+		t.Fatalf("CheckpointWithTimeout queued behind Close: got %v, want %v", timedErr, leveldb.ErrClosed)
+	}
+
+	itClosed = true
+	if err := it.Close(); err != nil {
+		t.Fatalf("it.Close(): %v", err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Close() did not complete after iterator release")
+	}
+}
+
+func TestLevelDBDelayedCheckpointTimerDoesNotAbortSubsequentReopen(t *testing.T) {
+	rawDB, err := NewLevelDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+	defer func() { _ = wrapper.Close() }()
+
+	if err := wrapper.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set k1: %v", err)
+	}
+
+	var openCall atomic.Int32
+	reopen1ReleasedSem := make(chan struct{})
+	allowSendRes1 := make(chan struct{})
+	open2Entered := make(chan struct{})
+	releaseOpen2 := make(chan struct{})
+	var releaseOpen2Once sync.Once
+	defer func() { releaseOpen2Once.Do(func() { close(releaseOpen2) }) }()
+
+	ckpt2Done := make(chan error, 1)
+
+	wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+		n := openCall.Add(1)
+		if n == 2 {
+			close(open2Entered)
+			<-releaseOpen2
+		}
+		return leveldb.OpenFile(path, opts)
+	}
+
+	var hookOnce sync.Once
+	wrapper.afterReopenReleaseHook = func() {
+		hookOnce.Do(func() {
+			close(reopen1ReleasedSem)
+			<-allowSendRes1
+		})
+	}
+
+	var timerOnce sync.Once
+	wrapper.onCheckpointTimerFired = func() {
+		timerOnce.Do(func() {
+			<-reopen1ReleasedSem
+			close(allowSendRes1)
+			go func() {
+				ckpt2Done <- wrapper.CheckpointWithTimeout(3 * time.Second)
+			}()
+			select {
+			case <-open2Entered:
+			case err := <-ckpt2Done:
+				t.Errorf("second CheckpointWithTimeout exited before open2Entered: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Errorf("timed out waiting for second CheckpointWithTimeout to enter openFn")
+			}
+		})
+	}
+
+	if err := wrapper.CheckpointWithTimeout(300 * time.Millisecond); err != nil {
+		t.Fatalf("first CheckpointWithTimeout (already completed before timer handler): got %v, want nil", err)
+	}
+
+	releaseOpen2Once.Do(func() { close(releaseOpen2) })
+	select {
+	case err := <-ckpt2Done:
+		if err != nil {
+			t.Fatalf("second CheckpointWithTimeout aborted by stale timer: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for second CheckpointWithTimeout to finish")
+	}
+
+	val, err := wrapper.Get([]byte("k1"))
+	if err != nil || string(val) != "v1" {
+		t.Fatalf("Get(k1) after second checkpoint = (%q, %v), want (\"v1\", nil)", val, err)
 	}
 }

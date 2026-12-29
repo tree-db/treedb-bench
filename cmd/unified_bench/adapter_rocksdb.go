@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 	"unsafe"
 
 	"github.com/tree-db/treedb-bench/kvstore"
@@ -23,9 +24,10 @@ func init() { RegisterDB("rocksdb", NewRocksDB) }
 
 // The C API copies writes and allocates reads; Go callers receive owned bytes.
 type RocksDBWrapper struct {
-	db *C.rocksdb_t
-	ro *C.rocksdb_readoptions_t
-	wo *C.rocksdb_writeoptions_t
+	db   *C.rocksdb_t
+	ro   *C.rocksdb_readoptions_t
+	wo   *C.rocksdb_writeoptions_t
+	gate adapterCloseGate
 }
 
 var rocksDBEmptyByte byte
@@ -74,19 +76,49 @@ func NewRocksDB(dir string) (kvstore.DB, error) {
 	C.rocksdb_writeoptions_set_sync(wo, 1)
 	return &RocksDBWrapper{db: db, ro: ro, wo: wo}, nil
 }
+
+func (r *RocksDBWrapper) closeUnderlying() error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	C.rocksdb_readoptions_destroy(r.ro)
+	C.rocksdb_writeoptions_destroy(r.wo)
+	C.rocksdb_close(r.db)
+	return nil
+}
+
+func (r *RocksDBWrapper) enterOp() error {
+	if r == nil || r.db == nil {
+		return kvstore.ErrUnsupported
+	}
+	return r.gate.enter(kvstore.ErrUnsupported)
+}
+
+func (r *RocksDBWrapper) leaveOp() {
+	if r != nil {
+		r.gate.leave(r.closeUnderlying)
+	}
+}
+
 func (r *RocksDBWrapper) Name() string {
 	return fmt.Sprintf("RocksDB %d.%d.%d", C.ROCKSDB_MAJOR, C.ROCKSDB_MINOR, C.ROCKSDB_PATCH)
 }
+
 func (r *RocksDBWrapper) Close() error {
-	if r.db != nil {
-		C.rocksdb_readoptions_destroy(r.ro)
-		C.rocksdb_writeoptions_destroy(r.wo)
-		C.rocksdb_close(r.db)
-		r.db = nil
+	if r == nil {
+		return nil
 	}
-	return nil
+	return r.gate.closeSync(r.closeUnderlying)
 }
-func (r *RocksDBWrapper) getAppend(ro *C.rocksdb_readoptions_t, key, dst []byte) ([]byte, error) {
+
+func (r *RocksDBWrapper) CloseWithTimeout(timeout time.Duration) error {
+	if r == nil {
+		return nil
+	}
+	return r.gate.closeWithTimeout("rocksdb", timeout, r.closeUnderlying)
+}
+
+func (r *RocksDBWrapper) getAppendUnchecked(ro *C.rocksdb_readoptions_t, key, dst []byte) ([]byte, error) {
 	if r.db == nil || ro == nil {
 		return nil, kvstore.ErrUnsupported
 	}
@@ -110,29 +142,39 @@ func (r *RocksDBWrapper) getAppend(ro *C.rocksdb_readoptions_t, key, dst []byte)
 	}
 	return append(dst, unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))...), nil
 }
-func (r *RocksDBWrapper) Get(key []byte) ([]byte, error) { return r.getAppend(r.ro, key, nil) }
-func (r *RocksDBWrapper) Set(key, value []byte) error {
-	if r.db == nil {
-		return kvstore.ErrUnsupported
+
+func (r *RocksDBWrapper) Get(key []byte) ([]byte, error) {
+	if err := r.enterOp(); err != nil {
+		return nil, err
 	}
+	defer r.leaveOp()
+	return r.getAppendUnchecked(r.ro, key, nil)
+}
+
+func (r *RocksDBWrapper) Set(key, value []byte) error {
+	if err := r.enterOp(); err != nil {
+		return err
+	}
+	defer r.leaveOp()
 	var ep *C.char
 	C.rocksdb_put(r.db, r.wo, rocksDBBytes(key), C.size_t(len(key)), rocksDBBytes(value), C.size_t(len(value)), &ep)
 	return rocksDBError(ep)
 }
+
 func (r *RocksDBWrapper) Delete(key []byte) error {
-	if r.db == nil {
-		return kvstore.ErrUnsupported
+	if err := r.enterOp(); err != nil {
+		return err
 	}
+	defer r.leaveOp()
 	var ep *C.char
 	C.rocksdb_delete(r.db, r.wo, rocksDBBytes(key), C.size_t(len(key)), &ep)
 	return rocksDBError(ep)
 }
+
 func (r *RocksDBWrapper) SetSync(key, value []byte) error { return r.Set(key, value) }
 func (r *RocksDBWrapper) DeleteSync(key []byte) error     { return r.Delete(key) }
-func (r *RocksDBWrapper) Checkpoint() error {
-	if r.db == nil {
-		return kvstore.ErrUnsupported
-	}
+
+func (r *RocksDBWrapper) runCheckpointUnchecked() error {
 	o := C.rocksdb_flushoptions_create()
 	defer C.rocksdb_flushoptions_destroy(o)
 	C.rocksdb_flushoptions_set_wait(o, 1)
@@ -140,11 +182,31 @@ func (r *RocksDBWrapper) Checkpoint() error {
 	C.rocksdb_flush(r.db, o, &ep)
 	return rocksDBError(ep)
 }
+
+func (r *RocksDBWrapper) Checkpoint() error {
+	if err := r.enterOp(); err != nil {
+		return err
+	}
+	defer r.leaveOp()
+	return r.runCheckpointUnchecked()
+}
+
+func (r *RocksDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
+	if r == nil || r.db == nil {
+		return kvstore.ErrUnsupported
+	}
+	return r.gate.runBounded("rocksdb", "checkpoint", timeout, kvstore.ErrUnsupported, r.closeUnderlying, r.runCheckpointUnchecked)
+}
+
 func (r *RocksDBWrapper) Stats() map[string]string {
 	m := map[string]string{"rocksdb.version": r.Name(), "rocksdb.compression": "snappy", "rocksdb.bloom_bits_per_key": "10", "rocksdb.write_buffer_bytes": strconv.Itoa(64 << 20), "rocksdb.block_cache_capacity_bytes": strconv.Itoa(64 << 20), "rocksdb.sync_writes": "true", "rocksdb.verify_checksums": "true"}
-	if r.db == nil {
+	if r == nil || r.db == nil {
 		return m
 	}
+	if err := r.enterOp(); err != nil {
+		return m
+	}
+	defer r.leaveOp()
 	for _, key := range []string{"rocksdb.block-cache-usage", "rocksdb.estimate-table-readers-mem", "rocksdb.cur-size-all-mem-tables"} {
 		name := C.CString(key)
 		p := C.rocksdb_property_value(r.db, name)
@@ -161,11 +223,25 @@ type rocksDBSnapshot struct {
 	owner    *RocksDBWrapper
 	snapshot *C.rocksdb_snapshot_t
 	ro       *C.rocksdb_readoptions_t
+	gate     adapterCloseGate
+}
+
+func (s *rocksDBSnapshot) closeUnderlying() error {
+	if s.ro != nil {
+		C.rocksdb_readoptions_destroy(s.ro)
+		if s.owner != nil && s.owner.db != nil {
+			C.rocksdb_release_snapshot(s.owner.db, s.snapshot)
+		}
+	}
+	if s.owner != nil {
+		s.owner.leaveOp()
+	}
+	return nil
 }
 
 func (r *RocksDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
-	if r.db == nil {
-		return nil, kvstore.ErrUnsupported
+	if err := r.enterOp(); err != nil {
+		return nil, err
 	}
 	s := &rocksDBSnapshot{owner: r, snapshot: C.rocksdb_create_snapshot(r.db), ro: C.rocksdb_readoptions_create()}
 	C.rocksdb_readoptions_set_verify_checksums(s.ro, 1)
@@ -174,17 +250,21 @@ func (r *RocksDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
 }
 func (s *rocksDBSnapshot) Get(key []byte) ([]byte, error) { return s.GetAppend(key, nil) }
 func (s *rocksDBSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
-	return s.owner.getAppend(s.ro, key, dst)
+	if s == nil || s.owner == nil || s.ro == nil {
+		return nil, kvstore.ErrUnsupported
+	}
+	if err := s.gate.enter(kvstore.ErrUnsupported); err != nil {
+		return nil, err
+	}
+	defer s.gate.leave(s.closeUnderlying)
+	// s holds an active owner op lease until Close() drains s.gate.
+	return s.owner.getAppendUnchecked(s.ro, key, dst)
 }
 func (s *rocksDBSnapshot) Close() error {
-	if s.ro != nil {
-		C.rocksdb_readoptions_destroy(s.ro)
-		if s.owner.db != nil {
-			C.rocksdb_release_snapshot(s.owner.db, s.snapshot)
-		}
-		s.ro = nil
+	if s == nil {
+		return nil
 	}
-	return nil
+	return s.gate.closeSync(s.closeUnderlying)
 }
 
 type rocksDBBatch struct {
@@ -193,9 +273,10 @@ type rocksDBBatch struct {
 }
 
 func (r *RocksDBWrapper) NewBatch() (kvstore.Batch, error) {
-	if r.db == nil {
-		return nil, kvstore.ErrUnsupported
+	if err := r.enterOp(); err != nil {
+		return nil, err
 	}
+	defer r.leaveOp()
 	return &rocksDBBatch{owner: r, batch: C.rocksdb_writebatch_create()}, nil
 }
 func (b *rocksDBBatch) Set(key, value []byte) error {
@@ -213,9 +294,13 @@ func (b *rocksDBBatch) Delete(key []byte) error {
 	return nil
 }
 func (b *rocksDBBatch) Commit() error {
-	if b.batch == nil || b.owner.db == nil {
+	if b == nil || b.batch == nil || b.owner == nil {
 		return kvstore.ErrUnsupported
 	}
+	if err := b.owner.enterOp(); err != nil {
+		return err
+	}
+	defer b.owner.leaveOp()
 	var ep *C.char
 	C.rocksdb_write(b.owner.db, b.owner.wo, b.batch, &ep)
 	return rocksDBError(ep)

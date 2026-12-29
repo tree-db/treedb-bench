@@ -143,6 +143,96 @@ type DBInstance struct {
 	Dir                          string
 	TreeDBVlogCompressionMode    treedb.ValueLogCompressionMode
 	TreeDBVlogCompressionModeSet bool
+
+	fallbackWorkMu          sync.Mutex
+	fallbackWorkCond        *sync.Cond
+	fallbackWorkersActive   int
+	fallbackClosing         bool
+	fallbackCloseWaitBudget time.Duration
+}
+
+func (inst *DBInstance) fallbackCondLocked() *sync.Cond {
+	if inst.fallbackWorkCond == nil {
+		inst.fallbackWorkCond = sync.NewCond(&inst.fallbackWorkMu)
+	}
+	return inst.fallbackWorkCond
+}
+
+func (inst *DBInstance) beginFallbackWorker() error {
+	if inst == nil {
+		return errors.New("db instance is nil")
+	}
+	inst.fallbackWorkMu.Lock()
+	defer inst.fallbackWorkMu.Unlock()
+	if inst.fallbackClosing {
+		return errors.New("db instance is closing")
+	}
+	inst.fallbackWorkersActive++
+	return nil
+}
+
+func (inst *DBInstance) endFallbackWorker() {
+	if inst == nil {
+		return
+	}
+	inst.fallbackWorkMu.Lock()
+	inst.fallbackWorkersActive--
+	if inst.fallbackWorkersActive == 0 && inst.fallbackWorkCond != nil {
+		inst.fallbackWorkCond.Broadcast()
+	}
+	inst.fallbackWorkMu.Unlock()
+}
+
+func (inst *DBInstance) waitFallbackWorkersForClose(timeout time.Duration, bounded bool) error {
+	if inst == nil {
+		return nil
+	}
+	inst.fallbackWorkMu.Lock()
+	inst.fallbackClosing = true
+	if inst.fallbackWorkersActive == 0 {
+		inst.fallbackWorkMu.Unlock()
+		return nil
+	}
+	if !bounded {
+		for inst.fallbackWorkersActive > 0 {
+			inst.fallbackCondLocked().Wait()
+		}
+		inst.fallbackWorkMu.Unlock()
+		return nil
+	}
+	if timeout <= 0 {
+		active := inst.fallbackWorkersActive
+		inst.fallbackWorkMu.Unlock()
+		return fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
+	}
+	deadline := time.Now().Add(timeout)
+	wake := time.AfterFunc(timeout, func() {
+		inst.fallbackWorkMu.Lock()
+		if inst.fallbackWorkCond != nil {
+			inst.fallbackWorkCond.Broadcast()
+		}
+		inst.fallbackWorkMu.Unlock()
+	})
+	defer wake.Stop()
+	for inst.fallbackWorkersActive > 0 {
+		if !time.Now().Before(deadline) {
+			active := inst.fallbackWorkersActive
+			inst.fallbackWorkMu.Unlock()
+			return fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
+		}
+		inst.fallbackCondLocked().Wait()
+	}
+	inst.fallbackWorkMu.Unlock()
+	return nil
+}
+
+func (inst *DBInstance) resetFallbackWorkersAfterReopen() {
+	if inst == nil {
+		return
+	}
+	inst.fallbackWorkMu.Lock()
+	inst.fallbackClosing = false
+	inst.fallbackWorkMu.Unlock()
 }
 
 type BenchConfig struct {
@@ -9678,6 +9768,9 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 		return treeDBQueuePendingFromStats(stats), true, nil
 	}
 
+	if err := inst.beginFallbackWorker(); err != nil {
+		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s: %w", totalTimeout, err)
+	}
 	timer := time.NewTimer(budget)
 	defer func() {
 		if !timer.Stop() {
@@ -9689,7 +9782,16 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 	}()
 	statsCh := make(chan map[string]string, 1)
 	go func() {
-		statsCh <- sp.Stats()
+		released := false
+		defer func() {
+			if !released {
+				inst.endFallbackWorker()
+			}
+		}()
+		stats := sp.Stats()
+		released = true
+		inst.endFallbackWorker()
+		statsCh <- stats
 	}()
 	select {
 	case stats := <-statsCh:

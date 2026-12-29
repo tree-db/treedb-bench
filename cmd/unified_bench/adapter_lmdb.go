@@ -5,20 +5,26 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/bmatsuo/lmdb-go/lmdb"
 	"github.com/tree-db/treedb-bench/kvstore"
 )
+
+var errLMDBClosed = errors.New("lmdb: database is closed")
 
 func init() {
 	RegisterDB("lmdb", NewLMDB)
 }
 
 type LMDBWrapper struct {
-	env *lmdb.Env
-	dbi lmdb.DBI
-	dir string
+	env  *lmdb.Env
+	dbi  lmdb.DBI
+	dir  string
+	gate adapterCloseGate
 }
 
 func NewLMDB(dir string) (kvstore.DB, error) {
@@ -65,16 +71,54 @@ func NewLMDB(dir string) (kvstore.DB, error) {
 	return &LMDBWrapper{env: env, dbi: dbi, dir: dir}, nil
 }
 
-func (l *LMDBWrapper) Name() string { return "LMDB" }
-
-func (l *LMDBWrapper) Close() error {
+func (l *LMDBWrapper) closeUnderlying() error {
+	if l == nil || l.env == nil {
+		return nil
+	}
 	l.env.CloseDBI(l.dbi)
 	return l.env.Close()
 }
 
+func (l *LMDBWrapper) enterOp() (*lmdb.Env, error) {
+	if l == nil || l.env == nil {
+		return nil, errLMDBClosed
+	}
+	if err := l.gate.enter(errLMDBClosed); err != nil {
+		return nil, err
+	}
+	return l.env, nil
+}
+
+func (l *LMDBWrapper) leaveOp() {
+	if l != nil {
+		l.gate.leave(l.closeUnderlying)
+	}
+}
+
+func (l *LMDBWrapper) Name() string { return "LMDB" }
+
+func (l *LMDBWrapper) Close() error {
+	if l == nil {
+		return nil
+	}
+	return l.gate.closeSync(l.closeUnderlying)
+}
+
+func (l *LMDBWrapper) CloseWithTimeout(timeout time.Duration) error {
+	if l == nil {
+		return nil
+	}
+	return l.gate.closeWithTimeout("lmdb", timeout, l.closeUnderlying)
+}
+
 func (l *LMDBWrapper) Get(key []byte) ([]byte, error) {
+	env, err := l.enterOp()
+	if err != nil {
+		return nil, err
+	}
+	defer l.leaveOp()
 	var val []byte
-	err := l.env.View(func(txn *lmdb.Txn) error {
+	err = env.View(func(txn *lmdb.Txn) error {
 		v, err := txn.Get(l.dbi, key)
 		if lmdb.IsNotFound(err) {
 			return nil
@@ -93,13 +137,23 @@ func (l *LMDBWrapper) Get(key []byte) ([]byte, error) {
 }
 
 func (l *LMDBWrapper) Set(key, value []byte) error {
-	return l.env.Update(func(txn *lmdb.Txn) error {
+	env, err := l.enterOp()
+	if err != nil {
+		return err
+	}
+	defer l.leaveOp()
+	return env.Update(func(txn *lmdb.Txn) error {
 		return txn.Put(l.dbi, key, value, 0)
 	})
 }
 
 func (l *LMDBWrapper) Delete(key []byte) error {
-	return l.env.Update(func(txn *lmdb.Txn) error {
+	env, err := l.enterOp()
+	if err != nil {
+		return err
+	}
+	defer l.leaveOp()
+	return env.Update(func(txn *lmdb.Txn) error {
 		err := txn.Del(l.dbi, key, nil)
 		if lmdb.IsNotFound(err) {
 			return nil
@@ -109,20 +163,43 @@ func (l *LMDBWrapper) Delete(key []byte) error {
 }
 
 // Checkpoint is an explicit force-sync boundary, including NoSync experiments.
-func (l *LMDBWrapper) Checkpoint() error { return l.env.Sync(true) }
+func (l *LMDBWrapper) Checkpoint() error {
+	env, err := l.enterOp()
+	if err != nil {
+		return err
+	}
+	defer l.leaveOp()
+	return env.Sync(true)
+}
+
+func (l *LMDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
+	if l == nil || l.env == nil {
+		return errLMDBClosed
+	}
+	return l.gate.runBounded("lmdb", "checkpoint", timeout, errLMDBClosed, l.closeUnderlying, func() error {
+		return l.env.Sync(true)
+	})
+}
 
 type lmdbReadSnapshot struct {
-	txn *lmdb.Txn
-	dbi lmdb.DBI
+	wrapper   *LMDBWrapper
+	txn       *lmdb.Txn
+	dbi       lmdb.DBI
+	closeOnce sync.Once
 }
 
 func (l *LMDBWrapper) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
-	txn, err := l.env.BeginTxn(nil, lmdb.Readonly)
+	env, err := l.enterOp()
 	if err != nil {
 		return nil, err
 	}
+	txn, err := env.BeginTxn(nil, lmdb.Readonly)
+	if err != nil {
+		l.leaveOp()
+		return nil, err
+	}
 	txn.RawRead = true
-	return &lmdbReadSnapshot{txn: txn, dbi: l.dbi}, nil
+	return &lmdbReadSnapshot{wrapper: l, txn: txn, dbi: l.dbi}, nil
 }
 func (s *lmdbReadSnapshot) Get(key []byte) ([]byte, error) { return s.GetAppend(key, nil) }
 func (s *lmdbReadSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
@@ -136,23 +213,32 @@ func (s *lmdbReadSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
 	return append(dst, v...), nil
 }
 func (s *lmdbReadSnapshot) Close() error {
-	if s.txn != nil {
-		s.txn.Abort()
-		s.txn = nil
+	if s == nil {
+		return nil
 	}
+	s.closeOnce.Do(func() {
+		if s.txn != nil {
+			s.txn.Abort()
+		}
+		if s.wrapper != nil {
+			s.wrapper.leaveOp()
+		}
+	})
 	return nil
 }
 
 // LMDB Iterator
 type LMDBIterator struct {
-	txn     *lmdb.Txn
-	cursor  *lmdb.Cursor
-	end     []byte
-	key     []byte
-	val     []byte
-	valid   bool
-	reverse bool
-	err     error
+	wrapper   *LMDBWrapper
+	txn       *lmdb.Txn
+	cursor    *lmdb.Cursor
+	end       []byte
+	key       []byte
+	val       []byte
+	valid     bool
+	reverse   bool
+	err       error
+	closeOnce sync.Once
 }
 
 func (it *LMDBIterator) Valid() bool   { return it.valid }
@@ -167,9 +253,21 @@ func (it *LMDBIterator) ValueCopy(dst []byte) []byte {
 func (it *LMDBIterator) Error() error { return it.err }
 
 func (it *LMDBIterator) Close() error {
-	it.cursor.Close()
-	// In LMDB read-only txns must be aborted (or committed, same effect) to release lock
-	it.txn.Abort()
+	if it == nil {
+		return nil
+	}
+	it.closeOnce.Do(func() {
+		if it.cursor != nil {
+			it.cursor.Close()
+		}
+		// In LMDB read-only txns must be aborted (or committed, same effect) to release lock.
+		if it.txn != nil {
+			it.txn.Abort()
+		}
+		if it.wrapper != nil {
+			it.wrapper.leaveOp()
+		}
+	})
 	return nil
 }
 
@@ -210,21 +308,28 @@ func (it *LMDBIterator) Next() {
 }
 
 func (l *LMDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
-	txn, err := l.env.BeginTxn(nil, lmdb.Readonly)
+	env, err := l.enterOp()
 	if err != nil {
+		return nil, err
+	}
+	txn, err := env.BeginTxn(nil, lmdb.Readonly)
+	if err != nil {
+		l.leaveOp()
 		return nil, err
 	}
 	cursor, err := txn.OpenCursor(l.dbi)
 	if err != nil {
 		txn.Abort()
+		l.leaveOp()
 		return nil, err
 	}
 
 	it := &LMDBIterator{
-		txn:    txn,
-		cursor: cursor,
-		end:    end,
-		valid:  true,
+		wrapper: l,
+		txn:     txn,
+		cursor:  cursor,
+		end:     end,
+		valid:   true,
 	}
 
 	var k, v []byte
@@ -239,7 +344,7 @@ func (l *LMDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 		err = nil
 	}
 	if err != nil {
-		it.Close()
+		_ = it.Close()
 		return nil, err
 	}
 
@@ -253,17 +358,24 @@ func (l *LMDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 }
 
 func (l *LMDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
-	txn, err := l.env.BeginTxn(nil, lmdb.Readonly)
+	env, err := l.enterOp()
 	if err != nil {
+		return nil, err
+	}
+	txn, err := env.BeginTxn(nil, lmdb.Readonly)
+	if err != nil {
+		l.leaveOp()
 		return nil, err
 	}
 	cursor, err := txn.OpenCursor(l.dbi)
 	if err != nil {
 		txn.Abort()
+		l.leaveOp()
 		return nil, err
 	}
 
 	it := &LMDBIterator{
+		wrapper: l,
 		txn:     txn,
 		cursor:  cursor,
 		end:     start,
@@ -290,7 +402,7 @@ func (l *LMDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, erro
 		err = nil
 	}
 	if err != nil {
-		it.Close()
+		_ = it.Close()
 		return nil, err
 	}
 
@@ -307,14 +419,34 @@ func (l *LMDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, erro
 
 // LMDB Batch
 type LMDBBatch struct {
-	txn *lmdb.Txn
-	dbi lmdb.DBI
+	wrapper     *LMDBWrapper
+	txn         *lmdb.Txn
+	dbi         lmdb.DBI
+	mu          sync.Mutex
+	finished    bool
+	releaseOnce sync.Once
+}
+
+func (b *LMDBBatch) releaseSlot() {
+	if b.wrapper != nil {
+		b.releaseOnce.Do(b.wrapper.leaveOp)
+	}
 }
 
 func (b *LMDBBatch) Set(key, value []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.finished || b.txn == nil {
+		return errLMDBClosed
+	}
 	return b.txn.Put(b.dbi, key, value, 0)
 }
 func (b *LMDBBatch) Delete(key []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.finished || b.txn == nil {
+		return errLMDBClosed
+	}
 	err := b.txn.Del(b.dbi, key, nil)
 	if lmdb.IsNotFound(err) {
 		return nil
@@ -322,20 +454,46 @@ func (b *LMDBBatch) Delete(key []byte) error {
 	return err
 }
 func (b *LMDBBatch) Commit() error {
-	return b.txn.Commit()
+	b.mu.Lock()
+	if b.finished || b.txn == nil {
+		b.mu.Unlock()
+		return errLMDBClosed
+	}
+	b.finished = true
+	txn := b.txn
+	b.txn = nil
+	b.mu.Unlock()
+	defer b.releaseSlot()
+	return txn.Commit()
 }
 func (b *LMDBBatch) CommitSync() error {
-	return b.txn.Commit()
+	return b.Commit()
 }
 func (b *LMDBBatch) Close() error {
-	b.txn.Abort()
+	b.mu.Lock()
+	if !b.finished && b.txn != nil {
+		b.finished = true
+		txn := b.txn
+		b.txn = nil
+		b.mu.Unlock()
+		txn.Abort()
+		b.releaseSlot()
+		return nil
+	}
+	b.mu.Unlock()
+	b.releaseSlot()
 	return nil
 }
 
 func (l *LMDBWrapper) NewBatch() (kvstore.Batch, error) {
-	txn, err := l.env.BeginTxn(nil, 0)
+	env, err := l.enterOp()
 	if err != nil {
 		return nil, err
 	}
-	return &LMDBBatch{txn: txn, dbi: l.dbi}, nil
+	txn, err := env.BeginTxn(nil, 0)
+	if err != nil {
+		l.leaveOp()
+		return nil, err
+	}
+	return &LMDBBatch{wrapper: l, txn: txn, dbi: l.dbi}, nil
 }
