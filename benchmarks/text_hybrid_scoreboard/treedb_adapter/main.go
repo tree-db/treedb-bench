@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -18,9 +19,79 @@ import (
 	"syscall"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 )
+
+type scoreboardDB struct {
+	owner   *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	profile string
+	memMode string
+}
+
+func (s *scoreboardDB) Checkpoint() error {
+	if s.owner != nil {
+		return s.owner.Checkpoint()
+	}
+	return s.backend.Checkpoint()
+}
+
+func (s *scoreboardDB) Close() error {
+	var err error
+	if s.mgr != nil {
+		err = errors.Join(err, s.mgr.Close())
+	}
+	if s.owner != nil {
+		err = errors.Join(err, s.owner.Close())
+	} else if s.backend != nil {
+		err = errors.Join(err, s.backend.Close())
+	}
+	return err
+}
+
+func openScoreboardDB(dir, profileFlag string) (*scoreboardDB, error) {
+	if strings.TrimSpace(profileFlag) == "raw-backend" {
+		raw, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			return nil, err
+		}
+		return &scoreboardDB{
+			backend: raw,
+			mgr:     collections.NewCollectionManager(raw),
+			profile: "raw-backend",
+			memMode: "raw-backend",
+		}, nil
+	}
+	prof := treedb.ProfileCommandWALDurable
+	if raw := strings.TrimSpace(profileFlag); raw != "" {
+		parsed, ok := treedb.ParsePublicProfile(raw, treedb.ProfileCommandWALDurable)
+		if !ok {
+			return nil, fmt.Errorf("unsupported -profile %q (want command_wal_durable, command_wal_relaxed, no_wal_fast, or raw-backend)", profileFlag)
+		}
+		prof = parsed
+	}
+	opts := treedb.OptionsForSemantic(prof, dir)
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	stats := owner.Stats()
+	return &scoreboardDB{
+		owner:   owner,
+		backend: backend,
+		mgr:     collections.NewCollectionManager(backend),
+		profile: stats["treedb.profile.resolved"],
+		memMode: stats["treedb.cache.memtable_mode"],
+	}, nil
+}
 
 const resultSchema = "treedb_lexical_result/v1"
 
@@ -76,6 +147,7 @@ func main() {
 	outPath := flag.String("out", "", "result JSON")
 	dbDir := flag.String("db", "", "TreeDB directory")
 	repetition := flag.Int("repetition", 0, "retained repetition")
+	profileFlag := flag.String("profile", "command_wal_durable", "storage profile (command_wal_durable|command_wal_relaxed|no_wal_fast|raw-backend)")
 	flag.Parse()
 	if *manifestPath == "" || *corpusPath == "" || *outPath == "" || *dbDir == "" || *repetition < 1 {
 		fatalf("--manifest, --corpus, --out, --db, and positive --repetition are required")
@@ -96,16 +168,16 @@ func main() {
 	var usageBefore syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &usageBefore)
 	buildStart := time.Now()
-	db, err := backenddb.Open(backenddb.Options{Dir: *dbDir})
+	db, err := openScoreboardDB(*dbDir, *profileFlag)
 	must(err)
 	meta := collections.CollectionMeta{
 		Name:    "docs",
 		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
 		Indexes: []collections.IndexDefinition{{Name: "tenant", Field: "tenant", ValueType: collections.IndexValueString}},
 	}
-	_, err = collections.NewCollectionManager(db).CreateCollection(&meta)
+	_, err = db.mgr.CreateCollection(&meta)
 	must(err)
-	col, err := collections.NewCollectionManager(db).OpenCollection("docs")
+	col, err := db.mgr.OpenCollection("docs")
 	must(err)
 	ids := make([][]byte, len(docs))
 	rawDocs := make([][]byte, len(docs))
@@ -122,15 +194,16 @@ func main() {
 	})
 	must(err)
 	must(col.Flush())
+	must(db.Checkpoint())
 	must(db.Close())
 	buildElapsed := time.Since(buildStart)
 	var usageAfter syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &usageAfter)
 	durable, wal, transient := storageBytes(*dbDir)
 
-	db, err = backenddb.Open(backenddb.Options{Dir: *dbDir})
+	db, err = openScoreboardDB(*dbDir, *profileFlag)
 	must(err)
-	col, err = collections.NewCollectionManager(db).OpenCollection("docs")
+	col, err = db.mgr.OpenCollection("docs")
 	must(err)
 	cases := make([]caseResult, 0, len(spec.Queries))
 	for _, q := range spec.Queries {
@@ -158,9 +231,9 @@ func main() {
 	}
 	must(db.Close())
 
-	db, err = backenddb.Open(backenddb.Options{Dir: *dbDir})
+	db, err = openScoreboardDB(*dbDir, *profileFlag)
 	must(err)
-	col, err = collections.NewCollectionManager(db).OpenCollection("docs")
+	col, err = db.mgr.OpenCollection("docs")
 	must(err)
 	for i, q := range spec.Queries {
 		reopened, runErr := execute(col, q, spec, false)
@@ -190,7 +263,7 @@ func main() {
 		"corpus":      map[string]any{"document_count": len(docs), "sha256": hex.EncodeToString(corpusDigest[:])},
 		"command":     command,
 		"versions":    map[string]string{"go": runtime.Version(), "platform": runtime.GOOS + "/" + runtime.GOARCH, "module": treeDBVersion()},
-		"config":      map[string]any{"working_directory": workingDirectory, "index_version": "v2", "analyzer": "simple", "store_positions": true, "weights": map[string]float64{"title": 3, "body": 1}, "bm25f": map[string]float64{"k1": 1.2, "b": 0.75}, "scoring_contract": "pinned_bm25f", "stored_source_fields": []string{"id", "title", "body", "tenant"}, "top_k": spec.Execution.TopK, "candidate_limit": spec.Corpus.DocumentCount, "max_postings_scanned": spec.Corpus.DocumentCount * 8, "result_mode": "score_only", "timed_explain": false, "route_proof": "one untimed explained query per case", "build_timing_boundary": "after frozen TSV parse; includes engine document materialization, index setup, checkpoint, and close"},
+		"config":      map[string]any{"working_directory": workingDirectory, "profile": db.profile, "memtable_mode": db.memMode, "index_version": "v2", "analyzer": "simple", "store_positions": true, "weights": map[string]float64{"title": 3, "body": 1}, "bm25f": map[string]float64{"k1": 1.2, "b": 0.75}, "scoring_contract": "pinned_bm25f", "stored_source_fields": []string{"id", "title", "body", "tenant"}, "top_k": spec.Execution.TopK, "candidate_limit": spec.Corpus.DocumentCount, "max_postings_scanned": spec.Corpus.DocumentCount * 8, "result_mode": "score_only", "timed_explain": false, "route_proof": "one untimed explained query per case", "build_timing_boundary": "after frozen TSV parse; includes engine document materialization, index setup, checkpoint, and close"},
 		"environment": environment,
 		"build":       map[string]any{"elapsed_nanos": buildElapsed.Nanoseconds(), "docs_per_second": float64(len(docs)) / buildElapsed.Seconds(), "cpu": map[string]any{"status": "ok", "value": cpuNanos(usageAfter) - cpuNanos(usageBefore), "unit": "nanoseconds"}, "peak_rss": map[string]any{"status": "ok", "value": peakRSSBytes(usageFinal), "unit": "bytes"}, "checkpointed": true},
 		"storage":     map[string]int64{"durable_bytes": durable, "wal_bytes": wal, "transient_bytes": transient},

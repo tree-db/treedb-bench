@@ -1,0 +1,60 @@
+package main
+
+import (
+	"testing"
+
+	"treedb.dev/collections"
+)
+
+func TestOpenIngestQualDBUsesSemanticCOWProfile(t *testing.T) {
+	dir := t.TempDir()
+	q, err := openIngestQualDB(dir, "")
+	if err != nil {
+		t.Fatalf("openIngestQualDB: %v", err)
+	}
+	if q.profile != "command_wal_durable" {
+		_ = q.Close()
+		t.Fatalf("profile = %q, want command_wal_durable", q.profile)
+	}
+	if q.memMode != "cow_btree" {
+		_ = q.Close()
+		t.Fatalf("memMode = %q, want cow_btree", q.memMode)
+	}
+	if _, err := q.mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+		_ = q.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := q.mgr.OpenCollection("docs")
+	if err != nil {
+		_ = q.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("q1")}, [][]byte{[]byte(`{"title":"qual","body":"doc"}`)}); err != nil {
+		_ = q.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := q.Checkpoint(); err != nil {
+		_ = q.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := openIngestQualDB(dir, "")
+	if err != nil {
+		t.Fatalf("reopen openIngestQualDB: %v", err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Fatalf("reopen Close: %v", err)
+		}
+	}()
+	col2, err := reopened.mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("reopen OpenCollection: %v", err)
+	}
+	if doc, err := col2.Get([]byte("q1")); err != nil || len(doc) == 0 {
+		t.Fatalf("reopen Get(q1): doc=%q err=%v", doc, err)
+	}
+}

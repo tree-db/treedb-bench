@@ -20,9 +20,72 @@ import (
 	"sync"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 )
+
+type scaleDB struct {
+	owner   *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	profile string
+	memMode string
+}
+
+func (s *scaleDB) Checkpoint() error {
+	if s.owner != nil {
+		return s.owner.Checkpoint()
+	}
+	return s.backend.Checkpoint()
+}
+
+func (s *scaleDB) Close() error {
+	var err error
+	if s.mgr != nil {
+		err = errors.Join(err, s.mgr.Close())
+	}
+	if s.owner != nil {
+		err = errors.Join(err, s.owner.Close())
+	} else if s.backend != nil {
+		err = errors.Join(err, s.backend.Close())
+	}
+	return err
+}
+
+func openScaleDB(dir string, rawBackend bool) (*scaleDB, error) {
+	if rawBackend {
+		raw, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+		if err != nil {
+			return nil, err
+		}
+		return &scaleDB{
+			backend: raw,
+			mgr:     collections.NewCollectionManager(raw),
+			profile: "raw-backend",
+			memMode: "raw-backend",
+		}, nil
+	}
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	opts.DisableBackgroundPrune = true
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	stats := owner.Stats()
+	return &scaleDB{
+		owner:   owner,
+		backend: backend,
+		mgr:     collections.NewCollectionManager(backend),
+		profile: stats["treedb.profile.resolved"],
+		memMode: stats["treedb.cache.memtable_mode"],
+	}, nil
+}
 
 const (
 	scaleSchemaVersion = "treedb_text_hybrid_scale/v2"
@@ -323,7 +386,7 @@ type bottleneckRow struct {
 }
 
 type scaleFixture struct {
-	db        *backenddb.DB
+	db        *scaleDB
 	col       *collections.Collection
 	dir       string
 	cleanup   func()
@@ -955,17 +1018,12 @@ func loadPrimaryFixture(cfg config) (scaleFixture, loadReport, error) {
 // manual profiling entry point, where vector construction is its own boundary.
 func loadPrimaryFixtureWithVectorRebuild(cfg config, rebuildVector bool) (scaleFixture, loadReport, error) {
 	start := time.Now()
-	if cfg.includeVector {
-		if err := backenddb.SaveFormatConfig(cfg.dbDir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
-			return scaleFixture{}, loadReport{}, fmt.Errorf("enable command WAL for vector fixture: %w", err)
-		}
-	}
-	db, err := backenddb.Open(backenddb.Options{Dir: cfg.dbDir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(cfg.dbDir, false)
 	if err != nil {
 		return scaleFixture{}, loadReport{}, fmt.Errorf("open primary db: %w", err)
 	}
 	fixture := scaleFixture{db: db, dir: cfg.dbDir, cleanup: func() { _ = os.RemoveAll(cfg.dbDir) }}
-	mgr := collections.NewCollectionManager(db)
+	mgr := db.mgr
 	meta := primaryCollectionMeta(cfg)
 	if _, err := mgr.CreateCollection(meta); err != nil {
 		_ = db.Close()
@@ -1597,13 +1655,13 @@ func runReopenProbe(fixture scaleFixture, cfg config) (reopenReport, scaleFixtur
 	fixture.db = nil
 	closeSeconds := secondsSince(closeStart)
 	openStart := time.Now()
-	db, err := backenddb.Open(backenddb.Options{Dir: fixture.dir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(fixture.dir, false)
 	if err != nil {
 		return reopenReport{}, fixture, fmt.Errorf("reopen db: %w", err)
 	}
 	openSeconds := secondsSince(openStart)
 	openColStart := time.Now()
-	col, err := collections.NewCollectionManager(db).OpenCollection(collectionName)
+	col, err := db.mgr.OpenCollection(collectionName)
 	if err != nil {
 		_ = db.Close()
 		return reopenReport{}, fixture, fmt.Errorf("reopen collection: %w", err)
@@ -1747,12 +1805,12 @@ func runMaintenanceProbe(cfg config) (maintenanceReport, error) {
 	if !cfg.keepDB {
 		defer os.RemoveAll(dir)
 	}
-	db, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(dir, false)
 	if err != nil {
 		return maintenanceReport{}, fmt.Errorf("open maintenance db: %w", err)
 	}
 	defer db.Close()
-	mgr := collections.NewCollectionManager(db)
+	mgr := db.mgr
 	meta := primaryCollectionMeta(config{dims: cfg.dims, includeVector: false})
 	if _, err := mgr.CreateCollection(meta); err != nil {
 		return maintenanceReport{}, fmt.Errorf("create maintenance collection: %w", err)
@@ -1863,12 +1921,12 @@ func runBackfillProbe(cfg config) (backfillReport, error) {
 		defer os.RemoveAll(dir)
 	}
 	start := time.Now()
-	db, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(dir, false)
 	if err != nil {
 		return backfillReport{}, fmt.Errorf("open backfill db: %w", err)
 	}
 	defer db.Close()
-	mgr := collections.NewCollectionManager(db)
+	mgr := db.mgr
 	meta := &collections.CollectionMeta{Name: collectionName, Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}, Indexes: []collections.IndexDefinition{{Name: tenantIndexName, Field: "tenant", ValueType: collections.IndexValueString}}}
 	if _, err := mgr.CreateCollection(meta); err != nil {
 		return backfillReport{}, fmt.Errorf("create backfill collection: %w", err)

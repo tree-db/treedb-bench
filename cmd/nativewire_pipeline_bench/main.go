@@ -21,10 +21,72 @@ import (
 	"sync/atomic"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/protocol/nativewire"
 )
+
+type nativewireBenchDB struct {
+	owner   *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	profile string
+	memMode string
+}
+
+func (n *nativewireBenchDB) Checkpoint() error {
+	if n.owner != nil {
+		return n.owner.Checkpoint()
+	}
+	return n.backend.Checkpoint()
+}
+
+func (n *nativewireBenchDB) Close() error {
+	var err error
+	if n.mgr != nil {
+		err = errors.Join(err, n.mgr.Close())
+	}
+	if n.owner != nil {
+		err = errors.Join(err, n.owner.Close())
+	} else if n.backend != nil {
+		err = errors.Join(err, n.backend.Close())
+	}
+	return err
+}
+
+func openNativewireBenchDB(dir string, rawBackend bool) (*nativewireBenchDB, error) {
+	if rawBackend {
+		raw, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			return nil, err
+		}
+		return &nativewireBenchDB{
+			backend: raw,
+			mgr:     collections.NewCollectionManager(raw),
+			profile: "raw-backend",
+			memMode: "raw-backend",
+		}, nil
+	}
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	stats := owner.Stats()
+	return &nativewireBenchDB{
+		owner:   owner,
+		backend: backend,
+		mgr:     collections.NewCollectionManager(backend),
+		profile: stats["treedb.profile.resolved"],
+		memMode: stats["treedb.cache.memtable_mode"],
+	}, nil
+}
 
 // Nativewire V1 framing constants matching treedb.dev/internal/nativewire.
 const (
@@ -566,7 +628,7 @@ func runBenchmark(cfg benchConfig) (benchReport, error) {
 	return report, nil
 }
 
-func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
+func runDataset(ds datasetSpec, cfg benchConfig) (rows []benchResultRow, retErr error) {
 	tmpDir, err := os.MkdirTemp("", "treedb-nativewire-pipe-*")
 	if err != nil {
 		return nil, err
@@ -576,14 +638,17 @@ func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
 		_ = os.Chmod(tmpDir, 0o700)
 	}
 
-	db, err := backenddb.Open(backenddb.Options{Dir: tmpDir})
+	nb, err := openNativewireBenchDB(tmpDir, false)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-	defer func() { _ = db.Close() }()
-
-	mgr := collections.NewCollectionManager(db)
-	defer func() { _ = mgr.Close() }()
+	defer func() {
+		if closeErr := nb.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close db: %w", closeErr))
+		}
+	}()
+	db := nb.backend
+	mgr := nb.mgr
 
 	const colName = "pipe_bench"
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
@@ -627,7 +692,7 @@ func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
 			return nil, fmt.Errorf("seed InsertBatch: %w", err)
 		}
 	}
-	if err := db.Checkpoint(); err != nil {
+	if err := nb.Checkpoint(); err != nil {
 		return nil, fmt.Errorf("checkpoint: %w", err)
 	}
 
@@ -651,7 +716,7 @@ func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
 	}()
 	addr := ln.Addr().String()
 
-	rows := make([]benchResultRow, 0, len(cfg.Conns)*len(cfg.Depths))
+	rows = make([]benchResultRow, 0, len(cfg.Conns)*len(cfg.Depths))
 	for _, numConns := range cfg.Conns {
 		for _, depth := range cfg.Depths {
 			row, err := runCase(ds, docBytes, addr, colName, allIDs, numConns, depth, cfg.BatchSize, cfg.Warmup, cfg.Duration)
