@@ -336,6 +336,12 @@ func (p *PebbleWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	return nil
 }
 
+// CheckpointSettlesBackgroundWork reports whether Pebble's regular Checkpoint()
+// waits for flushes and compactions to drain rather than returning after Flush.
+func (p *PebbleWrapper) CheckpointSettlesBackgroundWork() bool {
+	return pebbleCheckpointWaitCompactions != nil && *pebbleCheckpointWaitCompactions
+}
+
 // SettleBackgroundWork flushes Pebble memtables and waits for all in-progress
 // flushes and compactions to drain within a single shared timeout budget,
 // regardless of -pebble-checkpoint-wait-compactions.
@@ -620,12 +626,12 @@ var _ kvstore.Compactor = (*PebbleWrapper)(nil)
 
 // Pebble Iterator
 type PebbleIterator struct {
-	wrapper  *PebbleWrapper
-	iter     *pebble.Iterator
-	reverse  bool
-	end      []byte
-	closed   atomic.Bool
-	closeErr error
+	wrapper   *PebbleWrapper
+	iter      *pebble.Iterator
+	reverse   bool
+	end       []byte
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (i *PebbleIterator) Valid() bool {
@@ -659,12 +665,14 @@ func (i *PebbleIterator) ValueCopy(dst []byte) []byte {
 	return append(dst, i.Value()...)
 }
 func (i *PebbleIterator) Close() error {
-	if i.closed.CompareAndSwap(false, true) {
-		i.closeErr = i.iter.Close()
+	i.closeOnce.Do(func() {
+		if i.iter != nil {
+			i.closeErr = i.iter.Close()
+		}
 		if i.wrapper != nil {
 			i.wrapper.leaveOp()
 		}
-	}
+	})
 	return i.closeErr
 }
 func (i *PebbleIterator) Error() error { return i.iter.Error() }

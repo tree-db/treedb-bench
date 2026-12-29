@@ -3147,7 +3147,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if total <= 0 {
 				return false
 			}
-			if _, ok := db.(*treedbadapter.DB); !ok {
+			if !isTreeDBInstance(&DBInstance{Name: db.Name(), Wrapper: db}) {
 				return false
 			}
 			mode, _, err := parseTreeDBVlogCompressionMode(*treedbVlogCompression)
@@ -3186,6 +3186,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 				warmupKeyPack = packedBenchKeys{data: data, ends: ends}
 			}
+			warmupCommitted := false
 			for i := 0; i < warmupKeys; i += cfg.BatchSize {
 				if batch == nil {
 					if err := openBatch(); err != nil {
@@ -3269,6 +3270,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := batch.Commit(); err != nil {
 					return 0, fmt.Errorf("%s warmup: commit: %w", testLabel, err)
 				}
+				warmupCommitted = true
 				oracleFor(db).addInterval(warmupBase+uint64(i), warmupBase+uint64(end))
 				if resetBatch == nil {
 					if err := batch.Close(); err != nil {
@@ -3282,7 +3284,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			deadline := time.Now().Add(5 * time.Second)
 			for !treeDBDictPublished() && time.Now().Before(deadline) {
+				if err := guard.Checkpoint(); err != nil {
+					return 0, err
+				}
 				time.Sleep(5 * time.Millisecond)
+			}
+			if steady && warmupCommitted {
+				if err := guard.Checkpoint(); err != nil {
+					return 0, err
+				}
+				if _, err := preSettleBeforeBatchWriteSteady(&DBInstance{Name: db.Name(), Wrapper: db}, cfg.CheckpointSettleTimeout, guard); err != nil {
+					return 0, fmt.Errorf("%s warmup settle: %w", testLabel, err)
+				}
 			}
 			valPos = 0
 		}
@@ -5659,6 +5672,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	for i := range dirtySinceCheckpoint {
 		dirtySinceCheckpoint[i] = true
 	}
+	unsettledBackgroundSinceTest := make([]bool, len(instances))
 
 	for testIdx, testName := range finalTestOrder {
 		fn := testFuncs[testName]
@@ -5668,6 +5682,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			fmt.Fprintf(os.Stderr, "Settling DBs (Close/Open) before %s...\n", testName)
 			if err := settleBenchInstances(instances, usageOwners); err != nil {
 				return BenchRun{}, err
+			}
+			for i := range unsettledBackgroundSinceTest {
+				unsettledBackgroundSinceTest[i] = false
 			}
 			settledBeforeScans = true
 		}
@@ -5730,6 +5747,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return BenchRun{}, fmt.Errorf("checkpoint %s before %s: %w", inst.Name, testName, checkpointErr)
 				}
 				dirtySinceCheckpoint[instIdx] = false
+				if checkpointFullySettlesInstance(inst) {
+					unsettledBackgroundSinceTest[instIdx] = false
+				}
 				chkMap[inst.Wrapper.Name()] = elapsed
 				recordCheckpointTreeDBStats(checkpointTreeDBStats, testName, inst.Wrapper)
 			}
@@ -5785,15 +5805,16 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return BenchRun{}, err
 				}
 			}
-		} else if testName == "batch_write_steady" && testIdx > 0 {
+		}
+
+		if testName == "batch_write_steady" && testIdx > 0 {
 			// batch_write_steady includes cp.Checkpoint() inside its timed window and
 			// divides cfg.Keys by elapsed. When prior tests ran without
-			// -checkpoint-between-tests, settle their accumulated debt across all
-			// adapters that expose in-place background-work settlement before starting
-			// batch_write_steady's timer so the timed checkpoint measures only
-			// batch_write_steady's own writes without closing/reopening non-settling DBs.
+			// -checkpoint-between-tests, or when a between-test checkpoint was
+			// flush-only (-pebble-checkpoint-wait-compactions=false), settle prior
+			// background work in place before starting batch_write_steady's timer.
 			for instIdx, inst := range instances {
-				if !dirtySinceCheckpoint[instIdx] {
+				if !unsettledBackgroundSinceTest[instIdx] {
 					continue
 				}
 				if err := guard.Checkpoint(); err != nil {
@@ -5804,6 +5825,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return BenchRun{}, fmt.Errorf("pre-settle %s before %s: %w", inst.Name, testName, err)
 				}
 				if settled {
+					unsettledBackgroundSinceTest[instIdx] = false
 					dirtySinceCheckpoint[instIdx] = false
 				} else {
 					fmt.Fprintf(os.Stderr, "Note: %s pre-settle before %s skipped (adapter does not support in-place background-work settlement; prior background work may still overlap)\n", inst.Name, testName)
@@ -5831,6 +5853,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return BenchRun{}, err
 			}
 			dirtySinceCheckpoint[instIdx] = true
+			unsettledBackgroundSinceTest[instIdx] = true
 			if testName == "batch_delete_range" {
 				if err := prepareBatchDeleteRange(inst.Wrapper); err != nil {
 					return BenchRun{}, fmt.Errorf("prepare %s on %s: %w", testName, inst.Name, err)
@@ -9478,6 +9501,20 @@ func validateCheckpointSettleBeforeTests(cfg BenchConfig, finalTestOrder []strin
 
 type backgroundWorkSettler interface {
 	SettleBackgroundWork(timeout time.Duration) error
+}
+
+type checkpointSettlementReporter interface {
+	CheckpointSettlesBackgroundWork() bool
+}
+
+func checkpointFullySettlesInstance(inst *DBInstance) bool {
+	if inst == nil || inst.Wrapper == nil {
+		return true
+	}
+	if r, ok := inst.Wrapper.(checkpointSettlementReporter); ok {
+		return r.CheckpointSettlesBackgroundWork()
+	}
+	return true
 }
 
 // preSettleBeforeBatchWriteSteady drains prior uncheckpointed background work

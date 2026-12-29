@@ -5506,3 +5506,90 @@ func TestProcessUsageDBOwnerUsesSyncCloseNormallyAndBoundedCloseForCleanup(t *te
 		}
 	})
 }
+
+type flushOnlyCheckpointSettlerDB struct {
+	steadyBackgroundSettlerDB
+	settlesOnCheckpoint bool
+}
+
+func (d *flushOnlyCheckpointSettlerDB) CheckpointSettlesBackgroundWork() bool {
+	return d.settlesOnCheckpoint
+}
+
+type dictWarmupTreeDBMock struct {
+	steadyCheckpointBatchDB
+	dictID string
+}
+
+func (d *dictWarmupTreeDBMock) Name() string {
+	return "TreeDB (vlog=dict)"
+}
+
+func (d *dictWarmupTreeDBMock) Stats() map[string]string {
+	return map[string]string{
+		"treedb.cache.vlog_dict.last_applied_dict_id": d.dictID,
+		"treedb.cache.queue_len":                      "0",
+	}
+}
+
+func TestBatchWriteSteadySettlesFlushOnlyCheckpointAndDictWarmupBeforeTimer(t *testing.T) {
+	t.Run("flush_only_checkpoint_between_tests_still_settles_before_steady", func(t *testing.T) {
+		db := &flushOnlyCheckpointSettlerDB{settlesOnCheckpoint: false}
+		key := fmt.Sprintf("mock_flush_only_ckpt_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, key, func(_ string) (kvstore.DB, error) {
+			return db, nil
+		})
+
+		if _, err := runBenchmark(BenchConfig{
+			Keys:                   32,
+			ValueSize:              16,
+			BatchSize:              8,
+			CheckpointBetweenTests: true,
+			DBsArg:                 key,
+			TestsArg:               "batch_write,batch_write_steady",
+			SeedUsed:               1,
+		}); err != nil {
+			t.Fatalf("runBenchmark: %v", err)
+		}
+		// Expect: pre-test-0 Checkpoint (0 commits), between-test flush-only Checkpoint (4 commits),
+		// pre-steady SettleBackgroundWork (settleCalls==1, 0 additional commits),
+		// final timed steady Checkpoint (4 commits), and post-run After Run Checkpoint (0 commits).
+		if db.settleCalls != 1 {
+			t.Fatalf("settleCalls=%d, want 1 when between-test checkpoint is flush-only", db.settleCalls)
+		}
+		if len(db.commitsAtCheckpoints) != 4 ||
+			db.commitsAtCheckpoints[0] != 0 || db.commitsAtCheckpoints[1] != 4 ||
+			db.commitsAtCheckpoints[2] != 4 || db.commitsAtCheckpoints[3] != 0 {
+			t.Fatalf("commitsAtCheckpoints=%v, want [0 4 4 0]", db.commitsAtCheckpoints)
+		}
+	})
+
+	t.Run("dict_warmup_writes_settled_before_steady_timer_even_on_first_test", func(t *testing.T) {
+		db := &dictWarmupTreeDBMock{dictID: "1"}
+		key := fmt.Sprintf("mock_treedb_dict_warmup_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, key, func(_ string) (kvstore.DB, error) {
+			return db, nil
+		})
+
+		if _, err := runBenchmark(BenchConfig{
+			Keys:                 32,
+			ValueSize:            16,
+			BatchSize:            8,
+			BatchWriteDictWarmup: true,
+			DBsArg:               key,
+			TestsArg:             "batch_write_steady",
+			SeedUsed:             1,
+		}); err != nil {
+			t.Fatalf("runBenchmark: %v", err)
+		}
+		// Warmup writes 1 batch (8 keys, since last_applied_dict_id=="1" is immediately published),
+		// then in-place TreeDB pre-settlement checkpoints that 1 warmup batch before the 4 timed
+		// steady batches (32 keys), followed by the final timed checkpoint (4 commits) and pre-stats
+		// end-of-run checkpoint (0 commits).
+		if db.checkpointCalls != 3 || len(db.commitsAtCheckpoints) != 3 ||
+			db.commitsAtCheckpoints[0] != 1 || db.commitsAtCheckpoints[1] != 4 || db.commitsAtCheckpoints[2] != 0 {
+			t.Fatalf("checkpointCalls=%d commitsAtCheckpoints=%v, want 3 checkpoints with [1 4 0] batch commits",
+				db.checkpointCalls, db.commitsAtCheckpoints)
+		}
+	})
+}

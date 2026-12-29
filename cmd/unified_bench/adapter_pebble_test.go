@@ -262,6 +262,42 @@ func TestPebbleEnterLeaveOpZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestPebbleIteratorConcurrentCloseSynchronizesCompletionAndLeaveOp(t *testing.T) {
+	rawDB, err := NewPebble(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPebble: %v", err)
+	}
+	wrapper := rawDB.(*PebbleWrapper)
+	defer func() { _ = wrapper.Close() }()
+
+	if err := wrapper.Set([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	it, err := wrapper.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if closeErr := it.Close(); closeErr != nil {
+				t.Errorf("concurrent it.Close(): %v", closeErr)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if state := wrapper.opState.Load(); state != 0 {
+		t.Fatalf("opState after concurrent iterator Close = %d, want 0", state)
+	}
+}
+
 func TestWaitForPebbleIdleRejectsSecondIdleSampleAfterDeadline(t *testing.T) {
 	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
 	deadline := base.Add(10 * time.Millisecond)

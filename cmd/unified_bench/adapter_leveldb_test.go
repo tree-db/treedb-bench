@@ -213,6 +213,9 @@ func TestLevelDBCheckpointReopenAndCloseFailureLifecycle(t *testing.T) {
 		if err := wrapper.Checkpoint(); !errors.Is(err, reopenErr) {
 			t.Fatalf("Checkpoint err=%v, want %v", err, reopenErr)
 		}
+		if err := wrapper.Checkpoint(); !errors.Is(err, reopenErr) {
+			t.Fatalf("subsequent Checkpoint after reopen failure err=%v, want %v", err, reopenErr)
+		}
 		if closeCalls != 1 {
 			t.Fatalf("closeCalls=%d, want 1", closeCalls)
 		}
@@ -252,6 +255,24 @@ func TestLevelDBCheckpointReopenAndCloseFailureLifecycle(t *testing.T) {
 
 		if err := wrapper.Checkpoint(); !errors.Is(err, closeErr) {
 			t.Fatalf("Checkpoint err=%v, want %v", err, closeErr)
+		}
+		if err := wrapper.Set([]byte("post-fail"), []byte("v")); !errors.Is(err, closeErr) {
+			t.Fatalf("Set after failed Checkpoint close: got %v, want %v", err, closeErr)
+		}
+		if _, err := wrapper.Get([]byte("post-fail")); !errors.Is(err, closeErr) {
+			t.Fatalf("Get after failed Checkpoint close: got %v, want %v", err, closeErr)
+		}
+		if _, err := wrapper.AcquireReadSnapshot(); !errors.Is(err, closeErr) {
+			t.Fatalf("AcquireReadSnapshot after failed Checkpoint close: got %v, want %v", err, closeErr)
+		}
+		if _, err := wrapper.Iterator(nil, nil); !errors.Is(err, closeErr) {
+			t.Fatalf("Iterator after failed Checkpoint close: got %v, want %v", err, closeErr)
+		}
+		if _, err := wrapper.ReverseIterator(nil, nil); !errors.Is(err, closeErr) {
+			t.Fatalf("ReverseIterator after failed Checkpoint close: got %v, want %v", err, closeErr)
+		}
+		if _, err := wrapper.NewBatch(); !errors.Is(err, closeErr) {
+			t.Fatalf("NewBatch after failed Checkpoint close: got %v, want %v", err, closeErr)
 		}
 		owner := &processUsageDBOwner{instance: &DBInstance{Name: "leveldb", Wrapper: wrapper, Dir: dir}}
 		if err := owner.cleanup(false); !errors.Is(err, closeErr) {

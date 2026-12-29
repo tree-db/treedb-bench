@@ -187,6 +187,7 @@ type LevelDBWrapper struct {
 
 	closeFailed bool
 	closeErr    error
+	reopenErr   error
 	closeFn     func(*leveldb.DB) error
 	openFn      func(string, *opt.Options) (*leveldb.DB, error)
 }
@@ -298,6 +299,11 @@ func (l *LevelDBWrapper) enterOp() (*leveldb.DB, error) {
 	for l.reopening && !l.closing {
 		l.condLocked().Wait()
 	}
+	if l.closeFailed {
+		err := l.closeErr
+		l.stateMu.Unlock()
+		return nil, err
+	}
 	if l.closing || l.db == nil {
 		l.stateMu.Unlock()
 		return nil, leveldb.ErrClosed
@@ -326,6 +332,11 @@ func (l *LevelDBWrapper) enterHandle() (*leveldb.DB, error) {
 		return nil, leveldb.ErrClosed
 	}
 	l.stateMu.Lock()
+	if l.closeFailed {
+		err := l.closeErr
+		l.stateMu.Unlock()
+		return nil, err
+	}
 	if l.closing || l.db == nil {
 		l.stateMu.Unlock()
 		return nil, leveldb.ErrClosed
@@ -492,12 +503,13 @@ func (l *LevelDBWrapper) Checkpoint() error {
 		return err
 	}
 	if l.closing || l.db == nil {
+		reopenErr := l.reopenErr
 		closed := l.closing
 		l.stateMu.Unlock()
-		if closed {
-			return leveldb.ErrClosed
+		if !closed && reopenErr != nil {
+			return reopenErr
 		}
-		return nil
+		return leveldb.ErrClosed
 	}
 	// Let any live snapshots/iterators drain without blocking point Get/Set calls.
 	l.drainingHandles = true
@@ -538,6 +550,7 @@ func (l *LevelDBWrapper) Checkpoint() error {
 	} else {
 		// Clear old handle on clean close; publish newDB only if reopen succeeded.
 		l.db = newDB
+		l.reopenErr = openErr
 	}
 	l.reopening = false
 	l.drainingHandles = false
@@ -613,6 +626,11 @@ func (l *LevelDBWrapper) NewBatch() (kvstore.Batch, error) {
 		return nil, leveldb.ErrClosed
 	}
 	l.stateMu.Lock()
+	if l.closeFailed {
+		err := l.closeErr
+		l.stateMu.Unlock()
+		return nil, err
+	}
 	closed := l.closing || (l.db == nil && !l.reopening)
 	l.stateMu.Unlock()
 	if closed {
