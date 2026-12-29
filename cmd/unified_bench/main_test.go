@@ -7620,10 +7620,11 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 		},
 	}
 	if err := waitForDictPublishWithInstAndClock(nil, lateSampleDB, 25*time.Millisecond, fakeNow); err != nil {
-		t.Fatalf("waitForDictPublish on sample crossing deadline returned %v, want nil", err)
+		t.Fatalf("waitForDictPublish on completed sample crossing deadline returned %v, want nil", err)
 	}
 
-	// 2. A bounded stats timeout at the local deadline also ends polling cleanly.
+	// 2. A bounded stats call that itself times out must fail with
+	// errStatsSampleTimedOut rather than proceeding to unbounded stats reads.
 	nowUnixNs.Store(baseTime.UnixNano())
 	timeoutSampleDB := &boundedStatsCallbackMock{
 		onStatsWithTimeout: func(d time.Duration) (map[string]string, error) {
@@ -7631,11 +7632,28 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 			return nil, fmt.Errorf("treedb stats timed out after %s", d)
 		},
 	}
-	if err := waitForDictPublishWithInstAndClock(nil, timeoutSampleDB, 25*time.Millisecond, fakeNow); err != nil {
-		t.Fatalf("waitForDictPublish on local stats timeout returned %v, want nil", err)
+	if err := waitForDictPublishWithInstAndClock(nil, timeoutSampleDB, 25*time.Millisecond, fakeNow); !errors.Is(err, errStatsSampleTimedOut) {
+		t.Fatalf("waitForDictPublish on timed-out bounded stats = %v, want errStatsSampleTimedOut", err)
 	}
 
-	// 3. A genuine non-timeout sampling error must still propagate even if the
+	// 3. A stalled fallback Stats() worker on the timer path must also preserve
+	// errStatsSampleTimedOut even when guard.Checkpoint() observes max-wall expiry.
+	nowUnixNs.Store(baseTime.UnixNano())
+	stalledFallbackRelease := make(chan struct{})
+	defer close(stalledFallbackRelease)
+	stalledFallbackInst := &DBInstance{Name: "treedb_stalled_dict_stats"}
+	stalledFallbackDB := &stallingCheckpointStatsMock{
+		onStats: func() map[string]string {
+			nowUnixNs.Store(baseTime.Add(60 * time.Millisecond).UnixNano())
+			<-stalledFallbackRelease
+			return nil
+		},
+	}
+	if err := waitForDictPublishWithInstAndClock(stalledFallbackInst, stalledFallbackDB, 25*time.Millisecond, fakeNow); !errors.Is(err, errStatsSampleTimedOut) {
+		t.Fatalf("waitForDictPublish on stalled fallback Stats() = %v, want errStatsSampleTimedOut", err)
+	}
+
+	// 4. A genuine non-timeout sampling error must still propagate even if the
 	// sample completed after the local polling deadline.
 	nowUnixNs.Store(baseTime.UnixNano())
 	wantErr := errors.New("corrupt stats snapshot")
@@ -7647,6 +7665,86 @@ func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t 
 	}
 	if err := waitForDictPublishWithInstAndClock(nil, errSampleDB, 25*time.Millisecond, fakeNow); !errors.Is(err, wantErr) {
 		t.Fatalf("waitForDictPublish on genuine error past deadline = %v, want %v", err, wantErr)
+	}
+}
+
+func TestTreeDBBackendAdapterStatsWithTimeoutWhileCloseBlockedInFinalStats(t *testing.T) {
+	rawDB, err := NewTreeDBBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewTreeDBBackend: %v", err)
+	}
+	adapter, ok := rawDB.(*treeDBBackendAdapter)
+	if !ok {
+		_ = rawDB.Close()
+		t.Fatalf("NewTreeDBBackend returned %T, want *treeDBBackendAdapter", rawDB)
+	}
+	enteredFinalStats := make(chan struct{})
+	releaseFinalStats := make(chan struct{})
+	var releaseOnce sync.Once
+	closeDone := make(chan error, 1)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseFinalStats) })
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	adapter.finalStatsHook = func(db *treedbdb.DB) map[string]string {
+		close(enteredFinalStats)
+		<-releaseFinalStats
+		st := db.Stats()
+		if st == nil {
+			st = map[string]string{}
+		}
+		st["final_marker"] = "1"
+		return st
+	}
+	go func() {
+		closeDone <- adapter.Close()
+	}()
+	select {
+	case <-enteredFinalStats:
+	case cErr := <-closeDone:
+		t.Fatalf("Close returned before entering finalStatsHook: %v", cErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for finalStatsHook entry")
+	}
+
+	// While Close is blocked collecting final stats, StatsWithTimeout must not
+	// block on d.mu past its timeout budget.
+	type sampleRes struct {
+		stats map[string]string
+		err   error
+	}
+	sampleCh := make(chan sampleRes, 1)
+	go func() {
+		st, sErr := adapter.StatsWithTimeout(30 * time.Millisecond)
+		sampleCh <- sampleRes{stats: st, err: sErr}
+	}()
+	select {
+	case res := <-sampleCh:
+		if res.err != nil {
+			t.Fatalf("StatsWithTimeout while Close blocked in finalStatsHook returned err=%v, want nil", res.err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("StatsWithTimeout blocked past timeout while Close was collecting final stats")
+	}
+	if _, zeroErr := adapter.StatsWithTimeout(0); zeroErr == nil {
+		t.Fatal("StatsWithTimeout(0) on closing adapter returned nil, want timeout error")
+	}
+
+	releaseOnce.Do(func() { close(releaseFinalStats) })
+	select {
+	case cErr := <-closeDone:
+		if cErr != nil {
+			t.Fatalf("adapter.Close: %v", cErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for adapter.Close completion")
+	}
+	cached, err := adapter.StatsWithTimeout(50 * time.Millisecond)
+	if err != nil || cached["final_marker"] != "1" {
+		t.Fatalf("post-close StatsWithTimeout=(%v, %v), want final_marker=1", cached, err)
 	}
 }
 

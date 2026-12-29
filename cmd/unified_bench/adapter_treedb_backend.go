@@ -18,13 +18,14 @@ type treeDBBackendAdapter struct {
 	db         *treedbdb.DB
 	leafLog    treedbdb.LeafPageLogCloser
 	name       string
-	finalStats map[string]string
+	finalStats atomic.Pointer[map[string]string]
 	closed     bool
 
 	gate             adapterCloseGate
 	closeWaitTimeout time.Duration
 	closeHook        func(*treedbdb.DB, treedbdb.LeafPageLogCloser) error
 	statsHook        func(*treedbdb.DB) map[string]string
+	finalStatsHook   func(*treedbdb.DB) map[string]string
 }
 
 func NewTreeDBBackend(dir string) (kvstore.DB, error) {
@@ -106,14 +107,23 @@ func (d *treeDBBackendAdapter) closeUnderlying() error {
 	if d == nil {
 		return nil
 	}
-	d.mu.Lock()
+	d.mu.RLock()
 	db := d.db
 	leafLog := d.leafLog
 	closeHook := d.closeHook
+	finalStatsHook := d.finalStatsHook
+	d.mu.RUnlock()
+
 	if db != nil {
-		d.finalStats = cloneStringMap(db.Stats())
+		var raw map[string]string
+		if finalStatsHook != nil {
+			raw = finalStatsHook(db)
+		} else {
+			raw = db.Stats()
+		}
+		snap := cloneStringMap(raw)
+		d.finalStats.Store(&snap)
 	}
-	d.mu.Unlock()
 
 	var err error
 	if closeHook != nil {
@@ -294,6 +304,33 @@ func (d *treeDBBackendAdapter) DeleteSync(key []byte) error {
 	})
 }
 
+func (d *treeDBBackendAdapter) loadFinalStatsCloneBounded(deadline time.Time, timeoutErr error) (map[string]string, error) {
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return nil, timeoutErr
+	}
+	ptr := d.finalStats.Load()
+	if ptr == nil || len(*ptr) == 0 {
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return nil, timeoutErr
+		}
+		return map[string]string{}, nil
+	}
+	src := *ptr
+	out := make(map[string]string, len(src))
+	i := 0
+	for k, v := range src {
+		if !deadline.IsZero() && (i&63 == 63) && !time.Now().Before(deadline) {
+			return nil, timeoutErr
+		}
+		out[k] = v
+		i++
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return nil, timeoutErr
+	}
+	return out, nil
+}
+
 func (d *treeDBBackendAdapter) Stats() map[string]string {
 	if d == nil {
 		return map[string]string{}
@@ -303,16 +340,21 @@ func (d *treeDBBackendAdapter) Stats() map[string]string {
 		defer d.leaveOp()
 		return db.Stats()
 	}
-	d.mu.RLock()
-	stats := cloneStringMap(d.finalStats)
-	d.mu.RUnlock()
-	return stats
+	if ptr := d.finalStats.Load(); ptr != nil {
+		return cloneStringMap(*ptr)
+	}
+	return map[string]string{}
 }
 
 func (d *treeDBBackendAdapter) StatsWithTimeout(timeout time.Duration) (map[string]string, error) {
 	if d == nil {
 		return map[string]string{}, nil
 	}
+	timeoutErr := fmt.Errorf("treedb backend stats timed out after %s", timeout)
+	if timeout <= 0 {
+		return nil, timeoutErr
+	}
+	deadline := time.Now().Add(timeout)
 	statsCh := make(chan map[string]string, 1)
 	err := d.gate.runBounded("treedb backend", "stats", timeout, treedbdb.ErrClosed, func() error {
 		d.mu.RLock()
@@ -332,10 +374,7 @@ func (d *treeDBBackendAdapter) StatsWithTimeout(timeout time.Duration) (map[stri
 	})
 	if err != nil {
 		if errors.Is(err, treedbdb.ErrClosed) {
-			d.mu.RLock()
-			cached := cloneStringMap(d.finalStats)
-			d.mu.RUnlock()
-			return cached, nil
+			return d.loadFinalStatsCloneBounded(deadline, timeoutErr)
 		}
 		return nil, err
 	}

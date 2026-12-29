@@ -1920,6 +1920,12 @@ type boundedStatsProvider interface {
 	StatsWithTimeout(timeout time.Duration) (map[string]string, error)
 }
 
+var errStatsSampleTimedOut = errors.New("stats sample timed out")
+
+func isStatsTimeoutError(err error) bool {
+	return err != nil && (errors.Is(err, errStatsSampleTimedOut) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "stats timed out"))
+}
+
 func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, trackOnInst bool) (map[string]string, error) {
 	if db == nil && inst != nil {
 		db = inst.Wrapper
@@ -1945,14 +1951,15 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 	deadline := guard.deadline
 	rem := deadline.Sub(nowFn())
 	if rem <= 0 {
-		if gErr := guard.Checkpoint(); gErr != nil {
-			return nil, gErr
-		}
-		return nil, fmt.Errorf("%s stats timed out after %s", db.Name(), rem)
+		timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
+		return nil, errors.Join(timeoutErr, guard.Checkpoint())
 	}
 	if bsp, ok := db.(boundedStatsProvider); ok {
 		stats, err := bsp.StatsWithTimeout(rem)
 		if err != nil {
+			if isStatsTimeoutError(err) && !errors.Is(err, errStatsSampleTimedOut) {
+				err = fmt.Errorf("%w: %w", errStatsSampleTimedOut, err)
+			}
 			return nil, errors.Join(err, guard.Checkpoint())
 		}
 		return stats, guard.Checkpoint()
@@ -2002,13 +2009,19 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 	case stats := <-statsCh:
 		return stats, guard.Checkpoint()
 	case <-timer.C:
-		if runState.CompareAndSwap(0, 2) && tracked {
-			inst.endFallbackWorker()
+		if runState.CompareAndSwap(0, 2) {
+			if tracked {
+				inst.endFallbackWorker()
+			}
+		} else {
+			select {
+			case stats := <-statsCh:
+				return stats, guard.Checkpoint()
+			default:
+			}
 		}
-		if gErr := guard.Checkpoint(); gErr != nil {
-			return nil, gErr
-		}
-		return nil, fmt.Errorf("%s stats timed out after %s", db.Name(), rem)
+		timeoutErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleTimedOut, rem)
+		return nil, errors.Join(timeoutErr, guard.Checkpoint())
 	}
 }
 

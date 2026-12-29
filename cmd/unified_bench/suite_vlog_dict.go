@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -503,11 +502,14 @@ func writeBatches(batcher kvstore.Batcher, keyBase, count, batchSize int, values
 	return valPos, nil
 }
 
-func isLocalStatsDeadlineError(err error) bool {
-	if err == nil {
+// isCompletedStatsPastDeadlineError reports whether err came solely from the
+// post-sample guard checkpoint firing after a stats sample already completed,
+// rather than from a timed-out/in-flight stats call or another sampling error.
+func isCompletedStatsPastDeadlineError(err error) bool {
+	if err == nil || errors.Is(err, errStatsSampleTimedOut) {
 		return false
 	}
-	var check func(error) (hasLeaf bool, allTimeout bool)
+	var check func(error) (hasLeaf bool, allGuardMaxWall bool)
 	check = func(e error) (bool, bool) {
 		if e == nil {
 			return false, true
@@ -529,13 +531,13 @@ func isLocalStatsDeadlineError(err error) bool {
 			}
 			return sawLeaf, true
 		}
-		if errors.Is(e, errBenchGuardMaxWall) || errors.Is(e, context.DeadlineExceeded) || strings.Contains(e.Error(), "stats timed out") {
+		if errors.Is(e, errBenchGuardMaxWall) {
 			return true, true
 		}
 		return true, false
 	}
-	hasLeaf, allTimeout := check(err)
-	return hasLeaf && allTimeout
+	hasLeaf, allGuardMaxWall := check(err)
+	return hasLeaf && allGuardMaxWall
 }
 
 func waitForDictPublish(db kvstore.DB, timeout time.Duration) error {
@@ -561,7 +563,7 @@ func waitForDictPublishWithInstAndClock(inst *DBInstance, db kvstore.DB, timeout
 	for nowFn().Before(deadline) {
 		stats, statsErr := sampleDBStatsWithGuard(inst, db, statsGuard, inst != nil)
 		if statsErr != nil {
-			if isLocalStatsDeadlineError(statsErr) {
+			if isCompletedStatsPastDeadlineError(statsErr) {
 				return nil
 			}
 			return statsErr
