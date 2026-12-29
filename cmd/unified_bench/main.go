@@ -2884,10 +2884,19 @@ func runDBCloseWithGuard(db kvstore.DB, guard *benchGuard) error {
 		return db.Close()
 	}
 	if err := guard.Checkpoint(); err != nil {
-		if !guard.deadline.IsZero() {
-			return errors.Join(err, closeDBWrapperBounded(db.Name(), db, defaultTimedOutWorkerCloseWait))
+		budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+		if budget <= 0 {
+			budget = defaultOwnerBoundedCloseTimeout
 		}
-		return err
+		if !guard.deadline.IsZero() {
+			rem := guard.deadline.Sub(guard.now())
+			if rem <= 0 {
+				budget = defaultTimedOutWorkerCloseWait
+			} else if rem < budget {
+				budget = rem
+			}
+		}
+		return errors.Join(err, closeDBWrapperBounded(db.Name(), db, budget))
 	}
 	var err error
 	if !guard.deadline.IsZero() {

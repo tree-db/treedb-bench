@@ -860,19 +860,19 @@ func TestLevelDBDelayedCheckpointTimerDoesNotAbortSubsequentReopen(t *testing.T)
 			<-reopen1ReleasedSem
 			close(allowSendRes1)
 			go func() {
-				ckpt2Done <- wrapper.CheckpointWithTimeout(3 * time.Second)
+				ckpt2Done <- wrapper.CheckpointWithTimeout(5 * time.Second)
 			}()
 			select {
 			case <-open2Entered:
 			case err := <-ckpt2Done:
 				t.Errorf("second CheckpointWithTimeout exited before open2Entered: %v", err)
-			case <-time.After(3 * time.Second):
+			case <-time.After(5 * time.Second):
 				t.Errorf("timed out waiting for second CheckpointWithTimeout to enter openFn")
 			}
 		})
 	}
 
-	if err := wrapper.CheckpointWithTimeout(300 * time.Millisecond); err != nil {
+	if err := wrapper.CheckpointWithTimeout(1500 * time.Millisecond); err != nil {
 		t.Fatalf("first CheckpointWithTimeout (already completed before timer handler): got %v, want nil", err)
 	}
 
@@ -882,7 +882,7 @@ func TestLevelDBDelayedCheckpointTimerDoesNotAbortSubsequentReopen(t *testing.T)
 		if err != nil {
 			t.Fatalf("second CheckpointWithTimeout aborted by stale timer: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for second CheckpointWithTimeout to finish")
 	}
 

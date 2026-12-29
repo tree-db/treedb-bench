@@ -421,17 +421,17 @@ func (o *processUsageDBOwner) closeWithGuard(guard *benchGuard) error {
 	}
 	if guard.deadline.IsZero() {
 		if err := guard.Checkpoint(); err != nil {
-			return err
+			return errors.Join(err, o.closeBoundedForCleanupWithGuard(guard))
 		}
 		err := o.closeWithMode(false, 0, time.Time{}, nil)
 		return errors.Join(err, guard.Checkpoint())
 	}
 	if err := guard.Checkpoint(); err != nil {
-		return err
+		return errors.Join(err, o.closeBoundedForCleanupWithGuard(guard))
 	}
 	rem := guard.deadline.Sub(guard.now())
 	if rem <= 0 {
-		return guard.Checkpoint()
+		return errors.Join(guard.Checkpoint(), o.closeBoundedForCleanupWithGuard(guard))
 	}
 	err := o.closeWithMode(true, rem, guard.deadline, guardNowFn(guard))
 	if err != nil {
@@ -441,17 +441,38 @@ func (o *processUsageDBOwner) closeWithGuard(guard *benchGuard) error {
 }
 
 func (o *processUsageDBOwner) closeBoundedForCleanup() error {
+	if o == nil {
+		return nil
+	}
+	return o.closeBoundedForCleanupWithGuard(o.guard)
+}
+
+func (o *processUsageDBOwner) closeBoundedForCleanupWithGuard(guard *benchGuard) error {
+	if o == nil {
+		return nil
+	}
+	if guard == nil {
+		guard = o.guard
+	}
 	var budget time.Duration
 	var deadline time.Time
 	var nowFn func() time.Time
-	if o != nil && o.guard != nil && !o.guard.deadline.IsZero() {
-		nowFn = guardNowFn(o.guard)
-		rem := o.guard.deadline.Sub(nowFn())
+	if guard != nil && !guard.deadline.IsZero() {
+		nowFn = guardNowFn(guard)
+		rem := guard.deadline.Sub(nowFn())
 		if rem <= 0 {
 			budget = defaultTimedOutWorkerCloseWait
 		} else {
-			budget = rem
-			deadline = o.guard.deadline
+			maxCleanup := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+			if maxCleanup <= 0 {
+				maxCleanup = defaultOwnerBoundedCloseTimeout
+			}
+			if rem < maxCleanup {
+				budget = rem
+				deadline = guard.deadline
+			} else {
+				budget = maxCleanup
+			}
 		}
 	}
 	return o.closeWithMode(true, budget, deadline, nowFn)

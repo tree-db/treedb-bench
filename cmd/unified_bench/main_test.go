@@ -5444,6 +5444,10 @@ type mockBoundedCloseDB struct {
 	boundedErr        error
 }
 
+func (m *mockBoundedCloseDB) Name() string {
+	return "mockBoundedCloseDB"
+}
+
 func (m *mockBoundedCloseDB) Close() error {
 	m.syncCloseCalls++
 	return m.syncErr
@@ -6549,6 +6553,55 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 				}
 				releaseOnce.Do(func() { close(releaseClose) })
 			})
+		}
+	})
+
+	t.Run("rss_only_guard_failure_at_close_still_initiates_bounded_shutdown", func(t *testing.T) {
+		mock := &mockBoundedCloseDB{}
+		rssGuard := &benchGuard{
+			maxRSSBytes: 100,
+			rssFn:       func() (uint64, bool, error) { return 200, true, nil },
+		}
+		err := runDBCloseWithGuard(mock, rssGuard)
+		if err == nil || !strings.Contains(err.Error(), "max-rss-mb") {
+			t.Fatalf("runDBCloseWithGuard err=%v, want max-rss-mb error", err)
+		}
+		if mock.boundedCloseCalls != 1 || mock.syncCloseCalls != 0 {
+			t.Fatalf("runDBCloseWithGuard RSS failure calls: bounded=%d sync=%d, want bounded=1 sync=0",
+				mock.boundedCloseCalls, mock.syncCloseCalls)
+		}
+
+		mockOwnerDB := &mockBoundedCloseDB{}
+		owner := &processUsageDBOwner{
+			instance: &DBInstance{Name: "pebble", Wrapper: mockOwnerDB, Dir: t.TempDir()},
+			guard:    rssGuard,
+		}
+		ownerErr := owner.closeWithGuard(rssGuard)
+		if ownerErr == nil || !strings.Contains(ownerErr.Error(), "max-rss-mb") {
+			t.Fatalf("owner.closeWithGuard err=%v, want max-rss-mb error", ownerErr)
+		}
+		if mockOwnerDB.boundedCloseCalls != 1 || mockOwnerDB.syncCloseCalls != 0 {
+			t.Fatalf("owner.closeWithGuard RSS failure calls: bounded=%d sync=%d, want bounded=1 sync=0",
+				mockOwnerDB.boundedCloseCalls, mockOwnerDB.syncCloseCalls)
+		}
+
+		now := time.Now()
+		combinedGuard := &benchGuard{
+			deadline:    now.Add(10 * time.Minute),
+			nowFn:       func() time.Time { return now },
+			maxRSSBytes: 100,
+			rssFn:       func() (uint64, bool, error) { return 200, true, nil },
+		}
+		mockCombined := &mockBoundedCloseDB{}
+		combinedOwner := &processUsageDBOwner{
+			instance: &DBInstance{Name: "pebble", Wrapper: mockCombined, Dir: t.TempDir()},
+		}
+		if err := combinedOwner.closeWithGuard(combinedGuard); err == nil || !strings.Contains(err.Error(), "max-rss-mb") {
+			t.Fatalf("combinedOwner.closeWithGuard err=%v, want max-rss-mb error", err)
+		}
+		if mockCombined.boundedCloseCalls != 1 || mockCombined.lastTimeout != defaultOwnerBoundedCloseTimeout {
+			t.Fatalf("combined RSS+deadline failure calls: bounded=%d timeout=%s, want 1 / %s",
+				mockCombined.boundedCloseCalls, mockCombined.lastTimeout, defaultOwnerBoundedCloseTimeout)
 		}
 	})
 }
