@@ -9517,7 +9517,7 @@ func checkpointFullySettlesInstance(inst *DBInstance) bool {
 	if r, ok := inst.Wrapper.(checkpointSettlementReporter); ok {
 		return r.CheckpointSettlesBackgroundWork()
 	}
-	return true
+	return isTreeDBInstance(inst)
 }
 
 // preSettleBeforeBatchWriteSteady drains prior uncheckpointed background work

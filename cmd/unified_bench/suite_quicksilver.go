@@ -827,11 +827,13 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 	res.wrapper = db
 	defer func() {
 		if db != nil {
-			if bc, ok := db.(boundedCloser); ok {
-				err = errors.Join(err, bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout))
-			} else {
-				err = errors.Join(err, db.Close())
+			if err != nil {
+				if bc, ok := db.(boundedCloser); ok {
+					err = errors.Join(err, bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout))
+					return
+				}
 			}
+			err = errors.Join(err, db.Close())
 		}
 	}()
 	if _, ok := db.(kvstore.Batcher); !ok {

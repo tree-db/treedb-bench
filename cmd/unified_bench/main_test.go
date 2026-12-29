@@ -5750,4 +5750,56 @@ func TestQuicksilverInitialCheckpointHonorsGuardAndBoundedCleanupClose(t *testin
 		t.Fatalf("quicksilver failure cleanup close calls: bounded=%d sync=%d, want 1 and 0",
 			mock.boundedCloseCalls, mock.syncCloseCalls)
 	}
+
+	// Verify successful ChurnRounds==0 completion uses synchronous Close() rather than CloseWithTimeout().
+	var (
+		syncCloses    int
+		boundedCloses int
+	)
+	_, okErr := runQuicksilverEngine(BenchConfig{}, qsCfg, "pebble", func(dir string) (kvstore.DB, error) {
+		inner, openErr := NewPebble(dir)
+		if openErr != nil {
+			return nil, openErr
+		}
+		return &quicksilverCloseTrackingProxy{
+			DB:        inner,
+			onSync:    func() { syncCloses++ },
+			onBounded: func() { boundedCloses++ },
+		}, nil
+	}, t.TempDir())
+	if okErr != nil {
+		t.Fatalf("successful ChurnRounds=0 runQuicksilverEngine failed: %v", okErr)
+	}
+	if boundedCloses != 0 || syncCloses < 3 {
+		t.Fatalf("successful ChurnRounds=0 close counts: sync=%d bounded=%d, want sync>=3 bounded=0",
+			syncCloses, boundedCloses)
+	}
+}
+
+type quicksilverCloseTrackingProxy struct {
+	kvstore.DB
+	onSync    func()
+	onBounded func()
+}
+
+func (p *quicksilverCloseTrackingProxy) Checkpoint() error {
+	return p.DB.(checkpointer).Checkpoint()
+}
+
+func (p *quicksilverCloseTrackingProxy) CheckpointWithTimeout(timeout time.Duration) error {
+	return p.DB.(boundedCheckpointer).CheckpointWithTimeout(timeout)
+}
+
+func (p *quicksilverCloseTrackingProxy) NewBatch() (kvstore.Batch, error) {
+	return p.DB.(kvstore.Batcher).NewBatch()
+}
+
+func (p *quicksilverCloseTrackingProxy) Close() error {
+	p.onSync()
+	return p.DB.Close()
+}
+
+func (p *quicksilverCloseTrackingProxy) CloseWithTimeout(timeout time.Duration) error {
+	p.onBounded()
+	return p.DB.(boundedCloser).CloseWithTimeout(timeout)
 }
