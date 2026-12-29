@@ -36,14 +36,38 @@ var (
 
 // YogaDBWrapper owns one session for its goroutine. Only the opener closes the database.
 type YogaDBWrapper struct {
-	db            *yogadb.FlexDB
-	sess          *yogadb.SessionPerGoro
-	noSync        bool
-	worker        bool
-	root          *YogaDBWrapper
-	gate          adapterCloseGate
-	sessOps       atomic.Int64
-	sessCloseOnce sync.Once
+	db             *yogadb.FlexDB
+	sess           *yogadb.SessionPerGoro
+	noSync         bool
+	worker         bool
+	root           *YogaDBWrapper
+	gate           adapterCloseGate
+	sessOps        atomic.Int64
+	sessCloseOnce  sync.Once
+	readsAllowed   atomic.Bool
+	checkpointHook func()
+	onBeforeClose  func()
+}
+
+func (w *YogaDBWrapper) rootWrapper() *YogaDBWrapper {
+	if w != nil && w.root != nil {
+		return w.root
+	}
+	return w
+}
+
+func (w *YogaDBWrapper) allowReads() {
+	if w == nil || w.db == nil {
+		return
+	}
+	w.rootWrapper().readsAllowed.Store(true)
+	w.db.AllowReads()
+}
+
+// ReadsAllowed reports whether AllowReads has been triggered on the shared FlexDB.
+func (w *YogaDBWrapper) ReadsAllowed() bool {
+	root := w.rootWrapper()
+	return root != nil && root.readsAllowed.Load()
 }
 
 func (w *YogaDBWrapper) closeCallerSessionIfIdle() error {
@@ -72,6 +96,9 @@ func (w *YogaDBWrapper) closeUnderlying() error {
 		return err
 	}
 	if w.db != nil {
+		if w.onBeforeClose != nil {
+			w.onBeforeClose()
+		}
 		w.db.Close()
 	}
 	return err
@@ -143,14 +170,15 @@ func NewYogaDB(dir string) (kvstore.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !*yogaDBDeferAllowReads {
-		db.AllowReads()
-	}
-	return &YogaDBWrapper{
+	w := &YogaDBWrapper{
 		db:     db,
 		sess:   db.NewSessionPerGoro(),
 		noSync: *yogaDBNoSync,
-	}, nil
+	}
+	if !*yogaDBDeferAllowReads {
+		w.allowReads()
+	}
+	return w, nil
 }
 
 func (w *YogaDBWrapper) Name() string { return "YogaDB" }
@@ -181,7 +209,7 @@ func (w *YogaDBWrapper) Get(key []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer w.leaveOp()
-	w.db.AllowReads()
+	w.allowReads()
 	val, found, _, _, err := w.sess.Get(string(key))
 	if err != nil {
 		return nil, err
@@ -200,7 +228,7 @@ func (w *YogaDBWrapper) Set(key, value []byte) error {
 		return err
 	}
 	defer w.leaveOp()
-	w.db.AllowReads()
+	w.allowReads()
 	_, err := w.sess.Put(string(key), value, 0)
 	return err
 }
@@ -210,7 +238,7 @@ func (w *YogaDBWrapper) Delete(key []byte) error {
 		return err
 	}
 	defer w.leaveOp()
-	w.db.AllowReads()
+	w.allowReads()
 	return w.sess.Delete(string(key))
 }
 
@@ -219,7 +247,7 @@ func (w *YogaDBWrapper) SetSync(key, value []byte) error {
 		return err
 	}
 	defer w.leaveOp()
-	w.db.AllowReads()
+	w.allowReads()
 	if _, err := w.sess.Put(string(key), value, 0); err != nil {
 		return err
 	}
@@ -234,7 +262,7 @@ func (w *YogaDBWrapper) DeleteSync(key []byte) error {
 		return err
 	}
 	defer w.leaveOp()
-	w.db.AllowReads()
+	w.allowReads()
 	if err := w.sess.Delete(string(key)); err != nil {
 		return err
 	}
@@ -259,8 +287,14 @@ func (w *YogaDBWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if w == nil || w.db == nil {
 		return nil
 	}
+	hook := w.checkpointHook
+	if hook == nil && w.root != nil {
+		hook = w.root.checkpointHook
+	}
 	return w.gate.runBounded("yogadb", "checkpoint", timeout, errYogaDBClosed, w.closeUnderlying, func() error {
-		w.db.AllowReads()
+		if hook != nil {
+			hook()
+		}
 		ckptSess := w.db.NewSessionPerGoro()
 		syncErr := ckptSess.Sync()
 		closeErr := ckptSess.Close()
@@ -281,7 +315,7 @@ func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
 			return err
 		}
 	}
-	w.db.AllowReads()
+	w.allowReads()
 	if _, err := w.sess.VacuumVLOG(); err != nil {
 		return err
 	}
@@ -316,7 +350,7 @@ func (w *YogaDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	if err := w.enterOp(); err != nil {
 		return nil, err
 	}
-	w.db.AllowReads()
+	w.allowReads()
 	if yogaDBRangeIsEmpty(start, end) {
 		w.leaveOp()
 		return &YogaDBIterator{empty: true, closed: true}, nil
@@ -345,7 +379,7 @@ func (w *YogaDBWrapper) ReverseIterator(start, end []byte) (kvstore.Iterator, er
 	if err := w.enterOp(); err != nil {
 		return nil, err
 	}
-	w.db.AllowReads()
+	w.allowReads()
 	if yogaDBRangeIsEmpty(start, end) {
 		w.leaveOp()
 		return &YogaDBIterator{empty: true, closed: true, reverse: true}, nil
@@ -472,7 +506,7 @@ func (b *YogaDBBatch) commit(wantSync bool) error {
 	}
 	defer b.wrapper.leaveOp()
 	if len(b.ranges) > 0 {
-		b.db.AllowReads()
+		b.wrapper.allowReads()
 		ranges := b.ranges
 		b.ranges = nil
 		for _, r := range ranges {

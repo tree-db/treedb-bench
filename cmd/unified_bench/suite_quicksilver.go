@@ -444,7 +444,7 @@ func quicksilverReadPhase(db kvstore.DB, c quicksilverConfig, f *quicksilverFixt
 		wg.Add(1)
 		go func(w int, s *quicksilverReader) {
 			defer wg.Done()
-			wdb, release, err := workerDB(db)
+			wdb, release, err := workerDBWithGuard(db, guard)
 			if err != nil {
 				s.err = err
 				cancel()
@@ -830,7 +830,11 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		if db != nil {
 			if err != nil {
 				if bc, ok := db.(boundedCloser); ok {
-					err = errors.Join(err, bc.CloseWithTimeout(defaultOwnerBoundedCloseTimeout))
+					budget := defaultOwnerBoundedCloseTimeout
+					if guard != nil && guard.Checkpoint() != nil {
+						budget = defaultTimedOutWorkerCloseWait
+					}
+					err = errors.Join(err, bc.CloseWithTimeout(budget))
 					return
 				}
 			}
@@ -978,7 +982,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		res.Phases = append(res.Phases, p)
 	}
 	writer := func(ctx context.Context) (err error) {
-		wdb, release, err := workerDB(db)
+		wdb, release, err := workerDBWithGuard(db, guard)
 		if err != nil {
 			return err
 		}

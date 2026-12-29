@@ -183,27 +183,27 @@ func (inst *DBInstance) endFallbackWorker() {
 	inst.fallbackWorkMu.Unlock()
 }
 
-func (inst *DBInstance) waitFallbackWorkersForClose(timeout time.Duration, bounded bool) error {
+func (inst *DBInstance) waitFallbackWorkersForClose(timeout time.Duration, bounded bool) (bool, error) {
 	if inst == nil {
-		return nil
+		return false, nil
 	}
 	inst.fallbackWorkMu.Lock()
 	inst.fallbackClosing = true
 	if inst.fallbackWorkersActive == 0 {
 		inst.fallbackWorkMu.Unlock()
-		return nil
+		return false, nil
 	}
 	if !bounded {
 		for inst.fallbackWorkersActive > 0 {
 			inst.fallbackCondLocked().Wait()
 		}
 		inst.fallbackWorkMu.Unlock()
-		return nil
+		return true, nil
 	}
 	if timeout <= 0 {
 		active := inst.fallbackWorkersActive
 		inst.fallbackWorkMu.Unlock()
-		return fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
+		return true, fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
 	}
 	deadline := time.Now().Add(timeout)
 	wake := time.AfterFunc(timeout, func() {
@@ -218,12 +218,12 @@ func (inst *DBInstance) waitFallbackWorkersForClose(timeout time.Duration, bound
 		if !time.Now().Before(deadline) {
 			active := inst.fallbackWorkersActive
 			inst.fallbackWorkMu.Unlock()
-			return fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
+			return true, fmt.Errorf("timed out after %s waiting for %d fallback stats worker(s)", timeout, active)
 		}
 		inst.fallbackCondLocked().Wait()
 	}
 	inst.fallbackWorkMu.Unlock()
-	return nil
+	return true, nil
 }
 
 func (inst *DBInstance) resetFallbackWorkersAfterReopen() {
@@ -2876,9 +2876,39 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	return errors.Join(err, guard.Checkpoint())
 }
 
+const defaultTimedOutWorkerCloseWait = 50 * time.Millisecond
+
+func closeWorkerDB(worker kvstore.DB, guard *benchGuard) error {
+	if worker == nil {
+		return nil
+	}
+	if guard != nil && (!guard.deadline.IsZero() || guard.maxRSSBytes > 0) {
+		if bc, ok := worker.(boundedCloser); ok {
+			budget := defaultOwnerBoundedCloseTimeout
+			if guard.Checkpoint() != nil {
+				budget = defaultTimedOutWorkerCloseWait
+			} else if !guard.deadline.IsZero() {
+				rem := guard.deadline.Sub(guard.now())
+				if rem < budget {
+					budget = rem
+				}
+			}
+			if budget < defaultTimedOutWorkerCloseWait {
+				budget = defaultTimedOutWorkerCloseWait
+			}
+			return bc.CloseWithTimeout(budget)
+		}
+	}
+	return worker.Close()
+}
+
 // workerDB is called inside the worker goroutine. Engines with goroutine-local
 // sessions provide a private handle. Other engines share the original DB.
 func workerDB(db kvstore.DB) (kvstore.DB, func() error, error) {
+	return workerDBWithGuard(db, nil)
+}
+
+func workerDBWithGuard(db kvstore.DB, guard *benchGuard) (kvstore.DB, func() error, error) {
 	provider, ok := db.(interface{ ForWorker() (kvstore.DB, error) })
 	if !ok {
 		return db, func() error { return nil }, nil
@@ -2887,7 +2917,7 @@ func workerDB(db kvstore.DB) (kvstore.DB, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return worker, worker.Close, nil
+	return worker, func() error { return closeWorkerDB(worker, guard) }, nil
 }
 
 func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
@@ -2967,6 +2997,22 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	_ = usage
 	if len(instances) == 0 {
 		return BenchRun{}, fmt.Errorf("no DBs selected")
+	}
+	instanceForDB := func(db kvstore.DB) *DBInstance {
+		if db == nil {
+			return nil
+		}
+		for _, inst := range instances {
+			if inst != nil && inst.Wrapper == db {
+				return inst
+			}
+		}
+		for _, inst := range instances {
+			if inst != nil && inst.Wrapper != nil && inst.Wrapper.Name() == db.Name() {
+				return inst
+			}
+		}
+		return &DBInstance{Name: db.Name(), Wrapper: db}
 	}
 
 	// Define Tests
@@ -3240,7 +3286,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if total <= 0 {
 				return false
 			}
-			if !isTreeDBInstance(&DBInstance{Name: db.Name(), Wrapper: db}) {
+			if !isTreeDBInstance(instanceForDB(db)) {
 				return false
 			}
 			mode, _, err := parseTreeDBVlogCompressionMode(*treedbVlogCompression)
@@ -3386,7 +3432,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := guard.Checkpoint(); err != nil {
 					return 0, err
 				}
-				if _, err := preSettleBeforeBatchWriteSteady(&DBInstance{Name: db.Name(), Wrapper: db}, cfg.CheckpointSettleTimeout, guard); err != nil {
+				if _, err := preSettleBeforeBatchWriteSteady(instanceForDB(db), cfg.CheckpointSettleTimeout, guard); err != nil {
 					return 0, fmt.Errorf("%s warmup settle: %w", testLabel, err)
 				}
 			}
@@ -4077,7 +4123,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							}
 						}
 					}
-					wdb, release, err := workerDB(db)
+					wdb, release, err := workerDBWithGuard(db, guard)
 					if err != nil {
 						fail(fmt.Errorf("random_write_parallel: %w", err))
 						return
@@ -4726,7 +4772,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			runWorker := func(wdb kvstore.DB, workerRng *rand.Rand, stop *atomic.Bool) (err error) {
 				if workers > 1 {
 					var release func() error
-					wdb, release, err = workerDB(wdb)
+					wdb, release, err = workerDBWithGuard(wdb, guard)
 					if err != nil {
 						return err
 					}

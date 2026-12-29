@@ -5,8 +5,13 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/glycerine/yogadb"
 	"github.com/tree-db/treedb-bench/kvstore"
@@ -436,6 +441,9 @@ func TestYogaDBCheckpointAndReopen(t *testing.T) {
 
 func TestYogaDBDeferAllowReads(t *testing.T) {
 	w := yogadbBenchOpen(t, t.TempDir(), true, true)
+	if w.ReadsAllowed() {
+		t.Fatalf("ReadsAllowed() = true immediately after open with deferAllowReads=true")
+	}
 
 	// Batch loading works before AllowReads.
 	b, err := w.NewBatch()
@@ -449,11 +457,32 @@ func TestYogaDBDeferAllowReads(t *testing.T) {
 	if err := b.Commit(); err != nil {
 		t.Fatalf("batch Commit: %v", err)
 	}
+	if w.ReadsAllowed() {
+		t.Fatalf("ReadsAllowed() = true after batch-only Commit, want false")
+	}
+
+	// Neither ordinary Checkpoint nor bounded CheckpointWithTimeout (-max-wall)
+	// may end deferred-read mode during a batch-only workload.
+	if err := w.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint with deferred reads: %v", err)
+	}
+	if w.ReadsAllowed() {
+		t.Fatalf("ReadsAllowed() = true after ordinary Checkpoint, want false")
+	}
+	if err := w.CheckpointWithTimeout(time.Second); err != nil {
+		t.Fatalf("CheckpointWithTimeout with deferred reads: %v", err)
+	}
+	if w.ReadsAllowed() {
+		t.Fatalf("ReadsAllowed() = true after CheckpointWithTimeout, want false")
+	}
 
 	// First read lazily calls AllowReads() instead of panicking.
 	v, err := w.Get([]byte("k1"))
 	if err != nil || !bytes.Equal(v, []byte("v1")) {
 		t.Fatalf("Get(k1) after deferred AllowReads = (%q, %v)", v, err)
+	}
+	if !w.ReadsAllowed() {
+		t.Fatalf("ReadsAllowed() = false after Get, want true")
 	}
 }
 
@@ -814,4 +843,180 @@ func TestYogaDBParallelWorkloads(t *testing.T) {
 	if _, err := runQuicksilverEngine(BenchConfig{}, c, "yogadb", NewYogaDB, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestYogaDBBoundedWorkerCheckpointTimeoutUnblocksParallelWriteAndQuicksilver(t *testing.T) {
+	oldDebug := yogadb.SessionDebug
+	yogadb.SessionDebug = true
+	t.Cleanup(func() { yogadb.SessionDebug = oldDebug })
+	yogadbBenchSaveFlags(t)
+	*yogaDBCacheMB = 16
+	*yogaDBNoSync = true
+	*yogaDBDeferAllowReads = false
+
+	t.Run("random_write_parallel", func(t *testing.T) {
+		ckptEntered := make(chan struct{})
+		releaseCkpt := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		var openedDir string
+		var openedRoot *YogaDBWrapper
+		var underlyingClosed atomic.Bool
+
+		key := fmt.Sprintf("yogadb_parallel_ckpt_timeout_%d", time.Now().UnixNano())
+		registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+			raw, err := NewYogaDB(dir)
+			if err != nil {
+				return nil, err
+			}
+			w := raw.(*YogaDBWrapper)
+			w.gate.closeWaitTimeout = 25 * time.Millisecond
+			w.onBeforeClose = func() {
+				underlyingClosed.Store(true)
+			}
+			w.checkpointHook = func() {
+				enterOnce.Do(func() { close(ckptEntered) })
+				<-releaseCkpt
+			}
+			openedDir = dir
+			openedRoot = w
+			return w, nil
+		})
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(releaseCkpt) })
+			if openedRoot != nil {
+				_ = openedRoot.Close()
+			}
+			if openedDir != "" {
+				_ = os.RemoveAll(openedDir)
+			}
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := runBenchmark(BenchConfig{
+				Keys:               256,
+				ValueSize:          64,
+				BatchSize:          32,
+				SeedUsed:           1,
+				WriteWorkers:       4,
+				CheckpointEveryOps: 1,
+				MaxWall:            40 * time.Millisecond,
+				KeepDir:            false,
+				DBsArg:             key,
+				TestsArg:           "random_write_parallel",
+			})
+			done <- err
+		}()
+
+		select {
+		case <-ckptEntered:
+		case err := <-done:
+			t.Fatalf("runBenchmark returned before worker checkpoint stalled: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for YogaDB worker checkpoint")
+		}
+
+		select {
+		case err := <-done:
+			if err == nil || (!strings.Contains(err.Error(), "yogadb checkpoint timed out") && !strings.Contains(err.Error(), "max-wall")) {
+				t.Fatalf("expected checkpoint timeout / max-wall error, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("random_write_parallel hung on worker cleanup after checkpoint timeout")
+		}
+
+		if underlyingClosed.Load() {
+			t.Fatalf("underlying YogaDB closed while worker checkpoint remained in flight")
+		}
+		if _, statErr := os.Stat(openedDir); statErr != nil {
+			t.Fatalf("expected YogaDB directory retained while worker checkpoint remained in flight, statErr=%v", statErr)
+		}
+
+		releaseOnce.Do(func() { close(releaseCkpt) })
+		if err := openedRoot.Close(); err != nil {
+			t.Fatalf("root Close after releasing stalled worker checkpoint: %v", err)
+		}
+		if !underlyingClosed.Load() {
+			t.Fatalf("expected underlying YogaDB closed after stalled worker checkpoint exited")
+		}
+	})
+
+	t.Run("quicksilver_writer_checkpoint", func(t *testing.T) {
+		dir, err := os.MkdirTemp("", "yogadb-qs-ckpt-timeout-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		ckptEntered := make(chan struct{})
+		releaseCkpt := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		var openCount atomic.Int32
+		var reopenedRoot *YogaDBWrapper
+		var reopenedClosed atomic.Bool
+
+		openFn := func(d string) (kvstore.DB, error) {
+			raw, err := NewYogaDB(d)
+			if err != nil {
+				return nil, err
+			}
+			w := raw.(*YogaDBWrapper)
+			if openCount.Add(1) == 2 {
+				// Second open is after quicksilver_initial; its first checkpoint is
+				// the concurrent writer's quarter-interval worker checkpoint.
+				w.gate.closeWaitTimeout = 25 * time.Millisecond
+				w.onBeforeClose = func() {
+					reopenedClosed.Store(true)
+				}
+				w.checkpointHook = func() {
+					enterOnce.Do(func() { close(ckptEntered) })
+					<-releaseCkpt
+				}
+				reopenedRoot = w
+			}
+			return w, nil
+		}
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(releaseCkpt) })
+			if reopenedRoot != nil {
+				_ = reopenedRoot.Close()
+			}
+			_ = os.RemoveAll(dir)
+		})
+
+		c := quicksilverSmokeConfig()
+		c.ReadBatch = 1
+		c.Duration = 20 * time.Millisecond
+		done := make(chan error, 1)
+		go func() {
+			_, runErr := runQuicksilverEngine(BenchConfig{MaxWall: 2500 * time.Millisecond}, c, "yogadb", openFn, dir)
+			done <- runErr
+		}()
+
+		select {
+		case <-ckptEntered:
+		case runErr := <-done:
+			t.Fatalf("runQuicksilverEngine returned before writer checkpoint entered: %v", runErr)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for Quicksilver YogaDB writer checkpoint")
+		}
+
+		select {
+		case runErr := <-done:
+			if runErr == nil || (!strings.Contains(runErr.Error(), "yogadb checkpoint timed out") && !strings.Contains(runErr.Error(), "max-wall")) {
+				t.Fatalf("expected YogaDB checkpoint timeout / max-wall error, got %v", runErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("runQuicksilverEngine hung on writerDone / worker cleanup after checkpoint timeout")
+		}
+
+		if reopenedClosed.Load() {
+			t.Fatalf("reopened YogaDB root closed while writer checkpoint remained in flight")
+		}
+		releaseOnce.Do(func() { close(releaseCkpt) })
+		if err := reopenedRoot.Close(); err != nil {
+			t.Fatalf("reopened root Close after releasing writer checkpoint: %v", err)
+		}
+		if !reopenedClosed.Load() {
+			t.Fatalf("expected reopened YogaDB root closed after writer checkpoint exited")
+		}
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tree-db/treedb-bench/kvstore"
@@ -369,6 +370,12 @@ type boundedCloser interface {
 
 const defaultOwnerBoundedCloseTimeout = 5 * time.Second
 
+var ownerBoundedCloseTimeoutNs atomic.Int64
+
+func init() {
+	ownerBoundedCloseTimeoutNs.Store(int64(defaultOwnerBoundedCloseTimeout))
+}
+
 func (o *processUsageDBOwner) close() error {
 	return o.closeWithMode(false)
 }
@@ -388,28 +395,35 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
 	}
 	wrapper := o.instance.Wrapper
 	if wrapper == nil {
-		_ = o.instance.waitFallbackWorkersForClose(0, false)
+		_, _ = o.instance.waitFallbackWorkersForClose(0, false)
 		o.closeOK = true
 		return nil
 	}
 	var err error
 	if bounded {
-		waitBudget := defaultOwnerBoundedCloseTimeout
+		waitBudget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+		if waitBudget <= 0 {
+			waitBudget = defaultOwnerBoundedCloseTimeout
+		}
 		if o.instance.fallbackCloseWaitBudget > 0 {
 			waitBudget = o.instance.fallbackCloseWaitBudget
 		}
 		waitStart := time.Now()
-		if waitErr := o.instance.waitFallbackWorkersForClose(waitBudget, true); waitErr != nil {
+		waited, waitErr := o.instance.waitFallbackWorkersForClose(waitBudget, true)
+		if waitErr != nil {
 			inst := o.instance
 			go func() {
-				_ = inst.waitFallbackWorkersForClose(0, false)
+				_, _ = inst.waitFallbackWorkersForClose(0, false)
 				_ = wrapper.Close()
 			}()
 			return fmt.Errorf("close %s: %w", o.instance.Name, waitErr)
 		}
-		rem := waitBudget - time.Since(waitStart)
-		if rem <= 0 {
-			rem = time.Nanosecond
+		rem := waitBudget
+		if waited {
+			rem = waitBudget - time.Since(waitStart)
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
 		}
 		if bc, ok := wrapper.(boundedCloser); ok {
 			err = bc.CloseWithTimeout(rem)
@@ -417,7 +431,7 @@ func (o *processUsageDBOwner) closeWithMode(bounded bool) error {
 			err = wrapper.Close()
 		}
 	} else {
-		_ = o.instance.waitFallbackWorkersForClose(0, false)
+		_, _ = o.instance.waitFallbackWorkersForClose(0, false)
 		err = wrapper.Close()
 	}
 	if err != nil {

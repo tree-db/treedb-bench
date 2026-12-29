@@ -5987,6 +5987,128 @@ func TestFallbackStatsWorkerTimeoutBlocksEarlyOwnerCleanupAndRetainsDir(t *testi
 	}
 }
 
+type dictWarmupStallingStatsMock struct {
+	steadyCheckpointBatchDB
+	warmupCheckpointDone atomic.Bool
+	onSettle             func() map[string]string
+	closed               atomic.Bool
+}
+
+func (d *dictWarmupStallingStatsMock) Name() string {
+	return "TreeDB (vlog=dict)"
+}
+
+func (d *dictWarmupStallingStatsMock) Checkpoint() error {
+	err := d.steadyCheckpointBatchDB.Checkpoint()
+	d.warmupCheckpointDone.Store(true)
+	return err
+}
+
+func (d *dictWarmupStallingStatsMock) CheckpointWithTimeout(_ time.Duration) error {
+	return d.Checkpoint()
+}
+
+func (d *dictWarmupStallingStatsMock) Stats() map[string]string {
+	if !d.warmupCheckpointDone.Load() {
+		// Pre-test snapshot and warmup treeDBDictPublished() checks run before
+		// preSettleBeforeBatchWriteSteady checkpoints the warmup batch.
+		return map[string]string{
+			"treedb.cache.vlog_dict.last_applied_dict_id": "1",
+			"treedb.cache.queue_len":                      "0",
+		}
+	}
+	if d.onSettle != nil {
+		return d.onSettle()
+	}
+	return map[string]string{"treedb.cache.queue_len": "0"}
+}
+
+func (d *dictWarmupStallingStatsMock) Close() error {
+	d.closed.Store(true)
+	return nil
+}
+
+func TestDictWarmupFallbackStatsTimeoutTracksOnOwnerAndRetainsDir(t *testing.T) {
+	origCloseTimeout := ownerBoundedCloseTimeoutNs.Swap(int64(25 * time.Millisecond))
+	t.Cleanup(func() { ownerBoundedCloseTimeoutNs.Store(origCloseTimeout) })
+
+	statsEntered := make(chan struct{})
+	releaseStats := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	var openedDir string
+
+	mock := &dictWarmupStallingStatsMock{
+		onSettle: func() map[string]string {
+			enterOnce.Do(func() { close(statsEntered) })
+			<-releaseStats
+			return map[string]string{"treedb.cache.queue_len": "0"}
+		},
+	}
+	key := fmt.Sprintf("treedb_dict_warmup_owner_stats_%d", time.Now().UnixNano())
+	registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+		openedDir = dir
+		return mock, nil
+	})
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseStats) })
+		if openedDir != "" {
+			_ = os.RemoveAll(openedDir)
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := runBenchmark(BenchConfig{
+			Keys:                    32,
+			ValueSize:               16,
+			BatchSize:               8,
+			BatchWriteDictWarmup:    true,
+			CheckpointSettleTimeout: 20 * time.Millisecond,
+			KeepDir:                 false,
+			DBsArg:                  key,
+			TestsArg:                "batch_write_steady",
+			SeedUsed:                1,
+		})
+		done <- err
+	}()
+
+	select {
+	case <-statsEntered:
+	case err := <-done:
+		t.Fatalf("runBenchmark returned before warmup settle fallback Stats() started: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for warmup settle fallback Stats() worker")
+	}
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "warmup settle") || !strings.Contains(err.Error(), "fallback stats worker") {
+			t.Fatalf("expected warmup settle + fallback stats worker cleanup error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runBenchmark hung during warmup settle fallback Stats() timeout")
+	}
+
+	if mock.closed.Load() {
+		t.Fatalf("mock.Close() ran while warmup fallback Stats() worker remained in flight")
+	}
+	if openedDir == "" {
+		t.Fatalf("expected openedDir recorded")
+	}
+	if _, statErr := os.Stat(openedDir); statErr != nil {
+		t.Fatalf("expected warmup DB directory retained while fallback Stats() remained active, statErr=%v", statErr)
+	}
+
+	releaseOnce.Do(func() { close(releaseStats) })
+	deadline := time.Now().Add(2 * time.Second)
+	for !mock.closed.Load() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("deferred Close() did not run after warmup fallback Stats() worker exited")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestMaxWallGuardedCheckpointsSupportBadgerPeriodicSteadyAndQuicksilver(t *testing.T) {
 	t.Run("periodic_steady_and_quicksilver_succeed_with_max_wall", func(t *testing.T) {
 		// 1. Periodic + final steady-state checkpoint on Badger under -max-wall.
