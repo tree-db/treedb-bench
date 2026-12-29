@@ -1075,3 +1075,53 @@ func TestLevelDBReopenTimeoutWakesQueuedAndSubsequentCheckpointsWhileSemHeld(t *
 		t.Fatalf("synchronous Close after releasing openFn: %v", closeErr)
 	}
 }
+
+func TestLevelDBPreStartCheckpointTimeoutPreservesOldHandleWithoutLatchingError(t *testing.T) {
+	rawDB, err := NewLevelDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLevelDB: %v", err)
+	}
+	wrapper := rawDB.(*LevelDBWrapper)
+	defer func() { _ = wrapper.Close() }()
+
+	if err := wrapper.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set k1: %v", err)
+	}
+
+	hookEntered := make(chan struct{})
+	releaseStart := make(chan struct{})
+	var releaseOnce sync.Once
+	defer func() { releaseOnce.Do(func() { close(releaseStart) }) }()
+
+	var openCalls atomic.Int32
+	wrapper.openFn = func(path string, opts *opt.Options) (*leveldb.DB, error) {
+		openCalls.Add(1)
+		return leveldb.OpenFile(path, opts)
+	}
+	wrapper.beforeReopenStartHook = func() {
+		close(hookEntered)
+		<-releaseStart
+	}
+
+	ckptErr := wrapper.CheckpointWithTimeout(25 * time.Millisecond)
+	if ckptErr == nil || !strings.Contains(ckptErr.Error(), "leveldb checkpoint timed out") {
+		t.Fatalf("CheckpointWithTimeout err=%v, want checkpoint timeout", ckptErr)
+	}
+	<-hookEntered
+
+	// Even before the delayed worker wakes up, the timer must have restored
+	// oldDB and released reopenSem without latching reopenTimedOut.
+	got, err := wrapper.Get([]byte("k1"))
+	if err != nil || string(got) != "v1" {
+		t.Fatalf("Get(k1) after pre-start timeout = (%q, %v), want (\"v1\", nil)", got, err)
+	}
+
+	releaseOnce.Do(func() { close(releaseStart) })
+	wrapper.beforeReopenStartHook = nil
+	if err := wrapper.CheckpointWithTimeout(5 * time.Second); err != nil {
+		t.Fatalf("subsequent CheckpointWithTimeout after pre-start cancel: %v", err)
+	}
+	if openCalls.Load() != 1 {
+		t.Fatalf("openFn calls=%d, want 1 (only the subsequent checkpoint)", openCalls.Load())
+	}
+}

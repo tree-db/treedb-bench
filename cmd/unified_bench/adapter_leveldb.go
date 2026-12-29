@@ -172,6 +172,8 @@ func (i *LevelDBIterator) Error() error { return i.it.Error() }
 var errLevelDBReopenInProgress = errors.New("leveldb: checkpoint reopen in progress")
 
 type levelDBReopenAttempt struct {
+	started  bool
+	canceled bool
 	done     bool
 	timedOut bool
 }
@@ -206,6 +208,7 @@ type LevelDBWrapper struct {
 	closeFn                func(*leveldb.DB) error
 	openFn                 func(string, *opt.Options) (*leveldb.DB, error)
 	afterReopenReleaseHook func()
+	beforeReopenStartHook  func()
 	onCheckpointTimerFired func()
 }
 
@@ -889,8 +892,52 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 		return fmt.Errorf("leveldb checkpoint timed out after %s", timeout)
 	}
 
+	beforeStartHook := l.beforeReopenStartHook
 	runReopen := func() error {
-		defer func() { <-sem }()
+		releasedSem := false
+		defer func() {
+			if !releasedSem {
+				<-sem
+			}
+		}()
+		if beforeStartHook != nil {
+			beforeStartHook()
+		}
+		if hasDeadline {
+			l.stateMu.Lock()
+			if attempt.canceled {
+				// Timer already restored oldDB and released reopenSem before this
+				// worker committed to closing oldDB.
+				releasedSem = true
+				l.stateMu.Unlock()
+				return timeoutErrForReopen()
+			}
+			if l.closing {
+				attempt.done = true
+				l.db = oldDB
+				l.reopening = false
+				l.drainingHandles = false
+				if l.stateCond != nil {
+					l.stateCond.Broadcast()
+				}
+				l.stateMu.Unlock()
+				return leveldb.ErrClosed
+			}
+			if !time.Now().Before(deadline) {
+				attempt.canceled = true
+				attempt.done = true
+				l.db = oldDB
+				l.reopening = false
+				l.drainingHandles = false
+				if l.stateCond != nil {
+					l.stateCond.Broadcast()
+				}
+				l.stateMu.Unlock()
+				return timeoutErrForReopen()
+			}
+			attempt.started = true
+			l.stateMu.Unlock()
+		}
 		closeErr := l.closeDBHandle(oldDB)
 		var newDB *leveldb.DB
 		var openErr error
@@ -1034,6 +1081,25 @@ func (l *LevelDBWrapper) checkpointInternal(deadline time.Time, timeout time.Dur
 			// newer reopen.
 			l.stateMu.Unlock()
 			return <-resCh
+		}
+		if !attempt.started {
+			// Worker has not started closing oldDB yet: cancel the attempt,
+			// restore oldDB, and release reopenSem without latching reopenTimedOut.
+			if !attempt.canceled {
+				attempt.canceled = true
+				attempt.done = true
+				l.db = oldDB
+				l.reopening = false
+				l.drainingHandles = false
+				if l.stateCond != nil {
+					l.stateCond.Broadcast()
+				}
+				l.stateMu.Unlock()
+				<-sem
+			} else {
+				l.stateMu.Unlock()
+			}
+			return timeoutErr
 		}
 		attempt.timedOut = true
 		if !l.reopenTimedOut {

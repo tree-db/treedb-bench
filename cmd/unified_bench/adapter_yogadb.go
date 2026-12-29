@@ -202,7 +202,7 @@ func (w *YogaDBWrapper) closeUnderlying() error {
 }
 
 func (w *YogaDBWrapper) enterGateOnly() error {
-	if w == nil || w.db == nil || w.sess == nil {
+	if w == nil || w.db == nil {
 		return errYogaDBClosed
 	}
 	return w.gate.enter(errYogaDBClosed)
@@ -219,10 +219,16 @@ func (w *YogaDBWrapper) enterOp() error {
 		return err
 	}
 	w.sessMu.Lock()
-	if w.sessClosing || w.sessCloseClaimed || w.sessClosed || w.sess == nil {
+	if w.sessClosing || w.sessCloseClaimed || w.sessClosed {
 		w.sessMu.Unlock()
 		w.leaveGateOnly()
 		return errYogaDBClosed
+	}
+	if w.sess == nil {
+		if w.sessDebug {
+			w.sessOwnerGoid = yogaDBGoroutineID()
+		}
+		w.sess = w.db.NewSessionPerGoro()
 	}
 	w.sessActive++
 	w.sessMu.Unlock()
@@ -261,22 +267,15 @@ func (w *YogaDBWrapper) ForWorker() (kvstore.DB, error) {
 		return nil, err
 	}
 	debugMode := yogadb.SessionDebug
-	var ownerGoid int64
-	if debugMode {
-		ownerGoid = yogaDBGoroutineID()
-	}
 	worker := &YogaDBWrapper{
-		db:            root.db,
-		sess:          root.db.NewSessionPerGoro(),
-		noSync:        w.noSync,
-		worker:        true,
-		root:          root,
-		sessDebug:     debugMode,
-		sessOwnerGoid: ownerGoid,
-		sessGateHeld:  true,
+		db:           root.db,
+		noSync:       w.noSync,
+		worker:       true,
+		root:         root,
+		sessDebug:    debugMode,
+		sessGateHeld: true,
 	}
 	if err := worker.gate.enter(errYogaDBClosed); err != nil {
-		_ = worker.sess.Close()
 		root.leaveGateOnly()
 		return nil, err
 	}
@@ -301,20 +300,13 @@ func NewYogaDB(dir string) (kvstore.DB, error) {
 		return nil, err
 	}
 	debugMode := yogadb.SessionDebug
-	var ownerGoid int64
-	if debugMode {
-		ownerGoid = yogaDBGoroutineID()
-	}
 	w := &YogaDBWrapper{
-		db:            db,
-		sess:          db.NewSessionPerGoro(),
-		noSync:        *yogaDBNoSync,
-		sessDebug:     debugMode,
-		sessOwnerGoid: ownerGoid,
-		sessGateHeld:  true,
+		db:           db,
+		noSync:       *yogaDBNoSync,
+		sessDebug:    debugMode,
+		sessGateHeld: true,
 	}
 	if err := w.gate.enter(errYogaDBClosed); err != nil {
-		_ = w.sess.Close()
 		db.Close()
 		return nil, err
 	}
@@ -484,7 +476,6 @@ func (w *YogaDBWrapper) NewBatch() (kvstore.Batch, error) {
 	if err := w.enterOp(); err != nil {
 		return nil, err
 	}
-	defer w.leaveOp()
 	return &YogaDBBatch{
 		wrapper: w,
 		db:      w.db,
@@ -584,16 +575,25 @@ func cloneYogaDBBound(bound []byte) []byte {
 
 // YogaDBBatch buffers point writes/deletes or native DeleteRange calls.
 type YogaDBBatch struct {
-	wrapper  *YogaDBWrapper
-	db       *yogadb.FlexDB
-	sess     *yogadb.SessionPerGoro
-	batch    *yogadb.Batch
-	noSync   bool
-	pointOps int
-	ranges   []yogaDBRangeOp
+	wrapper   *YogaDBWrapper
+	db        *yogadb.FlexDB
+	sess      *yogadb.SessionPerGoro
+	batch     *yogadb.Batch
+	noSync    bool
+	pointOps  int
+	ranges    []yogaDBRangeOp
+	closed    atomic.Bool
+	closeOnce sync.Once
+}
+
+func (b *YogaDBBatch) isUsable() bool {
+	return b != nil && !b.closed.Load() && b.batch != nil && (b.wrapper == nil || !b.wrapper.gate.isClosing())
 }
 
 func (b *YogaDBBatch) Set(key, value []byte) error {
+	if !b.isUsable() {
+		return errYogaDBClosed
+	}
 	if len(b.ranges) > 0 {
 		return errors.New("yogadb: mixing point writes with DeleteRange in one batch is unsupported")
 	}
@@ -607,6 +607,9 @@ func (b *YogaDBBatch) Set(key, value []byte) error {
 // SetView is Set without copying large VLOG values (>64B): the batch refers
 // to value until Commit or Reset returns (see yogadb.Batch.SetBytesView).
 func (b *YogaDBBatch) SetView(key, value []byte) error {
+	if !b.isUsable() {
+		return errYogaDBClosed
+	}
 	if len(b.ranges) > 0 {
 		return errors.New("yogadb: mixing point writes with DeleteRange in one batch is unsupported")
 	}
@@ -618,6 +621,9 @@ func (b *YogaDBBatch) SetView(key, value []byte) error {
 }
 
 func (b *YogaDBBatch) Delete(key []byte) error {
+	if !b.isUsable() {
+		return errYogaDBClosed
+	}
 	if len(b.ranges) > 0 {
 		return errors.New("yogadb: mixing point deletes with DeleteRange in one batch is unsupported")
 	}
@@ -627,6 +633,9 @@ func (b *YogaDBBatch) Delete(key []byte) error {
 }
 
 func (b *YogaDBBatch) DeleteRange(start, end []byte) error {
+	if !b.isUsable() {
+		return errYogaDBClosed
+	}
 	if b.pointOps > 0 {
 		return errors.New("yogadb: mixing DeleteRange with point operations in one batch is unsupported")
 	}
@@ -646,13 +655,9 @@ func (b *YogaDBBatch) CommitSync() error {
 }
 
 func (b *YogaDBBatch) commit(wantSync bool) error {
-	if b == nil || b.wrapper == nil {
+	if b == nil || b.wrapper == nil || !b.isUsable() {
 		return errYogaDBClosed
 	}
-	if err := b.wrapper.enterOp(); err != nil {
-		return err
-	}
-	defer b.wrapper.leaveOp()
 	if len(b.ranges) > 0 {
 		b.wrapper.allowReads()
 		ranges := b.ranges
@@ -688,6 +693,9 @@ func (b *YogaDBBatch) commit(wantSync bool) error {
 // Reset clears queued point writes/deletes and DeleteRange operations so the
 // batch wrapper can be reused across commits without Close/NewBatch churn.
 func (b *YogaDBBatch) Reset() {
+	if b == nil || b.closed.Load() || (b.wrapper != nil && b.wrapper.gate.isClosing()) {
+		return
+	}
 	clear(b.ranges)
 	b.ranges = b.ranges[:0]
 	b.pointOps = 0
@@ -697,17 +705,21 @@ func (b *YogaDBBatch) Reset() {
 }
 
 func (b *YogaDBBatch) Close() error {
-	b.ranges = nil
-	b.pointOps = 0
-	if b.batch != nil {
-		if b.wrapper == nil {
+	if b == nil {
+		return nil
+	}
+	b.closeOnce.Do(func() {
+		b.closed.Store(true)
+		b.ranges = nil
+		b.pointOps = 0
+		if b.batch != nil {
 			b.batch.Close()
-		} else if err := b.wrapper.enterOp(); err == nil {
-			b.batch.Close()
+			b.batch = nil
+		}
+		if b.wrapper != nil {
 			b.wrapper.leaveOp()
 		}
-		b.batch = nil
-	}
+	})
 	return nil
 }
 

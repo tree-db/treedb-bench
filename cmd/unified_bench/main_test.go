@@ -6363,6 +6363,57 @@ func TestAdapterCloseGateCloseSyncInlineAndRocksDBIdleWait(t *testing.T) {
 		}
 	})
 
+	t.Run("runBounded_skips_unstarted_work_and_releases_gate_slot", func(t *testing.T) {
+		var g adapterCloseGate
+		hookEntered := make(chan struct{})
+		releaseStart := make(chan struct{})
+		var releaseOnce sync.Once
+		defer func() { releaseOnce.Do(func() { close(releaseStart) }) }()
+
+		var fnCalls atomic.Int32
+		var underlyingCloses atomic.Int32
+		g.beforeBoundedStartHook = func() {
+			close(hookEntered)
+			<-releaseStart
+		}
+
+		err := g.runBounded("test", "checkpoint", 20*time.Millisecond, errors.New("closed"), func() error {
+			fnCalls.Add(1)
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "test checkpoint timed out") {
+			t.Fatalf("runBounded err=%v, want timeout", err)
+		}
+		<-hookEntered
+
+		// Even while the worker is still parked before fn(), the timer must have
+		// canceled it and released its gate slot so closeSync completes promptly.
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- g.closeSync(func() error {
+				underlyingCloses.Add(1)
+				return nil
+			})
+		}()
+		select {
+		case cErr := <-closeDone:
+			if cErr != nil {
+				t.Fatalf("closeSync err=%v, want nil", cErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("closeSync blocked waiting for unstarted expired runBounded worker")
+		}
+
+		releaseOnce.Do(func() { close(releaseStart) })
+		time.Sleep(10 * time.Millisecond)
+		if got := fnCalls.Load(); got != 0 {
+			t.Fatalf("expired runBounded worker still invoked fn %d times, want 0", got)
+		}
+		if got := underlyingCloses.Load(); got != 1 {
+			t.Fatalf("underlyingCloses=%d, want 1", got)
+		}
+	})
+
 	t.Run("waitForRocksDBIdleUntilDeadline_waits_two_idle_samples_and_times_out", func(t *testing.T) {
 		var sample atomic.Int32
 		start := time.Now()
@@ -6408,10 +6459,14 @@ type stallingCloseBenchMock struct {
 	blockClose   bool
 	closeEntered chan struct{}
 	releaseClose chan struct{}
+	onClose      func()
 	enterOnce    sync.Once
 }
 
 func (s *stallingCloseBenchMock) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
 	if s.blockClose {
 		s.enterOnce.Do(func() { close(s.closeEntered) })
 		<-s.releaseClose
@@ -6648,5 +6703,183 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			t.Fatalf("combined RSS+deadline failure calls: bounded=%d timeout=%s, want 1 / %s",
 				mockCombined.boundedCloseCalls, mockCombined.lastTimeout, defaultOwnerBoundedCloseTimeout)
 		}
+	})
+
+	t.Run("badger_live_batch_cancels_cleanly_after_shutdown_starts", func(t *testing.T) {
+		raw, err := NewBadger(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewBadger: %v", err)
+		}
+		wrapper := raw.(*BadgerWrapper)
+		b, err := wrapper.NewBatch()
+		if err != nil {
+			_ = wrapper.Close()
+			t.Fatalf("NewBatch: %v", err)
+		}
+		if err := b.Set([]byte("bk"), []byte("bv")); err != nil {
+			_ = b.Close()
+			_ = wrapper.Close()
+			t.Fatalf("batch Set: %v", err)
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- wrapper.Close()
+		}()
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for !wrapper.gate.isClosing() {
+			if time.Now().After(waitDeadline) {
+				_ = b.Close()
+				<-closeDone
+				t.Fatal("timed out waiting for BadgerWrapper.Close to seal gate")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if err := b.Commit(); !errors.Is(err, errBadgerClosed) {
+			_ = b.Close()
+			<-closeDone
+			t.Fatalf("BadgerBatch.Commit after shutdown started: got %v, want %v", err, errBadgerClosed)
+		}
+		if err := b.Close(); err != nil {
+			<-closeDone
+			t.Fatalf("BadgerBatch.Close after shutdown started: %v", err)
+		}
+		if err := <-closeDone; err != nil {
+			t.Fatalf("BadgerWrapper.Close after BadgerBatch.Close: %v", err)
+		}
+	})
+
+	t.Run("max_wall_bounds_stalled_reopen_in_prescan_settle_and_quicksilver", func(t *testing.T) {
+		t.Run("prescan_settle_reopen", func(t *testing.T) {
+			reopenEntered := make(chan struct{})
+			releaseReopen := make(chan struct{})
+			lateCloseDone := make(chan struct{})
+			var releaseOnce sync.Once
+			var openCount atomic.Int32
+			var openedDir string
+
+			key := fmt.Sprintf("mock_stalled_reopen_%d", time.Now().UnixNano())
+			registerTempHiddenDB(t, key, func(dir string) (kvstore.DB, error) {
+				openedDir = dir
+				if openCount.Add(1) == 2 {
+					close(reopenEntered)
+					<-releaseReopen
+					return &stallingCloseBenchMock{
+						onClose: func() { close(lateCloseDone) },
+					}, nil
+				}
+				return &steadyCheckpointBatchDB{}, nil
+			})
+			t.Cleanup(func() {
+				releaseOnce.Do(func() { close(releaseReopen) })
+				if openedDir != "" {
+					_ = os.RemoveAll(openedDir)
+				}
+			})
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := runBenchmark(BenchConfig{
+					Keys:              16,
+					ValueSize:         16,
+					BatchSize:         8,
+					SettleBeforeScans: true,
+					MaxWall:           150 * time.Millisecond,
+					KeepDir:           false,
+					DBsArg:            key,
+					TestsArg:          "sequential_write,full_scan",
+					SeedUsed:          1,
+				})
+				done <- err
+			}()
+
+			select {
+			case <-reopenEntered:
+			case err := <-done:
+				t.Fatalf("runBenchmark returned before stalled pre-scan reopen entered: %v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for pre-scan reopen")
+			}
+
+			select {
+			case err := <-done:
+				if err == nil || (!strings.Contains(err.Error(), "max-wall") && !strings.Contains(err.Error(), "open timed out")) {
+					t.Fatalf("expected max-wall / open timeout error, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("pre-scan reopen hung past MaxWall")
+			}
+
+			if _, statErr := os.Stat(openedDir); statErr != nil {
+				t.Fatalf("expected directory retained while timed-out reopen remained in flight, statErr=%v", statErr)
+			}
+			releaseOnce.Do(func() { close(releaseReopen) })
+			select {
+			case <-lateCloseDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("late handle returned after timed-out pre-scan reopen was not closed")
+			}
+		})
+
+		t.Run("quicksilver_reopen", func(t *testing.T) {
+			dir, err := os.MkdirTemp("", "qs-stalled-reopen-*")
+			if err != nil {
+				t.Fatalf("MkdirTemp: %v", err)
+			}
+			reopenEntered := make(chan struct{})
+			releaseReopen := make(chan struct{})
+			lateClosed := make(chan struct{})
+			var releaseOnce sync.Once
+			var openCount atomic.Int32
+			t.Cleanup(func() {
+				releaseOnce.Do(func() { close(releaseReopen) })
+				_ = os.RemoveAll(dir)
+			})
+
+			openFn := func(string) (kvstore.DB, error) {
+				if openCount.Add(1) == 2 {
+					close(reopenEntered)
+					<-releaseReopen
+					return &stallingCloseBenchMock{
+						onClose: func() { close(lateClosed) },
+					}, nil
+				}
+				return &steadyBoundedCheckpointDB{}, nil
+			}
+
+			c := quicksilverSmokeConfig()
+			c.ReadBatch = 1
+			c.Duration = 10 * time.Millisecond
+			done := make(chan error, 1)
+			go func() {
+				_, runErr := runQuicksilverEngine(BenchConfig{MaxWall: 250 * time.Millisecond}, c, "mock_qs_reopen", openFn, dir)
+				done <- runErr
+			}()
+
+			select {
+			case <-reopenEntered:
+			case runErr := <-done:
+				t.Fatalf("runQuicksilverEngine returned before post-load reopen entered: %v", runErr)
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for Quicksilver reopen")
+			}
+
+			select {
+			case runErr := <-done:
+				if runErr == nil || (!strings.Contains(runErr.Error(), "max-wall") && !strings.Contains(runErr.Error(), "open timed out")) {
+					t.Fatalf("expected Quicksilver max-wall / open timeout error, got %v", runErr)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("Quicksilver reopen hung past MaxWall")
+			}
+
+			releaseOnce.Do(func() { close(releaseReopen) })
+			select {
+			case <-lateClosed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("late handle returned after timed-out Quicksilver reopen was not closed")
+			}
+		})
 	})
 }

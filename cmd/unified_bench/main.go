@@ -2876,6 +2876,117 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	return errors.Join(err, guard.Checkpoint())
 }
 
+func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, guard *benchGuard) (db kvstore.DB, inFlight bool, err error) {
+	if factory == nil {
+		return nil, false, fmt.Errorf("nil DB factory for %s", label)
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		db, err := factory(dir)
+		return db, false, err
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return nil, false, err
+	}
+	if guard.deadline.IsZero() {
+		db, err := factory(dir)
+		if err != nil {
+			return nil, false, errors.Join(err, guard.Checkpoint())
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+			if budget <= 0 {
+				budget = defaultOwnerBoundedCloseTimeout
+			}
+			closeErr := closeDBWrapperBounded(label, db, budget)
+			return nil, closeErr != nil, errors.Join(gErr, closeErr)
+		}
+		return db, false, nil
+	}
+
+	rem := guard.deadline.Sub(guard.now())
+	if rem <= 0 {
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return nil, false, gErr
+		}
+		return nil, false, fmt.Errorf("%s open timed out after %s", label, rem)
+	}
+
+	type openResult struct {
+		db  kvstore.DB
+		err error
+	}
+	var mu sync.Mutex
+	abandoned := false
+	resCh := make(chan openResult, 1)
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	if inst != nil {
+		inst.beginFallbackWorker()
+	}
+	go func() {
+		if inst != nil {
+			defer inst.endFallbackWorker()
+		}
+		opened, openErr := factory(dir)
+		mu.Lock()
+		late := abandoned
+		if !late {
+			resCh <- openResult{db: opened, err: openErr}
+		}
+		mu.Unlock()
+		if late && opened != nil {
+			budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+			if budget <= 0 {
+				budget = defaultOwnerBoundedCloseTimeout
+			}
+			_ = closeDBWrapperBounded(label, opened, budget)
+		}
+	}()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return nil, false, errors.Join(res.err, guard.Checkpoint())
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			closeErr := closeDBWrapperBounded(label, res.db, defaultTimedOutWorkerCloseWait)
+			return nil, closeErr != nil, errors.Join(gErr, closeErr)
+		}
+		return res.db, false, nil
+	case <-timer.C:
+		mu.Lock()
+		select {
+		case res := <-resCh:
+			mu.Unlock()
+			if res.err != nil {
+				return nil, false, errors.Join(res.err, guard.Checkpoint())
+			}
+			closeErr := closeDBWrapperBounded(label, res.db, defaultTimedOutWorkerCloseWait)
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("%s open timed out after %s", label, rem)
+			}
+			return nil, closeErr != nil, errors.Join(gErr, closeErr)
+		default:
+			abandoned = true
+			mu.Unlock()
+		}
+		gErr := guard.Checkpoint()
+		if gErr == nil {
+			gErr = fmt.Errorf("%s open timed out after %s", label, rem)
+		}
+		return nil, true, gErr
+	}
+}
+
 func runDBCloseWithGuard(db kvstore.DB, guard *benchGuard) error {
 	if db == nil {
 		return nil
@@ -9658,8 +9769,14 @@ func settleBenchInstancesWithGuard(instances []*DBInstance, owners []*processUsa
 		if err != nil {
 			return err
 		}
-		newWrapper, err := factory(inst.Dir)
+		if owner != nil {
+			owner.beginSecondaryHandle()
+		}
+		newWrapper, inFlight, err := runDBOpenWithGuard(inst.Name, inst.Dir, factory, inst, guard)
 		if err != nil {
+			if owner != nil && !inFlight {
+				owner.endSecondaryHandleClosedOK()
+			}
 			return fmt.Errorf("settle/reopen %s: %w", inst.Name, err)
 		}
 		if owner != nil {

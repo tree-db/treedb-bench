@@ -18,15 +18,20 @@ const (
 // are never closed—and benchmark directories are never removed—while an
 // operation remains in flight.
 type adapterCloseGate struct {
-	opState          atomic.Uint64
-	closeMu          sync.Mutex
-	closeFn          func() error
-	closeDoneCh      chan struct{}
-	inlineWaitCh     chan struct{}
-	underlyingRan    bool
-	finalCloseErr    error
-	timedOutCloseErr error
-	closeWaitTimeout time.Duration
+	opState                atomic.Uint64
+	closeMu                sync.Mutex
+	closeFn                func() error
+	closeDoneCh            chan struct{}
+	inlineWaitCh           chan struct{}
+	underlyingRan          bool
+	finalCloseErr          error
+	timedOutCloseErr       error
+	closeWaitTimeout       time.Duration
+	beforeBoundedStartHook func()
+}
+
+func (g *adapterCloseGate) isClosing() bool {
+	return g == nil || g.opState.Load()&adapterGateClosingBit != 0
 }
 
 func (g *adapterCloseGate) enter(closedErr error) error {
@@ -256,13 +261,20 @@ func (g *adapterCloseGate) runBounded(
 	closedErr error,
 	fn func() error,
 ) error {
+	timeoutErr := fmt.Errorf("%s %s timed out after %s", label, opName, timeout)
 	if timeout <= 0 {
-		return fmt.Errorf("%s %s timed out after %s", label, opName, timeout)
+		return timeoutErr
 	}
+	deadline := time.Now().Add(timeout)
 	if err := g.enter(closedErr); err != nil {
 		return err
 	}
-	timer := time.NewTimer(timeout)
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		g.leave()
+		return timeoutErr
+	}
+	timer := time.NewTimer(rem)
 	defer func() {
 		if !timer.Stop() {
 			select {
@@ -271,8 +283,24 @@ func (g *adapterCloseGate) runBounded(
 			}
 		}
 	}()
+	beforeStart := g.beforeBoundedStartHook
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan error, 1)
 	go func() {
+		if beforeStart != nil {
+			beforeStart()
+		}
+		if !time.Now().Before(deadline) {
+			if runState.CompareAndSwap(0, 2) {
+				g.leave()
+			}
+			resCh <- timeoutErr
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			// Timer already canceled this unstarted operation and released its gate slot.
+			return
+		}
 		released := false
 		defer func() {
 			if !released {
@@ -288,6 +316,9 @@ func (g *adapterCloseGate) runBounded(
 	case err := <-resCh:
 		return err
 	case <-timer.C:
-		return fmt.Errorf("%s %s timed out after %s", label, opName, timeout)
+		if runState.CompareAndSwap(0, 2) {
+			g.leave()
+		}
+		return timeoutErr
 	}
 }

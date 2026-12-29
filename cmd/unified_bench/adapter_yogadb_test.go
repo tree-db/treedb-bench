@@ -1114,6 +1114,10 @@ func TestYogaDBShutdownWaitsForSessionTeardownAndPreservesWorkerRootPin(t *testi
 			t.Fatalf("NewYogaDB: %v", err)
 		}
 		w := raw.(*YogaDBWrapper)
+		if err := w.Set([]byte("k"), []byte("v")); err != nil {
+			_ = w.Close()
+			t.Fatalf("Set: %v", err)
+		}
 
 		sessCloseEntered := make(chan struct{})
 		releaseSessClose := make(chan struct{})
@@ -1188,6 +1192,11 @@ func TestYogaDBShutdownWaitsForSessionTeardownAndPreservesWorkerRootPin(t *testi
 				return
 			}
 			worker := wDB.(*YogaDBWrapper)
+			if sErr := worker.Set([]byte("wk"), []byte("wv")); sErr != nil {
+				_ = worker.Close()
+				workerCloseDone <- sErr
+				return
+			}
 			worker.sessCloseFn = func() error {
 				close(workerSessEntered)
 				<-releaseWorkerSess
@@ -1238,6 +1247,10 @@ func TestYogaDBShutdownWaitsForSessionTeardownAndPreservesWorkerRootPin(t *testi
 			t.Fatalf("NewYogaDB: %v", err)
 		}
 		w := raw.(*YogaDBWrapper)
+		if err := w.Set([]byte("k"), []byte("v")); err != nil {
+			_ = w.Close()
+			t.Fatalf("Set: %v", err)
+		}
 
 		sessCloseEntered := make(chan struct{})
 		releaseSessClose := make(chan struct{})
@@ -1277,6 +1290,59 @@ func TestYogaDBShutdownWaitsForSessionTeardownAndPreservesWorkerRootPin(t *testi
 		}
 		if !underlyingClosed.Load() {
 			t.Fatalf("expected underlying FlexDB closed after session teardown finished")
+		}
+	})
+
+	t.Run("live_batch_cleaned_up_on_close_after_shutdown_seals_gate", func(t *testing.T) {
+		raw, err := NewYogaDB(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewYogaDB: %v", err)
+		}
+		w := raw.(*YogaDBWrapper)
+		b, err := w.NewBatch()
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewBatch: %v", err)
+		}
+		if err := b.Set([]byte("bk"), []byte("bv")); err != nil {
+			_ = b.Close()
+			_ = w.Close()
+			t.Fatalf("batch Set: %v", err)
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- w.Close()
+		}()
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for {
+			w.sessMu.Lock()
+			closing := w.sessClosing
+			w.sessMu.Unlock()
+			if closing {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				_ = b.Close()
+				<-closeDone
+				t.Fatalf("timed out waiting for w.Close() to set sessClosing")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Shutdown has sealed the gate: Commit must reject new mutations while
+		// Batch.Close still tears down the underlying batch and releases its slot.
+		if err := b.Commit(); !errors.Is(err, errYogaDBClosed) {
+			_ = b.Close()
+			<-closeDone
+			t.Fatalf("Commit after shutdown started: got %v, want %v", err, errYogaDBClosed)
+		}
+		if err := b.Close(); err != nil {
+			<-closeDone
+			t.Fatalf("Batch.Close after shutdown started: %v", err)
+		}
+		if err := <-closeDone; err != nil {
+			t.Fatalf("YogaDB Close after Batch.Close: %v", err)
 		}
 	})
 }

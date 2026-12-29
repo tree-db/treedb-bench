@@ -820,7 +820,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		return
 	}
 	var db kvstore.DB
-	db, err = open(dir)
+	db, _, err = runDBOpenWithGuard(engine, dir, open, nil, guard)
 	if err != nil {
 		return
 	}
@@ -908,7 +908,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 			return
 		}
 		t = time.Now()
-		db, err = open(dir)
+		db, _, err = runDBOpenWithGuard(engine, dir, open, nil, guard)
 		res.ReopenMS = float64(time.Since(t)) / float64(time.Millisecond)
 		if err != nil {
 			return
@@ -1052,7 +1052,7 @@ func runQuicksilverEngine(cfg BenchConfig, c quicksilverConfig, engine string, o
 		return
 	}
 	t = time.Now()
-	db, err = open(dir)
+	db, _, err = runDBOpenWithGuard(engine, dir, open, nil, guard)
 	res.FinalReopenMS = float64(time.Since(t)) / float64(time.Millisecond)
 	if err != nil {
 		return
