@@ -4111,11 +4111,48 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 		if steady && pc == nil && cfg.BatchWriteSteadyCheckpointBytes > 0 {
 			pc = &periodicCheckpoint{everyBytes: cfg.BatchWriteSteadyCheckpointBytes, guard: guard}
 		}
+		scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 		for i := 0; i < total; i += cfg.BatchSize {
 			if i&8191 == 0 {
 				if err := guard.Checkpoint(); err != nil {
 					return 0, err
 				}
+			}
+			end := i + cfg.BatchSize
+			if end > total {
+				end = total
+			}
+			var batchKeyBytes int64
+			if hasScopedBatch {
+				if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+					var key [maxBenchKeyBytes]byte
+					for j := i; j < end; j++ {
+						var keyView []byte
+						if precomputeKeys {
+							keyView = keyPack.at(j)
+						} else {
+							keyView = encodeKey(key[:0], keyspacePlan.BatchWriteBase+uint64(j))
+						}
+						batchKeyBytes += int64(len(keyView))
+						var dst []byte
+						if batchSetValSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = batchSetValSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
+						valPos++
+						if err := ops.set(keyView, value); err != nil {
+							return fmt.Errorf("%s: set: %w", testLabel, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					return 0, err
+				}
+				if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
+					return 0, fmt.Errorf("%s checkpoint: %w", testLabel, err)
+				}
+				continue
 			}
 			if batch == nil {
 				if err := openBatch(); err != nil {
@@ -4133,11 +4170,6 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 				}
 			}
 
-			end := i + cfg.BatchSize
-			if end > total {
-				end = total
-			}
-			var batchKeyBytes int64
 			if setView != nil {
 				var valSlab []byte
 				if valSrc.unique && cfg.ValueSize > 0 {
@@ -4989,12 +5021,43 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg, guard)
 			valPos := uint64(0)
+			scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
+				}
+				end := i + batchSize
+				if end > total {
+					end = total
+				}
+				var batchKeyBytes int64
+				if hasScopedBatch {
+					if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := allKeys.at(j)
+							batchKeyBytes += int64(len(key))
+							var dst []byte
+							if batchSetValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchSetValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("batch_random: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+					if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
+						return 0, fmt.Errorf("batch_random checkpoint: %w", err)
+					}
+					continue
 				}
 				if batch == nil {
 					if err := openBatch(); err != nil {
@@ -5012,11 +5075,6 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 					}
 				}
 
-				end := i + batchSize
-				if end > total {
-					end = total
-				}
-				var batchKeyBytes int64
 				if setView != nil {
 					var valSlab []byte
 					if valSrc.unique && cfg.ValueSize > 0 {
@@ -5092,6 +5150,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			// Reset timer to exclude setup
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg, guard)
+			scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -5099,16 +5158,34 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 						return 0, err
 					}
 				}
-				batch, err := batcher.NewBatch()
-				if err != nil {
-					return 0, fmt.Errorf("batch_delete: new batch: %w", err)
-				}
-
 				end := i + batchSize
 				if end > total {
 					end = total
 				}
 				var batchKeyBytes int64
+				if hasScopedBatch {
+					if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := allKeys.at(j)
+							batchKeyBytes += int64(len(key))
+							if err := ops.del(key); err != nil {
+								return fmt.Errorf("batch_delete: delete: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+					if err := pc.Add(db, end-i, batchKeyBytes); err != nil {
+						return 0, fmt.Errorf("batch_delete checkpoint: %w", err)
+					}
+					continue
+				}
+				batch, err := batcher.NewBatch()
+				if err != nil {
+					return 0, fmt.Errorf("batch_delete: new batch: %w", err)
+				}
+
 				for j := i; j < end; j++ {
 					key := allKeys.at(j)
 					batchKeyBytes += int64(len(key))
@@ -5154,6 +5231,7 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 				batchValSlab = make([]byte, batchSize*cfg.ValueSize)
 			}
 			valPos := uint64(0)
+			scopedExec, hasScopedBatch := batcher.(scopedBatchExecutor)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -5161,16 +5239,41 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 						return 0, err
 					}
 				}
-				batch, err := batcher.NewBatch()
-				if err != nil {
-					return 0, fmt.Errorf("batch_small_seq: new batch: %w", err)
-				}
-
 				end := i + batchSize
 				if end > total {
 					end = total
 				}
 				var batchKeyBytes int64
+				if hasScopedBatch {
+					if err := scopedExec.runScopedBatch(false, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := encodeKey(k[:0], keyspacePlan.SeqWriteBase+uint64(j)) // Sequential
+							batchKeyBytes += int64(len(key))
+							var dst []byte
+							if batchValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("batch_small_seq: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+					if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
+						return 0, fmt.Errorf("batch_small_seq checkpoint: %w", err)
+					}
+					continue
+				}
+				batch, err := batcher.NewBatch()
+				if err != nil {
+					return 0, fmt.Errorf("batch_small_seq: new batch: %w", err)
+				}
+
 				for j := i; j < end; j++ {
 					key := encodeKey(k[:0], keyspacePlan.SeqWriteBase+uint64(j)) // Sequential
 					batchKeyBytes += int64(len(key))
@@ -5241,7 +5344,27 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 				}
 
 				var batchKeyBytes int64
-				if batcher, ok := db.(kvstore.Batcher); ok {
+				if scopedExec, ok := db.(scopedBatchExecutor); ok {
+					if err := scopedExec.runScopedBatch(true, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
+							batchKeyBytes += int64(len(key))
+							var dst []byte
+							if batchValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("update_fork_choice: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+				} else if batcher, ok := db.(kvstore.Batcher); ok {
 					batch, err := batcher.NewBatch()
 					if err != nil {
 						return 0, fmt.Errorf("update_fork_choice: new batch: %w", err)
@@ -5358,7 +5481,26 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 					end = total
 				}
 
-				if batcher, ok := db.(kvstore.Batcher); ok {
+				if scopedExec, ok := db.(scopedBatchExecutor); ok {
+					if err := scopedExec.runScopedBatch(true, func(ops scopedBatchOps) error {
+						for j := i; j < end; j++ {
+							key := datasetKeys[rng.Intn(len(datasetKeys))]
+							var dst []byte
+							if batchValSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = batchValSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
+							valPos++
+							if err := ops.set(key, value); err != nil {
+								return fmt.Errorf("dataset_update_fork_choice: set: %w", err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return 0, err
+					}
+				} else if batcher, ok := db.(kvstore.Batcher); ok {
 					batch, err := batcher.NewBatch()
 					if err != nil {
 						return 0, fmt.Errorf("dataset_update_fork_choice: new batch: %w", err)
@@ -11044,6 +11186,20 @@ var testBatchOSThreadPinHooks atomic.Pointer[struct {
 	onPin   func()
 	onUnpin func()
 }]
+
+// scopedBatchOps exposes scoped Set/Delete methods valid only while a
+// runScopedBatch callback executes on the caller's pinned OS thread.
+type scopedBatchOps struct {
+	set func(key, value []byte) error
+	del func(key []byte) error
+}
+
+// scopedBatchExecutor runs a single write batch inside a callback on the
+// caller's thread so thread-affine adapters (such as LMDB) validate OS thread
+// ownership once per batch instead of per mutation.
+type scopedBatchExecutor interface {
+	runScopedBatch(sync bool, fn func(ops scopedBatchOps) error) error
+}
 
 func pinBatchTargetOSThreadIfRequired(target any) func() {
 	if target == nil {

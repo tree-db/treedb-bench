@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bmatsuo/lmdb-go/lmdb"
@@ -18,6 +19,7 @@ import (
 var (
 	errLMDBClosed              = errors.New("lmdb: database is closed")
 	errLMDBBatchThreadMismatch = errors.New("lmdb: write batch used from non-creating OS thread")
+	lmdbCurrentOSThreadIDFn    = lmdbCurrentOSThreadID
 )
 
 func init() {
@@ -489,7 +491,7 @@ func (b *LMDBBatch) releaseSlot() {
 }
 
 func (b *LMDBBatch) checkOwnerThreadLocked() error {
-	if b.ownerTID != 0 && lmdbCurrentOSThreadID() != b.ownerTID {
+	if b.ownerTID != 0 && lmdbCurrentOSThreadIDFn() != b.ownerTID {
 		return errLMDBBatchThreadMismatch
 	}
 	return nil
@@ -580,7 +582,7 @@ func (l *LMDBWrapper) NewBatch() (kvstore.Batch, error) {
 		return nil, err
 	}
 	runtime.LockOSThread()
-	ownerTID := lmdbCurrentOSThreadID()
+	ownerTID := lmdbCurrentOSThreadIDFn()
 	txn, err := env.BeginTxn(nil, 0)
 	if err != nil {
 		runtime.UnlockOSThread()
@@ -594,4 +596,73 @@ func (l *LMDBWrapper) NewBatch() (kvstore.Batch, error) {
 		ownerTID:     ownerTID,
 		threadLocked: true,
 	}, nil
+}
+
+// runScopedBatch executes a single LMDB write transaction synchronously on the
+// caller's OS thread, validating thread ownership once per batch instead of per
+// mutation while keeping unchecked mutation closures confined to fn.
+func (l *LMDBWrapper) runScopedBatch(_ bool, fn func(ops scopedBatchOps) error) error {
+	if l == nil {
+		return errLMDBClosed
+	}
+	if fn == nil {
+		return nil
+	}
+	env, err := l.enterOp()
+	if err != nil {
+		return err
+	}
+	defer l.leaveOp()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	ownerTID := lmdbCurrentOSThreadIDFn()
+	txn, err := env.BeginTxn(nil, 0)
+	if err != nil {
+		return err
+	}
+
+	var active atomic.Bool
+	active.Store(true)
+	committed := false
+	defer func() {
+		active.Store(false)
+		if !committed && txn != nil {
+			txn.Abort()
+			txn = nil
+		}
+	}()
+
+	ops := scopedBatchOps{
+		set: func(key, value []byte) error {
+			if !active.Load() || txn == nil {
+				return errLMDBClosed
+			}
+			return txn.Put(l.dbi, key, value, 0)
+		},
+		del: func(key []byte) error {
+			if !active.Load() || txn == nil {
+				return errLMDBClosed
+			}
+			err := txn.Del(l.dbi, key, nil)
+			if lmdb.IsNotFound(err) {
+				return nil
+			}
+			return err
+		},
+	}
+
+	cbErr := fn(ops)
+	active.Store(false)
+	if ownerTID != 0 && lmdbCurrentOSThreadIDFn() != ownerTID {
+		return errLMDBBatchThreadMismatch
+	}
+	if cbErr != nil {
+		return cbErr
+	}
+	committed = true
+	commitTxn := txn
+	txn = nil
+	return commitTxn.Commit()
 }

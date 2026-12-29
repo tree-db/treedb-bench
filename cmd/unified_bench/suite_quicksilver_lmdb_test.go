@@ -5,9 +5,11 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tree-db/treedb-bench/kvstore"
@@ -251,5 +253,97 @@ func TestLMDBBatchRejectsCrossGoroutineStagingAndFinalizeWhileOpen(t *testing.T)
 	gotForeign, err := w.Get([]byte("foreign"))
 	if err != nil || gotForeign != nil {
 		t.Fatalf("Get(foreign)=(%q, %v), want (nil, nil)", gotForeign, err)
+	}
+}
+
+func TestLMDBScopedBatchValidatesOncePerBatchAndRejectsEscapedOps(t *testing.T) {
+	origTIDFn := lmdbCurrentOSThreadIDFn
+	var tidCalls atomic.Int64
+	lmdbCurrentOSThreadIDFn = func() uint64 {
+		tidCalls.Add(1)
+		return origTIDFn()
+	}
+	t.Cleanup(func() { lmdbCurrentOSThreadIDFn = origTIDFn })
+
+	raw, err := NewLMDB(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLMDB: %v", err)
+	}
+	w := raw.(*LMDBWrapper)
+	t.Cleanup(func() { _ = w.Close() })
+
+	if err := w.Set([]byte("delete_me"), []byte("old")); err != nil {
+		t.Fatalf("seed delete_me: %v", err)
+	}
+
+	tidCalls.Store(0)
+	var escaped scopedBatchOps
+	const mutations = 64
+	if err := w.runScopedBatch(false, func(ops scopedBatchOps) error {
+		escaped = ops
+		for i := 0; i < mutations; i++ {
+			k := []byte(fmt.Sprintf("k_%03d", i))
+			v := []byte(fmt.Sprintf("v_%03d", i))
+			if err := ops.set(k, v); err != nil {
+				return err
+			}
+		}
+		return ops.del([]byte("delete_me"))
+	}); err != nil {
+		t.Fatalf("runScopedBatch: %v", err)
+	}
+	// Ownership is checked only at batch boundaries (entry + pre-commit), not per mutation.
+	if got := tidCalls.Load(); got > 2 {
+		t.Fatalf("lmdbCurrentOSThreadID calls for %d scoped mutations = %d, want <= 2", mutations+1, got)
+	}
+
+	// Escaped closures must fail closed once the scope exits.
+	if err := escaped.set([]byte("escaped"), []byte("bad")); !errors.Is(err, errLMDBClosed) {
+		t.Fatalf("escaped set err=%v, want %v", err, errLMDBClosed)
+	}
+	if err := escaped.del([]byte("k_000")); !errors.Is(err, errLMDBClosed) {
+		t.Fatalf("escaped del err=%v, want %v", err, errLMDBClosed)
+	}
+
+	got0, err := w.Get([]byte("k_000"))
+	if err != nil || string(got0) != "v_000" {
+		t.Fatalf("Get(k_000)=(%q, %v), want (\"v_000\", nil)", got0, err)
+	}
+	gotDel, err := w.Get([]byte("delete_me"))
+	if err != nil || gotDel != nil {
+		t.Fatalf("Get(delete_me)=(%q, %v), want (nil, nil)", gotDel, err)
+	}
+
+	// Callback errors abort the transaction without persisting staged writes.
+	sentinel := errors.New("abort scoped batch")
+	if err := w.runScopedBatch(false, func(ops scopedBatchOps) error {
+		if err := ops.set([]byte("aborted"), []byte("nope")); err != nil {
+			return err
+		}
+		return sentinel
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("aborted runScopedBatch err=%v, want %v", err, sentinel)
+	}
+	if gotAborted, err := w.Get([]byte("aborted")); err != nil || gotAborted != nil {
+		t.Fatalf("Get(aborted)=(%q, %v), want (nil, nil)", gotAborted, err)
+	}
+
+	// Timed batch workloads on LMDB use runScopedBatch so thread-ID checks scale
+	// with batch count rather than total mutations.
+	tidCalls.Store(0)
+	if _, err := runBenchmark(BenchConfig{
+		Keys:      256,
+		ValueSize: 16,
+		BatchSize: 64,
+		DBsArg:    "lmdb",
+		TestsArg:  "batch_write,batch_write_steady,batch_random,batch_delete,batch_small_seq",
+		SeedUsed:  1,
+	}); err != nil {
+		t.Fatalf("runBenchmark(lmdb scoped batches): %v", err)
+	}
+	// 4 batches each for batch_write, batch_write_steady, batch_random, batch_delete (16)
+	// + 3 batches for batch_small_seq (100/batch) = 19 batches -> at most 38 TID checks vs >1280 mutations.
+	if got := tidCalls.Load(); got == 0 || got > 64 {
+		t.Fatalf("timed LMDB batch benchmark TID checks = %d, want in (0, 64] (per-batch, not per-mutation)", got)
 	}
 }
