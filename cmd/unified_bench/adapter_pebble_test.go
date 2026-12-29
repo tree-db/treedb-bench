@@ -622,3 +622,40 @@ func TestRunBenchmarkReturnsWhenPebbleUnderlyingCloseStaysBlockedAfterFlushTimeo
 		t.Fatalf("expected Pebble directory retained while underlying db.Close() is still in flight, statErr=%v", statErr)
 	}
 }
+
+func TestPebbleTimedOutCheckpointSkipsUnstartedLateFlush(t *testing.T) {
+	raw, err := NewPebble(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPebble: %v", err)
+	}
+	p := raw.(*PebbleWrapper)
+	defer func() { _ = p.Close() }()
+
+	hookEntered := make(chan struct{})
+	releaseStart := make(chan struct{})
+	var releaseOnce sync.Once
+	defer func() { releaseOnce.Do(func() { close(releaseStart) }) }()
+
+	var flushCalls atomic.Int32
+	p.beforeFlushStartHook = func() {
+		close(hookEntered)
+		<-releaseStart
+	}
+	p.asyncFlushHook = func() (<-chan struct{}, error) {
+		flushCalls.Add(1)
+		ch := make(chan struct{})
+		close(ch)
+		return ch, nil
+	}
+
+	ckptErr := p.CheckpointWithTimeout(20 * time.Millisecond)
+	if ckptErr == nil || !strings.Contains(ckptErr.Error(), "flush timed out") {
+		t.Fatalf("CheckpointWithTimeout err=%v, want flush timeout", ckptErr)
+	}
+	<-hookEntered
+	releaseOnce.Do(func() { close(releaseStart) })
+	time.Sleep(15 * time.Millisecond)
+	if got := flushCalls.Load(); got != 0 {
+		t.Fatalf("expired CheckpointWithTimeout worker still started %d late flush(es), want 0", got)
+	}
+}

@@ -6923,5 +6923,138 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 			}
 			inst.endFallbackWorker()
 		})
+
+		t.Run("pre_start_open_timeout_skips_factory_and_post_run_rewrite_honors_guard", func(t *testing.T) {
+			// 1. Pre-start timeout in runDBOpenWithGuard must cancel before invoking factory.
+			hookEntered := make(chan struct{})
+			releaseHook := make(chan struct{})
+			var releaseOnce sync.Once
+			defer func() { releaseOnce.Do(func() { close(releaseHook) }) }()
+
+			hookFn := func() {
+				close(hookEntered)
+				<-releaseHook
+			}
+			testBeforeOpenStartHook.Store(&hookFn)
+			defer testBeforeOpenStartHook.Store(nil)
+
+			inst := &DBInstance{Name: "pebble", Dir: t.TempDir()}
+			guard := &benchGuard{deadline: time.Now().Add(20 * time.Millisecond)}
+			var factoryCalls atomic.Int32
+			_, inFlight, openErr := runDBOpenWithGuard("pebble", inst.Dir, func(string) (kvstore.DB, error) {
+				factoryCalls.Add(1)
+				return &mockBoundedCloseDB{}, nil
+			}, inst, guard)
+			if openErr == nil || inFlight {
+				t.Fatalf("pre-start expired runDBOpenWithGuard=(inFlight=%v, err=%v), want false / timeout", inFlight, openErr)
+			}
+			<-hookEntered
+			releaseOnce.Do(func() { close(releaseHook) })
+			testBeforeOpenStartHook.Store(nil)
+			time.Sleep(15 * time.Millisecond)
+			if got := factoryCalls.Load(); got != 0 {
+				t.Fatalf("expired unstarted open still invoked factory %d times, want 0", got)
+			}
+			inst.fallbackWorkMu.Lock()
+			active := inst.fallbackWorkersActive
+			inst.fallbackWorkMu.Unlock()
+			if active != 0 {
+				t.Fatalf("fallbackWorkersActive=%d after pre-start cancel, want 0", active)
+			}
+
+			// 2. verifyQuicksilverRetained bounds stalled open under -max-wall.
+			qsDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(qsDir, "index.db"), []byte("marker"), 0o644); err != nil {
+				t.Fatalf("write index.db marker: %v", err)
+			}
+			qsEngine := fmt.Sprintf("treedb_mock_qs_verify_%d", time.Now().UnixNano())
+			qsOpenEntered := make(chan struct{})
+			qsReleaseOpen := make(chan struct{})
+			var qsReleaseOnce sync.Once
+			defer func() { qsReleaseOnce.Do(func() { close(qsReleaseOpen) }) }()
+			registerTempHiddenDB(t, qsEngine, func(string) (kvstore.DB, error) {
+				close(qsOpenEntered)
+				<-qsReleaseOpen
+				return &mockBoundedCloseDB{}, nil
+			})
+			qsDone := make(chan error, 1)
+			go func() {
+				_, vErr := verifyQuicksilverRetained(
+					BenchConfig{MaxWall: 30 * time.Millisecond, QuicksilverVerifyDir: qsDir},
+					quicksilverSmokeConfig(),
+					[]string{qsEngine},
+					"",
+				)
+				qsDone <- vErr
+			}()
+			<-qsOpenEntered
+			select {
+			case vErr := <-qsDone:
+				if vErr == nil || (!strings.Contains(vErr.Error(), "max-wall") && !strings.Contains(vErr.Error(), "open timed out")) {
+					t.Fatalf("verifyQuicksilverRetained err=%v, want max-wall/open timeout", vErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("verifyQuicksilverRetained hung past MaxWall on stalled open")
+			}
+			qsReleaseOnce.Do(func() { close(qsReleaseOpen) })
+
+			// 3. runPostCloseTreeDBCompactStorageWithGuard passes deadline ctx to CompactStorage
+			// and retains dir when compaction/close exceeds -max-wall.
+			rwDir := filepath.Join(t.TempDir(), "rwdb")
+			if err := os.MkdirAll(rwDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			rwInst := &DBInstance{Name: "treedb", Dir: rwDir}
+			rwGuard := &benchGuard{deadline: time.Now().Add(40 * time.Millisecond)}
+			rwOwner := &processUsageDBOwner{instance: rwInst, guard: rwGuard}
+			if err := rwOwner.closeWithGuard(rwGuard); err != nil {
+				t.Fatalf("rwOwner.closeWithGuard: %v", err)
+			}
+			var sawDeadline atomic.Bool
+			stalledCloseRelease := make(chan struct{})
+			defer close(stalledCloseRelease)
+			_, rwErr := runPostCloseTreeDBCompactStorageWithGuard(rwOwner, rwGuard, func() (postCloseTreeDBRewriteHandle, error) {
+				return &ctxCheckingRewriteHandle{
+					onCompact: func(ctx context.Context) error {
+						_, ok := ctx.Deadline()
+						sawDeadline.Store(ok)
+						<-ctx.Done()
+						return ctx.Err()
+					},
+					onClose: func() error {
+						<-stalledCloseRelease
+						return nil
+					},
+				}, nil
+			})
+			if rwErr == nil || !sawDeadline.Load() {
+				t.Fatalf("runPostCloseTreeDBCompactStorageWithGuard err=%v sawDeadline=%v, want error & deadline=true", rwErr, sawDeadline.Load())
+			}
+			if err := rwOwner.cleanup(false); err != nil {
+				t.Fatalf("rwOwner.cleanup: %v", err)
+			}
+			if _, statErr := os.Stat(rwDir); statErr != nil {
+				t.Fatalf("expected rwDir retained when guarded rewrite close timed out, statErr=%v", statErr)
+			}
+		})
 	})
+}
+
+type ctxCheckingRewriteHandle struct {
+	onCompact func(context.Context) error
+	onClose   func() error
+}
+
+func (h *ctxCheckingRewriteHandle) CompactStorage(ctx context.Context, _ treedb.CompactStorageOptions) (treedb.CompactStorageStats, error) {
+	if h.onCompact != nil {
+		return treedb.CompactStorageStats{}, h.onCompact(ctx)
+	}
+	return treedb.CompactStorageStats{}, nil
+}
+
+func (h *ctxCheckingRewriteHandle) Close() error {
+	if h.onClose != nil {
+		return h.onClose()
+	}
+	return nil
 }

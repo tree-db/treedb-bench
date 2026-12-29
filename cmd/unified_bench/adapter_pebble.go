@@ -43,6 +43,7 @@ type PebbleWrapper struct {
 	timedOutCloseErr       error
 	closeWaitTimeout       time.Duration
 	asyncFlushHook         func() (<-chan struct{}, error)
+	beforeFlushStartHook   func()
 	closeDBHook            func(*pebble.DB) error
 	metricsSampleHook      func(*pebble.DB) (flushesInProgress, compactionsInProgress int64)
 	checkpointDeadlineHook func(deadline time.Time, budget time.Duration)
@@ -253,6 +254,93 @@ func (p *PebbleWrapper) startTrackedAsyncFlush() (<-chan struct{}, error) {
 	return db.AsyncFlush()
 }
 
+func (p *PebbleWrapper) flushTrackedUntilDeadline(deadline time.Time, timeout time.Duration, phase string) error {
+	timeoutErr := fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return timeoutErr
+	}
+	db, err := p.enterOp()
+	if err != nil {
+		return err
+	}
+	timer := time.NewTimer(remaining)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	beforeStart := p.beforeFlushStartHook
+	asyncHook := p.asyncFlushHook
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	startCh := make(chan pebbleAsyncFlushStartResult, 1)
+	go func() {
+		if beforeStart != nil {
+			beforeStart()
+		}
+		if !time.Now().Before(deadline) {
+			if runState.CompareAndSwap(0, 2) {
+				p.leaveOp()
+			}
+			startCh <- pebbleAsyncFlushStartResult{err: timeoutErr}
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			// Timer already canceled this unstarted flush and released its op slot.
+			return
+		}
+		released := false
+		defer func() {
+			if !released {
+				p.leaveOp()
+			}
+		}()
+		var done <-chan struct{}
+		var flushErr error
+		if asyncHook != nil {
+			done, flushErr = asyncHook()
+		} else {
+			done, flushErr = db.AsyncFlush()
+		}
+		released = true
+		p.leaveOp()
+		startCh <- pebbleAsyncFlushStartResult{done: done, err: flushErr}
+	}()
+
+	var flushDone <-chan struct{}
+	select {
+	case res := <-startCh:
+		if res.err != nil {
+			return res.err
+		}
+		if !time.Now().Before(deadline) {
+			return timeoutErr
+		}
+		flushDone = res.done
+	case <-timer.C:
+		if runState.CompareAndSwap(0, 2) {
+			p.leaveOp()
+		}
+		return timeoutErr
+	}
+
+	if flushDone != nil {
+		select {
+		case <-flushDone:
+		case <-timer.C:
+			return timeoutErr
+		}
+	}
+	if !time.Now().Before(deadline) {
+		return timeoutErr
+	}
+	return nil
+}
+
 func (p *PebbleWrapper) Get(key []byte) ([]byte, error) {
 	db, err := p.enterOp()
 	if err != nil {
@@ -319,8 +407,18 @@ func (p *PebbleWrapper) sampleActivityUntilDeadline(deadline time.Time, timeout 
 		flushes     int64
 		compactions int64
 	}
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan sampleResult, 1)
 	go func() {
+		if !time.Now().Before(deadline) {
+			if runState.CompareAndSwap(0, 2) {
+				p.leaveOp()
+			}
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			return
+		}
 		defer p.leaveOp()
 		if hook != nil {
 			f, c := hook(db)
@@ -356,6 +454,9 @@ func (p *PebbleWrapper) sampleActivityUntilDeadline(deadline time.Time, timeout 
 		}
 		return res.flushes, res.compactions, nil
 	case <-timer.C:
+		if runState.CompareAndSwap(0, 2) {
+			p.leaveOp()
+		}
 		return 0, 0, fmt.Errorf("pebble metrics sample timed out after %s", timeout)
 	}
 }
@@ -376,7 +477,7 @@ func (p *PebbleWrapper) CheckpointWithTimeout(timeout time.Duration) error {
 	if p.checkpointDeadlineHook != nil {
 		p.checkpointDeadlineHook(deadline, timeout)
 	}
-	if err := flushPebbleUntilDeadline(deadline, timeout, "checkpoint", p.startTrackedAsyncFlush); err != nil {
+	if err := p.flushTrackedUntilDeadline(deadline, timeout, "checkpoint"); err != nil {
 		return err
 	}
 	if *pebbleCheckpointWaitCompactions && (db != nil || p.metricsSampleHook != nil) {
@@ -422,7 +523,7 @@ func (p *PebbleWrapper) SettleBackgroundWork(timeout time.Duration) error {
 	if p.checkpointDeadlineHook != nil {
 		p.checkpointDeadlineHook(deadline, timeout)
 	}
-	if err := flushPebbleUntilDeadline(deadline, timeout, "pre-settle", p.startTrackedAsyncFlush); err != nil {
+	if err := p.flushTrackedUntilDeadline(deadline, timeout, "pre-settle"); err != nil {
 		return err
 	}
 	return waitForPebbleIdleUntilDeadlineErrWithClock(
@@ -451,9 +552,10 @@ func flushPebbleUntilDeadline(
 	phase string,
 	startAsyncFlush func() (<-chan struct{}, error),
 ) error {
+	timeoutErr := fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+		return timeoutErr
 	}
 	timer := time.NewTimer(remaining)
 	defer func() {
@@ -465,8 +567,12 @@ func flushPebbleUntilDeadline(
 		}
 	}()
 
+	var runState atomic.Int32
 	startCh := make(chan pebbleAsyncFlushStartResult, 1)
 	go func() {
+		if !time.Now().Before(deadline) || !runState.CompareAndSwap(0, 1) {
+			return
+		}
 		done, err := startAsyncFlush()
 		startCh <- pebbleAsyncFlushStartResult{done: done, err: err}
 	}()
@@ -478,11 +584,12 @@ func flushPebbleUntilDeadline(
 			return res.err
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+			return timeoutErr
 		}
 		flushDone = res.done
 	case <-timer.C:
-		return fmt.Errorf("pebble %s flush timed out after %s", phase, timeout)
+		runState.CompareAndSwap(0, 2)
+		return timeoutErr
 	}
 
 	if flushDone != nil {

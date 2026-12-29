@@ -1124,7 +1124,7 @@ func verifyQuicksilverRetained(cfg BenchConfig, c quicksilverConfig, names []str
 		return "", err
 	}
 	guard := newBenchGuard(cfg)
-	db, err := open(cfg.QuicksilverVerifyDir)
+	db, _, err := runDBOpenWithGuard(names[0], cfg.QuicksilverVerifyDir, open, nil, guard)
 	if err != nil {
 		return "", err
 	}

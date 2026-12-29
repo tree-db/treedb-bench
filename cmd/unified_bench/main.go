@@ -2880,6 +2880,24 @@ func runDBCheckpointWithGuard(cp checkpointer, guard *benchGuard) error {
 	return errors.Join(err, guard.Checkpoint())
 }
 
+var testBeforeOpenStartHook atomic.Pointer[func()]
+
+func contextWithBenchGuard(guard *benchGuard) (context.Context, context.CancelFunc) {
+	if guard == nil || guard.deadline.IsZero() {
+		return context.Background(), func() {}
+	}
+	if guard.nowFn != nil {
+		rem := guard.deadline.Sub(guard.now())
+		if rem <= 0 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, func() {}
+		}
+		return context.WithTimeout(context.Background(), rem)
+	}
+	return context.WithDeadline(context.Background(), guard.deadline)
+}
+
 func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, guard *benchGuard) (db kvstore.DB, inFlight bool, err error) {
 	if factory == nil {
 		return nil, false, fmt.Errorf("nil DB factory for %s", label)
@@ -2907,7 +2925,9 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 		return db, false, nil
 	}
 
-	rem := guard.deadline.Sub(guard.now())
+	nowFn := guardNowFn(guard)
+	deadline := guard.deadline
+	rem := deadline.Sub(nowFn())
 	if rem <= 0 {
 		if gErr := guard.Checkpoint(); gErr != nil {
 			return nil, false, gErr
@@ -2920,6 +2940,12 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 		err error
 	}
 	var mu sync.Mutex
+	const (
+		openPending  = 0
+		openStarted  = 1
+		openCanceled = 2
+	)
+	openState := openPending
 	abandoned := false
 	resCh := make(chan openResult, 1)
 	timer := time.NewTimer(rem)
@@ -2940,12 +2966,35 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 		}
 		acquiredWorker = true
 	}
+	beforeStartPtr := testBeforeOpenStartHook.Load()
 	go func() {
 		defer func() {
-			if acquiredWorker {
+			mu.Lock()
+			needEnd := acquiredWorker
+			acquiredWorker = false
+			mu.Unlock()
+			if needEnd {
 				inst.endFallbackWorker()
 			}
 		}()
+		if beforeStartPtr != nil && *beforeStartPtr != nil {
+			(*beforeStartPtr)()
+		}
+		mu.Lock()
+		if openState != openPending || !nowFn().Before(deadline) {
+			if openState == openPending {
+				openState = openCanceled
+				if acquiredWorker {
+					acquiredWorker = false
+					inst.endFallbackWorker()
+				}
+			}
+			mu.Unlock()
+			return
+		}
+		openState = openStarted
+		mu.Unlock()
+
 		opened, openErr := factory(dir)
 		mu.Lock()
 		late := abandoned
@@ -2978,6 +3027,19 @@ func runDBOpenWithGuard(label, dir string, factory DBFactory, inst *DBInstance, 
 		return res.db, false, nil
 	case <-timer.C:
 		mu.Lock()
+		if openState == openPending {
+			openState = openCanceled
+			if acquiredWorker {
+				acquiredWorker = false
+				inst.endFallbackWorker()
+			}
+			mu.Unlock()
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("%s open timed out after %s", label, rem)
+			}
+			return nil, false, gErr
+		}
 		select {
 		case res := <-resCh:
 			mu.Unlock()
@@ -4121,7 +4183,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var err error
 			switch td.DB.ResolvedProfile() {
 			case treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed:
-				err = td.DB.VacuumIndexOnline(context.Background())
+				vacCtx, vacCancel := contextWithBenchGuard(guard)
+				err = td.DB.VacuumIndexOnline(vacCtx)
+				vacCancel()
 			default:
 				err = td.DB.CompactIndex()
 			}
@@ -6086,8 +6150,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 
 					start := time.Now()
-					if err := runVacuum(context.Background()); err != nil {
-						return BenchRun{}, fmt.Errorf("vacuum %s before %s: %w", inst.Name, testName, err)
+					vacCtx, vacCancel := contextWithBenchGuard(guard)
+					vacErr := runVacuum(vacCtx)
+					vacCancel()
+					if vacErr != nil {
+						return BenchRun{}, fmt.Errorf("vacuum %s before %s: %w", inst.Name, testName, vacErr)
 					}
 					vacMap[inst.Wrapper.Name()] = time.Since(start)
 
@@ -6540,9 +6607,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			beforeUsage, _ := computeDirDiskUsage(inst.Dir)
 			if detailed, ok := inst.Wrapper.(kvstore.DetailedCompactor); ok {
 				compactStart := time.Now()
-				report, err := detailed.CompactStorageWithReport(context.Background())
+				cmpCtx, cmpCancel := contextWithBenchGuard(guard)
+				report, err := detailed.CompactStorageWithReport(cmpCtx)
+				cmpCancel()
 				if err != nil {
 					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
+				}
+				if err := guard.Checkpoint(); err != nil {
+					return BenchRun{}, err
 				}
 				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
 				fully := report.FullyCompacted
@@ -6559,8 +6631,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			} else if compactor, ok := inst.Wrapper.(kvstore.Compactor); ok {
 				compactStart := time.Now()
-				if err := compactor.CompactStorage(context.Background()); err != nil {
-					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
+				cmpCtx, cmpCancel := contextWithBenchGuard(guard)
+				cmpErr := compactor.CompactStorage(cmpCtx)
+				cmpCancel()
+				if cmpErr != nil {
+					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, cmpErr)
+				}
+				if err := guard.Checkpoint(); err != nil {
+					return BenchRun{}, err
 				}
 				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
 				compactionReport[wrapperName] = dbCompactionReport{
@@ -6610,7 +6688,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return BenchRun{}, err
 			}
-			stats, err := runPostCloseTreeDBCompactStorage(usageOwners[i], func() (postCloseTreeDBRewriteHandle, error) {
+			stats, err := runPostCloseTreeDBCompactStorageWithGuard(usageOwners[i], guard, func() (postCloseTreeDBRewriteHandle, error) {
 				return treedb.Open(opts)
 			})
 			if err != nil {
@@ -6623,7 +6701,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var afterVacuumTree treeDBDiskUsage
 			vacuumRan := false
 			if *treedbVacuumAfterVlogRewriteRun {
-				if err := treedb.VacuumIndexOffline(opts); err != nil {
+				if err := runPostCloseTreeDBOfflineVacuumWithGuard(usageOwners[i], guard, func() error {
+					return treedb.VacuumIndexOffline(opts)
+				}); err != nil {
 					return BenchRun{}, err
 				}
 				vacuumRan = true
@@ -9722,21 +9802,363 @@ type postCloseTreeDBRewriteHandle interface {
 	Close() error
 }
 
+func closePostCloseRewriteHandleBounded(db postCloseTreeDBRewriteHandle, timeout time.Duration) error {
+	if db == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = time.Nanosecond
+	}
+	if bc, ok := db.(boundedCloser); ok {
+		return bc.CloseWithTimeout(timeout)
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- db.Close()
+	}()
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case err := <-doneCh:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("treedb rewrite handle close timed out after %s", timeout)
+	}
+}
+
+func closePostCloseRewriteHandleWithGuard(db postCloseTreeDBRewriteHandle, guard *benchGuard) (rawCloseOK bool, err error) {
+	if db == nil {
+		return true, nil
+	}
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		cErr := db.Close()
+		return cErr == nil, cErr
+	}
+	if gErr := guard.Checkpoint(); gErr != nil {
+		budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+		if budget <= 0 {
+			budget = defaultOwnerBoundedCloseTimeout
+		}
+		if !guard.deadline.IsZero() {
+			rem := guard.deadline.Sub(guard.now())
+			if rem <= 0 {
+				budget = defaultTimedOutWorkerCloseWait
+			} else if rem < budget {
+				budget = rem
+			}
+		}
+		cErr := closePostCloseRewriteHandleBounded(db, budget)
+		return cErr == nil, errors.Join(gErr, cErr)
+	}
+	if !guard.deadline.IsZero() {
+		rem := guard.deadline.Sub(guard.now())
+		if rem <= 0 {
+			rem = time.Nanosecond
+		}
+		cErr := closePostCloseRewriteHandleBounded(db, rem)
+		return cErr == nil, errors.Join(cErr, guard.Checkpoint())
+	}
+	cErr := db.Close()
+	return cErr == nil, errors.Join(cErr, guard.Checkpoint())
+}
+
 func runPostCloseTreeDBCompactStorage(
 	owner *processUsageDBOwner,
 	openFn func() (postCloseTreeDBRewriteHandle, error),
 ) (treedb.CompactStorageStats, error) {
-	db, err := openFn()
-	if err != nil {
-		return treedb.CompactStorageStats{}, fmt.Errorf("open treedb for compact storage: %w", err)
+	return runPostCloseTreeDBCompactStorageWithGuard(owner, nil, openFn)
+}
+
+func runPostCloseTreeDBCompactStorageWithGuard(
+	owner *processUsageDBOwner,
+	guard *benchGuard,
+	openFn func() (postCloseTreeDBRewriteHandle, error),
+) (treedb.CompactStorageStats, error) {
+	if guard != nil {
+		if err := guard.Checkpoint(); err != nil {
+			return treedb.CompactStorageStats{}, err
+		}
 	}
 	owner.beginSecondaryHandle()
-	stats, compactErr := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
-		Mode:          treedb.CompactStorageFull,
-		SyncEachPhase: true,
-	})
-	closeErr := db.Close()
-	if closeErr == nil {
+
+	var db postCloseTreeDBRewriteHandle
+	if guard == nil || guard.deadline.IsZero() {
+		opened, err := openFn()
+		if err != nil {
+			owner.endSecondaryHandleClosedOK()
+			return treedb.CompactStorageStats{}, errors.Join(
+				fmt.Errorf("open treedb for compact storage: %w", err),
+				guard.Checkpoint(),
+			)
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(opened, guard)
+			if rawCloseOK {
+				owner.endSecondaryHandleClosedOK()
+			}
+			return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+		}
+		db = opened
+	} else {
+		nowFn := guardNowFn(guard)
+		deadline := guard.deadline
+		rem := deadline.Sub(nowFn())
+		if rem <= 0 {
+			owner.endSecondaryHandleClosedOK()
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+			}
+			return treedb.CompactStorageStats{}, gErr
+		}
+		type openRes struct {
+			db  postCloseTreeDBRewriteHandle
+			err error
+		}
+		var mu sync.Mutex
+		openState := 0 // 0=pending, 1=started, 2=canceled
+		abandoned := false
+		resCh := make(chan openRes, 1)
+		timer := time.NewTimer(rem)
+		defer func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}()
+		var inst *DBInstance
+		if owner != nil {
+			inst = owner.instance
+		}
+		acquired := false
+		if inst != nil {
+			inst.resetFallbackWorkersAfterReopen()
+			if err := inst.beginFallbackWorker(); err != nil {
+				owner.endSecondaryHandleClosedOK()
+				return treedb.CompactStorageStats{}, err
+			}
+			acquired = true
+		}
+		go func() {
+			defer func() {
+				mu.Lock()
+				needEnd := acquired
+				acquired = false
+				mu.Unlock()
+				if needEnd {
+					inst.endFallbackWorker()
+				}
+			}()
+			mu.Lock()
+			if openState != 0 || !nowFn().Before(deadline) {
+				if openState == 0 {
+					openState = 2
+					if acquired {
+						acquired = false
+						inst.endFallbackWorker()
+					}
+				}
+				mu.Unlock()
+				return
+			}
+			openState = 1
+			mu.Unlock()
+			opened, openErr := openFn()
+			mu.Lock()
+			late := abandoned
+			if !late {
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+				resCh <- openRes{db: opened, err: openErr}
+			}
+			mu.Unlock()
+			if late && opened != nil {
+				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+				if budget <= 0 {
+					budget = defaultOwnerBoundedCloseTimeout
+				}
+				_ = closePostCloseRewriteHandleBounded(opened, budget)
+			}
+		}()
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				owner.endSecondaryHandleClosedOK()
+				return treedb.CompactStorageStats{}, errors.Join(
+					fmt.Errorf("open treedb for compact storage: %w", res.err),
+					guard.Checkpoint(),
+				)
+			}
+			if gErr := guard.Checkpoint(); gErr != nil {
+				rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard)
+				if rawCloseOK {
+					owner.endSecondaryHandleClosedOK()
+				}
+				return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+			}
+			db = res.db
+		case <-timer.C:
+			mu.Lock()
+			if openState == 0 {
+				openState = 2
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+				mu.Unlock()
+				owner.endSecondaryHandleClosedOK()
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+				}
+				return treedb.CompactStorageStats{}, gErr
+			}
+			select {
+			case res := <-resCh:
+				mu.Unlock()
+				if res.err != nil {
+					owner.endSecondaryHandleClosedOK()
+					return treedb.CompactStorageStats{}, errors.Join(
+						fmt.Errorf("open treedb for compact storage: %w", res.err),
+						guard.Checkpoint(),
+					)
+				}
+				rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(res.db, guard)
+				if rawCloseOK {
+					owner.endSecondaryHandleClosedOK()
+				}
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+				}
+				return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+			default:
+				abandoned = true
+				mu.Unlock()
+			}
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("open treedb for compact storage timed out after %s", rem)
+			}
+			return treedb.CompactStorageStats{}, gErr
+		}
+	}
+
+	ctx, cancel := contextWithBenchGuard(guard)
+	defer cancel()
+
+	var stats treedb.CompactStorageStats
+	var compactErr error
+	if guard == nil || guard.deadline.IsZero() {
+		stats, compactErr = db.CompactStorage(ctx, treedb.CompactStorageOptions{
+			Mode:          treedb.CompactStorageFull,
+			SyncEachPhase: true,
+		})
+	} else {
+		rem := guard.deadline.Sub(guard.now())
+		if rem <= 0 {
+			rawCloseOK, cErr := closePostCloseRewriteHandleWithGuard(db, guard)
+			if rawCloseOK {
+				owner.endSecondaryHandleClosedOK()
+			}
+			gErr := guard.Checkpoint()
+			if gErr == nil {
+				gErr = fmt.Errorf("treedb compact storage timed out after %s", rem)
+			}
+			return treedb.CompactStorageStats{}, errors.Join(gErr, cErr)
+		}
+		type cmpRes struct {
+			stats treedb.CompactStorageStats
+			err   error
+		}
+		var mu sync.Mutex
+		abandoned := false
+		cmpCh := make(chan cmpRes, 1)
+		var inst *DBInstance
+		if owner != nil {
+			inst = owner.instance
+		}
+		acquired := false
+		if inst != nil {
+			inst.resetFallbackWorkersAfterReopen()
+			if err := inst.beginFallbackWorker(); err == nil {
+				acquired = true
+			}
+		}
+		go func() {
+			defer func() {
+				if acquired {
+					inst.endFallbackWorker()
+				}
+			}()
+			st, cErr := db.CompactStorage(ctx, treedb.CompactStorageOptions{
+				Mode:          treedb.CompactStorageFull,
+				SyncEachPhase: true,
+			})
+			mu.Lock()
+			late := abandoned
+			if !late {
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+				cmpCh <- cmpRes{stats: st, err: cErr}
+			}
+			mu.Unlock()
+			if late {
+				budget := time.Duration(ownerBoundedCloseTimeoutNs.Load())
+				if budget <= 0 {
+					budget = defaultOwnerBoundedCloseTimeout
+				}
+				_ = closePostCloseRewriteHandleBounded(db, budget)
+			}
+		}()
+		timer := time.NewTimer(rem)
+		defer func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}()
+		select {
+		case res := <-cmpCh:
+			stats = res.stats
+			compactErr = res.err
+		case <-timer.C:
+			cancel()
+			mu.Lock()
+			select {
+			case res := <-cmpCh:
+				mu.Unlock()
+				stats = res.stats
+				compactErr = res.err
+			default:
+				abandoned = true
+				mu.Unlock()
+				gErr := guard.Checkpoint()
+				if gErr == nil {
+					gErr = fmt.Errorf("treedb compact storage timed out after %s", rem)
+				}
+				return treedb.CompactStorageStats{}, gErr
+			}
+		}
+	}
+
+	rawCloseOK, closeErr := closePostCloseRewriteHandleWithGuard(db, guard)
+	if rawCloseOK {
 		owner.endSecondaryHandleClosedOK()
 	}
 	if compactErr != nil && closeErr != nil {
@@ -9751,7 +10173,105 @@ func runPostCloseTreeDBCompactStorage(
 	if closeErr != nil {
 		return treedb.CompactStorageStats{}, fmt.Errorf("close treedb after compact storage: %w", closeErr)
 	}
-	return stats, nil
+	return stats, guard.Checkpoint()
+}
+
+func runPostCloseTreeDBOfflineVacuumWithGuard(
+	owner *processUsageDBOwner,
+	guard *benchGuard,
+	vacuumFn func() error,
+) error {
+	if guard == nil || (guard.deadline.IsZero() && guard.maxRSSBytes == 0) {
+		return vacuumFn()
+	}
+	if err := guard.Checkpoint(); err != nil {
+		return err
+	}
+	if guard.deadline.IsZero() {
+		err := vacuumFn()
+		return errors.Join(err, guard.Checkpoint())
+	}
+	nowFn := guardNowFn(guard)
+	deadline := guard.deadline
+	rem := deadline.Sub(nowFn())
+	if rem <= 0 {
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("treedb offline vacuum timed out after %s", rem)
+	}
+	owner.beginSecondaryHandle()
+	var mu sync.Mutex
+	runState := 0 // 0=pending, 1=started, 2=canceled
+	resCh := make(chan error, 1)
+	var inst *DBInstance
+	if owner != nil {
+		inst = owner.instance
+	}
+	acquired := false
+	if inst != nil {
+		inst.resetFallbackWorkersAfterReopen()
+		if err := inst.beginFallbackWorker(); err == nil {
+			acquired = true
+		}
+	}
+	go func() {
+		defer func() {
+			mu.Lock()
+			needEnd := acquired
+			acquired = false
+			mu.Unlock()
+			if needEnd {
+				inst.endFallbackWorker()
+			}
+		}()
+		mu.Lock()
+		if runState != 0 || !nowFn().Before(deadline) {
+			if runState == 0 {
+				runState = 2
+				if acquired {
+					acquired = false
+					inst.endFallbackWorker()
+				}
+			}
+			mu.Unlock()
+			return
+		}
+		runState = 1
+		mu.Unlock()
+		resCh <- vacuumFn()
+	}()
+	timer := time.NewTimer(rem)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case err := <-resCh:
+		owner.endSecondaryHandleClosedOK()
+		return errors.Join(err, guard.Checkpoint())
+	case <-timer.C:
+		mu.Lock()
+		if runState == 0 {
+			runState = 2
+			if acquired {
+				acquired = false
+				inst.endFallbackWorker()
+			}
+			mu.Unlock()
+			owner.endSecondaryHandleClosedOK()
+		} else {
+			mu.Unlock()
+		}
+		if gErr := guard.Checkpoint(); gErr != nil {
+			return gErr
+		}
+		return fmt.Errorf("treedb offline vacuum timed out after %s", rem)
+	}
 }
 
 func settleBenchInstances(instances []*DBInstance, owners []*processUsageDBOwner) error {
@@ -10035,6 +10555,7 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 	if err := inst.beginFallbackWorker(); err != nil {
 		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s: %w", totalTimeout, err)
 	}
+	deadline := time.Now().Add(budget)
 	timer := time.NewTimer(budget)
 	defer func() {
 		if !timer.Stop() {
@@ -10044,8 +10565,18 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 			}
 		}
 	}()
+	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
 	statsCh := make(chan map[string]string, 1)
 	go func() {
+		if !time.Now().Before(deadline) {
+			if runState.CompareAndSwap(0, 2) {
+				inst.endFallbackWorker()
+			}
+			return
+		}
+		if !runState.CompareAndSwap(0, 1) {
+			return
+		}
 		released := false
 		defer func() {
 			if !released {
@@ -10061,6 +10592,9 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 	case stats := <-statsCh:
 		return treeDBQueuePendingFromStats(stats), true, nil
 	case <-timer.C:
+		if runState.CompareAndSwap(0, 2) {
+			inst.endFallbackWorker()
+		}
 		return false, true, fmt.Errorf("checkpoint settle timeout: treedb cache queue did not drain within %s", totalTimeout)
 	}
 }
