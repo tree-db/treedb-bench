@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -23,28 +22,43 @@ func init() {
 }
 
 type BadgerBatch struct {
-	wrapper   *BadgerWrapper
-	wb        *badger.WriteBatch
-	closed    atomic.Bool
-	closeOnce sync.Once
+	mu      sync.Mutex
+	wrapper *BadgerWrapper
+	wb      *badger.WriteBatch
+	closed  bool
 }
 
 func (b *BadgerBatch) Set(key, value []byte) error {
-	if b == nil || b.wrapper == nil || b.closed.Load() || b.wb == nil || b.wrapper.gate.isClosing() {
+	if b == nil {
+		return errBadgerClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.wrapper == nil || b.wb == nil || b.wrapper.gate.isClosing() {
 		return errBadgerClosed
 	}
 	return b.wb.Set(key, value)
 }
 
 func (b *BadgerBatch) Delete(key []byte) error {
-	if b == nil || b.wrapper == nil || b.closed.Load() || b.wb == nil || b.wrapper.gate.isClosing() {
+	if b == nil {
+		return errBadgerClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.wrapper == nil || b.wb == nil || b.wrapper.gate.isClosing() {
 		return errBadgerClosed
 	}
 	return b.wb.Delete(key)
 }
 
 func (b *BadgerBatch) Commit() error {
-	if b == nil || b.wrapper == nil || b.closed.Load() || b.wb == nil || b.wrapper.gate.isClosing() {
+	if b == nil {
+		return errBadgerClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.wrapper == nil || b.wb == nil || b.wrapper.gate.isClosing() {
 		return errBadgerClosed
 	}
 	return b.wb.Flush()
@@ -58,16 +72,22 @@ func (b *BadgerBatch) Close() error {
 	if b == nil {
 		return nil
 	}
-	b.closeOnce.Do(func() {
-		b.closed.Store(true)
-		if b.wb != nil {
-			b.wb.Cancel()
-			b.wb = nil
-		}
-		if b.wrapper != nil {
-			b.wrapper.leaveOp()
-		}
-	})
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	wb := b.wb
+	b.wb = nil
+	wrapper := b.wrapper
+	if wb != nil {
+		wb.Cancel()
+	}
+	b.mu.Unlock()
+	if wrapper != nil {
+		wrapper.leaveOp()
+	}
 	return nil
 }
 

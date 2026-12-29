@@ -324,7 +324,8 @@ func (g *adapterCloseGate) runBounded(
 	}
 	beforeStart := g.beforeBoundedStartHook
 	afterExit := g.afterBoundedExitHook
-	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan boundedOpResult, 1)
 	go func() {
 		if afterExit != nil {
@@ -333,17 +334,22 @@ func (g *adapterCloseGate) runBounded(
 		if beforeStart != nil {
 			beforeStart()
 		}
+		claimMu.Lock()
+		if runState != 0 {
+			// Timer already canceled this unstarted operation and released its gate slot.
+			claimMu.Unlock()
+			return
+		}
 		if !g.now().Before(deadline) {
-			if runState.CompareAndSwap(0, 2) {
-				g.leave()
-			}
+			runState = 2
+			claimMu.Unlock()
+			g.leave()
 			resCh <- boundedOpResult{finishedAt: g.now(), err: notStartedErr}
 			return
 		}
-		if !runState.CompareAndSwap(0, 1) {
-			// Timer already canceled this unstarted operation and released its gate slot.
-			return
-		}
+		runState = 1
+		claimMu.Unlock()
+
 		released := false
 		defer func() {
 			if !released {
@@ -366,11 +372,16 @@ func (g *adapterCloseGate) runBounded(
 		}
 		return nil
 	case <-timer.C:
-		if runState.CompareAndSwap(0, 2) {
+		claimMu.Lock()
+		if runState == 0 {
+			runState = 2
+			claimMu.Unlock()
 			g.leave()
 			return notStartedErr
 		}
-		if runState.Load() == 2 {
+		canceled := runState == 2
+		claimMu.Unlock()
+		if canceled {
 			return notStartedErr
 		}
 		select {

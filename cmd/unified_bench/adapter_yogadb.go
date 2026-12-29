@@ -615,23 +615,28 @@ func cloneYogaDBBound(bound []byte) []byte {
 
 // YogaDBBatch buffers point writes/deletes or native DeleteRange calls.
 type YogaDBBatch struct {
-	wrapper   *YogaDBWrapper
-	db        *yogadb.FlexDB
-	sess      *yogadb.SessionPerGoro
-	batch     *yogadb.Batch
-	noSync    bool
-	pointOps  int
-	ranges    []yogaDBRangeOp
-	closed    atomic.Bool
-	closeOnce sync.Once
+	mu       sync.Mutex
+	wrapper  *YogaDBWrapper
+	db       *yogadb.FlexDB
+	sess     *yogadb.SessionPerGoro
+	batch    *yogadb.Batch
+	noSync   bool
+	pointOps int
+	ranges   []yogaDBRangeOp
+	closed   bool
 }
 
-func (b *YogaDBBatch) isUsable() bool {
-	return b != nil && !b.closed.Load() && b.batch != nil && (b.wrapper == nil || !b.wrapper.gate.isClosing())
+func (b *YogaDBBatch) isUsableLocked() bool {
+	return !b.closed && b.batch != nil && (b.wrapper == nil || !b.wrapper.gate.isClosing())
 }
 
 func (b *YogaDBBatch) Set(key, value []byte) error {
-	if !b.isUsable() {
+	if b == nil {
+		return errYogaDBClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isUsableLocked() {
 		return errYogaDBClosed
 	}
 	if len(b.ranges) > 0 {
@@ -647,7 +652,12 @@ func (b *YogaDBBatch) Set(key, value []byte) error {
 // SetView is Set without copying large VLOG values (>64B): the batch refers
 // to value until Commit or Reset returns (see yogadb.Batch.SetBytesView).
 func (b *YogaDBBatch) SetView(key, value []byte) error {
-	if !b.isUsable() {
+	if b == nil {
+		return errYogaDBClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isUsableLocked() {
 		return errYogaDBClosed
 	}
 	if len(b.ranges) > 0 {
@@ -661,7 +671,12 @@ func (b *YogaDBBatch) SetView(key, value []byte) error {
 }
 
 func (b *YogaDBBatch) Delete(key []byte) error {
-	if !b.isUsable() {
+	if b == nil {
+		return errYogaDBClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isUsableLocked() {
 		return errYogaDBClosed
 	}
 	if len(b.ranges) > 0 {
@@ -673,7 +688,12 @@ func (b *YogaDBBatch) Delete(key []byte) error {
 }
 
 func (b *YogaDBBatch) DeleteRange(start, end []byte) error {
-	if !b.isUsable() {
+	if b == nil {
+		return errYogaDBClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isUsableLocked() {
 		return errYogaDBClosed
 	}
 	if b.pointOps > 0 {
@@ -687,6 +707,9 @@ func (b *YogaDBBatch) DeleteRange(start, end []byte) error {
 }
 
 func (b *YogaDBBatch) Commit() error {
+	if b == nil {
+		return errYogaDBClosed
+	}
 	return b.commit(!b.noSync)
 }
 
@@ -695,7 +718,12 @@ func (b *YogaDBBatch) CommitSync() error {
 }
 
 func (b *YogaDBBatch) commit(wantSync bool) error {
-	if b == nil || b.wrapper == nil || !b.isUsable() {
+	if b == nil {
+		return errYogaDBClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.wrapper == nil || !b.isUsableLocked() {
 		return errYogaDBClosed
 	}
 	if len(b.ranges) > 0 {
@@ -733,33 +761,42 @@ func (b *YogaDBBatch) commit(wantSync bool) error {
 // Reset clears queued point writes/deletes and DeleteRange operations so the
 // batch wrapper can be reused across commits without Close/NewBatch churn.
 func (b *YogaDBBatch) Reset() {
-	if b == nil || b.closed.Load() || (b.wrapper != nil && b.wrapper.gate.isClosing()) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isUsableLocked() {
 		return
 	}
 	clear(b.ranges)
 	b.ranges = b.ranges[:0]
 	b.pointOps = 0
-	if b.batch != nil {
-		b.batch.Reset()
-	}
+	b.batch.Reset()
 }
 
 func (b *YogaDBBatch) Close() error {
 	if b == nil {
 		return nil
 	}
-	b.closeOnce.Do(func() {
-		b.closed.Store(true)
-		b.ranges = nil
-		b.pointOps = 0
-		if b.batch != nil {
-			b.batch.Close()
-			b.batch = nil
-		}
-		if b.wrapper != nil {
-			b.wrapper.leaveOp()
-		}
-	})
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	b.ranges = nil
+	b.pointOps = 0
+	inner := b.batch
+	b.batch = nil
+	wrapper := b.wrapper
+	if inner != nil {
+		inner.Close()
+	}
+	b.mu.Unlock()
+	if wrapper != nil {
+		wrapper.leaveOp()
+	}
 	return nil
 }
 

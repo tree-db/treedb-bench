@@ -8966,3 +8966,127 @@ func TestBatchWriteSteadyFinalCheckpointClearsDurabilityDebtAndTracksBackgroundD
 		}
 	}
 }
+
+func TestBadgerAndTreeDBBackendBatchOpsSerializeWithConcurrentClose(t *testing.T) {
+	t.Run("badger_batch_ops_and_close_race_free", func(t *testing.T) {
+		raw, err := NewBadger(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewBadger: %v", err)
+		}
+		defer func() { _ = raw.Close() }()
+		bw := raw.(*BadgerWrapper)
+		for iter := 0; iter < 16; iter++ {
+			b, err := bw.NewBatch()
+			if err != nil {
+				t.Fatalf("NewBatch iter %d: %v", iter, err)
+			}
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			wg.Add(4)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = b.Set([]byte("k1"), []byte("v1"))
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = b.Delete([]byte("k2"))
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = b.Commit()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = b.Close()
+			}()
+			close(start)
+			wg.Wait()
+			_ = b.Close()
+		}
+		if state := bw.gate.opState.Load(); state != 0 {
+			t.Fatalf("Badger opState after batch close races = %d, want 0", state)
+		}
+	})
+
+	t.Run("treedb_backend_batch_ops_reset_and_close_race_free", func(t *testing.T) {
+		raw, err := NewTreeDBBackend(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewTreeDBBackend: %v", err)
+		}
+		defer func() { _ = raw.Close() }()
+		tb := raw.(*treeDBBackendAdapter)
+		for iter := 0; iter < 16; iter++ {
+			b, err := tb.NewBatch()
+			if err != nil {
+				t.Fatalf("NewBatch iter %d: %v", iter, err)
+			}
+			tbBatch := b.(*treeDBBackendBatch)
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			wg.Add(5)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = tbBatch.Set([]byte("k1"), []byte("v1"))
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = tbBatch.Delete([]byte("k2"))
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				tbBatch.Reset()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = tbBatch.Commit()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = tbBatch.Close()
+			}()
+			close(start)
+			wg.Wait()
+			_ = tbBatch.Close()
+		}
+		if state := tb.gate.opState.Load(); state != 0 {
+			t.Fatalf("TreeDB backend opState after batch close races = %d, want 0", state)
+		}
+	})
+
+	t.Run("runBounded_rejects_overdue_worker_before_callback_and_releases_gate_once", func(t *testing.T) {
+		baseTime := time.Unix(1_700_001_000, 0)
+		var nowUnixNs atomic.Int64
+		nowUnixNs.Store(baseTime.UnixNano())
+		var called atomic.Int32
+		var gate adapterCloseGate
+		gate.nowFn = func() time.Time {
+			return time.Unix(0, nowUnixNs.Load())
+		}
+		gate.beforeBoundedStartHook = func() {
+			// Advance fake clock past deadline while worker is poised right before claim.
+			nowUnixNs.Store(baseTime.Add(500 * time.Millisecond).UnixNano())
+		}
+		err := gate.runBounded("mock", "checkpoint", 500*time.Millisecond, errors.New("closed"), func() error {
+			called.Add(1)
+			return nil
+		})
+		if !errors.Is(err, errBoundedOpCanceledBeforeStart) {
+			t.Fatalf("overdue claim err=%v, want errBoundedOpCanceledBeforeStart", err)
+		}
+		if called.Load() != 0 {
+			t.Fatalf("overdue callback invoked %d times, want 0", called.Load())
+		}
+		if state := gate.opState.Load(); state != 0 {
+			t.Fatalf("gate opState=%d after overdue claim rejection, want 0", state)
+		}
+	})
+}

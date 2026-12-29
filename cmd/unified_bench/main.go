@@ -2021,7 +2021,8 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 	}
 	beforeStartPtr := testBeforeFallbackStatsStartHook.Load()
 	afterExitPtr := testAfterFallbackStatsExitHook.Load()
-	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
 	statsCh := make(chan fallbackStatsSample, 1)
 	go func() {
 		if afterExitPtr != nil && *afterExitPtr != nil {
@@ -2030,15 +2031,21 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 		if beforeStartPtr != nil && *beforeStartPtr != nil {
 			(*beforeStartPtr)()
 		}
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
 		if !nowFn().Before(deadline) {
-			if runState.CompareAndSwap(0, 2) && tracked {
+			runState = 2
+			claimMu.Unlock()
+			if tracked {
 				inst.endFallbackWorker()
 			}
 			return
 		}
-		if !runState.CompareAndSwap(0, 1) {
-			return
-		}
+		runState = 1
+		claimMu.Unlock()
 		released := false
 		defer func() {
 			if tracked && !released {
@@ -2064,14 +2071,19 @@ func sampleDBStatsWithGuard(inst *DBInstance, db kvstore.DB, guard *benchGuard, 
 	case res := <-statsCh:
 		return unwrapStatsSample(res)
 	case <-timer.C:
-		if runState.CompareAndSwap(0, 2) {
+		claimMu.Lock()
+		if runState == 0 {
+			runState = 2
+			claimMu.Unlock()
 			if tracked {
 				inst.endFallbackWorker()
 			}
 			notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
 			return nil, errors.Join(notStartedErr, guard.Checkpoint())
 		}
-		if runState.Load() == 2 {
+		canceled := runState == 2
+		claimMu.Unlock()
+		if canceled {
 			notStartedErr := fmt.Errorf("%s %w: stats timed out after %s", db.Name(), errStatsSampleNotStarted, rem)
 			return nil, errors.Join(notStartedErr, guard.Checkpoint())
 		}
@@ -3140,18 +3152,25 @@ func runInstMaintenanceWithGuard(
 			}
 		}
 	}()
-	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan error, 1)
 	go func() {
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
 		if !nowFn().Before(deadline) {
-			if runState.CompareAndSwap(0, 2) && tracked {
+			runState = 2
+			claimMu.Unlock()
+			if tracked {
 				inst.endFallbackWorker()
 			}
 			return
 		}
-		if !runState.CompareAndSwap(0, 1) {
-			return
-		}
+		runState = 1
+		claimMu.Unlock()
 		released := false
 		defer func() {
 			if tracked && !released {
@@ -3170,7 +3189,13 @@ func runInstMaintenanceWithGuard(
 		return errors.Join(err, guard.Checkpoint())
 	case <-timer.C:
 		cancel()
-		if runState.CompareAndSwap(0, 2) && tracked {
+		claimMu.Lock()
+		canceledHere := runState == 0
+		if canceledHere {
+			runState = 2
+		}
+		claimMu.Unlock()
+		if canceledHere && tracked {
 			inst.endFallbackWorker()
 		}
 		if gErr := guard.Checkpoint(); gErr != nil {
@@ -11250,18 +11275,23 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 		stats      map[string]string
 		finishedAt time.Time
 	}
-	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
 	statsCh := make(chan queueStatsSample, 1)
 	go func() {
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
 		if !time.Now().Before(deadline) {
-			if runState.CompareAndSwap(0, 2) {
-				inst.endFallbackWorker()
-			}
+			runState = 2
+			claimMu.Unlock()
+			inst.endFallbackWorker()
 			return
 		}
-		if !runState.CompareAndSwap(0, 1) {
-			return
-		}
+		runState = 1
+		claimMu.Unlock()
 		released := false
 		defer func() {
 			if !released {
@@ -11282,7 +11312,13 @@ func sampleTreeDBInstanceQueuePending(inst *DBInstance, budget time.Duration, to
 		}
 		return treeDBQueuePendingFromStats(res.stats), true, nil
 	case <-timer.C:
-		if runState.CompareAndSwap(0, 2) {
+		claimMu.Lock()
+		canceledHere := runState == 0
+		if canceledHere {
+			runState = 2
+		}
+		claimMu.Unlock()
+		if canceledHere {
 			inst.endFallbackWorker()
 			return false, true, timeoutErr
 		}

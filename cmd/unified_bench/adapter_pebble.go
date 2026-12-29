@@ -308,7 +308,8 @@ func (p *PebbleWrapper) flushTrackedUntilDeadline(deadline time.Time, timeout ti
 	beforeStart := p.beforeFlushStartHook
 	afterExit := p.afterFlushExitHook
 	asyncHook := p.asyncFlushHook
-	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
 	startCh := make(chan pebbleAsyncFlushStartResult, 1)
 	go func() {
 		if afterExit != nil {
@@ -317,17 +318,21 @@ func (p *PebbleWrapper) flushTrackedUntilDeadline(deadline time.Time, timeout ti
 		if beforeStart != nil {
 			beforeStart()
 		}
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
 		if !time.Now().Before(deadline) {
-			if runState.CompareAndSwap(0, 2) {
-				p.leaveOp()
-			}
+			runState = 2
+			claimMu.Unlock()
+			p.leaveOp()
 			startCh <- pebbleAsyncFlushStartResult{err: timeoutErr}
 			return
 		}
-		if !runState.CompareAndSwap(0, 1) {
-			// Timer already canceled this unstarted flush and released its op slot.
-			return
-		}
+		runState = 1
+		claimMu.Unlock()
+
 		released := false
 		defer func() {
 			if !released {
@@ -357,7 +362,13 @@ func (p *PebbleWrapper) flushTrackedUntilDeadline(deadline time.Time, timeout ti
 		}
 		flushDone = res.done
 	case <-timer.C:
-		if runState.CompareAndSwap(0, 2) {
+		claimMu.Lock()
+		canceledHere := runState == 0
+		if canceledHere {
+			runState = 2
+		}
+		claimMu.Unlock()
+		if canceledHere {
 			p.leaveOp()
 		}
 		return timeoutErr
@@ -473,18 +484,23 @@ func (p *PebbleWrapper) sampleActivityUntilDeadline(deadline time.Time, timeout 
 		flushes     int64
 		compactions int64
 	}
-	var runState atomic.Int32 // 0 = pending, 1 = started, 2 = canceled before start
+	var claimMu sync.Mutex
+	runState := int32(0) // 0 = pending, 1 = started, 2 = canceled before start
 	resCh := make(chan sampleResult, 1)
 	go func() {
+		claimMu.Lock()
+		if runState != 0 {
+			claimMu.Unlock()
+			return
+		}
 		if !time.Now().Before(deadline) {
-			if runState.CompareAndSwap(0, 2) {
-				p.leaveOp()
-			}
+			runState = 2
+			claimMu.Unlock()
+			p.leaveOp()
 			return
 		}
-		if !runState.CompareAndSwap(0, 1) {
-			return
-		}
+		runState = 1
+		claimMu.Unlock()
 		defer p.leaveOp()
 		if hook != nil {
 			f, c := hook(db)
@@ -520,7 +536,13 @@ func (p *PebbleWrapper) sampleActivityUntilDeadline(deadline time.Time, timeout 
 		}
 		return res.flushes, res.compactions, nil
 	case <-timer.C:
-		if runState.CompareAndSwap(0, 2) {
+		claimMu.Lock()
+		canceledHere := runState == 0
+		if canceledHere {
+			runState = 2
+		}
+		claimMu.Unlock()
+		if canceledHere {
 			p.leaveOp()
 		}
 		return 0, 0, fmt.Errorf("pebble metrics sample timed out after %s", timeout)
@@ -633,12 +655,20 @@ func flushPebbleUntilDeadline(
 		}
 	}()
 
-	var runState atomic.Int32
+	var claimMu sync.Mutex
+	runState := int32(0)
 	startCh := make(chan pebbleAsyncFlushStartResult, 1)
 	go func() {
-		if !time.Now().Before(deadline) || !runState.CompareAndSwap(0, 1) {
+		claimMu.Lock()
+		if runState != 0 || !time.Now().Before(deadline) {
+			if runState == 0 {
+				runState = 2
+			}
+			claimMu.Unlock()
 			return
 		}
+		runState = 1
+		claimMu.Unlock()
 		done, err := startAsyncFlush()
 		startCh <- pebbleAsyncFlushStartResult{done: done, err: err}
 	}()
@@ -654,7 +684,11 @@ func flushPebbleUntilDeadline(
 		}
 		flushDone = res.done
 	case <-timer.C:
-		runState.CompareAndSwap(0, 2)
+		claimMu.Lock()
+		if runState == 0 {
+			runState = 2
+		}
+		claimMu.Unlock()
 		return timeoutErr
 	}
 

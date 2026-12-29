@@ -564,14 +564,19 @@ func (d *treeDBBackendAdapter) NewBatchWithSize(size int) (kvstore.Batch, error)
 }
 
 type treeDBBackendBatch struct {
-	owner     *treeDBBackendAdapter
-	b         batch.Interface
-	closed    atomic.Bool
-	closeOnce sync.Once
+	mu     sync.Mutex
+	owner  *treeDBBackendAdapter
+	b      batch.Interface
+	closed bool
 }
 
 func (b *treeDBBackendBatch) withBatch(fn func(batch.Interface) error) error {
-	if b == nil || b.b == nil || b.closed.Load() || (b.owner != nil && b.owner.gate.isClosing()) {
+	if b == nil {
+		return treedbdb.ErrClosed
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.b == nil || (b.owner != nil && b.owner.gate.isClosing()) {
 		return treedbdb.ErrClosed
 	}
 	return fn(b.b)
@@ -614,23 +619,33 @@ func (b *treeDBBackendBatch) Close() error {
 	if b == nil {
 		return nil
 	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	inner := b.b
+	b.b = nil
+	owner := b.owner
 	var err error
-	b.closeOnce.Do(func() {
-		b.closed.Store(true)
-		if b.b != nil {
-			inner := b.b
-			b.b = nil
-			err = inner.Close()
-		}
-		if b.owner != nil {
-			b.owner.leaveOp()
-		}
-	})
+	if inner != nil {
+		err = inner.Close()
+	}
+	b.mu.Unlock()
+	if owner != nil {
+		owner.leaveOp()
+	}
 	return err
 }
 
 func (b *treeDBBackendBatch) Reset() {
-	if b == nil || b.b == nil || b.closed.Load() || (b.owner != nil && b.owner.gate.isClosing()) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.b == nil || (b.owner != nil && b.owner.gate.isClosing()) {
 		return
 	}
 	if r, ok := b.b.(interface{ Reset() }); ok {
