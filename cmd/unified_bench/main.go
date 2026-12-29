@@ -2754,12 +2754,14 @@ func newBenchGuard(cfg BenchConfig) *benchGuard {
 	return g
 }
 
+var errBenchGuardMaxWall = errors.New("guard: max-wall exceeded")
+
 func (g *benchGuard) Checkpoint() error {
 	if g == nil {
 		return nil
 	}
 	if !g.deadline.IsZero() && g.now().After(g.deadline) {
-		return fmt.Errorf("guard: max-wall exceeded (%s)", g.maxWall)
+		return fmt.Errorf("%w (%s)", errBenchGuardMaxWall, g.maxWall)
 	}
 	if g.maxRSSBytes > 0 {
 		rssFn := g.rssFn
@@ -2790,6 +2792,10 @@ type vacuumIndexOnline interface {
 
 type vacuumIndexOnlineIfNeeded interface {
 	VacuumIndexOnlineIfNeeded(ctx context.Context) error
+}
+
+type compactIndexRunner interface {
+	CompactIndex() error
 }
 
 type periodicCheckpoint struct {
@@ -4444,21 +4450,38 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 	}
 	testFuncs := map[string]TestFunc{
 		"vacuum_index": func(db kvstore.DB, _ *rand.Rand) (float64, error) {
-			td, ok := db.(*treedbadapter.DB)
-			if !ok || td == nil || td.DB == nil {
+			inst := instanceForDB(db)
+			if td, ok := db.(*treedbadapter.DB); ok {
+				if td == nil || td.DB == nil {
+					return math.NaN(), nil
+				}
+				err := runInstMaintenanceWithGuard(inst, "vacuum_index", guard, func(vacCtx context.Context) error {
+					switch td.DB.ResolvedProfile() {
+					case treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed:
+						return td.VacuumIndexOnline(vacCtx)
+					default:
+						return td.CompactIndex()
+					}
+				})
+				if err != nil {
+					return 0, fmt.Errorf("vacuum_index: %w", err)
+				}
 				return math.NaN(), nil
 			}
-			var err error
-			switch td.DB.ResolvedProfile() {
-			case treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed:
-				vacCtx, vacCancel := contextWithBenchGuard(guard)
-				err = td.DB.VacuumIndexOnline(vacCtx)
-				vacCancel()
-			default:
-				err = td.DB.CompactIndex()
+			if vac, ok := db.(vacuumIndexOnline); ok {
+				if err := runInstMaintenanceWithGuard(inst, "vacuum_index", guard, vac.VacuumIndexOnline); err != nil {
+					return 0, fmt.Errorf("vacuum_index: %w", err)
+				}
+				return math.NaN(), nil
 			}
-			if err != nil {
-				return 0, fmt.Errorf("vacuum_index: %w", err)
+			if ci, ok := db.(compactIndexRunner); ok {
+				err := runInstMaintenanceWithGuard(inst, "vacuum_index", guard, func(context.Context) error {
+					return ci.CompactIndex()
+				})
+				if err != nil {
+					return 0, fmt.Errorf("vacuum_index: %w", err)
+				}
+				return math.NaN(), nil
 			}
 			return math.NaN(), nil
 		},
@@ -4467,10 +4490,19 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			if !ok || td == nil || td.DB == nil {
 				return math.NaN(), nil
 			}
-			rep, err := td.DB.FragmentationReport()
+			repCh := make(chan map[string]string, 1)
+			err := runInstMaintenanceWithGuard(instanceForDB(db), "fragmentation_report_pre", guard, func(context.Context) error {
+				rep, rErr := td.FragmentationReport()
+				if rErr != nil {
+					return rErr
+				}
+				repCh <- rep
+				return nil
+			})
 			if err != nil {
 				return 0, fmt.Errorf("fragmentation_report_pre: %w", err)
 			}
+			rep := <-repCh
 			if err := treedbdb.ValidateFragmentationReport(rep); err != nil {
 				return 0, fmt.Errorf("fragmentation_report_pre validate: %w", err)
 			}
@@ -4482,10 +4514,19 @@ func runBenchmarkWithGuard(cfg BenchConfig, guard *benchGuard) (result BenchRun,
 			if !ok || td == nil || td.DB == nil {
 				return math.NaN(), nil
 			}
-			rep, err := td.DB.FragmentationReport()
+			repCh := make(chan map[string]string, 1)
+			err := runInstMaintenanceWithGuard(instanceForDB(db), "fragmentation_report_post", guard, func(context.Context) error {
+				rep, rErr := td.FragmentationReport()
+				if rErr != nil {
+					return rErr
+				}
+				repCh <- rep
+				return nil
+			})
 			if err != nil {
 				return 0, fmt.Errorf("fragmentation_report_post: %w", err)
 			}
+			rep := <-repCh
 			if err := treedbdb.ValidateFragmentationReport(rep); err != nil {
 				return 0, fmt.Errorf("fragmentation_report_post validate: %w", err)
 			}

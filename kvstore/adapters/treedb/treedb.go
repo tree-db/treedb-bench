@@ -881,6 +881,30 @@ func (d *DB) VacuumIndexOnline(ctx context.Context) error {
 	return inner.VacuumIndexOnline(ctx)
 }
 
+func (d *DB) CompactIndex() error {
+	if d == nil {
+		return kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	return inner.CompactIndex()
+}
+
+func (d *DB) FragmentationReport() (map[string]string, error) {
+	if d == nil {
+		return nil, kvstore.ErrUnsupported
+	}
+	inner, err := d.beginTrackedOp(false)
+	if err != nil {
+		return nil, kvstore.ErrUnsupported
+	}
+	defer d.endTrackedOp()
+	return inner.FragmentationReport()
+}
+
 type vacuumIndexOnlineIfNeededEngine interface {
 	VacuumIndexOnlineIfNeeded(ctx context.Context) (treedb.VacuumOnlineStats, error)
 }

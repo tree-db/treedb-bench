@@ -7528,8 +7528,126 @@ func TestRound3ReviewFixesPebbleDeadlineCloseAndReadOnlyDebt(t *testing.T) {
 					t.Fatalf("expected suiteDir removed after safe late close when keepDir=false, statErr=%v", statErr)
 				}
 			}
+
+			// 10. Standalone vacuum_index test enforces -max-wall on synchronous
+			// CompactIndex() and retains the DB directory while compaction remains active.
+			stalledVacEntered := make(chan struct{})
+			stalledVacRelease := make(chan struct{})
+			var stalledVacReleaseOnce sync.Once
+			var stalledVacDir string
+			stalledVacBase := time.Unix(1_700_000_200, 0)
+			var stalledVacNowNs atomic.Int64
+			stalledVacNowNs.Store(stalledVacBase.UnixNano())
+			stalledVacFakeNow := func() time.Time {
+				return time.Unix(0, stalledVacNowNs.Load())
+			}
+			stalledVacEngine := fmt.Sprintf("mock_stalled_vacuum_index_%d", time.Now().UnixNano())
+			registerTempHiddenDB(t, stalledVacEngine, func(dir string) (kvstore.DB, error) {
+				stalledVacDir = dir
+				return &stallingCompactIndexMock{
+					onCompactIndex: func() error {
+						stalledVacNowNs.Store(stalledVacBase.Add(50 * time.Millisecond).UnixNano())
+						close(stalledVacEntered)
+						<-stalledVacRelease
+						return nil
+					},
+				}, nil
+			})
+			vacBenchFinished := make(chan struct{})
+			t.Cleanup(func() {
+				stalledVacReleaseOnce.Do(func() { close(stalledVacRelease) })
+				select {
+				case <-vacBenchFinished:
+				case <-time.After(2 * time.Second):
+				}
+				if stalledVacDir != "" {
+					_ = os.RemoveAll(stalledVacDir)
+				}
+			})
+			vacBenchDone := make(chan error, 1)
+			go func() {
+				defer close(vacBenchFinished)
+				_, vErr := runBenchmark(BenchConfig{
+					Keys:      16,
+					ValueSize: 16,
+					BatchSize: 8,
+					MaxWall:   30 * time.Millisecond,
+					guardNow:  stalledVacFakeNow,
+					KeepDir:   false,
+					DBsArg:    stalledVacEngine,
+					TestsArg:  "vacuum_index",
+					SeedUsed:  1,
+				})
+				vacBenchDone <- vErr
+			}()
+			select {
+			case <-stalledVacEntered:
+			case vErr := <-vacBenchDone:
+				t.Fatalf("runBenchmark returned before entering CompactIndex: %v", vErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for CompactIndex entry")
+			}
+			select {
+			case vErr := <-vacBenchDone:
+				if vErr == nil || (!strings.Contains(vErr.Error(), "vacuum_index timed out") && !strings.Contains(vErr.Error(), "max-wall")) {
+					t.Fatalf("stalled vacuum_index err=%v, want vacuum_index timeout / max-wall", vErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("runBenchmark hung past MaxWall on stalled vacuum_index")
+			}
+			if _, statErr := os.Stat(stalledVacDir); statErr != nil {
+				t.Fatalf("expected dir retained while in-flight CompactIndex prevented Close, statErr=%v", statErr)
+			}
+			stalledVacReleaseOnce.Do(func() { close(stalledVacRelease) })
+			<-vacBenchFinished
 		})
 	})
+}
+
+func TestWaitForDictPublishTreatsDeadlineExpiryAsNormalExitAndPreservesErrors(t *testing.T) {
+	// 1. A stats sample that completes after the local polling deadline must end
+	// the best-effort wait cleanly (nil error) rather than failing the suite.
+	baseTime := time.Unix(1_700_000_300, 0)
+	var nowUnixNs atomic.Int64
+	nowUnixNs.Store(baseTime.UnixNano())
+	fakeNow := func() time.Time {
+		return time.Unix(0, nowUnixNs.Load())
+	}
+	lateSampleDB := &boundedStatsCallbackMock{
+		onStatsWithTimeout: func(time.Duration) (map[string]string, error) {
+			nowUnixNs.Store(baseTime.Add(60 * time.Millisecond).UnixNano())
+			return map[string]string{"treedb.cache.vlog_dict.last_applied_dict_id": "0"}, nil
+		},
+	}
+	if err := waitForDictPublishWithInstAndClock(nil, lateSampleDB, 25*time.Millisecond, fakeNow); err != nil {
+		t.Fatalf("waitForDictPublish on sample crossing deadline returned %v, want nil", err)
+	}
+
+	// 2. A bounded stats timeout at the local deadline also ends polling cleanly.
+	nowUnixNs.Store(baseTime.UnixNano())
+	timeoutSampleDB := &boundedStatsCallbackMock{
+		onStatsWithTimeout: func(d time.Duration) (map[string]string, error) {
+			nowUnixNs.Store(baseTime.Add(60 * time.Millisecond).UnixNano())
+			return nil, fmt.Errorf("treedb stats timed out after %s", d)
+		},
+	}
+	if err := waitForDictPublishWithInstAndClock(nil, timeoutSampleDB, 25*time.Millisecond, fakeNow); err != nil {
+		t.Fatalf("waitForDictPublish on local stats timeout returned %v, want nil", err)
+	}
+
+	// 3. A genuine non-timeout sampling error must still propagate even if the
+	// sample completed after the local polling deadline.
+	nowUnixNs.Store(baseTime.UnixNano())
+	wantErr := errors.New("corrupt stats snapshot")
+	errSampleDB := &boundedStatsCallbackMock{
+		onStatsWithTimeout: func(time.Duration) (map[string]string, error) {
+			nowUnixNs.Store(baseTime.Add(60 * time.Millisecond).UnixNano())
+			return nil, wantErr
+		},
+	}
+	if err := waitForDictPublishWithInstAndClock(nil, errSampleDB, 25*time.Millisecond, fakeNow); !errors.Is(err, wantErr) {
+		t.Fatalf("waitForDictPublish on genuine error past deadline = %v, want %v", err, wantErr)
+	}
 }
 
 func TestTreeDBBackendAdapterStatsWithTimeoutDelayedCompletionNoRace(t *testing.T) {
@@ -7620,6 +7738,34 @@ func (m *quicksilverStalledPhaseStatsMock) Close() error {
 		m.onClose()
 	}
 	return nil
+}
+
+type stallingCompactIndexMock struct {
+	steadyBoundedCheckpointDB
+	onCompactIndex func() error
+}
+
+func (m *stallingCompactIndexMock) CompactIndex() error {
+	if m.onCompactIndex != nil {
+		return m.onCompactIndex()
+	}
+	return nil
+}
+
+type boundedStatsCallbackMock struct {
+	fixedNameDB
+	onStatsWithTimeout func(time.Duration) (map[string]string, error)
+}
+
+func (m *boundedStatsCallbackMock) Stats() map[string]string {
+	return nil
+}
+
+func (m *boundedStatsCallbackMock) StatsWithTimeout(timeout time.Duration) (map[string]string, error) {
+	if m.onStatsWithTimeout != nil {
+		return m.onStatsWithTimeout(timeout)
+	}
+	return nil, nil
 }
 
 type stallingCompactorMock struct {

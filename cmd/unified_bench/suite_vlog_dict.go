@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -257,7 +258,7 @@ func runValueLogDictSuiteCase(tc valueLogDictSuiteCase, seed int64, batchSize in
 
 	if tc.dictOn {
 		// Best-effort wait for a dictionary to be trained + published.
-		if err := waitForDictPublish(db, 5*time.Second); err != nil {
+		if err := waitForDictPublishWithInst(owner.instance, db, 5*time.Second); err != nil {
 			return valueLogDictSuiteResult{}, err
 		}
 	}
@@ -502,18 +503,67 @@ func writeBatches(batcher kvstore.Batcher, keyBase, count, batchSize int, values
 	return valPos, nil
 }
 
+func isLocalStatsDeadlineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var check func(error) (hasLeaf bool, allTimeout bool)
+	check = func(e error) (bool, bool) {
+		if e == nil {
+			return false, true
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			children := multi.Unwrap()
+			if len(children) == 0 {
+				return false, true
+			}
+			sawLeaf := false
+			for _, child := range children {
+				childHasLeaf, childOK := check(child)
+				if !childOK {
+					return true, false
+				}
+				if childHasLeaf {
+					sawLeaf = true
+				}
+			}
+			return sawLeaf, true
+		}
+		if errors.Is(e, errBenchGuardMaxWall) || errors.Is(e, context.DeadlineExceeded) || strings.Contains(e.Error(), "stats timed out") {
+			return true, true
+		}
+		return true, false
+	}
+	hasLeaf, allTimeout := check(err)
+	return hasLeaf && allTimeout
+}
+
 func waitForDictPublish(db kvstore.DB, timeout time.Duration) error {
+	return waitForDictPublishWithInstAndClock(nil, db, timeout, time.Now)
+}
+
+func waitForDictPublishWithInst(inst *DBInstance, db kvstore.DB, timeout time.Duration) error {
+	return waitForDictPublishWithInstAndClock(inst, db, timeout, time.Now)
+}
+
+func waitForDictPublishWithInstAndClock(inst *DBInstance, db kvstore.DB, timeout time.Duration, nowFn func() time.Time) error {
 	const (
 		interval = 50 * time.Millisecond
 	)
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	deadline := time.Now().Add(timeout)
-	statsGuard := &benchGuard{deadline: deadline}
-	for time.Now().Before(deadline) {
-		stats, statsErr := sampleDBStatsWithGuard(nil, db, statsGuard, false)
+	deadline := nowFn().Add(timeout)
+	statsGuard := &benchGuard{deadline: deadline, maxWall: timeout, nowFn: nowFn}
+	for nowFn().Before(deadline) {
+		stats, statsErr := sampleDBStatsWithGuard(inst, db, statsGuard, inst != nil)
 		if statsErr != nil {
+			if isLocalStatsDeadlineError(statsErr) {
+				return nil
+			}
 			return statsErr
 		}
 		if parseUint(stats, "treedb.cache.vlog_dict.last_applied_dict_id") != 0 {
@@ -524,7 +574,14 @@ func waitForDictPublish(db kvstore.DB, timeout time.Duration) error {
 		if parseUint(stats, "treedb.cache.vlog_dict.pause_remaining_bytes") != 0 {
 			return nil
 		}
-		time.Sleep(interval)
+		rem := deadline.Sub(nowFn())
+		if rem <= 0 {
+			break
+		}
+		if rem > interval {
+			rem = interval
+		}
+		time.Sleep(rem)
 	}
 	// Some workloads may legitimately refuse to publish dicts (e.g. no-op dict,
 	// invalid dict). Do not fail the suite.

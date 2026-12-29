@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -99,33 +100,78 @@ func TestLMDBBatchConcurrentCloseDuringCommitAndDoubleClose(t *testing.T) {
 			t.Fatalf("NewLMDB: %v", err)
 		}
 		w := raw.(*LMDBWrapper)
-		b, err := w.NewBatch()
-		if err != nil {
+		batchReady := make(chan kvstore.Batch, 1)
+		startFinalize := make(chan struct{})
+		finalized := make(chan struct{})
+		writerErrCh := make(chan error, 1)
+		doCommit := iter%2 == 0
+
+		// Pin one OS thread for LMDB write-transaction creation, staging, and
+		// native Commit or Abort so no foreign thread finalizes the C transaction.
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			b, bErr := w.NewBatch()
+			if bErr != nil {
+				writerErrCh <- bErr
+				close(batchReady)
+				close(finalized)
+				return
+			}
+			if sErr := b.Set([]byte("k1"), []byte("v1")); sErr != nil {
+				_ = b.Close()
+				writerErrCh <- sErr
+				close(batchReady)
+				close(finalized)
+				return
+			}
+			batchReady <- b
+			<-startFinalize
+			if doCommit {
+				writerErrCh <- b.Commit()
+			} else {
+				writerErrCh <- b.Close()
+			}
+			close(finalized)
+		}()
+
+		b := <-batchReady
+		if b == nil {
 			_ = w.Close()
-			t.Fatalf("NewBatch: %v", err)
+			t.Fatalf("pinned writer setup failed: %v", <-writerErrCh)
 		}
-		if err := b.Set([]byte("k1"), []byte("v1")); err != nil {
-			_ = b.Close()
-			_ = w.Close()
-			t.Fatalf("batch Set: %v", err)
+
+		// Race wrapper Close against the pinned writer's transaction finalization,
+		// and exercise concurrent repeated batch Close / post-finalize Commit.
+		dbCloseErrCh := make(chan error, 1)
+		go func() {
+			dbCloseErrCh <- w.Close()
+		}()
+		close(startFinalize)
+		<-finalized
+		if wErr := <-writerErrCh; wErr != nil {
+			_ = <-dbCloseErrCh
+			t.Fatalf("pinned batch finalize (commit=%v): %v", doCommit, wErr)
 		}
+
 		var wg sync.WaitGroup
 		wg.Add(3)
 		go func() {
 			defer wg.Done()
+			_ = b.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = b.Close()
+		}()
+		go func() {
+			defer wg.Done()
 			_ = b.Commit()
 		}()
-		go func() {
-			defer wg.Done()
-			_ = b.Close()
-		}()
-		go func() {
-			defer wg.Done()
-			_ = b.Close()
-		}()
 		wg.Wait()
-		if err := w.Close(); err != nil {
-			t.Fatalf("LMDB Close: %v", err)
+
+		if cErr := <-dbCloseErrCh; cErr != nil {
+			t.Fatalf("LMDB Close: %v", cErr)
 		}
 	}
 }
