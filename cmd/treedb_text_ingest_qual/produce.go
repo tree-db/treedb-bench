@@ -216,13 +216,37 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	cpuStart, _, cpuReason := processUsage()
 	started := time.Now()
 	chunks, indexedParents, batchSize, batchCount, parentsIndexed := 0, 0, 0, 0, false
+	insertBatched := func() error {
+		for start := 0; start < len(ids); start += sourceChunkBatchLimit {
+			end := start + sourceChunkBatchLimit
+			if end > len(ids) {
+				end = len(ids)
+			}
+			if _, insertErr := col.InsertBatch(ids[start:end], docs[start:end]); insertErr != nil {
+				return insertErr
+			}
+		}
+		return nil
+	}
+	deleteBatched := func(delIDs [][]byte) error {
+		for start := 0; start < len(delIDs); start += sourceChunkBatchLimit {
+			end := start + sourceChunkBatchLimit
+			if end > len(delIDs) {
+				end = len(delIDs)
+			}
+			if _, delErr := col.DeleteBatch(delIDs[start:end]); delErr != nil {
+				return delErr
+			}
+		}
+		return nil
+	}
 	switch mode {
 	case "indexed_insert":
 		if _, _, err = col.CreateTextIndex(def); err == nil {
-			_, err = col.InsertBatch(ids, docs)
+			err = insertBatched()
 		}
 	case "post_load_backfill":
-		if _, err = col.InsertBatch(ids, docs); err == nil {
+		if err = insertBatched(); err == nil {
 			_, _, err = col.CreateTextIndex(def)
 		}
 	case "source_chunk":
@@ -265,10 +289,10 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 		}
 	case "maintenance":
 		if _, _, err = col.CreateTextIndex(def); err == nil {
-			_, err = col.InsertBatch(ids, docs)
+			err = insertBatched()
 		}
 		if err == nil {
-			_, err = col.DeleteBatch(ids[:len(ids)/2])
+			err = deleteBatched(ids[:len(ids)/2])
 		}
 	default:
 		_ = closeDB()
