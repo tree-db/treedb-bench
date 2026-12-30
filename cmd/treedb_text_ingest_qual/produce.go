@@ -80,6 +80,18 @@ func openIngestQualDB(dir, profileFlag string) (*ingestQualDB, error) {
 	}
 	opts := treedb.OptionsForSemantic(prof, dir)
 	opts.DisableBackgroundPrune = true
+	// Size the COW memtable workspace explicitly so unpruned 10k+ qualification
+	// runs (including post_load_backfill) do not hit ErrCOWCapacity before
+	// Checkpoint.
+	limits := treedb.StandaloneCOWMemtableLimits()
+	limits.MaxSources = 8192
+	limits.MaxGenerations = 16384
+	limits.MaxResources = 65536
+	limits.MaxInFlightBytes = 4 << 30
+	limits.MaxGenerationBytes = 2 << 30
+	limits.MaxTotalBytes = 8 << 30
+	limits.MaxRetiredBytes = 8 << 30
+	opts.COWMemtableLimits = limits
 	owner, err := treedb.Open(opts)
 	if err != nil {
 		return nil, err

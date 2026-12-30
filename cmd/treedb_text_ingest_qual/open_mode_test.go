@@ -75,3 +75,23 @@ func TestProduceModeSourceChunkAndReopen(t *testing.T) {
 		t.Fatalf("source_chunk reopen validation failed: probe=%+v reopen=%+v", r.Probe, r.Reopen)
 	}
 }
+
+func TestProduceModeScale10kSemantic(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 10k qualification test in -short mode")
+	}
+	for _, mode := range []string{"indexed_insert", "maintenance", "post_load_backfill"} {
+		t.Run(mode, func(t *testing.T) {
+			r, err := produceMode(t.TempDir(), mode, 10_000, 1)
+			if err != nil {
+				t.Fatalf("produceMode(%s, 10000): %v", mode, err)
+			}
+			if r.Profile != "command_wal_durable" || r.MemtableMode != "cow_btree" {
+				t.Fatalf("%s storage path = (%q, %q), want (command_wal_durable, cow_btree)", mode, r.Profile, r.MemtableMode)
+			}
+			if !r.ReopenOK {
+				t.Fatalf("%s reopen validation failed", mode)
+			}
+		})
+	}
+}
