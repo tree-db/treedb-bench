@@ -192,25 +192,27 @@ type excludedQueryRow struct {
 }
 
 type reportContext struct {
-	RepoRoot    string `json:"repo_root,omitempty"`
-	Branch      string `json:"branch,omitempty"`
-	Commit      string `json:"commit,omitempty"`
-	BaseRef     string `json:"base_ref,omitempty"`
-	BaseSHA     string `json:"base_sha,omitempty"`
-	Go          string `json:"go,omitempty"`
-	OS          string `json:"os,omitempty"`
-	Arch        string `json:"arch,omitempty"`
-	CPU         string `json:"cpu,omitempty"`
-	NCPU        int    `json:"ncpu"`
-	Uptime      string `json:"uptime,omitempty"`
-	Command     string `json:"command,omitempty"`
-	VCSClean    bool   `json:"vcs_clean"`
-	VCSStatus   string `json:"vcs_status,omitempty"`
-	BinaryState string `json:"binary_state,omitempty"`
-	Corpus      string `json:"corpus,omitempty"`
-	Cache       string `json:"cache,omitempty"`
-	Durability  string `json:"durability,omitempty"`
-	NoisePolicy string `json:"noise_policy,omitempty"`
+	RepoRoot     string `json:"repo_root,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	Commit       string `json:"commit,omitempty"`
+	BaseRef      string `json:"base_ref,omitempty"`
+	BaseSHA      string `json:"base_sha,omitempty"`
+	Go           string `json:"go,omitempty"`
+	OS           string `json:"os,omitempty"`
+	Arch         string `json:"arch,omitempty"`
+	CPU          string `json:"cpu,omitempty"`
+	NCPU         int    `json:"ncpu"`
+	Uptime       string `json:"uptime,omitempty"`
+	Command      string `json:"command,omitempty"`
+	VCSClean     bool   `json:"vcs_clean"`
+	VCSStatus    string `json:"vcs_status,omitempty"`
+	BinaryState  string `json:"binary_state,omitempty"`
+	Corpus       string `json:"corpus,omitempty"`
+	Cache        string `json:"cache,omitempty"`
+	Durability   string `json:"durability,omitempty"`
+	Profile      string `json:"profile,omitempty"`
+	MemtableMode string `json:"memtable_mode,omitempty"`
+	NoisePolicy  string `json:"noise_policy,omitempty"`
 }
 
 type reportConfig struct {
@@ -777,6 +779,8 @@ func run(cfg config) (report, error) {
 			fixture.cleanup()
 		}
 	}()
+	rep.Context.Profile = fixture.db.profile
+	rep.Context.MemtableMode = fixture.db.memMode
 	rep.Load = load
 	rep.StorageSnapshots = append(rep.StorageSnapshots, storageSnapshotFromText("after_load", cfg.rows, load.StorageBytesAfterLoad, load.TextStorage, load.VectorStatus))
 	if err := completePhase(&rep, "load"); err != nil {
@@ -910,7 +914,8 @@ func completePhase(rep *report, phase string) error {
 		}
 	}
 	rep.CompletedPhases = append(rep.CompletedPhases, phase)
-	rep.Complete = len(rep.CompletedPhases) == len(rep.SelectedPhases)
+	// Keep Complete false until run() closes the primary fixture DB cleanly.
+	rep.Complete = false
 	rep.Bottlenecks = rankBottlenecks(*rep)
 	return writeReports(*rep)
 }
@@ -2185,6 +2190,9 @@ func renderMarkdown(rep report) string {
 	fmt.Fprintf(&b, "- generated: `%s`\n", rep.GeneratedAt)
 	fmt.Fprintf(&b, "- branch/commit: `%s` / `%s`\n", rep.Context.Branch, rep.Context.Commit)
 	fmt.Fprintf(&b, "- base: `%s` / `%s`\n", rep.Context.BaseRef, rep.Context.BaseSHA)
+	if rep.Context.Profile != "" || rep.Context.MemtableMode != "" {
+		fmt.Fprintf(&b, "- storage: profile=`%s` memtable_mode=`%s`\n", rep.Context.Profile, rep.Context.MemtableMode)
+	}
 	fmt.Fprintf(&b, "- rows: `%d`, dims: `%d`, batch: `%d`, queries/row: `%d`\n", rep.Config.Rows, rep.Config.Dims, rep.Config.BatchSize, rep.Config.Queries)
 	fmt.Fprintf(&b, "- phases: selected `%s`; completed `%s`; status **%s**\n", strings.Join(rep.SelectedPhases, ","), strings.Join(rep.CompletedPhases, ","), reportStatus(rep.Complete))
 	fmt.Fprintf(&b, "- selected query rows: `%s` (completion applies only to this scope)\n", strings.Join(rep.SelectedQueryRows, ","))

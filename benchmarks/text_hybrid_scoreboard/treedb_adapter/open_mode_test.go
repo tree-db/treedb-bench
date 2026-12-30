@@ -25,6 +25,7 @@ func TestOpenScoreboardDBUsesSemanticCOWProfile(t *testing.T) {
 	meta := collections.CollectionMeta{
 		Name:    "docs",
 		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{{Name: "tenant", Field: "tenant", ValueType: collections.IndexValueString}},
 	}
 	if _, err := s.mgr.CreateCollection(&meta); err != nil {
 		_ = s.Close()
@@ -35,13 +36,50 @@ func TestOpenScoreboardDBUsesSemanticCOWProfile(t *testing.T) {
 		_ = s.Close()
 		t.Fatalf("OpenCollection: %v", err)
 	}
-	if _, err := col.InsertBatch([][]byte{[]byte("d1")}, [][]byte{[]byte(`{"title":"hello","body":"world"}`)}); err != nil {
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{
+			[]byte(`{"tenant":"t1","title":"alpha search","body":"lexical match"}`),
+			[]byte(`{"tenant":"t2","title":"alpha search","body":"other tenant"}`),
+		},
+	); err != nil {
 		_ = s.Close()
 		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(collections.TextIndexDefinition{
+		Name: "lexical", Version: collections.TextIndexVersionV2, StorePositions: true,
+		Fields: []collections.TextIndexField{{Field: "title", Weight: 3}, {Field: "body", Weight: 1}},
+	}); err != nil {
+		_ = s.Close()
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		_ = s.Close()
+		t.Fatalf("Flush: %v", err)
 	}
 	if err := s.Checkpoint(); err != nil {
 		_ = s.Close()
 		t.Fatalf("Checkpoint: %v", err)
+	}
+	searchTenant := func(c *collections.Collection) []string {
+		resp, err := c.SearchHybrid(collections.HybridSearchOptions{
+			TopK:         10,
+			Text:         &collections.HybridTextQuery{IndexName: "lexical", Query: "alpha", CandidateLimit: 10},
+			ScalarFilter: &collections.HybridScalarFilter{IndexName: "tenant", Value: "t1"},
+			ResultMode:   collections.HybridResultModeScoreOnly,
+		})
+		if err != nil {
+			t.Fatalf("SearchHybrid: %v", err)
+		}
+		var ids []string
+		for _, res := range resp.Results {
+			ids = append(ids, string(res.ID))
+		}
+		return ids
+	}
+	if got := searchTenant(col); len(got) != 1 || got[0] != "d1" {
+		_ = s.Close()
+		t.Fatalf("pre-reopen tenant lexical results = %v, want [d1]", got)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -60,8 +98,8 @@ func TestOpenScoreboardDBUsesSemanticCOWProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen OpenCollection: %v", err)
 	}
-	if doc, err := col2.Get([]byte("d1")); err != nil || len(doc) == 0 {
-		t.Fatalf("reopen Get(d1): doc=%q err=%v", doc, err)
+	if got := searchTenant(col2); len(got) != 1 || got[0] != "d1" {
+		t.Fatalf("post-reopen tenant lexical results = %v, want [d1]", got)
 	}
 }
 
