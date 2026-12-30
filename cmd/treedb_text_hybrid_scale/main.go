@@ -20,9 +20,72 @@ import (
 	"sync"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 )
+
+type scaleDB struct {
+	owner   *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	profile string
+	memMode string
+}
+
+func (s *scaleDB) Checkpoint() error {
+	if s.owner != nil {
+		return s.owner.Checkpoint()
+	}
+	return s.backend.Checkpoint()
+}
+
+func (s *scaleDB) Close() error {
+	var err error
+	if s.mgr != nil {
+		err = errors.Join(err, s.mgr.Close())
+	}
+	if s.owner != nil {
+		err = errors.Join(err, s.owner.Close())
+	} else if s.backend != nil {
+		err = errors.Join(err, s.backend.Close())
+	}
+	return err
+}
+
+func openScaleDB(dir string, rawBackend bool) (*scaleDB, error) {
+	if rawBackend {
+		raw, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+		if err != nil {
+			return nil, err
+		}
+		return &scaleDB{
+			backend: raw,
+			mgr:     collections.NewCollectionManager(raw),
+			profile: "raw-backend",
+			memMode: "raw-backend",
+		}, nil
+	}
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	opts.DisableBackgroundPrune = true
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	stats := owner.Stats()
+	return &scaleDB{
+		owner:   owner,
+		backend: backend,
+		mgr:     collections.NewCollectionManager(backend),
+		profile: stats["treedb.profile.resolved"],
+		memMode: stats["treedb.cache.memtable_mode"],
+	}, nil
+}
 
 const (
 	scaleSchemaVersion = "treedb_text_hybrid_scale/v2"
@@ -129,25 +192,27 @@ type excludedQueryRow struct {
 }
 
 type reportContext struct {
-	RepoRoot    string `json:"repo_root,omitempty"`
-	Branch      string `json:"branch,omitempty"`
-	Commit      string `json:"commit,omitempty"`
-	BaseRef     string `json:"base_ref,omitempty"`
-	BaseSHA     string `json:"base_sha,omitempty"`
-	Go          string `json:"go,omitempty"`
-	OS          string `json:"os,omitempty"`
-	Arch        string `json:"arch,omitempty"`
-	CPU         string `json:"cpu,omitempty"`
-	NCPU        int    `json:"ncpu"`
-	Uptime      string `json:"uptime,omitempty"`
-	Command     string `json:"command,omitempty"`
-	VCSClean    bool   `json:"vcs_clean"`
-	VCSStatus   string `json:"vcs_status,omitempty"`
-	BinaryState string `json:"binary_state,omitempty"`
-	Corpus      string `json:"corpus,omitempty"`
-	Cache       string `json:"cache,omitempty"`
-	Durability  string `json:"durability,omitempty"`
-	NoisePolicy string `json:"noise_policy,omitempty"`
+	RepoRoot     string `json:"repo_root,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	Commit       string `json:"commit,omitempty"`
+	BaseRef      string `json:"base_ref,omitempty"`
+	BaseSHA      string `json:"base_sha,omitempty"`
+	Go           string `json:"go,omitempty"`
+	OS           string `json:"os,omitempty"`
+	Arch         string `json:"arch,omitempty"`
+	CPU          string `json:"cpu,omitempty"`
+	NCPU         int    `json:"ncpu"`
+	Uptime       string `json:"uptime,omitempty"`
+	Command      string `json:"command,omitempty"`
+	VCSClean     bool   `json:"vcs_clean"`
+	VCSStatus    string `json:"vcs_status,omitempty"`
+	BinaryState  string `json:"binary_state,omitempty"`
+	Corpus       string `json:"corpus,omitempty"`
+	Cache        string `json:"cache,omitempty"`
+	Durability   string `json:"durability,omitempty"`
+	Profile      string `json:"profile,omitempty"`
+	MemtableMode string `json:"memtable_mode,omitempty"`
+	NoisePolicy  string `json:"noise_policy,omitempty"`
 }
 
 type reportConfig struct {
@@ -323,7 +388,7 @@ type bottleneckRow struct {
 }
 
 type scaleFixture struct {
-	db        *backenddb.DB
+	db        *scaleDB
 	col       *collections.Collection
 	dir       string
 	cleanup   func()
@@ -714,6 +779,8 @@ func run(cfg config) (report, error) {
 			fixture.cleanup()
 		}
 	}()
+	rep.Context.Profile = fixture.db.profile
+	rep.Context.MemtableMode = fixture.db.memMode
 	rep.Load = load
 	rep.StorageSnapshots = append(rep.StorageSnapshots, storageSnapshotFromText("after_load", cfg.rows, load.StorageBytesAfterLoad, load.TextStorage, load.VectorStatus))
 	if err := completePhase(&rep, "load"); err != nil {
@@ -793,6 +860,14 @@ func run(cfg config) (report, error) {
 		}
 	}
 
+	if fixture.db != nil {
+		closeErr := fixture.db.Close()
+		fixture.db = nil
+		if closeErr != nil {
+			_ = persistIncompleteReport(&rep)
+			return rep, fmt.Errorf("close primary fixture db: %w", closeErr)
+		}
+	}
 	rep.Complete = len(rep.CompletedPhases) == len(rep.SelectedPhases)
 	rep.Bottlenecks = rankBottlenecks(rep)
 	if err := writeReports(rep); err != nil {
@@ -839,7 +914,8 @@ func completePhase(rep *report, phase string) error {
 		}
 	}
 	rep.CompletedPhases = append(rep.CompletedPhases, phase)
-	rep.Complete = len(rep.CompletedPhases) == len(rep.SelectedPhases)
+	// Keep Complete false until run() closes the primary fixture DB cleanly.
+	rep.Complete = false
 	rep.Bottlenecks = rankBottlenecks(*rep)
 	return writeReports(*rep)
 }
@@ -955,17 +1031,12 @@ func loadPrimaryFixture(cfg config) (scaleFixture, loadReport, error) {
 // manual profiling entry point, where vector construction is its own boundary.
 func loadPrimaryFixtureWithVectorRebuild(cfg config, rebuildVector bool) (scaleFixture, loadReport, error) {
 	start := time.Now()
-	if cfg.includeVector {
-		if err := backenddb.SaveFormatConfig(cfg.dbDir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
-			return scaleFixture{}, loadReport{}, fmt.Errorf("enable command WAL for vector fixture: %w", err)
-		}
-	}
-	db, err := backenddb.Open(backenddb.Options{Dir: cfg.dbDir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(cfg.dbDir, false)
 	if err != nil {
 		return scaleFixture{}, loadReport{}, fmt.Errorf("open primary db: %w", err)
 	}
 	fixture := scaleFixture{db: db, dir: cfg.dbDir, cleanup: func() { _ = os.RemoveAll(cfg.dbDir) }}
-	mgr := collections.NewCollectionManager(db)
+	mgr := db.mgr
 	meta := primaryCollectionMeta(cfg)
 	if _, err := mgr.CreateCollection(meta); err != nil {
 		_ = db.Close()
@@ -1597,13 +1668,13 @@ func runReopenProbe(fixture scaleFixture, cfg config) (reopenReport, scaleFixtur
 	fixture.db = nil
 	closeSeconds := secondsSince(closeStart)
 	openStart := time.Now()
-	db, err := backenddb.Open(backenddb.Options{Dir: fixture.dir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(fixture.dir, false)
 	if err != nil {
 		return reopenReport{}, fixture, fmt.Errorf("reopen db: %w", err)
 	}
 	openSeconds := secondsSince(openStart)
 	openColStart := time.Now()
-	col, err := collections.NewCollectionManager(db).OpenCollection(collectionName)
+	col, err := db.mgr.OpenCollection(collectionName)
 	if err != nil {
 		_ = db.Close()
 		return reopenReport{}, fixture, fmt.Errorf("reopen collection: %w", err)
@@ -1739,7 +1810,7 @@ func runConcurrentProbe(col *collections.Collection, cfg config) (concurrentRepo
 	return concurrentReport{Readers: cfg.readers, Queries: totalQueries, Writes: cfg.concurrentWrites, SearchLatency: lat, ThroughputOpsPerSec: float64(totalQueries) / nonZero(elapsed), WriterSeconds: writerSeconds, TotalSeconds: elapsed, Errors: errs, LastTextStats: lastStats, GuardrailOK: guard.OK, GuardrailFailure: guard.Failure}, guard, nil
 }
 
-func runMaintenanceProbe(cfg config) (maintenanceReport, error) {
+func runMaintenanceProbe(cfg config) (res maintenanceReport, retErr error) {
 	dir := filepath.Join(cfg.outDir, "maintenance_db")
 	if err := prepareEmptyDir(dir); err != nil {
 		return maintenanceReport{}, err
@@ -1747,12 +1818,16 @@ func runMaintenanceProbe(cfg config) (maintenanceReport, error) {
 	if !cfg.keepDB {
 		defer os.RemoveAll(dir)
 	}
-	db, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(dir, false)
 	if err != nil {
 		return maintenanceReport{}, fmt.Errorf("open maintenance db: %w", err)
 	}
-	defer db.Close()
-	mgr := collections.NewCollectionManager(db)
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close maintenance db: %w", closeErr))
+		}
+	}()
+	mgr := db.mgr
 	meta := primaryCollectionMeta(config{dims: cfg.dims, includeVector: false})
 	if _, err := mgr.CreateCollection(meta); err != nil {
 		return maintenanceReport{}, fmt.Errorf("create maintenance collection: %w", err)
@@ -1854,7 +1929,7 @@ func runMaintenanceProbe(cfg config) (maintenanceReport, error) {
 	return maintenance, nil
 }
 
-func runBackfillProbe(cfg config) (backfillReport, error) {
+func runBackfillProbe(cfg config) (res backfillReport, retErr error) {
 	dir := filepath.Join(cfg.outDir, "backfill_db")
 	if err := prepareEmptyDir(dir); err != nil {
 		return backfillReport{}, err
@@ -1863,12 +1938,16 @@ func runBackfillProbe(cfg config) (backfillReport, error) {
 		defer os.RemoveAll(dir)
 	}
 	start := time.Now()
-	db, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	db, err := openScaleDB(dir, false)
 	if err != nil {
 		return backfillReport{}, fmt.Errorf("open backfill db: %w", err)
 	}
-	defer db.Close()
-	mgr := collections.NewCollectionManager(db)
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close backfill db: %w", closeErr))
+		}
+	}()
+	mgr := db.mgr
 	meta := &collections.CollectionMeta{Name: collectionName, Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}, Indexes: []collections.IndexDefinition{{Name: tenantIndexName, Field: "tenant", ValueType: collections.IndexValueString}}}
 	if _, err := mgr.CreateCollection(meta); err != nil {
 		return backfillReport{}, fmt.Errorf("create backfill collection: %w", err)
@@ -2111,6 +2190,9 @@ func renderMarkdown(rep report) string {
 	fmt.Fprintf(&b, "- generated: `%s`\n", rep.GeneratedAt)
 	fmt.Fprintf(&b, "- branch/commit: `%s` / `%s`\n", rep.Context.Branch, rep.Context.Commit)
 	fmt.Fprintf(&b, "- base: `%s` / `%s`\n", rep.Context.BaseRef, rep.Context.BaseSHA)
+	if rep.Context.Profile != "" || rep.Context.MemtableMode != "" {
+		fmt.Fprintf(&b, "- storage: profile=`%s` memtable_mode=`%s`\n", rep.Context.Profile, rep.Context.MemtableMode)
+	}
 	fmt.Fprintf(&b, "- rows: `%d`, dims: `%d`, batch: `%d`, queries/row: `%d`\n", rep.Config.Rows, rep.Config.Dims, rep.Config.BatchSize, rep.Config.Queries)
 	fmt.Fprintf(&b, "- phases: selected `%s`; completed `%s`; status **%s**\n", strings.Join(rep.SelectedPhases, ","), strings.Join(rep.CompletedPhases, ","), reportStatus(rep.Complete))
 	fmt.Fprintf(&b, "- selected query rows: `%s` (completion applies only to this scope)\n", strings.Join(rep.SelectedQueryRows, ","))

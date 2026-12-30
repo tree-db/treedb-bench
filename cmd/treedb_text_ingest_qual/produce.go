@@ -8,18 +8,108 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/collections/chunking"
 	backenddb "treedb.dev/engine/db"
 )
+
+type ingestQualDB struct {
+	owner   *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	profile string
+	memMode string
+	closed  bool
+}
+
+func (q *ingestQualDB) Checkpoint() error {
+	if q.owner != nil {
+		return q.owner.Checkpoint()
+	}
+	return q.backend.Checkpoint()
+}
+
+func (q *ingestQualDB) Close() error {
+	if q.closed {
+		return nil
+	}
+	q.closed = true
+	var err error
+	if q.mgr != nil {
+		err = errors.Join(err, q.mgr.Close())
+	}
+	if q.owner != nil {
+		err = errors.Join(err, q.owner.Close())
+	} else if q.backend != nil {
+		err = errors.Join(err, q.backend.Close())
+	}
+	return err
+}
+
+func openIngestQualDB(dir, profileFlag string) (*ingestQualDB, error) {
+	if strings.TrimSpace(profileFlag) == "raw-backend" {
+		raw, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+		if err != nil {
+			return nil, err
+		}
+		return &ingestQualDB{
+			backend: raw,
+			mgr:     collections.NewCollectionManager(raw),
+			profile: "raw-backend",
+			memMode: "raw-backend",
+		}, nil
+	}
+	prof := treedb.ProfileCommandWALDurable
+	if raw := strings.TrimSpace(profileFlag); raw != "" {
+		parsed, ok := treedb.ParsePublicProfile(raw, treedb.ProfileCommandWALDurable)
+		if !ok {
+			return nil, fmt.Errorf("unsupported profile %q", profileFlag)
+		}
+		prof = parsed
+	}
+	opts := treedb.OptionsForSemantic(prof, dir)
+	opts.DisableBackgroundPrune = true
+	// Size the COW memtable workspace explicitly so unpruned 10k+ qualification
+	// runs (including post_load_backfill) do not hit ErrCOWCapacity before
+	// Checkpoint.
+	limits := treedb.StandaloneCOWMemtableLimits()
+	limits.MaxSources = 8192
+	limits.MaxGenerations = 16384
+	limits.MaxResources = 65536
+	limits.MaxInFlightBytes = 4 << 30
+	limits.MaxGenerationBytes = 2 << 30
+	limits.MaxTotalBytes = 8 << 30
+	limits.MaxRetiredBytes = 8 << 30
+	opts.COWMemtableLimits = limits
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	stats := owner.Stats()
+	return &ingestQualDB{
+		owner:   owner,
+		backend: backend,
+		mgr:     collections.NewCollectionManager(backend),
+		profile: stats["treedb.profile.resolved"],
+		memMode: stats["treedb.cache.memtable_mode"],
+	}, nil
+}
 
 type modeProducer func(dir, mode string, scale, repetition int) error
 
@@ -89,19 +179,18 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return row{}, err
 	}
-	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	// IngestChunkedDocuments currently requires a direct backend handle (c.db != nil);
+	// NativeSemanticBackend() leaves c.db nil (collections/document_chunking.go:362).
+	openProfile := ""
+	if mode == "source_chunk" {
+		openProfile = "raw-backend"
+	}
+	d, err := openIngestQualDB(dir, openProfile)
 	if err != nil {
 		return row{}, err
 	}
-	closed := false
-	closeDB := func() error {
-		if closed {
-			return nil
-		}
-		closed = true
-		return d.Close()
-	}
-	mgr := collections.NewCollectionManager(d)
+	closeDB := d.Close
+	mgr := d.mgr
 	if _, err = mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
 		_ = closeDB()
 		return row{}, err
@@ -139,13 +228,37 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	cpuStart, _, cpuReason := processUsage()
 	started := time.Now()
 	chunks, indexedParents, batchSize, batchCount, parentsIndexed := 0, 0, 0, 0, false
+	insertBatched := func() error {
+		for start := 0; start < len(ids); start += sourceChunkBatchLimit {
+			end := start + sourceChunkBatchLimit
+			if end > len(ids) {
+				end = len(ids)
+			}
+			if _, insertErr := col.InsertBatch(ids[start:end], docs[start:end]); insertErr != nil {
+				return insertErr
+			}
+		}
+		return nil
+	}
+	deleteBatched := func(delIDs [][]byte) error {
+		for start := 0; start < len(delIDs); start += sourceChunkBatchLimit {
+			end := start + sourceChunkBatchLimit
+			if end > len(delIDs) {
+				end = len(delIDs)
+			}
+			if _, delErr := col.DeleteBatch(delIDs[start:end]); delErr != nil {
+				return delErr
+			}
+		}
+		return nil
+	}
 	switch mode {
 	case "indexed_insert":
 		if _, _, err = col.CreateTextIndex(def); err == nil {
-			_, err = col.InsertBatch(ids, docs)
+			err = insertBatched()
 		}
 	case "post_load_backfill":
-		if _, err = col.InsertBatch(ids, docs); err == nil {
+		if err = insertBatched(); err == nil {
 			_, _, err = col.CreateTextIndex(def)
 		}
 	case "source_chunk":
@@ -188,10 +301,10 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 		}
 	case "maintenance":
 		if _, _, err = col.CreateTextIndex(def); err == nil {
-			_, err = col.InsertBatch(ids, docs)
+			err = insertBatched()
 		}
 		if err == nil {
-			_, err = col.DeleteBatch(ids[:len(ids)/2])
+			err = deleteBatched(ids[:len(ids)/2])
 		}
 	default:
 		_ = closeDB()
@@ -229,11 +342,11 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	}
 
 	reopenValidationStart := time.Now()
-	d2, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	d2, err := openIngestQualDB(dir, openProfile)
 	if err != nil {
 		return row{}, fmt.Errorf("reopen: %w", err)
 	}
-	col2, err := collections.NewCollectionManager(d2).OpenCollection("docs")
+	col2, err := d2.mgr.OpenCollection("docs")
 	if err != nil {
 		closeErr := d2.Close()
 		if closeErr != nil {
@@ -281,6 +394,7 @@ func produceMode(dir, mode string, scale, repetition int) (row, error) {
 	}
 	result := row{
 		Mode: mode, Scale: scale, Repetition: repetition,
+		Profile: d.profile, MemtableMode: d.memMode,
 		FixtureSHA256: fixtureSHA, IDsSHA256: idsSHA,
 		PeakRSSScope: "fresh_process_per_mode", PeakRSSPID: os.Getpid(),
 		SourceDocuments: scale, GeneratedChunks: chunks, IndexedLiveRows: live,

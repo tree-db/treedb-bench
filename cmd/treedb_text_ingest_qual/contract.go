@@ -144,6 +144,8 @@ type row struct {
 	Mode               string `json:"mode"`
 	Scale              int    `json:"scale"`
 	Repetition         int    `json:"repetition"`
+	Profile            string `json:"profile,omitempty"`
+	MemtableMode       string `json:"memtable_mode,omitempty"`
 	FixtureSHA256      string `json:"fixture_sha256"`
 	IDsSHA256          string `json:"ids_sha256"`
 	PeakRSSScope       string `json:"peak_rss_scope"`
@@ -317,6 +319,14 @@ func validate(m manifest, r report, manifestSHA string) error {
 		return fmt.Errorf("manifest_sha256 does not match manifest bytes")
 	}
 	groups := map[string]map[int]row{}
+	var reportHasExplicitProvenance bool
+	var reportHasLegacyProvenance bool
+	modeProvenance := map[string]struct {
+		scale        int
+		repetition   int
+		profile      string
+		memtableMode string
+	}{}
 	identities := make(map[int][2]string, len(requiredScales))
 	for i, x := range r.Rows {
 		identity, ok := identities[x.Scale]
@@ -331,12 +341,38 @@ func validate(m manifest, r report, manifestSHA string) error {
 		if err := validateRow(x); err != nil {
 			return fmt.Errorf("row %d: %w", i, err)
 		}
+		if x.Profile != "" || x.MemtableMode != "" {
+			reportHasExplicitProvenance = true
+		} else {
+			reportHasLegacyProvenance = true
+		}
+		if reportHasExplicitProvenance && reportHasLegacyProvenance {
+			return fmt.Errorf("row %d: mixed legacy and explicit storage provenance across report", i)
+		}
 		key := fmt.Sprintf("%s/%d", x.Mode, x.Scale)
 		if groups[key] == nil {
 			groups[key] = map[int]row{}
 		}
 		if _, ok := groups[key][x.Repetition]; ok {
 			return fmt.Errorf("duplicate repetition %s/%d", key, x.Repetition)
+		}
+		if prev, seen := modeProvenance[x.Mode]; seen {
+			if prev.profile != x.Profile || prev.memtableMode != x.MemtableMode {
+				return fmt.Errorf("mixed storage paths for mode %s: %d/%d has (%q,%q) vs %d/%d (%q,%q)",
+					x.Mode, prev.scale, prev.repetition, prev.profile, prev.memtableMode, x.Scale, x.Repetition, x.Profile, x.MemtableMode)
+			}
+		} else {
+			modeProvenance[x.Mode] = struct {
+				scale        int
+				repetition   int
+				profile      string
+				memtableMode string
+			}{
+				scale:        x.Scale,
+				repetition:   x.Repetition,
+				profile:      x.Profile,
+				memtableMode: x.MemtableMode,
+			}
 		}
 		groups[key][x.Repetition] = x
 	}
@@ -564,6 +600,15 @@ func validateRow(r row) error {
 	}
 	if !validScale || r.Repetition < 1 {
 		return fmt.Errorf("invalid scale or repetition")
+	}
+	if r.Profile != "" || r.MemtableMode != "" {
+		if r.Mode == "source_chunk" {
+			if r.Profile != "raw-backend" || r.MemtableMode != "raw-backend" {
+				return fmt.Errorf("source_chunk must record raw-backend storage path, got profile=%q memtable_mode=%q", r.Profile, r.MemtableMode)
+			}
+		} else if r.Profile != "command_wal_durable" || r.MemtableMode != "cow_btree" {
+			return fmt.Errorf("%s must record command_wal_durable/cow_btree storage path, got profile=%q memtable_mode=%q", r.Mode, r.Profile, r.MemtableMode)
+		}
 	}
 	if r.PeakRSSScope != "fresh_process_per_mode" || r.PeakRSSPID < 1 {
 		return fmt.Errorf("peak RSS requires a fresh process measurement")

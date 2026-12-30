@@ -21,10 +21,72 @@ import (
 	"sync/atomic"
 	"time"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/protocol/nativewire"
 )
+
+type nativewireBenchDB struct {
+	owner   *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	profile string
+	memMode string
+}
+
+func (n *nativewireBenchDB) Checkpoint() error {
+	if n.owner != nil {
+		return n.owner.Checkpoint()
+	}
+	return n.backend.Checkpoint()
+}
+
+func (n *nativewireBenchDB) Close() error {
+	var err error
+	if n.mgr != nil {
+		err = errors.Join(err, n.mgr.Close())
+	}
+	if n.owner != nil {
+		err = errors.Join(err, n.owner.Close())
+	} else if n.backend != nil {
+		err = errors.Join(err, n.backend.Close())
+	}
+	return err
+}
+
+func openNativewireBenchDB(dir string, rawBackend bool) (*nativewireBenchDB, error) {
+	if rawBackend {
+		raw, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			return nil, err
+		}
+		return &nativewireBenchDB{
+			backend: raw,
+			mgr:     collections.NewCollectionManager(raw),
+			profile: "raw-backend",
+			memMode: "raw-backend",
+		}, nil
+	}
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	stats := owner.Stats()
+	return &nativewireBenchDB{
+		owner:   owner,
+		backend: backend,
+		mgr:     collections.NewCollectionManager(backend),
+		profile: stats["treedb.profile.resolved"],
+		memMode: stats["treedb.cache.memtable_mode"],
+	}, nil
+}
 
 // Nativewire V1 framing constants matching treedb.dev/internal/nativewire.
 const (
@@ -95,15 +157,17 @@ type benchResultRow struct {
 }
 
 type benchReport struct {
-	Benchmark   string           `json:"benchmark"`
-	Timestamp   string           `json:"timestamp"`
-	GOOS        string           `json:"goos"`
-	GOARCH      string           `json:"goarch"`
-	NumCPU      int              `json:"num_cpu"`
-	BatchSize   int              `json:"batch_size"`
-	DurationSec float64          `json:"duration_sec"`
-	WarmupSec   float64          `json:"warmup_sec"`
-	Rows        []benchResultRow `json:"rows"`
+	Benchmark    string           `json:"benchmark"`
+	Timestamp    string           `json:"timestamp"`
+	GOOS         string           `json:"goos"`
+	GOARCH       string           `json:"goarch"`
+	NumCPU       int              `json:"num_cpu"`
+	Profile      string           `json:"profile,omitempty"`
+	MemtableMode string           `json:"memtable_mode,omitempty"`
+	BatchSize    int              `json:"batch_size"`
+	DurationSec  float64          `json:"duration_sec"`
+	WarmupSec    float64          `json:"warmup_sec"`
+	Rows         []benchResultRow `json:"rows"`
 }
 
 type pipeConn struct {
@@ -557,33 +621,44 @@ func runBenchmark(cfg benchConfig) (benchReport, error) {
 	}
 
 	for _, ds := range cfg.Datasets {
-		rows, err := runDataset(ds, cfg)
+		rows, profile, memMode, err := runDataset(ds, cfg)
 		if err != nil {
 			return benchReport{}, fmt.Errorf("dataset %s: %w", ds.Name, err)
+		}
+		if report.Profile == "" {
+			report.Profile = profile
+		}
+		if report.MemtableMode == "" {
+			report.MemtableMode = memMode
 		}
 		report.Rows = append(report.Rows, rows...)
 	}
 	return report, nil
 }
 
-func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
+func runDataset(ds datasetSpec, cfg benchConfig) (rows []benchResultRow, profile, memMode string, retErr error) {
 	tmpDir, err := os.MkdirTemp("", "treedb-nativewire-pipe-*")
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(tmpDir, 0o700)
 	}
 
-	db, err := backenddb.Open(backenddb.Options{Dir: tmpDir})
+	nb, err := openNativewireBenchDB(tmpDir, false)
 	if err != nil {
-		return nil, fmt.Errorf("open db: %w", err)
+		return nil, "", "", fmt.Errorf("open db: %w", err)
 	}
-	defer func() { _ = db.Close() }()
-
-	mgr := collections.NewCollectionManager(db)
-	defer func() { _ = mgr.Close() }()
+	profile = nb.profile
+	memMode = nb.memMode
+	defer func() {
+		if closeErr := nb.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close db: %w", closeErr))
+		}
+	}()
+	db := nb.backend
+	mgr := nb.mgr
 
 	const colName = "pipe_bench"
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
@@ -592,11 +667,11 @@ func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
 			DocumentFormat: collections.DocumentFormatJSON,
 		},
 	}); err != nil {
-		return nil, fmt.Errorf("create collection: %w", err)
+		return nil, "", "", fmt.Errorf("create collection: %w", err)
 	}
 	col, err := mgr.OpenCollection(colName)
 	if err != nil {
-		return nil, fmt.Errorf("open collection: %w", err)
+		return nil, "", "", fmt.Errorf("open collection: %w", err)
 	}
 
 	pad := ""
@@ -624,18 +699,18 @@ func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
 			}
 		}
 		if _, err := col.InsertBatch(seedIDs[:n], seedDocs[:n]); err != nil {
-			return nil, fmt.Errorf("seed InsertBatch: %w", err)
+			return nil, profile, memMode, fmt.Errorf("seed InsertBatch: %w", err)
 		}
 	}
-	if err := db.Checkpoint(); err != nil {
-		return nil, fmt.Errorf("checkpoint: %w", err)
+	if err := nb.Checkpoint(); err != nil {
+		return nil, profile, memMode, fmt.Errorf("checkpoint: %w", err)
 	}
 
 	srv := nativewire.NewServer(nativewire.ServerOptions{Collections: mgr, Backend: db})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		_ = srv.Close()
-		return nil, fmt.Errorf("listen tcp: %w", err)
+		return nil, profile, memMode, fmt.Errorf("listen tcp: %w", err)
 	}
 	serveCtx, serveCancel := context.WithCancel(context.Background())
 	serveDone := make(chan struct{})
@@ -651,17 +726,17 @@ func runDataset(ds datasetSpec, cfg benchConfig) ([]benchResultRow, error) {
 	}()
 	addr := ln.Addr().String()
 
-	rows := make([]benchResultRow, 0, len(cfg.Conns)*len(cfg.Depths))
+	rows = make([]benchResultRow, 0, len(cfg.Conns)*len(cfg.Depths))
 	for _, numConns := range cfg.Conns {
 		for _, depth := range cfg.Depths {
 			row, err := runCase(ds, docBytes, addr, colName, allIDs, numConns, depth, cfg.BatchSize, cfg.Warmup, cfg.Duration)
 			if err != nil {
-				return nil, fmt.Errorf("conns=%d depth=%d: %w", numConns, depth, err)
+				return nil, profile, memMode, fmt.Errorf("conns=%d depth=%d: %w", numConns, depth, err)
 			}
 			rows = append(rows, row)
 		}
 	}
-	return rows, nil
+	return rows, profile, memMode, nil
 }
 
 func runCase(
@@ -895,6 +970,9 @@ func renderMarkdown(rep benchReport) string {
 	fmt.Fprintf(&b, "# Nativewire Pipelined GetMany TCP Benchmark\n\n")
 	fmt.Fprintf(&b, "- Timestamp: `%s`\n", rep.Timestamp)
 	fmt.Fprintf(&b, "- Host: `%s/%s` (`%d` logical CPUs)\n", rep.GOOS, rep.GOARCH, rep.NumCPU)
+	if rep.Profile != "" || rep.MemtableMode != "" {
+		fmt.Fprintf(&b, "- Storage: profile=`%s` memtable_mode=`%s`\n", rep.Profile, rep.MemtableMode)
+	}
 	fmt.Fprintf(&b, "- Batch size: `%d` docs/req | Warmup: `%.2fs` | Duration: `%.2fs`\n\n", rep.BatchSize, rep.WarmupSec, rep.DurationSec)
 	b.WriteString("| Dataset | Docs | Doc B | Conns | Depth | Batch | req/s (ops/s) | docs/s | Wave p50 (µs) | Wave p95 (µs) | Wave p99 (µs) | Errors |\n")
 	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
