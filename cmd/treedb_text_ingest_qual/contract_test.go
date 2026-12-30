@@ -753,7 +753,29 @@ func TestValidateRejectsMixedLegacyAndExplicitProvenanceAcrossScales(t *testing.
 	r.ManifestSHA256 = manifestHash(t, m)
 	if err := validate(m, r, manifestHash(t, m)); err == nil {
 		t.Fatal("expected validate to reject mixed legacy and explicit provenance across scales for indexed_insert")
-	} else if !strings.Contains(err.Error(), "mixed storage paths for mode indexed_insert") {
+	} else if !strings.Contains(err.Error(), "mixed legacy and explicit storage provenance across report") && !strings.Contains(err.Error(), "mixed storage paths for mode indexed_insert") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateRejectsMixedLegacyAndExplicitProvenanceAcrossModes(t *testing.T) {
+	m := validManifest()
+	r := validReport(t, m)
+	for i := range r.Rows {
+		if r.Rows[i].Mode == "indexed_insert" {
+			r.Rows[i].Profile = "command_wal_durable"
+			r.Rows[i].MemtableMode = "cow_btree"
+		}
+	}
+	payloadSHA, err := qualificationReportPayloadSHA256(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ReportPayloadSHA256 = payloadSHA
+	r.ManifestSHA256 = manifestHash(t, m)
+	if err := validate(m, r, manifestHash(t, m)); err == nil {
+		t.Fatal("expected validate to reject mixed legacy and explicit provenance across modes")
+	} else if !strings.Contains(err.Error(), "mixed legacy and explicit storage provenance across report") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

@@ -319,6 +319,8 @@ func validate(m manifest, r report, manifestSHA string) error {
 		return fmt.Errorf("manifest_sha256 does not match manifest bytes")
 	}
 	groups := map[string]map[int]row{}
+	var reportHasExplicitProvenance bool
+	var reportHasLegacyProvenance bool
 	modeProvenance := map[string]struct {
 		scale        int
 		repetition   int
@@ -338,6 +340,14 @@ func validate(m manifest, r report, manifestSHA string) error {
 		}
 		if err := validateRow(x); err != nil {
 			return fmt.Errorf("row %d: %w", i, err)
+		}
+		if x.Profile != "" || x.MemtableMode != "" {
+			reportHasExplicitProvenance = true
+		} else {
+			reportHasLegacyProvenance = true
+		}
+		if reportHasExplicitProvenance && reportHasLegacyProvenance {
+			return fmt.Errorf("row %d: mixed legacy and explicit storage provenance across report", i)
 		}
 		key := fmt.Sprintf("%s/%d", x.Mode, x.Scale)
 		if groups[key] == nil {
