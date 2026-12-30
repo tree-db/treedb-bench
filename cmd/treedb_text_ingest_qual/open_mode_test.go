@@ -92,6 +92,17 @@ func TestProduceModeScale10kSemantic(t *testing.T) {
 			if !r.ReopenOK {
 				t.Fatalf("%s reopen validation failed", mode)
 			}
+			if err := validateRow(r); err != nil {
+				t.Fatalf("%s validateRow: %v", mode, err)
+			}
+			key := mode + "/10000"
+			expected, ok := expectedQualificationProbes[key]
+			if !ok {
+				t.Fatalf("missing expectedQualificationProbes[%q]", key)
+			}
+			if r.Probe.Results != expected.results || r.Probe.ResultsSHA256 != expected.sha256 {
+				t.Fatalf("%s probe=(%d,%s) want (%d,%s)", key, r.Probe.Results, r.Probe.ResultsSHA256, expected.results, expected.sha256)
+			}
 		})
 	}
 }
