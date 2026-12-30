@@ -319,6 +319,12 @@ func validate(m manifest, r report, manifestSHA string) error {
 		return fmt.Errorf("manifest_sha256 does not match manifest bytes")
 	}
 	groups := map[string]map[int]row{}
+	modeProvenance := map[string]struct {
+		scale        int
+		repetition   int
+		profile      string
+		memtableMode string
+	}{}
 	identities := make(map[int][2]string, len(requiredScales))
 	for i, x := range r.Rows {
 		identity, ok := identities[x.Scale]
@@ -340,12 +346,23 @@ func validate(m manifest, r report, manifestSHA string) error {
 		if _, ok := groups[key][x.Repetition]; ok {
 			return fmt.Errorf("duplicate repetition %s/%d", key, x.Repetition)
 		}
-		for _, prev := range groups[key] {
-			if prev.Profile != x.Profile || prev.MemtableMode != x.MemtableMode {
-				return fmt.Errorf("mixed storage paths in %s: repetition %d has (%q,%q) vs repetition %d (%q,%q)",
-					key, prev.Repetition, prev.Profile, prev.MemtableMode, x.Repetition, x.Profile, x.MemtableMode)
+		if prev, seen := modeProvenance[x.Mode]; seen {
+			if prev.profile != x.Profile || prev.memtableMode != x.MemtableMode {
+				return fmt.Errorf("mixed storage paths for mode %s: %d/%d has (%q,%q) vs %d/%d (%q,%q)",
+					x.Mode, prev.scale, prev.repetition, prev.profile, prev.memtableMode, x.Scale, x.Repetition, x.Profile, x.MemtableMode)
 			}
-			break
+		} else {
+			modeProvenance[x.Mode] = struct {
+				scale        int
+				repetition   int
+				profile      string
+				memtableMode string
+			}{
+				scale:        x.Scale,
+				repetition:   x.Repetition,
+				profile:      x.Profile,
+				memtableMode: x.MemtableMode,
+			}
 		}
 		groups[key][x.Repetition] = x
 	}

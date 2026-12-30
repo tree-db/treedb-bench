@@ -735,3 +735,25 @@ func validGitOutputs(m manifest, manifestBlobOID string) map[string]string {
 		gitKey("status", "--porcelain=v1", "--untracked-files=all", "--", qualificationHarnessPath): "",
 	}
 }
+
+func TestValidateRejectsMixedLegacyAndExplicitProvenanceAcrossScales(t *testing.T) {
+	m := validManifest()
+	r := validReport(t, m)
+	for i := range r.Rows {
+		if r.Rows[i].Mode == "indexed_insert" && r.Rows[i].Scale == 1_000_000 {
+			r.Rows[i].Profile = "command_wal_durable"
+			r.Rows[i].MemtableMode = "cow_btree"
+		}
+	}
+	payloadSHA, err := qualificationReportPayloadSHA256(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ReportPayloadSHA256 = payloadSHA
+	r.ManifestSHA256 = manifestHash(t, m)
+	if err := validate(m, r, manifestHash(t, m)); err == nil {
+		t.Fatal("expected validate to reject mixed legacy and explicit provenance across scales for indexed_insert")
+	} else if !strings.Contains(err.Error(), "mixed storage paths for mode indexed_insert") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
