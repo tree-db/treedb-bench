@@ -40,6 +40,7 @@ jobs:
         run: |
           go vet -trimpath ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench ./cmd/mongo_gateway_bench ./cmd/clickbench_treedb ./cmd/pg_ycsb ./benchmarks/text_hybrid_scoreboard/... ./cmd/treedb_text_ingest_qual/... ./cmd/nativewire_pipeline_bench/...
           go test -trimpath -race -short -timeout 10m ./clusterbench/... ./cmd/treedb_cluster_bench ./cmd/pg_ycsb ./benchmarks/text_hybrid_scoreboard/... ./cmd/treedb_text_ingest_qual/... ./cmd/nativewire_pipeline_bench/...
+          go test -trimpath -count=1 -timeout=5m -run '^TestProduceModeScale10kSemantic$' ./cmd/treedb_text_ingest_qual
           go test -trimpath ./cmd/benchprof ./internal/benchprof ./cmd/unified_bench -run 'TestProfileArtifactDir|TestApplyProfile_|Test(CollectionStorageSuite|ColumnStoreSuite|TreeDBBackendAdapter)'
           go test -trimpath -tags sqlite_bench ./collections_comparators -run 'TestSQLite|TestParseSQLite'
           go test -trimpath -count=1 -timeout=5m ./cmd/treedb_text_hybrid_scale ./cmd/treedb_vector_partition_bench
