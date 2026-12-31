@@ -4029,6 +4029,18 @@ func TestRunColumnStoreSuiteTypedCompressionSurfacesTypedColumnPartCodecRowsM195
 			}
 		}
 		if strings.HasPrefix(attr.CodecLayoutLabel, "typed_column_part/section/dictionaries/") && attr.CompressionPolicyLabel == "requested_snappy" {
+			if strings.HasSuffix(attr.CodecLayoutLabel, "/part_dict_lengths") {
+				if attr.RequestedCompression != "snappy" || attr.SupportState != columnStoreCompressionSupportSupported {
+					t.Fatalf("dict-lengths section attribution=%+v want requested snappy supported", attr)
+				}
+				if attr.ActualCompression != "snappy" && attr.ActualCompression != "none" {
+					t.Fatalf("dict-lengths section attribution=%+v want actual snappy or keep-if-smaller none", attr)
+				}
+				if attr.CompressedBytes <= 0 || attr.RawBytes <= 0 || attr.DecompressedBytes != attr.RawBytes || attr.CompressedBytes > attr.RawBytes {
+					t.Fatalf("dict-lengths section bytes=%+v want valid keep-if-smaller accounting", attr)
+				}
+				continue
+			}
 			foundDictionaryTarget = true
 			if attr.RequestedCompression != "snappy" || attr.ActualCompression != "snappy" || attr.SupportState != columnStoreCompressionSupportSupported {
 				t.Fatalf("dictionary section attribution=%+v want requested/actual snappy supported", attr)
