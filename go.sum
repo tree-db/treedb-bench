@@ -138,6 +138,8 @@ github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+
 github.com/hexops/gotextdiff v1.0.3 h1:gitA9+qJrrTCsiCl7+kh75nPqQt1cx4ZkudSTLoUqJM=
 github.com/hexops/gotextdiff v1.0.3/go.mod h1:pSWU5MAI3yDq+fZBTazCSJysOMbxWL1BSow5/V2vxeg=
 github.com/hpcloud/tail v1.0.0/go.mod h1:ab1qPbhIpdTxEkNHXyeSf5vhxWSCs/tWer42PpOxQnU=
+github.com/jpg/goaring v1.0.0 h1:BsIfYfvXotMTkxRYLh4hP/09sBfvFbJRL+cbOzyw6WM=
+github.com/jpg/goaring v1.0.0/go.mod h1:S6BToGHuIynh8wTNnJjTEE6Zl7ZUnwV2cX833gIvugc=
 github.com/kisielk/errcheck v1.5.0/go.mod h1:pFxgyoBC7bSaBwPgfKdkLd5X25qrDl4LWUI2bnpBCr8=
 github.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
@@ -231,8 +233,8 @@ github.com/tree-db/go-crc32-asm v0.1.0 h1:E5SDZL6X4kDosvo+zV4kLtnxV6+Uc0j47wbcfW
 github.com/tree-db/go-crc32-asm v0.1.0/go.mod h1:EpR2vvQOWOcIJAr5BhzfP6mFNkcoFwf5nE2vAKf/CQY=
 github.com/tree-db/minlz v0.2.0 h1:YUPFAGnMrzQOZ+uAro8sLXN+IIR53RwPngH2ERV9+Pc=
 github.com/tree-db/minlz v0.2.0/go.mod h1:TMUh7YuyVaaCNSb9cPWvTVIJNiDAGIaDm81pxSnFMww=
-github.com/tree-db/treedb-distributed v0.0.0-20261228071715-46a0ea4d7721 h1:LP2IfJuDjfpdYeNS+2B50Ps47eXruihmFUtco6DO4r8=
-github.com/tree-db/treedb-distributed v0.0.0-20261228071715-46a0ea4d7721/go.mod h1:Ann1mMmp+IVqJ5JSf0wLzuHHs4cSAkQrwetMoXSNP4M=
+github.com/tree-db/treedb-distributed v0.1.1 h1:/JOw6utsnVGN3kvtoWcJkR321edO70Lip3KVrQ4YrcE=
+github.com/tree-db/treedb-distributed v0.1.1/go.mod h1:gY/nGA8L4Z7xfVt3DXZem8wPjDaM5CIfyN7BmqJZxzw=
 github.com/twpayne/go-geom v1.6.1 h1:iLE+Opv0Ihm/ABIcvQFGIiFBXd76oBIar9drAwHFhR4=
 github.com/twpayne/go-geom v1.6.1/go.mod h1:Kr+Nly6BswFsKM5sd31YaoWS5PeDDH2NftJTK7Gd028=
 github.com/unum-cloud/usearch/golang v0.0.0-20260502205332-29e527731957 h1:IloOsa7abfb6f3i6TQvSh3ayA3LmN0GQNPk+aVwUIrQ=
@@ -369,5 +371,5 @@ gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 honnef.co/go/tools v0.1.3/go.mod h1:NgwopIslSNH47DimFoV78dnkksY2EFtX0ajyb3K/las=
 rsc.io/pdf v0.1.1 h1:k1MczvYDUvJBe93bYd7wrZLLUEcLZAuF824/I4e5Xr4=
 rsc.io/pdf v0.1.1/go.mod h1:n8OzWcQ6Sp37PL01nO98y4iUCRdTGarVfzxY20ICaU4=
-treedb.dev v0.1.26-0.20261226214542-a9186a260be5 h1:qwtymAb+kn/OVYjuRhAWF9E66VEwKzim9A6f2FN9s6c=
-treedb.dev v0.1.26-0.20261226214542-a9186a260be5/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
+treedb.dev v0.1.26 h1:Pr036UPBMkDLOdGXVRmZxXOHPGUfWTzaoHwcOD8fbrs=
+treedb.dev v0.1.26/go.mod h1:q78HkS0KHccu0sjGiTYb3eoqupJIsheETatbTLptVpM=
