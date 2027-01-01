@@ -15,7 +15,7 @@ require (
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	github.com/tidwall/buntdb v1.3.2
-	github.com/tree-db/treedb-distributed v0.0.0-20261228071715-46a0ea4d7721
+	github.com/tree-db/treedb-distributed v0.1.1
 	github.com/unum-cloud/usearch/golang v0.0.0-20260502205332-29e527731957
 	github.com/yuin/goldmark v1.4.13
 	go.etcd.io/bbolt v1.4.3
@@ -25,7 +25,7 @@ require (
 	golang.org/x/sys v0.48.0
 	gonum.org/v1/plot v0.16.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.26-0.20261226214542-a9186a260be5
+	treedb.dev v0.1.26
 )
 
 require (
@@ -68,6 +68,7 @@ require (
 	github.com/golang/snappy v0.0.4 // indirect
 	github.com/google/flatbuffers v25.2.10+incompatible // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/jpg/goaring v1.0.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
