@@ -1,6 +1,6 @@
 module github.com/tree-db/treedb-bench/cmd/rls_columnar_bench
 
-go 1.26.0
+go 1.27.5
 
 require treedb.dev v0.1.25-0.20261224032208-371aa9a79e7b
 
